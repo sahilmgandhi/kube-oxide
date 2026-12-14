@@ -152,13 +152,57 @@ impl KubeClient {
 
     /// List a collection. `namespace: None` = cluster scope / all namespaces.
     pub async fn list(&self, gvr: &Gvr, namespace: Option<&str>) -> Result<Vec<Value>> {
+        Ok(self.list_with_rv(gvr, namespace).await?.0)
+    }
+
+    /// List plus the collection resourceVersion, for starting a watch.
+    pub async fn list_with_rv(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let path = format!("{}?limit=10000", gvr.collection_path(namespace));
         let doc = self.request_json(Method::GET, &path, None).await?;
-        Ok(doc
+        let rv = doc
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
+        let items = doc
             .get("items")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((items, rv))
+    }
+
+    /// Watch a collection from a resourceVersion. Yields newline-delimited
+    /// JSON watch events (`{"type":"ADDED|MODIFIED|DELETED|ERROR",...}`).
+    pub async fn watch_stream(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        resource_version: &str,
+    ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
+        let path = format!(
+            "{}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
+            gvr.collection_path(namespace),
+            resource_version
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .body(Vec::new())?;
+        let stream = self
+            .client
+            .request_stream(req)
+            .await
+            .map_err(|e| anyhow!("watch {}: {e}", gvr.resource))?;
+        Ok(stream)
+    }
+
+    /// The underlying kube-rs client, for typed subresources (exec/attach).
+    pub fn inner(&self) -> Client {
+        self.client.clone()
     }
 
     pub async fn get(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<Value> {
@@ -211,7 +255,7 @@ impl KubeClient {
         Ok(value)
     }
 
-    /// Pod logs (tail). Follow/streaming is tracked in PARITY.md.
+    /// Pod logs (tail, one-shot).
     pub async fn pod_logs(
         &self,
         namespace: &str,
@@ -239,6 +283,92 @@ impl KubeClient {
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
         Ok(text)
+    }
+
+    /// Streaming pod logs (follow). Lines arrive as they are written.
+    pub async fn pod_logs_stream(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        timestamps: bool,
+    ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
+        let mut path = format!(
+            "/api/v1/namespaces/{namespace}/pods/{pod}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}"
+        );
+        if let Some(c) = container {
+            path.push_str(&format!("&container={c}"));
+        }
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .body(Vec::new())?;
+        let stream = self
+            .client
+            .request_stream(req)
+            .await
+            .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+        Ok(stream)
+    }
+
+    /// Exec a shell in a pod container (interactive TTY).
+    pub async fn exec_shell(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: true,
+            ..AttachParams::default()
+        };
+        // k9s tries bash then sh; a single sh -c keeps it one round trip.
+        let attached = pods
+            .exec(
+                pod,
+                vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "command -v bash >/dev/null && exec bash || exec sh".to_string(),
+                ],
+                &params,
+            )
+            .await
+            .map_err(|e| anyhow!("exec {namespace}/{pod}: {e}"))?;
+        Ok(attached)
+    }
+
+    /// Attach to a pod container's main process (interactive TTY).
+    pub async fn attach(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: true,
+            ..AttachParams::default()
+        };
+        let attached = pods
+            .attach(pod, &params)
+            .await
+            .map_err(|e| anyhow!("attach {namespace}/{pod}: {e}"))?;
+        Ok(attached)
     }
 
     pub async fn server_version(&self) -> Result<String> {
