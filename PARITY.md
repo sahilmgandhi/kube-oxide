@@ -30,7 +30,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
   defaultNamespace, ui.skin/headless/logoless/crumbsless/splashless/mouse)
 - ✅ Reads k9s `aliases.yaml`; user aliases override built-ins
 - 🟡 Flags parsed but not yet acted on: `--logFile`, `--logLevel`,
-  `--splashless` (no splash yet), `--invert`, `--screen-dump-dir`,
+  `--splashless` (no splash yet),
   `--request-timeout`, `--as/--as-group` (impersonation),
   `--certificate-authority/--client-key/--client-certificate`
 - ⬜ Per-context config (`$XDG_DATA_HOME/k9s/clusters/<cluster>/<context>/`)
@@ -58,12 +58,12 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
   no managed-fields toggle, no search-in-YAML
 - ✅ Workloads view (`:workloads` aggregate, enter drills in)
 - ✅ Containers view (enter on pod, enter = logs)
-- ⬜ Pulse view (`:pulse` cluster health dashboard)
-- ⬜ XRay view (`:xray` resource tree)
-- ⬜ Helm releases/history/values/rollback (`:helm`)
-- ⬜ RBAC view (`:rbac`, users/groups, policy rules drill-in)
+- ✅ Pulse view (`:pulse` counts/health summary)
+- 🟡 XRay view (`:xray` owner/children tree; full graph not yet)
+- 🟡 Helm releases (`:helm`, secret decode); values/rollback not yet
+- 🟡 RBAC/users/groups views (bindings/subjects); policy drill-in not yet
 - ✅ PortForwards view (`:pf`, ctrl-d stops)
-- ⬜ ScreenDumps view, Dirs view
+- ✅ ScreenDumps view, Dirs view, CPU/MEM views
 - ⬜ Benchmarks view (hey-style load tests), image scans/vuln view
 - ⬜ Custom views (`views.yaml` columns), resource jumps (`jumps.yaml`)
 - ⬜ Popeye sanitizers (lint checks + report)
@@ -85,12 +85,12 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Port-forward pods/services (`f`, local:remote, service→pod resolution)
 - ⬜ FastForwards config
 - ✅ Restart rollout (ctrl-r), cordon/uncordon (`c`), drain node (`D`, evicts, skips DaemonSet/mirror)
-- ⬜ Rollback, set image
+- ✅ Rollback (`B`), set image (`i`)
 - ✅ Kill (`K`, force delete grace 0, confirm)
 - ✅ Copy to clipboard (`Y`, OSC 52), screen dump (ctrl-s)
-- ⬜ Plugins (`plugins.yaml`, scopes, shortcuts, background/output modes)
-- ⬜ Hotkeys (`hotkeys.yaml`)
-- ⬜ Mark/flag rows, bulk delete, label/annotate editing
+- ✅ Plugins (`plugins.yaml`, scopes, shortcuts, background/foreground)
+- ✅ Hotkeys (`hotkeys.yaml`)
+- ✅ Mark rows (space), bulk delete, label (`L`)/annotate (`A`)
 - ✅ Trigger cronjob (`t`), suspend/resume (`u`), job rerun (`t`)
 
 ## Navigation & UX
@@ -105,7 +105,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Favorite namespaces (1-9, from k9s config `favoriteNamespaces`)
 - ⬜ Namespace picker dialog
 - ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
-- ⬜ Skins (`skins/*.yaml` loading + all 44 bundled skins), `--invert`
+- 🟡 Skins (`skins/*.yaml` loading + 7 bundled), `--invert`; remaining bundled skins not yet
 - ⬜ Toasts/flash messages, confirm dialogs beyond delete, dialogs generally
 - ⬜ Keybinding customization
 
@@ -124,6 +124,10 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (5): Pulse/xray/RBAC/users/groups/dirs/screendumps/cpu/mem
+  views, helm release decode, skins + invert, plugins, hotkeys, mark/
+  bulk delete, label/annotate, set image, rollback. Fixed logs rendering
+  and ctrl-c in sub-modes. 29 tests.
 - 2026-12-14 (4): Workloads/containers views, restart/cordon/drain/kill,
   cronjob trigger/suspend, job rerun, filter modes, command history,
   favorite namespaces, clipboard/screen-dump, describe events, secret

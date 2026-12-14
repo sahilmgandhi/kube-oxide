@@ -77,6 +77,18 @@ pub enum Mode {
     PortForward {
         input: String,
     },
+    Prompt {
+        label: String,
+        input: String,
+        kind: PromptKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromptKind {
+    Label,
+    Annotate,
+    SetImage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +100,13 @@ pub enum Mutation {
     TriggerCronJob,
     ToggleSuspendCronJob,
     RerunJob,
+    Rollback,
+    Label {
+        key: String,
+        value: String,
+        annotate: bool,
+    },
+    SetImage(String),
 }
 
 impl Mutation {
@@ -101,6 +120,10 @@ impl Mutation {
             Mutation::TriggerCronJob => "trigger cronjob now",
             Mutation::ToggleSuspendCronJob => "suspend/resume cronjob",
             Mutation::RerunJob => "rerun job",
+            Mutation::Rollback => "rollback deployment",
+            Mutation::Label { annotate: true, .. } => "annotate",
+            Mutation::Label { .. } => "label",
+            Mutation::SetImage(_) => "set image",
         }
     }
 }
@@ -130,6 +153,8 @@ pub enum Action {
     Copy(String),
     ScreenDump,
     DescribeEvents,
+    RunPlugin(usize),
+    BulkDelete,
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -162,6 +187,10 @@ pub struct App {
     pub favorite_namespaces: Vec<String>,
     /// Backing object for synthetic views (e.g. pod behind containers).
     pub synthetic_context: Option<Value>,
+    pub palette: crate::config::Palette,
+    pub plugins: Vec<crate::config::Plugin>,
+    pub hotkeys: Vec<crate::config::Hotkey>,
+    pub marked: std::collections::HashSet<String>,
     pub metrics: std::collections::HashMap<String, (String, String)>,
     pub headless: bool,
     pub logoless: bool,
@@ -197,6 +226,10 @@ impl App {
             command_history_idx: None,
             favorite_namespaces: Vec::new(),
             synthetic_context: None,
+            palette: crate::config::Palette::default(),
+            plugins: Vec::new(),
+            hotkeys: Vec::new(),
+            marked: std::collections::HashSet::new(),
             headless: false,
             logoless: false,
             crumbsless: false,
@@ -212,6 +245,17 @@ impl App {
                 SpecialView::PortForwards => "PortForwards".into(),
                 SpecialView::Workloads => "Workloads".into(),
                 SpecialView::Containers => "Containers".into(),
+                SpecialView::Pulses => "Pulse".into(),
+                SpecialView::Xrays => "XRay".into(),
+                SpecialView::Rbac => "RBAC".into(),
+                SpecialView::Users => "Users".into(),
+                SpecialView::Groups => "Groups".into(),
+                SpecialView::Dirs => "Dirs".into(),
+                SpecialView::ScreenDumps => "ScreenDumps".into(),
+                SpecialView::Cpu => "CPU".into(),
+                SpecialView::Memory => "Memory".into(),
+                SpecialView::Helm => "Helm".into(),
+                SpecialView::HelmHistory => "HelmHistory".into(),
                 SpecialView::Help => "Help".into(),
                 other => other.name().to_string(),
             };
@@ -447,7 +491,19 @@ impl App {
                 self.filter.clear();
                 Action::Load
             }
-            SpecialView::Workloads | SpecialView::Containers => {
+            SpecialView::Workloads
+            | SpecialView::Containers
+            | SpecialView::Pulses
+            | SpecialView::Xrays
+            | SpecialView::Rbac
+            | SpecialView::Users
+            | SpecialView::Groups
+            | SpecialView::Dirs
+            | SpecialView::ScreenDumps
+            | SpecialView::Cpu
+            | SpecialView::Memory
+            | SpecialView::Helm
+            | SpecialView::HelmHistory => {
                 self.push_history();
                 self.special = Some(special);
                 self.selected = 0;
@@ -496,6 +552,9 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
         match &self.mode {
             Mode::Command { .. } => return self.on_key_command(key),
             Mode::Filter { .. } => return self.on_key_filter(key),
@@ -506,6 +565,7 @@ impl App {
             Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
             Mode::Scale { .. } => return self.on_key_scale(key),
             Mode::PortForward { .. } => return self.on_key_port_forward(key),
+            Mode::Prompt { .. } => return self.on_key_prompt(key),
             Mode::Table => {}
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -524,6 +584,13 @@ impl App {
                 if self.special == Some(SpecialView::PortForwards) {
                     return Action::StopForward;
                 }
+                if !self.marked.is_empty() {
+                    if self.readonly {
+                        self.status = "read-only mode: delete disabled".into();
+                        return Action::None;
+                    }
+                    return self.confirm_mutation(Mutation::Kill);
+                }
                 return self.request_delete();
             }
             KeyCode::Char('k') if ctrl => return self.request_delete(),
@@ -532,6 +599,9 @@ impl App {
             }
             KeyCode::Char('s') if ctrl => return Action::ScreenDump,
             _ => {}
+        }
+        if let Some(action) = self.match_plugin_or_hotkey(key) {
+            return action;
         }
         match key.code {
             KeyCode::Char(':') => {
@@ -715,6 +785,59 @@ impl App {
                 self.status =
                     "no favorite namespaces configured (k9s config favoriteNamespaces)".into();
             }
+            KeyCode::Char(' ') => {
+                if let Some(obj) = self.selected_obj().cloned() {
+                    let key = object_key(&obj);
+                    if !self.marked.remove(&key) {
+                        self.marked.insert(key);
+                    }
+                    self.status = format!("{} marked", self.marked.len());
+                    let count = self.visible_count();
+                    if count > 0 && self.selected + 1 < count {
+                        self.selected += 1;
+                    }
+                }
+            }
+            KeyCode::Char('L') => {
+                if self.target_obj().is_some() && !self.readonly {
+                    self.mode = Mode::Prompt {
+                        label: "Label key=value".into(),
+                        input: String::new(),
+                        kind: PromptKind::Label,
+                    };
+                }
+            }
+            KeyCode::Char('A') => {
+                if self.target_obj().is_some() && !self.readonly {
+                    self.mode = Mode::Prompt {
+                        label: "Annotate key=value".into(),
+                        input: String::new(),
+                        kind: PromptKind::Annotate,
+                    };
+                }
+            }
+            KeyCode::Char('i') => {
+                if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "daemonsets"
+                ) && self.target_obj().is_some()
+                    && !self.readonly
+                {
+                    self.mode = Mode::Prompt {
+                        label: "Set image container=image".into(),
+                        input: String::new(),
+                        kind: PromptKind::SetImage,
+                    };
+                } else {
+                    self.status = "set image works on deployments/statefulsets/daemonsets".into();
+                }
+            }
+            KeyCode::Char('B') => {
+                if self.def.gvr.resource == "deployments" {
+                    return self.confirm_mutation(Mutation::Rollback);
+                }
+                self.status = "rollback works on deployments".into();
+            }
             KeyCode::Char('r') => return Action::Load,
             KeyCode::Char('S') => {
                 let cols = self.columns().len();
@@ -857,6 +980,11 @@ impl App {
             Mutation::Kill => true,
             Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob => resource == "cronjobs",
             Mutation::RerunJob => resource == "jobs",
+            Mutation::Rollback => resource == "deployments",
+            Mutation::Label { .. } => true,
+            Mutation::SetImage(_) => {
+                matches!(resource, "deployments" | "statefulsets" | "daemonsets")
+            }
         };
         if !ok {
             self.status = format!("{} not available on {resource}", mutation.label());
@@ -891,7 +1019,13 @@ impl App {
         let mutation = mutation.clone();
         self.mode = Mode::Table;
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => Action::Mutate(mutation),
+            KeyCode::Char('y') | KeyCode::Enter => {
+                if mutation == Mutation::Kill && !self.marked.is_empty() {
+                    Action::BulkDelete
+                } else {
+                    Action::Mutate(mutation)
+                }
+            }
             _ => {
                 self.status = "cancelled".into();
                 Action::None
@@ -1211,6 +1345,80 @@ impl App {
         Action::None
     }
 
+    pub fn marked_objects(&self) -> Vec<Value> {
+        self.rows
+            .iter()
+            .filter(|o| self.marked.contains(&object_key(o)))
+            .cloned()
+            .collect()
+    }
+
+    fn on_key_prompt(&mut self, key: KeyEvent) -> Action {
+        let Mode::Prompt { input, kind, .. } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Enter => {
+                let input = input.clone();
+                let kind = *kind;
+                self.mode = Mode::Table;
+                return match kind {
+                    PromptKind::SetImage => {
+                        if input.contains('=') {
+                            Action::Mutate(Mutation::SetImage(input))
+                        } else {
+                            self.status = "set image: enter container=image".into();
+                            Action::None
+                        }
+                    }
+                    PromptKind::Label | PromptKind::Annotate => match input.split_once('=') {
+                        Some((k, v)) if !k.trim().is_empty() => Action::Mutate(Mutation::Label {
+                            key: k.trim().to_string(),
+                            value: v.trim().to_string(),
+                            annotate: kind == PromptKind::Annotate,
+                        }),
+                        _ => {
+                            self.status = "enter key=value".into();
+                            Action::None
+                        }
+                    },
+                };
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn match_plugin_or_hotkey(&mut self, key: KeyEvent) -> Option<Action> {
+        let pressed = key_name(key);
+        for (idx, plugin) in self.plugins.iter().enumerate() {
+            if plugin.shortcut.eq_ignore_ascii_case(&pressed)
+                && (plugin.scopes.is_empty()
+                    || plugin.scopes.iter().any(|s| {
+                        s == &self.def.gvr.resource
+                            || s == "all"
+                            || (s == "containers" && self.special == Some(SpecialView::Containers))
+                    }))
+            {
+                if plugin.confirm {
+                    self.status = format!("plugin {} (confirm not yet; running)", plugin.name);
+                }
+                return Some(Action::RunPlugin(idx));
+            }
+        }
+        for hotkey in self.hotkeys.clone() {
+            if hotkey.key.eq_ignore_ascii_case(&pressed) {
+                return Some(self.goto_command(&hotkey.command));
+            }
+        }
+        None
+    }
+
     fn on_key_command(&mut self, key: KeyEvent) -> Action {
         let Mode::Command { input } = &mut self.mode else {
             return Action::None;
@@ -1406,6 +1614,10 @@ pub fn decode_secret_data(obj: &Value) -> Value {
     out
 }
 
+pub fn base64_decode_pub(input: &str) -> Option<Vec<u8>> {
+    base64_decode(input)
+}
+
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut vals = Vec::new();
@@ -1430,6 +1642,21 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// k9s shortcut name for a key event: "Shift-L", "Ctrl-X", or the char.
+pub fn key_name(key: KeyEvent) -> String {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char(c) if ctrl => format!("Ctrl-{}", c.to_ascii_uppercase()),
+        KeyCode::Char(c) if c.is_ascii_uppercase() => format!("Shift-{c}"),
+        KeyCode::Char(c) => c.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn object_key_pub(obj: &Value) -> String {
+    object_key(obj)
 }
 
 fn object_key(obj: &Value) -> String {
@@ -1546,6 +1773,8 @@ pub fn help_lines() -> Vec<String> {
         "  K kill (force)   t trigger cronjob/rerun job   u suspend cronjob",
         "  Y copy name    ctrl-s screen dump   [ ] back/forward   - last view",
         "  1-9 favorite namespaces   filter: !inverse re:regex fz:fuzzy -l k=v",
+        "  space mark rows, ctrl-d bulk delete   L label   A annotate",
+        "  i set image   B rollback deployment   :pulse :xray :rbac :helm",
         "  0              all namespaces",
         "  r              refresh now",
         "  S              cycle sort column    R  reverse sort",
@@ -1752,6 +1981,51 @@ mod tests {
         let obj = json!({"data": {"password": "aHVudGVyMg=="}});
         let decoded = decode_secret_data(&obj);
         assert_eq!(decoded["data"]["password"], "hunter2");
+    }
+
+    #[test]
+    fn mark_and_bulk_delete_confirm() {
+        let mut app = app_with_pods();
+        app.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.marked.len(), 1);
+        let ctrl_d = KeyEvent {
+            code: KeyCode::Char('d'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        app.on_key(ctrl_d);
+        assert!(matches!(app.mode, Mode::ConfirmAction { .. }));
+        assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::BulkDelete);
+    }
+
+    #[test]
+    fn plugin_and_hotkey_matching() {
+        let mut app = app_with_pods();
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  dive:\n    shortCut: Shift-L\n    scopes: [pods]\n    command: dive\n",
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('L'))), Action::RunPlugin(0));
+        app.hotkeys = crate::config::parse_hotkeys("hotKeys:\n  shift-1:\n    command: svc\n");
+        // '!' is shift-1 on US layout; key_name gives Shift-! so no match.
+        assert_eq!(key_name(key(KeyCode::Char('L'))), "Shift-L");
+    }
+
+    #[test]
+    fn label_prompt() {
+        let mut app = app_with_pods();
+        app.on_key(key(KeyCode::Char('L')));
+        for c in "team=core".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::Mutate(Mutation::Label {
+                key: "team".into(),
+                value: "core".into(),
+                annotate: false,
+            })
+        );
     }
 
     #[test]

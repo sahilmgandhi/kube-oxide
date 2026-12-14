@@ -27,6 +27,9 @@ pub struct AppConfig {
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
     pub favorite_namespaces: Vec<String>,
+    pub plugins: Vec<Plugin>,
+    pub hotkeys: Vec<Hotkey>,
+    pub palette: Palette,
     /// Where config was loaded from, for `info`.
     pub config_path: Option<PathBuf>,
     pub aliases_path: Option<PathBuf>,
@@ -47,6 +50,9 @@ impl Default for AppConfig {
             mouse: true,
             aliases: Vec::new(),
             favorite_namespaces: Vec::new(),
+            plugins: Vec::new(),
+            hotkeys: Vec::new(),
+            palette: Palette::default(),
             config_path: None,
             aliases_path: None,
         }
@@ -91,6 +97,19 @@ impl AppConfig {
                 cfg.aliases = parse_aliases(&text);
             }
             cfg.aliases_path = Some(path);
+        }
+        if let Some(path) = first_existing(&data_dirs(), "plugins.yaml")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            cfg.plugins = parse_plugins(&text);
+        }
+        if let Some(path) = first_existing(&data_dirs(), "hotkeys.yaml")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            cfg.hotkeys = parse_hotkeys(&text);
+        }
+        if let Some(skin) = cfg.skin.clone() {
+            cfg.palette = load_skin(&skin);
         }
         // Env overrides k9s honors.
         if let Ok(ns) = std::env::var("K9S_DEFAULT_NAMESPACE")
@@ -227,6 +246,22 @@ k9s:
     }
 
     #[test]
+    fn parses_skin_plugins_hotkeys() {
+        let palette = parse_skin(bundled_skin("dracula").unwrap());
+        assert_eq!(palette.bg, (0x28, 0x2a, 0x36));
+        assert_eq!(palette.bad, (0xff, 0x55, 0x55));
+        let plugins = parse_plugins(
+            "plugins:\n  dive:\n    shortCut: Shift-L\n    description: Dive\n    scopes: [containers]\n    command: dive\n    args: [$IMAGE]\n    background: true\n",
+        );
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].shortcut, "Shift-L");
+        assert!(plugins[0].background);
+        let hotkeys =
+            parse_hotkeys("hotKeys:\n  shift-1:\n    description: Pods\n    command: pods\n");
+        assert_eq!(hotkeys[0].command, "pods");
+    }
+
+    #[test]
     fn parses_aliases() {
         let aliases = parse_aliases("aliases:\n  dp: deployments\n  sec: v1/secrets\n");
         assert_eq!(
@@ -244,4 +279,269 @@ k9s:
         cfg.apply_yaml("::not yaml::[");
         assert_eq!(cfg.default_view, "pods");
     }
+}
+
+/// RGB palette derived from a k9s skin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+    pub dim: (u8, u8, u8),
+    pub good: (u8, u8, u8),
+    pub warn: (u8, u8, u8),
+    pub bad: (u8, u8, u8),
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            fg: (255, 255, 255),
+            bg: (0, 0, 0),
+            accent: (0, 255, 255),
+            dim: (128, 128, 128),
+            good: (0, 255, 0),
+            warn: (255, 255, 0),
+            bad: (255, 0, 0),
+        }
+    }
+}
+
+impl Palette {
+    pub fn inverted(&self) -> Self {
+        Self {
+            fg: self.bg,
+            bg: self.fg,
+            ..*self
+        }
+    }
+}
+
+fn parse_color(text: &str) -> Option<(u8, u8, u8)> {
+    let text = text.trim().trim_start_matches('#');
+    if text.len() == 6 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some((
+            u8::from_str_radix(&text[0..2], 16).ok()?,
+            u8::from_str_radix(&text[2..4], 16).ok()?,
+            u8::from_str_radix(&text[4..6], 16).ok()?,
+        ));
+    }
+    if text.len() == 3 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        let v: Vec<u8> = text
+            .chars()
+            .map(|c| u8::from_str_radix(&c.to_string(), 16).unwrap_or(0) * 17)
+            .collect();
+        return Some((v[0], v[1], v[2]));
+    }
+    Some(match text.to_lowercase().as_str() {
+        "black" => (0, 0, 0),
+        "white" => (255, 255, 255),
+        "red" => (255, 0, 0),
+        "green" => (0, 255, 0),
+        "blue" => (0, 0, 255),
+        "yellow" => (255, 255, 0),
+        "cyan" | "aqua" => (0, 255, 255),
+        "magenta" | "fuchsia" => (255, 0, 255),
+        "gray" | "grey" => (128, 128, 128),
+        "orange" => (255, 165, 0),
+        "purple" => (128, 0, 128),
+        "pink" => (255, 192, 203),
+        "brown" => (165, 42, 42),
+        "lime" => (0, 255, 0),
+        "navy" => (0, 0, 128),
+        "teal" => (0, 128, 128),
+        "silver" => (192, 192, 192),
+        "maroon" => (128, 0, 0),
+        "olive" => (128, 128, 0),
+        _ => return None,
+    })
+}
+
+fn yaml_color(doc: &serde_yaml_ng::Value, path: &[&str]) -> Option<(u8, u8, u8)> {
+    let mut cur = doc;
+    for key in path {
+        cur = cur.get(key)?;
+    }
+    parse_color(cur.as_str()?)
+}
+
+/// Parse a k9s skin YAML into a palette (unknown keys ignored).
+pub fn parse_skin(text: &str) -> Palette {
+    let mut palette = Palette::default();
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return palette;
+    };
+    let k9s = doc.get("k9s").unwrap_or(&doc);
+    if let Some(c) = yaml_color(k9s, &["body", "fgColor"]) {
+        palette.fg = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["body", "bgColor"]) {
+        palette.bg = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["frame", "title", "highlightColor"])
+        .or_else(|| yaml_color(k9s, &["info", "sectionColor"]))
+        .or_else(|| yaml_color(k9s, &["body", "logoColor"]))
+    {
+        palette.accent = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["frame", "menu", "fgColor"]) {
+        palette.dim = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["frame", "status", "completedColor"])
+        .or_else(|| yaml_color(k9s, &["frame", "status", "addColor"]))
+    {
+        palette.good = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["frame", "status", "modifyColor"]) {
+        palette.warn = c;
+    }
+    if let Some(c) = yaml_color(k9s, &["frame", "status", "errorColor"])
+        .or_else(|| yaml_color(k9s, &["frame", "status", "killColor"]))
+    {
+        palette.bad = c;
+    }
+    palette
+}
+
+/// Bundled skins (subset of k9s' 44; user skins in skins/<name>.yaml win).
+pub fn bundled_skin(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "dracula" => {
+            "k9s:\n  body: {fgColor: '#f8f8f2', bgColor: '#282a36', logoColor: '#bd93f9'}\n  info: {sectionColor: '#ff79c6'}\n  frame:\n    menu: {fgColor: '#6272a4'}\n    status: {completedColor: '#50fa7b', modifyColor: '#f1fa8c', errorColor: '#ff5555'}\n"
+        }
+        "gruvbox-dark" | "gruvbox" => {
+            "k9s:\n  body: {fgColor: '#ebdbb2', bgColor: '#282828', logoColor: '#fabd2f'}\n  info: {sectionColor: '#fe8019'}\n  frame:\n    menu: {fgColor: '#928374'}\n    status: {completedColor: '#b8bb26', modifyColor: '#fabd2f', errorColor: '#fb4934'}\n"
+        }
+        "nord" => {
+            "k9s:\n  body: {fgColor: '#d8dee9', bgColor: '#2e3440', logoColor: '#88c0d0'}\n  info: {sectionColor: '#81a1c1'}\n  frame:\n    menu: {fgColor: '#4c566a'}\n    status: {completedColor: '#a3be8c', modifyColor: '#ebcb8b', errorColor: '#bf616a'}\n"
+        }
+        "solarized-dark" | "solarized" => {
+            "k9s:\n  body: {fgColor: '#839496', bgColor: '#002b36', logoColor: '#268bd2'}\n  info: {sectionColor: '#2aa198'}\n  frame:\n    menu: {fgColor: '#586e75'}\n    status: {completedColor: '#859900', modifyColor: '#b58900', errorColor: '#dc322f'}\n"
+        }
+        "catppuccin" | "catppuccin-mocha" => {
+            "k9s:\n  body: {fgColor: '#cdd6f4', bgColor: '#1e1e2e', logoColor: '#cba6f7'}\n  info: {sectionColor: '#f5c2e7'}\n  frame:\n    menu: {fgColor: '#6c7086'}\n    status: {completedColor: '#a6e3a1', modifyColor: '#f9e2af', errorColor: '#f38ba8'}\n"
+        }
+        "tokyo-night" => {
+            "k9s:\n  body: {fgColor: '#c0caf5', bgColor: '#1a1b26', logoColor: '#7aa2f7'}\n  info: {sectionColor: '#bb9af7'}\n  frame:\n    menu: {fgColor: '#565f89'}\n    status: {completedColor: '#9ece6a', modifyColor: '#e0af68', errorColor: '#f7768e'}\n"
+        }
+        "transparent" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#000000', logoColor: '#00ffff'}\n"
+        }
+        _ => return None,
+    })
+}
+
+pub fn load_skin(name: &str) -> Palette {
+    for dir in data_dirs() {
+        let path = dir.join("skins").join(format!("{name}.yaml"));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return parse_skin(&text);
+        }
+    }
+    bundled_skin(name).map(parse_skin).unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plugin {
+    pub name: String,
+    pub shortcut: String,
+    pub description: String,
+    pub scopes: Vec<String>,
+    pub command: String,
+    pub args: Vec<String>,
+    pub background: bool,
+    pub confirm: bool,
+}
+
+/// Parse k9s `plugins.yaml`.
+pub fn parse_plugins(text: &str) -> Vec<Plugin> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(map) = doc
+        .get("plugins")
+        .and_then(|v| v.as_mapping())
+        .or_else(|| doc.as_mapping())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, spec) in map {
+        let Some(name) = name.as_str() else { continue };
+        let get_str = |key: &str| {
+            spec.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let get_list = |key: &str| -> Vec<String> {
+            spec.get(key)
+                .and_then(|v| v.as_sequence())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.push(Plugin {
+            name: name.to_string(),
+            shortcut: get_str("shortCut"),
+            description: get_str("description"),
+            scopes: get_list("scopes"),
+            command: get_str("command"),
+            args: get_list("args"),
+            background: spec
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            confirm: spec
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hotkey {
+    pub key: String,
+    pub description: String,
+    pub command: String,
+}
+
+/// Parse k9s `hotkeys.yaml`.
+pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(map) = doc
+        .get("hotKeys")
+        .and_then(|v| v.as_mapping())
+        .or_else(|| doc.get("hotkeys").and_then(|v| v.as_mapping()))
+        .or_else(|| doc.as_mapping())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, spec) in map {
+        let Some(key) = key.as_str() else { continue };
+        out.push(Hotkey {
+            key: key.to_string(),
+            description: spec
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            command: spec
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
 }

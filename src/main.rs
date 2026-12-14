@@ -176,6 +176,13 @@ async fn run(cli: Cli) -> Result<()> {
     app.cluster_url = cluster_url;
     app.user_aliases = cfg.aliases.clone();
     app.favorite_namespaces = cfg.favorite_namespaces.clone();
+    app.plugins = cfg.plugins.clone();
+    app.hotkeys = cfg.hotkeys.clone();
+    app.palette = if cli.invert {
+        cfg.palette.inverted()
+    } else {
+        cfg.palette
+    };
     app.headless = cli.headless || cfg.headless;
     app.logoless = cli.logoless || cfg.logoless;
     app.crumbsless = cli.crumbsless || cfg.crumbsless;
@@ -435,6 +442,14 @@ async fn handle_action(
             describe_with_events(app, runtime).await;
             Ok(false)
         }
+        Action::RunPlugin(idx) => {
+            run_plugin(terminal, app, runtime, idx).await?;
+            Ok(false)
+        }
+        Action::BulkDelete => {
+            bulk_delete(app, runtime).await;
+            Ok(false)
+        }
         Action::EditSelected => {
             edit_selected(terminal, app, runtime).await?;
             Ok(false)
@@ -579,6 +594,24 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
         Some(SpecialView::Workloads) => {
             runtime.stop_watch();
             load_workloads(app, runtime).await;
+            app.loading = false;
+            return;
+        }
+        Some(
+            SpecialView::Pulses
+            | SpecialView::Xrays
+            | SpecialView::Rbac
+            | SpecialView::Users
+            | SpecialView::Groups
+            | SpecialView::Dirs
+            | SpecialView::ScreenDumps
+            | SpecialView::Cpu
+            | SpecialView::Memory
+            | SpecialView::Helm
+            | SpecialView::HelmHistory,
+        ) => {
+            runtime.stop_watch();
+            load_special(app, runtime).await;
             app.loading = false;
             return;
         }
@@ -1374,6 +1407,90 @@ async fn apply_mutation(app: &mut App, runtime: &mut Runtime, mutation: Mutation
                 let created = client.create(&jobs_gvr, Some(&ns), job).await?;
                 Ok(format!("rerun as {}", obj_name(&created)))
             }
+            Mutation::Rollback => {
+                // Find previous ReplicaSet for this deployment and restore
+                // its pod template.
+                let rs_gvr = kube_oxide::resource::Gvr::new("apps", "v1", "replicasets");
+                let replicasets = client.list(&rs_gvr, Some(&ns)).await?;
+                let mut owned: Vec<&serde_json::Value> = replicasets
+                    .iter()
+                    .filter(|rs| {
+                        rs.pointer("/metadata/ownerReferences")
+                            .and_then(|v| v.as_array())
+                            .map(|owners| {
+                                owners.iter().any(|o| {
+                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                                })
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                owned.sort_by_key(|rs| {
+                    rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                });
+                let previous = owned
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .ok_or_else(|| anyhow::anyhow!("no previous revision found"))?;
+                let template = previous
+                    .pointer("/spec/template")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("previous RS has no template"))?;
+                let patch = serde_json::json!({"spec": {"template": template}});
+                client
+                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .await?;
+                Ok(format!("rolled back {name}"))
+            }
+            Mutation::Label {
+                key,
+                value,
+                annotate,
+            } => {
+                let field = if *annotate { "annotations" } else { "labels" };
+                let patch = serde_json::json!({
+                    "metadata": {field: {key.clone(): value.clone()}}
+                });
+                client
+                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .await?;
+                Ok(format!(
+                    "{} {name}: {key}={value}",
+                    if *annotate { "annotated" } else { "labeled" }
+                ))
+            }
+            Mutation::SetImage(spec) => {
+                let (container, image) = spec
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("enter container=image"))?;
+                let containers = obj
+                    .pointer("/spec/template/spec/containers")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut updated = containers.clone();
+                let mut found = false;
+                for c in updated.iter_mut() {
+                    if c.get("name").and_then(|v| v.as_str()) == Some(container.trim()) {
+                        c["image"] = serde_json::json!(image.trim());
+                        found = true;
+                    }
+                }
+                if !found {
+                    anyhow::bail!("container {container} not found");
+                }
+                let patch = serde_json::json!({
+                    "spec": {"template": {"spec": {"containers": updated}}}
+                });
+                client
+                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .await?;
+                Ok(format!("set {name} {container}={image}"))
+            }
         }
     }
     .await;
@@ -1382,4 +1499,445 @@ async fn apply_mutation(app: &mut App, runtime: &mut Runtime, mutation: Mutation
         Err(e) => app.error = Some(format!("{label} {name}: {e}")),
     }
     load(app, runtime).await;
+}
+
+async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
+    let objects = app.marked_objects();
+    let count = objects.len();
+    if runtime.demo {
+        let names: Vec<String> = objects.iter().map(|o| obj_name(o).to_string()).collect();
+        app.rows
+            .retain(|o| !names.contains(&obj_name(o).to_string()));
+        app.marked.clear();
+        app.status = format!("deleted {count} marked (demo)");
+        return;
+    }
+    if let Some(client) = &runtime.client {
+        let mut deleted = 0;
+        for obj in &objects {
+            let ns = obj_namespace(obj).to_string();
+            let ns_opt = if app.def.namespaced {
+                Some(ns.as_str())
+            } else {
+                None
+            };
+            if client
+                .delete(&app.def.gvr, ns_opt, obj_name(obj))
+                .await
+                .is_ok()
+            {
+                deleted += 1;
+            }
+        }
+        app.status = format!("deleted {deleted}/{count} marked");
+    }
+    app.marked.clear();
+    load(app, runtime).await;
+}
+
+async fn run_plugin(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+    idx: usize,
+) -> Result<()> {
+    let Some(plugin) = app.plugins.get(idx).cloned() else {
+        return Ok(());
+    };
+    let obj = app.target_obj();
+    let name = obj
+        .as_ref()
+        .map(|o| obj_name(o).to_string())
+        .unwrap_or_default();
+    let namespace = obj
+        .as_ref()
+        .map(|o| obj_namespace(o).to_string())
+        .unwrap_or_default();
+    let image = obj
+        .as_ref()
+        .and_then(|o| o.pointer("/spec/containers/0/image"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let substitute = |text: &str| {
+        text.replace("$NAME", &name)
+            .replace("$NAMESPACE", &namespace)
+            .replace("$CONTEXT", &app.context_name)
+            .replace("$IMAGE", &image)
+            .replace("$RESOURCE_NAME", &app.def.gvr.resource)
+    };
+    let command = substitute(&plugin.command);
+    let args: Vec<String> = plugin.args.iter().map(|a| substitute(a)).collect();
+    if plugin.background {
+        let mut cmd = tokio::process::Command::new(&command);
+        cmd.args(&args)
+            .env("NAME", &name)
+            .env("NAMESPACE", &namespace)
+            .env("CONTEXT", &app.context_name);
+        match cmd.output().await {
+            Ok(output) => {
+                let body = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                app.show_text(format!("Plugin {}", plugin.name), &body);
+            }
+            Err(e) => app.error = Some(format!("plugin {}: {e}", plugin.name)),
+        }
+        return Ok(());
+    }
+    // Foreground: suspend TUI, run attached, resume.
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let status = std::process::Command::new(&command)
+        .args(&args)
+        .env("NAME", &name)
+        .env("NAMESPACE", &namespace)
+        .env("CONTEXT", &app.context_name)
+        .status();
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    enable_raw_mode()?;
+    terminal.clear()?;
+    match status {
+        Ok(s) => app.status = format!("plugin {} exited {s}", plugin.name),
+        Err(e) => app.error = Some(format!("plugin {}: {e}", plugin.name)),
+    }
+    load(app, runtime).await;
+    Ok(())
+}
+
+async fn list_or_demo(
+    runtime: &Runtime,
+    group: &str,
+    version: &str,
+    resource: &str,
+    ns: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let gvr = kube_oxide::resource::Gvr::new(group, version, resource);
+    if runtime.demo {
+        let mut items = demo::demo_objects(&gvr);
+        if let Some(ns) = ns {
+            items.retain(|o| obj_namespace(o) == ns);
+        }
+        return items;
+    }
+    match &runtime.client {
+        Some(client) => client.list(&gvr, ns).await.unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+async fn load_special(app: &mut App, runtime: &mut Runtime) {
+    let ns = app.scope.as_option().map(|s| s.to_string());
+    match app.special {
+        Some(SpecialView::Pulses) => {
+            let pods = list_or_demo(runtime, "", "v1", "pods", ns.as_deref()).await;
+            let nodes = list_or_demo(runtime, "", "v1", "nodes", None).await;
+            let namespaces = list_or_demo(runtime, "", "v1", "namespaces", None).await;
+            let deployments =
+                list_or_demo(runtime, "apps", "v1", "deployments", ns.as_deref()).await;
+            let events = list_or_demo(runtime, "", "v1", "events", ns.as_deref()).await;
+            let running = pods
+                .iter()
+                .filter(|p| p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+                .count();
+            let warnings = events
+                .iter()
+                .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("Warning"))
+                .count();
+            let rows = vec![
+                vec!["Pods".into(), format!("{running}/{} running", pods.len())],
+                vec!["Nodes".into(), format!("{}", nodes.len())],
+                vec!["Namespaces".into(), format!("{}", namespaces.len())],
+                vec!["Deployments".into(), format!("{}", deployments.len())],
+                vec!["Warning events".into(), format!("{warnings}")],
+            ];
+            app.synthetic = Some((vec!["RESOURCE".into(), "STATUS".into()], rows));
+        }
+        Some(SpecialView::Cpu) | Some(SpecialView::Memory) => {
+            let by_cpu = app.special == Some(SpecialView::Cpu);
+            let pods = list_or_demo(runtime, "", "v1", "pods", ns.as_deref()).await;
+            if let Some(client) = &runtime.client {
+                app.metrics = client.metrics("pods", ns.as_deref()).await;
+            }
+            let mut rows: Vec<Vec<String>> = pods
+                .iter()
+                .map(|pod| {
+                    let key = format!("{}/{}", obj_namespace(pod), obj_name(pod));
+                    let (cpu, mem) = app
+                        .metrics
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| ("n/a".into(), "n/a".into()));
+                    vec![
+                        obj_namespace(pod).to_string(),
+                        obj_name(pod).to_string(),
+                        cpu,
+                        mem,
+                    ]
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                let idx = if by_cpu { 2 } else { 3 };
+                b[idx].cmp(&a[idx])
+            });
+            app.synthetic = Some((
+                vec![
+                    "NAMESPACE".into(),
+                    "NAME".into(),
+                    "CPU".into(),
+                    "MEM".into(),
+                ],
+                rows,
+            ));
+        }
+        Some(SpecialView::Rbac) | Some(SpecialView::Users) | Some(SpecialView::Groups) => {
+            let bindings = list_or_demo(
+                runtime,
+                "rbac.authorization.k8s.io",
+                "v1",
+                "rolebindings",
+                ns.as_deref(),
+            )
+            .await;
+            let cluster_bindings = list_or_demo(
+                runtime,
+                "rbac.authorization.k8s.io",
+                "v1",
+                "clusterrolebindings",
+                None,
+            )
+            .await;
+            let mut rows = Vec::new();
+            for binding in bindings.iter().chain(cluster_bindings.iter()) {
+                let role = binding
+                    .pointer("/roleRef/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(subjects) = binding.get("subjects").and_then(|v| v.as_array()) {
+                    for subject in subjects {
+                        let kind = subject.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        let subject_name =
+                            subject.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let include = match app.special {
+                            Some(SpecialView::Users) => kind == "User",
+                            Some(SpecialView::Groups) => kind == "Group",
+                            _ => true,
+                        };
+                        if include {
+                            rows.push(vec![
+                                kind.to_string(),
+                                subject_name.to_string(),
+                                role.to_string(),
+                                obj_namespace(binding).to_string(),
+                                obj_name(binding).to_string(),
+                            ]);
+                        }
+                    }
+                }
+            }
+            rows.sort();
+            rows.dedup();
+            app.synthetic = Some((
+                vec![
+                    "KIND".into(),
+                    "SUBJECT".into(),
+                    "ROLE".into(),
+                    "NAMESPACE".into(),
+                    "BINDING".into(),
+                ],
+                rows,
+            ));
+        }
+        Some(SpecialView::Dirs) => {
+            let mut rows = Vec::new();
+            for (label, dirs) in [
+                ("config", kube_oxide::config::config_dirs()),
+                ("data", kube_oxide::config::data_dirs()),
+            ] {
+                for dir in dirs {
+                    rows.push(vec![
+                        label.to_string(),
+                        dir.display().to_string(),
+                        if dir.exists() {
+                            "exists".into()
+                        } else {
+                            "missing".into()
+                        },
+                    ]);
+                }
+            }
+            app.synthetic = Some((vec!["TYPE".into(), "PATH".into(), "STATUS".into()], rows));
+        }
+        Some(SpecialView::ScreenDumps) => {
+            let dir = runtime
+                .cli
+                .screen_dump_dir
+                .clone()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("kube-oxide-dumps"));
+            let mut rows = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    rows.push(vec![
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path().display().to_string(),
+                    ]);
+                }
+            }
+            rows.sort();
+            app.synthetic = Some((vec!["NAME".into(), "PATH".into()], rows));
+        }
+        Some(SpecialView::Helm) | Some(SpecialView::HelmHistory) => {
+            load_helm(app, runtime, ns.as_deref()).await;
+        }
+        Some(SpecialView::Xrays) => {
+            load_xray(app, runtime).await;
+        }
+        _ => {}
+    }
+}
+
+async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
+    let secrets = list_or_demo(runtime, "", "v1", "secrets", ns).await;
+    let mut rows = Vec::new();
+    for secret in &secrets {
+        if secret.get("type").and_then(|v| v.as_str()) != Some("helm.sh/release.v1") {
+            continue;
+        }
+        let release = secret
+            .pointer("/data/release")
+            .and_then(|v| v.as_str())
+            .and_then(decode_helm_release);
+        let (name, chart, version, status) = match &release {
+            Some(r) => (
+                r.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                r.pointer("/chart/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                r.get("version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                r.pointer("/info/status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            None => (
+                obj_name(secret).to_string(),
+                String::new(),
+                String::new(),
+                "undecoded".into(),
+            ),
+        };
+        rows.push(vec![
+            obj_namespace(secret).to_string(),
+            name,
+            chart,
+            version,
+            status,
+        ]);
+    }
+    rows.sort();
+    app.synthetic = Some((
+        vec![
+            "NAMESPACE".into(),
+            "NAME".into(),
+            "CHART".into(),
+            "REVISION".into(),
+            "STATUS".into(),
+        ],
+        rows,
+    ));
+}
+
+/// Helm release secret: base64(gzip(base64(json))).
+fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let gz = kube_oxide::app::base64_decode_pub(encoded)?;
+    let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
+    let mut inner = String::new();
+    decoder.read_to_string(&mut inner).ok()?;
+    let json_bytes = kube_oxide::app::base64_decode_pub(inner.trim())?;
+    serde_json::from_slice(&json_bytes).ok()
+}
+
+async fn load_xray(app: &mut App, runtime: &mut Runtime) {
+    let Some(root) = app.target_obj() else {
+        app.synthetic = Some((
+            vec!["RESOURCE".into()],
+            vec![vec!["select a resource first, then :xray".into()]],
+        ));
+        return;
+    };
+    let ns = obj_namespace(&root).to_string();
+    let name = obj_name(&root).to_string();
+    let kind = root
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&app.def.kind)
+        .to_string();
+    let mut lines = vec![format!("{kind} {ns}/{name}")];
+    // Children: pods/replicasets owned by or labeled for the root.
+    for (group, version, resource, child_kind) in [
+        ("apps", "v1", "replicasets", "ReplicaSet"),
+        ("", "v1", "pods", "Pod"),
+        ("batch", "v1", "jobs", "Job"),
+    ] {
+        let items = list_or_demo(
+            runtime,
+            group,
+            version,
+            resource,
+            if ns.is_empty() { None } else { Some(&ns) },
+        )
+        .await;
+        for item in items {
+            let owned = item
+                .pointer("/metadata/ownerReferences")
+                .and_then(|v| v.as_array())
+                .map(|owners| {
+                    owners
+                        .iter()
+                        .any(|o| o.get("name").and_then(|v| v.as_str()) == Some(&name))
+                })
+                .unwrap_or(false);
+            let labeled = obj_name(&item).starts_with(&name);
+            if owned || labeled {
+                lines.push(format!(
+                    "  └─ {child_kind} {}/{}",
+                    obj_namespace(&item),
+                    obj_name(&item)
+                ));
+                if child_kind == "Pod"
+                    && let Some(containers) =
+                        item.pointer("/spec/containers").and_then(|v| v.as_array())
+                {
+                    for container in containers {
+                        lines.push(format!(
+                            "       └─ Container {} ({})",
+                            container.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                            container
+                                .get("image")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if lines.len() == 1 {
+        lines.push("  (no children found)".into());
+    }
+    app.synthetic = Some((
+        vec!["XRAY".into()],
+        lines.into_iter().map(|l| vec![l]).collect(),
+    ));
 }

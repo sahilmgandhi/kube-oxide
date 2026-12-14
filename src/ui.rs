@@ -11,10 +11,36 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Table
 use crate::app::{App, Mode, Scope};
 use crate::resource::{now_unix, obj_name, row_for, row_health};
 
-const ACCENT: Color = Color::Cyan;
-const DIM: Color = Color::DarkGray;
+thread_local! {
+    static PALETTE: std::cell::Cell<crate::config::Palette> =
+        const { std::cell::Cell::new(crate::config::Palette {
+            fg: (255, 255, 255), bg: (0, 0, 0), accent: (0, 255, 255),
+            dim: (128, 128, 128), good: (0, 255, 0), warn: (255, 255, 0),
+            bad: (255, 0, 0),
+        }) };
+}
+
+fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
+fn accent() -> Color {
+    PALETTE.with(|p| rgb(p.get().accent))
+}
+fn dim() -> Color {
+    PALETTE.with(|p| rgb(p.get().dim))
+}
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    PALETTE.with(|p| p.set(app.palette));
+    // Skin background/foreground across the whole frame.
+    frame.render_widget(
+        Block::default().style(
+            Style::default()
+                .fg(rgb(app.palette.fg))
+                .bg(rgb(app.palette.bg)),
+        ),
+        frame.area(),
+    );
     let header_h = if app.headless { 0 } else { 5 };
     let crumbs_h = if app.crumbsless { 0 } else { 1 };
     let chunks = Layout::default()
@@ -38,6 +64,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
             ..
         } => {
             draw_text(frame, title, lines, *scroll, chunks[1]);
+        }
+        Mode::Logs {
+            title,
+            lines,
+            scroll,
+            follow,
+        } => {
+            let title = format!("{title}{}", if *follow { " [follow]" } else { "" });
+            draw_text(frame, &title, lines, *scroll, chunks[1]);
         }
         _ => draw_table(frame, app, chunks[1]),
     }
@@ -79,7 +114,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     };
     let info = vec![
         Line::from(vec![
-            Span::styled("Context: ", Style::default().fg(DIM)),
+            Span::styled("Context: ", Style::default().fg(dim())),
             Span::raw(if app.context_name.is_empty() {
                 "n/a".into()
             } else {
@@ -87,7 +122,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             }),
         ]),
         Line::from(vec![
-            Span::styled("Cluster: ", Style::default().fg(DIM)),
+            Span::styled("Cluster: ", Style::default().fg(dim())),
             Span::raw(if app.cluster_url.is_empty() {
                 "n/a".into()
             } else {
@@ -95,9 +130,9 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             }),
         ]),
         Line::from(vec![
-            Span::styled("Namespace: ", Style::default().fg(DIM)),
+            Span::styled("Namespace: ", Style::default().fg(dim())),
             Span::raw(ns),
-            Span::styled("  K8s Rev: ", Style::default().fg(DIM)),
+            Span::styled("  K8s Rev: ", Style::default().fg(dim())),
             Span::raw(if app.server_version.is_empty() {
                 "n/a".into()
             } else {
@@ -105,7 +140,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             }),
         ]),
         Line::from(vec![
-            Span::styled("Mode: ", Style::default().fg(DIM)),
+            Span::styled("Mode: ", Style::default().fg(dim())),
             Span::styled(
                 if app.demo {
                     "demo"
@@ -131,7 +166,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("<ctrl-d> delete            <esc> back"),
     ];
     frame.render_widget(
-        Paragraph::new(menu).style(Style::default().fg(DIM)),
+        Paragraph::new(menu).style(Style::default().fg(dim())),
         cols[1],
     );
 
@@ -139,23 +174,23 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         let logo = vec![
             Line::from(Span::styled(
                 "  _          _           ",
-                Style::default().fg(ACCENT),
+                Style::default().fg(accent()),
             )),
             Line::from(Span::styled(
                 " | | ___   _| |__   ___  ",
-                Style::default().fg(ACCENT),
+                Style::default().fg(accent()),
             )),
             Line::from(Span::styled(
                 " | |/ / | | | '_ \\ / _ \\ ",
-                Style::default().fg(ACCENT),
+                Style::default().fg(accent()),
             )),
             Line::from(Span::styled(
                 " |   <| |_| | |_) |  __/ ",
-                Style::default().fg(ACCENT),
+                Style::default().fg(accent()),
             )),
             Line::from(Span::styled(
                 " |_|\\_\\\\__,_|_.__/ \\___| oxide",
-                Style::default().fg(ACCENT),
+                Style::default().fg(accent()),
             )),
         ];
         frame.render_widget(Paragraph::new(logo), cols[2]);
@@ -177,10 +212,10 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     );
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(accent()))
         .title(Span::styled(
             title,
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ));
 
     let header = Row::new(
@@ -239,6 +274,11 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                             *cell = mem.clone();
                         }
                     }
+                }
+                if app.marked.contains(&crate::app::object_key_pub(obj))
+                    && let Some(name_cell) = cells.iter_mut().find(|c| *c == obj_name(obj))
+                {
+                    *name_cell = format!("✓ {name_cell}");
                 }
                 let health = row_health(&app.def, obj);
                 Row::new(
@@ -302,15 +342,18 @@ fn status_col(app: &App) -> usize {
 fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(accent()))
         .title(Span::styled(
             format!(" {title} "),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ));
     let height = area.height.saturating_sub(2) as usize;
+    // scroll is the last line to show when following; clamp so a full
+    // window is visible instead of just the final line.
+    let start = scroll.min(lines.len().saturating_sub(height.max(1)));
     let visible: Vec<Line> = lines
         .iter()
-        .skip(scroll)
+        .skip(start)
         .take(height.max(1))
         .map(|l| Line::from(l.clone()))
         .collect();
@@ -330,7 +373,7 @@ fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
         .collect::<Vec<_>>()
         .join(" ");
     frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(ACCENT))),
+        Paragraph::new(Span::styled(text, Style::default().fg(accent()))),
         area,
     );
 }
@@ -338,28 +381,33 @@ fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
         Mode::Command { input } => Line::from(vec![
-            Span::styled(":", Style::default().fg(ACCENT)),
+            Span::styled(":", Style::default().fg(accent())),
             Span::raw(input.clone()),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Filter { input } => Line::from(vec![
-            Span::styled("/", Style::default().fg(ACCENT)),
+            Span::styled("/", Style::default().fg(accent())),
             Span::raw(input.clone()),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Scale { input } => Line::from(vec![
-            Span::styled("Scale replicas: ", Style::default().fg(ACCENT)),
+            Span::styled("Scale replicas: ", Style::default().fg(accent())),
             Span::raw(input.clone()),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(accent())),
+        ]),
+        Mode::Prompt { label, input, .. } => Line::from(vec![
+            Span::styled(format!("{label}: "), Style::default().fg(accent())),
+            Span::raw(input.clone()),
+            Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::PortForward { input } => Line::from(vec![
-            Span::styled("Port-forward local:remote: ", Style::default().fg(ACCENT)),
+            Span::styled("Port-forward local:remote: ", Style::default().fg(accent())),
             Span::raw(input.clone()),
-            Span::styled("▌", Style::default().fg(ACCENT)),
+            Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Text { .. } => Line::from(Span::styled(
             "<esc/q> back  <j/k> scroll  <g/G> top/bottom  <x> decode secret  <Y> copy",
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         )),
         Mode::Logs { follow, .. } => Line::from(Span::styled(
             if *follow {
@@ -367,11 +415,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 "<esc/q> back  <f> resume follow  <j/k> scroll  <G> bottom"
             },
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         )),
         Mode::Picker { .. } => Line::from(Span::styled(
             "<enter> select  <esc> cancel",
-            Style::default().fg(DIM),
+            Style::default().fg(dim()),
         )),
         _ => {
             if let Some(err) = &app.error {
@@ -380,9 +428,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::Red),
                 ))
             } else if app.loading {
-                Line::from(Span::styled("loading…", Style::default().fg(DIM)))
+                Line::from(Span::styled("loading…", Style::default().fg(dim())))
             } else {
-                Line::from(Span::styled(app.status.clone(), Style::default().fg(DIM)))
+                Line::from(Span::styled(app.status.clone(), Style::default().fg(dim())))
             }
         }
     };
@@ -400,7 +448,7 @@ fn draw_confirm_label(frame: &mut Frame, label: &str) {
             )),
             Line::from(Span::styled(
                 "<y/enter> confirm  <esc> cancel",
-                Style::default().fg(DIM),
+                Style::default().fg(dim()),
             )),
         ])
         .block(
@@ -460,7 +508,7 @@ fn draw_picker(frame: &mut Frame, title: &str, items: &[String], selected: usize
         Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
+                .border_style(Style::default().fg(accent()))
                 .title(format!(" {title} ")),
         ),
         area,
