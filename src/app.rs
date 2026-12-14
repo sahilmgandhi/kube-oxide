@@ -920,9 +920,15 @@ impl App {
                         self.synthetic_context = Some(serde_json::json!({
                             "workload": {"resource": resource, "namespace": namespace, "name": name}
                         }));
-                        self.mode = Mode::Scale {
-                            input: String::new(),
-                        };
+                        let current = self
+                            .synthetic
+                            .as_ref()
+                            .and_then(|(_, rows)| rows.get(self.selected))
+                            .and_then(|row| row.get(3))
+                            .and_then(|ready| ready.split('/').next())
+                            .unwrap_or("")
+                            .to_string();
+                        self.mode = Mode::Scale { input: current };
                     } else {
                         self.status = "scale works on deployments/statefulsets/replicasets".into();
                     }
@@ -934,9 +940,13 @@ impl App {
                     if self.readonly {
                         self.status = "read-only mode: scale disabled".into();
                     } else {
-                        self.mode = Mode::Scale {
-                            input: String::new(),
-                        };
+                        let current = self
+                            .selected_obj()
+                            .and_then(|o| o.pointer("/spec/replicas"))
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.to_string())
+                            .unwrap_or_default();
+                        self.mode = Mode::Scale { input: current };
                     }
                 } else if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
                     if self.readonly {

@@ -236,7 +236,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([
             Constraint::Length(42),
             Constraint::Min(20),
-            Constraint::Length(27),
+            Constraint::Length(36),
         ])
         .split(area);
 
@@ -305,40 +305,47 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("<s> scale     <0> all ns   <r> refresh"),
         Line::from("<ctrl-d> delete            <esc> back"),
     ];
-    frame.render_widget(
-        Paragraph::new(menu).style(Style::default().fg(dim())),
-        cols[1],
-    );
+    if area.width >= 95 {
+        frame.render_widget(
+            Paragraph::new(menu).style(Style::default().fg(dim())),
+            cols[1],
+        );
+    }
 
-    if !app.logoless {
-        let logo = vec![
-            Line::from(Span::styled(
-                "  _          _           ",
-                Style::default().fg(accent()),
-            )),
-            Line::from(Span::styled(
-                " | | ___   _| |__   ___  ",
-                Style::default().fg(accent()),
-            )),
-            Line::from(Span::styled(
-                " | |/ / | | | '_ \\ / _ \\ ",
-                Style::default().fg(accent()),
-            )),
-            Line::from(Span::styled(
-                " |   <| |_| | |_) |  __/ ",
-                Style::default().fg(accent()),
-            )),
-            Line::from(Span::styled(
-                " |_|\\_\\\\__,_|_.__/ \\___|",
-                Style::default().fg(accent()),
-            )),
+    if !app.logoless && area.width >= 115 {
+        let logo = [
+            "",
+            "█▄▀ █ █ █▀▄ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀",
+            "█ █ █▄█ █▄█ █▄▄   █▄█ █ █ █ █▄█ █▄▄",
+            "",
+            "",
         ];
-        frame.render_widget(Paragraph::new(logo), cols[2]);
+        let lines: Vec<Line> = logo
+            .iter()
+            .map(|line| Line::from(Span::styled(*line, Style::default().fg(accent()))))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), cols[2]);
     }
 }
 
 fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
-    let columns = app.columns();
+    let all_columns = app.columns();
+    // Narrow terminals: drop low-priority columns instead of
+    // crushing every column into unreadable stubs.
+    let drop: &[&str] = if area.width < 70 {
+        &["CPU", "MEM", "RESTARTS", "AGE", "NAMESPACE"]
+    } else if area.width < 105 {
+        &["CPU", "MEM", "RESTARTS", "AGE"]
+    } else {
+        &[]
+    };
+    let keep: Vec<usize> = all_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !drop.contains(&c.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    let columns: Vec<String> = keep.iter().map(|&i| all_columns[i].clone()).collect();
     let count = app.visible_count();
     let title = format!(
         " {}({}){} ",
@@ -389,8 +396,10 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             })
             .map(|r| {
                 Row::new(
-                    r.iter()
-                        .map(|c| Cell::from(clean_text(c)))
+                    keep.iter()
+                        .map(|&i| {
+                            Cell::from(clean_text(r.get(i).map(|s| s.as_str()).unwrap_or("")))
+                        })
                         .collect::<Vec<_>>(),
                 )
             })
@@ -440,6 +449,12 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                         })
                         .collect();
                 }
+                if keep.len() != cells.len() {
+                    cells = keep
+                        .iter()
+                        .map(|&i| cells.get(i).cloned().unwrap_or_default())
+                        .collect();
+                }
                 let health = row_health(&app.def, obj);
                 Row::new(
                     cells
@@ -466,13 +481,16 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     let widths: Vec<Constraint> = columns
         .iter()
         .map(|c| match c.as_str() {
-            "NAME" => Constraint::Min(28),
-            "NAMESPACE" => Constraint::Length(16),
-            "MESSAGE" => Constraint::Min(30),
+            "NAME" => Constraint::Min(20),
+            "NAMESPACE" => Constraint::Length(15),
+            "MESSAGE" | "ISSUE" => Constraint::Min(42),
+            "PATH" | "XRAY" => Constraint::Min(30),
+            "OBJECT" | "IMAGE" | "POD" => Constraint::Min(20),
+            "RESOURCE" | "LEVEL" => Constraint::Length(12),
             "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
-            "STATUS" => Constraint::Length(22),
+            "STATUS" => Constraint::Length(28),
             "CPU" | "MEM" => Constraint::Length(10),
-            _ => Constraint::Length(16),
+            _ => Constraint::Length(14),
         })
         .collect();
 

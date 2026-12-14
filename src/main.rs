@@ -1056,7 +1056,7 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
         Some(SpecialView::Contexts) => {
             runtime.stop_watch();
             let contexts = list_contexts(&runtime.cli);
-            let rows = contexts
+            let mut rows: Vec<Vec<String>> = contexts
                 .iter()
                 .map(|c| {
                     vec![
@@ -1072,6 +1072,15 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
                     ]
                 })
                 .collect();
+            if rows.is_empty() && runtime.demo {
+                rows.push(vec![
+                    "demo".into(),
+                    "demo".into(),
+                    "demo".into(),
+                    "default".into(),
+                    "*".into(),
+                ]);
+            }
             app.synthetic = Some((
                 vec![
                     "NAME".into(),
@@ -2404,7 +2413,21 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
                 .collect();
             rows.sort_by(|a, b| {
                 let idx = if by_cpu { 2 } else { 3 };
-                b[idx].cmp(&a[idx])
+                let value = |row: &Vec<String>| {
+                    if row[idx] == "n/a" {
+                        None
+                    } else if by_cpu {
+                        Some(kube_oxide::client::parse_cpu_millis(&row[idx]))
+                    } else {
+                        Some(kube_oxide::client::parse_memory_bytes(&row[idx]))
+                    }
+                };
+                match (value(a), value(b)) {
+                    (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a[1].cmp(&b[1]),
+                }
             });
             app.synthetic = Some((
                 vec![
@@ -2538,6 +2561,14 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
                     rows.push(issue);
                 }
             }
+            rows.sort_by(|a, b| {
+                let rank = |row: &Vec<String>| match row.get(1).map(|s| s.as_str()) {
+                    Some("WARN") => 0,
+                    Some("INFO") => 1,
+                    _ => 2,
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
             if rows.is_empty() {
                 rows.push(vec![
                     "-".into(),

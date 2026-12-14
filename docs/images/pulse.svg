@@ -4,49 +4,45 @@
 <text x="14" y="29" fill="rgb(128, 128, 128)" xml:space="preserve">Context: </text>
 <rect x="95" y="14" width="297" height="18" fill="rgb(0, 0, 0)"/>
 <text x="95" y="29" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
-<rect x="392" y="14" width="567" height="18" fill="rgb(0, 0, 0)"/>
-<text x="392" y="29" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;:&gt; command   &lt;/&gt; filter   &lt;?&gt; help   &lt;ctrl-c&gt; quit            </text>
-<rect x="959" y="14" width="225" height="18" fill="rgb(0, 0, 0)"/>
-<text x="959" y="29" fill="rgb(0, 255, 255)" xml:space="preserve">  _          _           </text>
+<rect x="392" y="14" width="486" height="18" fill="rgb(0, 0, 0)"/>
+<text x="392" y="29" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;:&gt; command   &lt;/&gt; filter   &lt;?&gt; help   &lt;ctrl-c&gt; quit   </text>
 <text x="14" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">Cluster: </text>
 <text x="95" y="47" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
-<text x="392" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;d&gt; describe  &lt;y&gt; yaml     &lt;e&gt; edit   &lt;l&gt; logs                 </text>
-<text x="959" y="47" fill="rgb(0, 255, 255)" xml:space="preserve"> | | ___   _| |__   ___  </text>
+<text x="392" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;d&gt; describe  &lt;y&gt; yaml     &lt;e&gt; edit   &lt;l&gt; logs        </text>
+<text x="878" y="47" fill="rgb(0, 255, 255)" xml:space="preserve">█▄▀ █ █ █▀▄ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀</text>
 <text x="14" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">Namespace: </text>
 <text x="113" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">all</text>
 <text x="140" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">  K8s Rev: </text>
 <text x="239" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">demo             </text>
-<text x="392" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;s&gt; scale     &lt;0&gt; all ns   &lt;r&gt; refresh                         </text>
-<text x="959" y="65" fill="rgb(0, 255, 255)" xml:space="preserve"> | |/ / | | | '_ \ / _ \ </text>
+<text x="392" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;s&gt; scale     &lt;0&gt; all ns   &lt;r&gt; refresh                </text>
+<text x="878" y="65" fill="rgb(0, 255, 255)" xml:space="preserve">█ █ █▄█ █▄█ █▄▄   █▄█ █ █ █ █▄█ █▄▄</text>
 <text x="14" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">Mode: </text>
 <text x="68" y="83" fill="rgb(0, 205, 0)" xml:space="preserve">demo</text>
-<text x="392" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;ctrl-d&gt; delete            &lt;esc&gt; back                          </text>
-<text x="959" y="83" fill="rgb(0, 255, 255)" xml:space="preserve"> |   &lt;| |_| | |_) |  __/ </text>
-<text x="959" y="101" fill="rgb(0, 255, 255)" xml:space="preserve"> |_|\_\\__,_|_.__/ \___|</text>
+<text x="392" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;ctrl-d&gt; delete            &lt;esc&gt; back                 </text>
 <text x="14" y="119" fill="rgb(0, 255, 255)" xml:space="preserve">┌</text>
 <text x="23" y="119" fill="rgb(0, 255, 255)" font-weight="bold" xml:space="preserve"> Pulse(5) </text>
 <rect x="113" y="104" width="1089" height="18" fill="rgb(0, 0, 0)"/>
 <text x="113" y="119" fill="rgb(0, 255, 255)" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐</text>
 <text x="14" y="137" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="137" fill="rgb(255, 255, 255)" font-weight="bold" xml:space="preserve">  RESOURCE         STATUS                                                                                                         </text>
+<text x="23" y="137" fill="rgb(255, 255, 255)" font-weight="bold" xml:space="preserve">  RESOURCE     STATUS                                                                                                             </text>
 <rect x="1193" y="122" width="9" height="18" fill="rgb(0, 0, 0)"/>
 <text x="1193" y="137" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="155" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
 <rect x="23" y="140" width="1170" height="18" fill="rgb(127, 127, 127)"/>
-<text x="23" y="155" fill="rgb(255, 255, 255)" font-weight="bold" xml:space="preserve">▸ Pods             5/6 running                                                                                                    </text>
+<text x="23" y="155" fill="rgb(255, 255, 255)" font-weight="bold" xml:space="preserve">▸ Pods         5/6 running                                                                                                        </text>
 <rect x="1193" y="140" width="9" height="18" fill="rgb(0, 0, 0)"/>
 <text x="1193" y="155" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="173" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="173" fill="rgb(255, 255, 255)" xml:space="preserve">  Nodes            2                                                                                                              </text>
+<text x="23" y="173" fill="rgb(255, 255, 255)" xml:space="preserve">  Nodes        2                                                                                                                  </text>
 <text x="1193" y="173" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="191" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="191" fill="rgb(255, 255, 255)" xml:space="preserve">  Namespaces       4                                                                                                              </text>
+<text x="23" y="191" fill="rgb(255, 255, 255)" xml:space="preserve">  Namespaces   4                                                                                                                  </text>
 <text x="1193" y="191" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="209" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="209" fill="rgb(255, 255, 255)" xml:space="preserve">  Deployments      2                                                                                                              </text>
+<text x="23" y="209" fill="rgb(255, 255, 255)" xml:space="preserve">  Deployments  2                                                                                                                  </text>
 <text x="1193" y="209" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="227" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="227" fill="rgb(255, 255, 255)" xml:space="preserve">  Warning events   1                                                                                                              </text>
+<text x="23" y="227" fill="rgb(255, 255, 255)" xml:space="preserve">  Warning even 1                                                                                                                  </text>
 <text x="1193" y="227" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="245" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
 <text x="1193" y="245" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
