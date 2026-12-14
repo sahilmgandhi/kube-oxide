@@ -1,24 +1,25 @@
 # kube-oxide
 
-A kubectl alternative written in Rust — a port of
-[k9s](https://github.com/derailed/k9s) for blazing-fast cluster management
-in your terminal.
+A Rust port of [k9s](https://github.com/derailed/k9s), the terminal UI
+for Kubernetes. Same keybindings, same config files, much smaller and
+faster binary.
 
-> Status: broad parity. Generic resource engine + watch, shell/attach,
-> streaming logs, port-forwarding, metrics, pulse/xray/RBAC/helm/
-> workloads/containers/sanitizers/scans views, skins, plugins, hotkeys,
-> custom views/jumps, node shell, benchmarks — remaining gaps tracked
-> honestly in [PARITY.md](PARITY.md). Parity target is k9s master.
+This started as an experiment: how much of k9s can one generic engine
+cover, and what does that buy you? The answer so far is most of it.
+[PARITY.md](PARITY.md) tracks what's done, what's partial, and what
+isn't there yet, feature by feature. If something in k9s matters to
+you and isn't working here, that file will say so.
 
 ## Try it
 
-No cluster handy? Demo mode runs against built-in data:
+You need a Rust toolchain. No cluster handy? Demo mode runs against
+built-in fake data:
 
 ```sh
 cargo run --release -- --demo -A
 ```
 
-Against a real cluster (uses your kubeconfig, same as kubectl/k9s):
+Against a real cluster it uses your kubeconfig, same as kubectl:
 
 ```sh
 cargo run --release -- -A                  # all namespaces
@@ -26,53 +27,67 @@ cargo run --release -- -n kube-system -c po
 cargo run --release -- --context my-ctx --readonly
 ```
 
+`--readonly` is worth knowing about. It turns off everything that
+changes the cluster: delete, scale, edit, shell, plugins, all of it.
+Good for poking around production.
+
 ## Keys
 
-k9s-compatible subset: `:` command (`:po`, `:deploy`, `:svc`, `:ns`,
-`:ctx`, `:workloads`, `:pf`, `:quit`, full GVRs like
-`:apps/v1/deployments`, CRDs by name),
-`/` filter (substring, `label=value`, `!inverse`, `re:regex`, `fz:fuzzy`),
-`?` help, `j/k` move, `enter` drill in (pod → containers,
-workload → pods), `d` describe + events, `y` YAML (`x` decodes secrets),
-`e` edit in `$EDITOR`, `l` streaming pod logs, `s` shell/scale,
-`a` attach, `f` port-forward, `ctrl-r` restart rollout,
-`c` cordon/uncordon, `D` drain, `K` kill, `t` trigger/rerun,
-`Y` copy name, `ctrl-d` delete, `space` mark + bulk delete,
-`L` label, `A` annotate, `i` set image, `B` rollback, `n` namespace
-picker, `b` benchmark service, mouse scroll/click, `0` all namespaces, `1-9` favorite
-namespaces, `[`/`]` back/forward, `r` refresh, `ctrl-c` quit.
+If you know k9s, you know these. The short version:
+
+- `:` command (`:po`, `:deploy`, `:svc`, `:ns`, `:ctx`, `:workloads`,
+  `:pf`, `:quit`, full GVRs like `:apps/v1/deployments`, CRDs by name)
+- `/` filter: substring, `label=value`, `name:web`, `!inverse`,
+  `re:regex`, `fz:fuzzy`
+- `?` help, `j/k` move, `enter` drill in (pod → containers,
+  workload → pods), `[`/`]` back and forward
+- `d` describe with events, `y` YAML (`x` decodes secrets),
+  `e` edit in `$EDITOR`
+- `l` logs (streaming, `f` follow, `t` timestamps, `a` all
+  containers, `1` since-window, `h/l` horizontal scroll)
+- `s` shell on pods, scale on workloads, node shell on nodes
+  (that one asks first; it starts a privileged pod)
+- `a` attach, `f` port-forward, `ctrl-r` restart rollout,
+  `c` cordon/uncordon, `D` drain, `K` kill, `t` trigger/rerun
+- `space` mark rows, `*` mark all, `ctrl-d` delete (bulk if marked)
+- `L` label, `A` annotate, `i` set image, `B` rollback,
+  `n` namespace picker, `0` all namespaces, `1-9` favorite namespaces
+- `b` benchmark a service, `Y` copy name, mouse scroll/click,
+  double-click a row to open it, `ctrl-left/right` switch context
+- `r` refresh, `ctrl-c` quit
 
 ## Benchmarks
 
-Against k9s v0.60.0, both pointed at a mock apiserver serving 10,000
-pods (median of 5 runs, small 1.5-CPU VM, re-measured 2026-12-14 at
-full parity; reproduce with
-`python3 scripts/benchmark.py --k9s /path/to/k9s`):
+Both binaries pointed at a mock apiserver serving 10,000 pods,
+median of 5 runs on a small 1.5-CPU VM, measured 2026-12-14 against
+k9s v0.60.0. Reproduce with
+`python3 scripts/benchmark.py --k9s /path/to/k9s`.
 
 | Metric | k9s | kube-oxide |
 |---|---|---|
-| Binary size | 139.4 MB | **9.4 MB** (15× smaller) |
-| `version` startup | ~89 ms | **~2.6 ms** (~34× faster) |
-| TUI first pods render (10k pods) | ~2.9 s | **~0.65 s** (~4.5× faster) |
-| RSS after settle (10k pods) | ~187 MB | **~120 MB** (~36% less) |
+| Binary size | 139.4 MB | **9.4 MB** |
+| `version` startup | ~89 ms | **~2.6 ms** |
+| First pods render (10k pods) | ~2.9 s | **~0.65 s** |
+| RSS after settle (10k pods) | ~187 MB | **~120 MB** |
 
-Caveats: the mock apiserver is not a real cluster, and k9s does more
-work at startup (discovery, RBAC checks, metrics, CRD informers).
-The size/startup/memory gaps are structural.
+Take these with the usual caveats. The mock apiserver is not a real
+cluster, and k9s does more work at startup than we do (discovery,
+RBAC checks, CRD informers). The size and startup gaps are mostly
+structural: one generic engine instead of a view and renderer per
+resource type.
 
-## For AI agents
+## Scripting and AI agents
 
-kube-oxide is agent-friendly: no terminal scraping, structured data
-everywhere, read-only by default.
-
-**CLI** (JSON by default, `-o yaml|table` also available; global
-flags like `-A`, `-n`, `--demo`, `--write` work before or after the
-subcommand; errors are JSON on stderr with a non-zero exit):
+Everything the TUI shows is also available without a terminal.
+Output is JSON by default (`-o yaml` and `-o table` work too),
+errors are JSON on stderr with a non-zero exit code, and global
+flags (`-A`, `-n`, `--demo`, `--write`) work before or after the
+subcommand.
 
 ```sh
-kube-oxide resources                    # catalog: kinds, aliases, GVRs
+kube-oxide resources                    # kinds, aliases, GVRs
 kube-oxide pulse                        # cluster health summary
-kube-oxide list po -A --filter name:web # rows with k9s table columns
+kube-oxide list po -A --filter name:web
 kube-oxide list deploy --raw            # include full objects
 kube-oxide describe pod web-abc         # describe text + events + object
 kube-oxide logs web-abc -n default --tail 100
@@ -82,11 +97,11 @@ kube-oxide --write scale deploy web 3   # mutations need --write
 kube-oxide --demo list po               # no cluster needed
 ```
 
-Filters match the TUI: substring, `label=value`, `name:foo`,
-`re:regex`, `fz:fuzzy`, `!inverse`. Resources accept aliases (`po`),
-names, kinds, or full GVRs (`apps/v1/deployments`).
+Filters and resource names work like they do in the TUI: aliases
+(`po`), names, kinds, or full GVRs (`apps/v1/deployments`).
 
-**MCP server** (stdio, for Claude Code / Cursor / any MCP client):
+There's also an MCP server over stdio, for Claude Code, Cursor, or
+any other MCP client:
 
 ```json
 {
@@ -100,35 +115,52 @@ names, kinds, or full GVRs (`apps/v1/deployments`).
 ```
 
 Tools: `resources`, `list`, `get`, `describe`, `logs`, `events`,
-`pulse`, `sanitize`. Add `"--write"` to args to also expose
-`scale`, `restart`, `delete`. Without it the server cannot mutate
-the cluster. `--demo` serves demo data, handy for trying it out.
-Secret values are redacted in agent output by default; opt in with
-`--show-secrets` (CLI) or `show_secrets: true` on MCP calls made
-against a `--write` server.
+`pulse`, `sanitize`. It's read-only unless you add `"--write"` to
+the args, which also exposes `scale`, `restart`, and `delete`.
+Secret values are redacted in this output by default. Pass
+`--show-secrets` on the CLI, or `show_secrets: true` on an MCP call
+against a `--write` server, if you actually need them.
 
 ## Configuration
 
-Existing k9s config carries over: kube-oxide reads
-`$XDG_CONFIG_HOME/k9s/config.yaml` and `$XDG_DATA_HOME/k9s/aliases.yaml`
-(its own `kube-oxide/` dirs take precedence if present). CLI flags mirror
-k9s (`--readonly`, `--all-namespaces`, `--command`, `--refresh`,
-`--kubeconfig`, `--context`, `--namespace`, ...). Run with `--help`.
+Your existing k9s setup carries over. kube-oxide reads
+`$XDG_CONFIG_HOME/k9s/config.yaml` and the data files under
+`$XDG_DATA_HOME/k9s/` (aliases, plugins, hotkeys, views,
+keybindings, skins). If you put files in `kube-oxide/` directories
+instead, those win. CLI flags mirror k9s; `--help` lists them.
+
+A few kube-oxide-specific bits:
+
+- `k9s.workloads` in config adds extra resources (including CRDs)
+  to the `:workloads` view
+- `--token-file` or `KUBE_OXIDE_TOKEN` beats `--token`, which shows
+  up in process listings
+- 47 skins are bundled; your own skins in the skins directory
+  override them
 
 ## Development
 
 ```sh
-cargo test            # unit + mock-apiserver integration tests
+cargo test
 cargo clippy --all-targets
 cargo fmt
 ```
 
-No cluster, Docker, or kind is needed for the test suite: integration
-tests run against a mock Kubernetes API server. See
-[AGENTS.md](AGENTS.md) for contribution rules and
-[PARITY.md](PARITY.md) for the porting checklist.
+The test suite needs no cluster. Integration tests run against a
+mock apiserver. For a closer-to-real setup there are two scripts:
+
+- `scripts/envtest.sh` runs a real etcd + kube-apiserver +
+  controller-manager from downloaded binaries
+- `scripts/kwok-test.sh` adds a scheduler and KWOK (a fake kubelet),
+  which is enough to exercise logs, exec, and port-forwarding
+  through a real apiserver without Docker
+
+`scripts/kind-test.sh` does the same against kind if you have
+Docker. See [AGENTS.md](AGENTS.md) for how work is organized here
+and [PARITY.md](PARITY.md) for the checklist.
 
 ## License
 
-Apache-2.0, same as k9s. kube-oxide is a port of k9s by Fernand Galiana
-and contributors; all credit for the original design goes to them.
+Apache-2.0, same as k9s. kube-oxide is a port; the design is
+Fernand Galiana's and the k9s contributors', and the credit for it
+is theirs.

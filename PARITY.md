@@ -1,9 +1,9 @@
 # k9s parity tracker
 
 Target: **k9s master** (reference point: `abdf5a7`, 2026-12-12; latest
-tag at port start: v0.60.0). Upstream is ~51k lines of Go + ~25k lines of
-tests. This file is the contract: a feature is only "done" when it works
-and has a test. Update it in the same commit as the work.
+tag at port start: v0.60.0). Upstream is about 51k lines of Go plus
+25k lines of tests. A feature only counts as done here when it works
+and has a test. Update this file in the same commit as the work.
 
 Legend: ✅ done · 🟡 partial · ⬜ not started
 
@@ -16,8 +16,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Polling fallback refresh (configurable, `-r/--refresh`, `r` manual)
 - ✅ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
 - ✅ Benchmarks vs k9s (`scripts/benchmark.py`, results in README):
-  16× smaller binary, ~29× faster startup, ~3-4.5× faster 10k-pod
-  first render, ~35% less RSS (mock apiserver, 2026-12-14)
+  15× smaller binary, ~34× faster startup, ~4.5× faster 10k-pod
+  first render, ~36% less RSS (mock apiserver, 2026-12-14)
 - ✅ Pagination/continue tokens (1000/page)
 
 ## CLI & config
@@ -197,3 +197,11 @@ helm decode capped at 16MiB (gzip bomb); --token-file/KUBE_OXIDE_TOKEN
 mark cluster content untrusted; Dockerfile --locked + .dockerignore;
 release SHA256SUMS. Simplifications: dropped pub-wrapper functions,
 deduped workload kind mapping, GVR lookup via registry resolve.
+
+Dependency audit 2026-12-14 (manual RustSec advisory-db check of all
+323 Cargo.lock packages; cargo-audit itself would not compile in the
+VM): no known vulnerabilities. Two informational notices: ring
+(RUSTSEC-2025-0007, withdrawn) and unsafe-libyaml via serde_yaml_ng
+(RUSTSEC-2024-0449, unmaintained). Migrating YAML parsing to a
+maintained safe-Rust parser (saphyr/serde-saphyr) is worth doing at
+some point; it parses config files and edited object YAML.
