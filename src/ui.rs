@@ -95,6 +95,25 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.splash {
         draw_splash(frame);
     }
+    if let Some(toast) = &app.toast {
+        let area = frame.area();
+        let width = (toast.len() as u16 + 4).min(area.width);
+        let rect = Rect {
+            x: area.x + area.width.saturating_sub(width),
+            y: area.y,
+            width,
+            height: 3.min(area.height),
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(toast.clone()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(accent())),
+            ),
+            rect,
+        );
+    }
     if matches!(app.mode, Mode::ConfirmDelete) {
         draw_confirm(frame, app);
     }

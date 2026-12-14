@@ -486,6 +486,43 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
         "tokyo-night" => {
             "k9s:\n  body: {fgColor: '#c0caf5', bgColor: '#1a1b26', logoColor: '#7aa2f7'}\n  info: {sectionColor: '#bb9af7'}\n  frame:\n    menu: {fgColor: '#565f89'}\n    status: {completedColor: '#9ece6a', modifyColor: '#e0af68', errorColor: '#f7768e'}\n"
         }
+
+        "monokai" => {
+            "k9s:\n  body: {fgColor: '#f8f8f2', bgColor: '#272822', logoColor: '#a6e22e'}\n  info: {sectionColor: '#f92672'}\n  frame:\n    menu: {fgColor: '#75715e'}\n    status: {completedColor: '#a6e22e', modifyColor: '#e6db74', errorColor: '#f92672'}\n"
+        }
+        "one-dark" | "onedark" => {
+            "k9s:\n  body: {fgColor: '#abb2bf', bgColor: '#282c34', logoColor: '#61afef'}\n  info: {sectionColor: '#c678dd'}\n  frame:\n    menu: {fgColor: '#5c6370'}\n    status: {completedColor: '#98c379', modifyColor: '#e5c07b', errorColor: '#e06c75'}\n"
+        }
+        "ayu-dark" | "ayu" => {
+            "k9s:\n  body: {fgColor: '#bfbdb6', bgColor: '#0d1017', logoColor: '#e6b450'}\n  info: {sectionColor: '#ffb454'}\n  frame:\n    menu: {fgColor: '#565b66'}\n    status: {completedColor: '#aad94c', modifyColor: '#ffb454', errorColor: '#f07178'}\n"
+        }
+        "nightfox" => {
+            "k9s:\n  body: {fgColor: '#cdcecf', bgColor: '#192330', logoColor: '#719cd6'}\n  info: {sectionColor: '#9d79d6'}\n  frame:\n    menu: {fgColor: '#575860'}\n    status: {completedColor: '#81b29a', modifyColor: '#dbc074', errorColor: '#c94f6d'}\n"
+        }
+        "rose-pine" => {
+            "k9s:\n  body: {fgColor: '#e0def4', bgColor: '#191724', logoColor: '#c4a7e7'}\n  info: {sectionColor: '#ebbcba'}\n  frame:\n    menu: {fgColor: '#6e6a86'}\n    status: {completedColor: '#9ccfd8', modifyColor: '#f6c177', errorColor: '#eb6f92'}\n"
+        }
+        "kanagawa" => {
+            "k9s:\n  body: {fgColor: '#dcd7ba', bgColor: '#1f1f28', logoColor: '#7e9cd8'}\n  info: {sectionColor: '#957fb8'}\n  frame:\n    menu: {fgColor: '#727169'}\n    status: {completedColor: '#98bb6c', modifyColor: '#e6c384', errorColor: '#e46876'}\n"
+        }
+        "everforest" => {
+            "k9s:\n  body: {fgColor: '#d3c6aa', bgColor: '#2d353b', logoColor: '#a7c080'}\n  info: {sectionColor: '#d699b6'}\n  frame:\n    menu: {fgColor: '#859289'}\n    status: {completedColor: '#a7c080', modifyColor: '#dbbc7f', errorColor: '#e67e80'}\n"
+        }
+        "github-dark" => {
+            "k9s:\n  body: {fgColor: '#c9d1d9', bgColor: '#0d1117', logoColor: '#58a6ff'}\n  info: {sectionColor: '#bc8cff'}\n  frame:\n    menu: {fgColor: '#8b949e'}\n    status: {completedColor: '#3fb950', modifyColor: '#d29922', errorColor: '#f85149'}\n"
+        }
+        "material" => {
+            "k9s:\n  body: {fgColor: '#eeffff', bgColor: '#263238', logoColor: '#89ddff'}\n  info: {sectionColor: '#c792ea'}\n  frame:\n    menu: {fgColor: '#546e7a'}\n    status: {completedColor: '#c3e88d', modifyColor: '#ffcb6b', errorColor: '#f07178'}\n"
+        }
+        "snazzy" => {
+            "k9s:\n  body: {fgColor: '#eff0eb', bgColor: '#282a36', logoColor: '#57c7ff'}\n  info: {sectionColor: '#ff6ac1'}\n  frame:\n    menu: {fgColor: '#686868'}\n    status: {completedColor: '#5af78e', modifyColor: '#f3f99d', errorColor: '#ff5c57'}\n"
+        }
+        "cobalt2" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#193549', logoColor: '#ffc600'}\n  info: {sectionColor: '#ff628c'}\n  frame:\n    menu: {fgColor: '#0088ff'}\n    status: {completedColor: '#3ad900', modifyColor: '#ffc600', errorColor: '#ff628c'}\n"
+        }
+        "dracula-light" | "alucard" => {
+            "k9s:\n  body: {fgColor: '#1f1f1f', bgColor: '#fffbeb', logoColor: '#644ac9'}\n  info: {sectionColor: '#a3144d'}\n  frame:\n    menu: {fgColor: '#6c664b'}\n    status: {completedColor: '#14710a', modifyColor: '#846e15', errorColor: '#cb3a2a'}\n"
+        }
         "transparent" => {
             "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#000000', logoColor: '#00ffff'}\n"
         }

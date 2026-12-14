@@ -285,10 +285,36 @@ async fn event_loop(
 ) -> Result<()> {
     load(app, runtime).await;
     let splash_until = Instant::now() + Duration::from_millis(1500);
+    let mut toast_until: Option<Instant> = None;
+    let mut last_config_mtime = config_mtime();
     let mut last_refresh = Instant::now();
     loop {
         if app.splash && Instant::now() >= splash_until {
             app.splash = false;
+        }
+        if app.toast.is_some() {
+            match toast_until {
+                None => toast_until = Some(Instant::now() + Duration::from_secs(3)),
+                Some(until) if Instant::now() >= until => {
+                    app.toast = None;
+                    toast_until = None;
+                }
+                _ => {}
+            }
+        }
+        // Config hot-reload (checked on the poll cadence).
+        let mtime = config_mtime();
+        if mtime != last_config_mtime {
+            last_config_mtime = mtime;
+            let cfg = AppConfig::load();
+            app.plugins = cfg.plugins.clone();
+            app.hotkeys = cfg.hotkeys.clone();
+            app.views = cfg.views.clone();
+            app.keybindings = cfg.keybindings.clone();
+            app.favorite_namespaces = cfg.favorite_namespaces.clone();
+            app.palette = cfg.palette;
+            runtime.fast_forwards = cfg.fast_forwards.clone();
+            app.set_toast("config reloaded".into());
         }
         terminal.draw(|frame| kube_oxide::ui::draw(frame, app))?;
 
@@ -382,7 +408,7 @@ async fn handle_action(
                 let name = obj_name(&obj).to_string();
                 if runtime.demo {
                     app.rows.retain(|o| obj_name(o) != name);
-                    app.status = format!("deleted {name} (demo)");
+                    app.set_toast(format!("deleted {name} (demo)"));
                 } else if let Some(client) = &runtime.client {
                     let ns_opt = if app.def.namespaced {
                         Some(ns.as_str())
@@ -390,7 +416,7 @@ async fn handle_action(
                         None
                     };
                     match client.delete(&app.def.gvr, ns_opt, &name).await {
-                        Ok(()) => app.status = format!("deleted {name}"),
+                        Ok(()) => app.set_toast(format!("deleted {name}")),
                         Err(e) => app.error = Some(format!("delete {name}: {e}")),
                     }
                 }
@@ -568,6 +594,22 @@ async fn handle_action(
             benchmark(app, &url).await;
             Ok(false)
         }
+        Action::HelmValues => {
+            helm_values(app, runtime).await;
+            Ok(false)
+        }
+        Action::HelmRollback => {
+            helm_rollback(app, runtime).await;
+            Ok(false)
+        }
+        Action::RbacPolicy => {
+            rbac_policy(app, runtime).await;
+            Ok(false)
+        }
+        Action::ScanImage => {
+            scan_image(app).await;
+            Ok(false)
+        }
         Action::EditSelected => {
             edit_selected(terminal, app, runtime).await?;
             Ok(false)
@@ -729,7 +771,9 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
             | SpecialView::HelmHistory
             | SpecialView::Sanitizers
             | SpecialView::FastForwards
-            | SpecialView::Benchmarks,
+            | SpecialView::Benchmarks
+            | SpecialView::References
+            | SpecialView::Scans,
         ) => {
             runtime.stop_watch();
             load_special(app, runtime).await;
@@ -1993,6 +2037,113 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
                 ]],
             ));
         }
+        Some(SpecialView::References) => {
+            let mut rows = Vec::new();
+            if let Some(root) = app.target_obj() {
+                if let Some(owners) = root
+                    .pointer("/metadata/ownerReferences")
+                    .and_then(|v| v.as_array())
+                {
+                    for owner in owners {
+                        rows.push(vec![
+                            "owner".into(),
+                            owner
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .into(),
+                            owner
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .into(),
+                        ]);
+                    }
+                }
+                collect_refs(&root, &mut rows);
+            }
+            if rows.is_empty() {
+                rows.push(vec![
+                    "-".into(),
+                    "-".into(),
+                    "select a resource first".into(),
+                ]);
+            }
+            rows.sort();
+            rows.dedup();
+            app.synthetic = Some((vec!["RELATION".into(), "KIND".into(), "NAME".into()], rows));
+        }
+        Some(SpecialView::Scans) => {
+            let pods = list_or_demo(runtime, "", "v1", "pods", ns.as_deref()).await;
+            let mut rows = Vec::new();
+            for pod in &pods {
+                if let Some(containers) = pod.pointer("/spec/containers").and_then(|v| v.as_array())
+                {
+                    for container in containers {
+                        rows.push(vec![
+                            obj_namespace(pod).to_string(),
+                            obj_name(pod).to_string(),
+                            container
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            container
+                                .get("image")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ]);
+                    }
+                }
+            }
+            rows.sort();
+            rows.dedup();
+            app.synthetic = Some((
+                vec![
+                    "NAMESPACE".into(),
+                    "POD".into(),
+                    "CONTAINER".into(),
+                    "IMAGE".into(),
+                ],
+                rows,
+            ));
+            app.status = "enter scans image with trivy/grype if installed".into();
+        }
+        _ => {}
+    }
+}
+
+fn collect_refs(value: &serde_json::Value, rows: &mut Vec<Vec<String>>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                let kind = match key.as_str() {
+                    "configMap" => Some("ConfigMap"),
+                    "secret" => Some("Secret"),
+                    "secretName" => Some("Secret"),
+                    "serviceAccountName" => Some("ServiceAccount"),
+                    "persistentVolumeClaim" => Some("PersistentVolumeClaim"),
+                    "claimName" => Some("PersistentVolumeClaim"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let name = val
+                        .as_str()
+                        .or_else(|| val.get("name").and_then(|v| v.as_str()))
+                        .or_else(|| val.get("claimName").and_then(|v| v.as_str()));
+                    if let Some(name) = name {
+                        rows.push(vec!["references".into(), kind.into(), name.into()]);
+                    }
+                }
+                collect_refs(val, rows);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_refs(item, rows);
+            }
+        }
         _ => {}
     }
 }
@@ -2034,6 +2185,12 @@ async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
                 "undecoded".into(),
             ),
         };
+        if app.special == Some(SpecialView::HelmHistory)
+            && let Some(ctx) = &app.synthetic_context
+            && obj_name(ctx) != name
+        {
+            continue;
+        }
         rows.push(vec![
             obj_namespace(secret).to_string(),
             name,
@@ -2366,4 +2523,157 @@ async fn node_shell(
     app.status = format!("node shell on {node_name} done, debug pod deleted");
     load(app, runtime).await;
     Ok(())
+}
+
+fn config_mtime() -> Option<std::time::SystemTime> {
+    let mut latest = None;
+    for dir in kube_oxide::config::config_dirs()
+        .into_iter()
+        .chain(kube_oxide::config::data_dirs())
+    {
+        for file in [
+            "config.yaml",
+            "plugins.yaml",
+            "hotkeys.yaml",
+            "views.yaml",
+            "keybindings.yaml",
+            "fastforwards.yaml",
+            "aliases.yaml",
+        ] {
+            if let Ok(meta) = std::fs::metadata(dir.join(file))
+                && let Ok(modified) = meta.modified()
+                && latest.is_none_or(|l| modified > l)
+            {
+                latest = Some(modified);
+            }
+        }
+    }
+    latest
+}
+
+async fn helm_release_for_row(
+    app: &App,
+    runtime: &Runtime,
+) -> Option<(String, String, serde_json::Value)> {
+    let row = app.selected_synthetic()?;
+    let (ns, name) = (row.first()?.clone(), row.get(1)?.clone());
+    let secrets = list_or_demo(runtime, "", "v1", "secrets", Some(&ns)).await;
+    for secret in &secrets {
+        if secret.get("type").and_then(|v| v.as_str()) != Some("helm.sh/release.v1") {
+            continue;
+        }
+        if let Some(release) = secret
+            .pointer("/data/release")
+            .and_then(|v| v.as_str())
+            .and_then(decode_helm_release)
+            && release.get("name").and_then(|v| v.as_str()) == Some(&name)
+        {
+            return Some((ns, name, release));
+        }
+    }
+    None
+}
+
+async fn helm_values(app: &mut App, runtime: &mut Runtime) {
+    match helm_release_for_row(app, runtime).await {
+        Some((ns, name, release)) => {
+            let values = release
+                .get("config")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let yaml = serde_yaml_ng::to_string(&values).unwrap_or_default();
+            app.show_text(format!("Helm values {ns}/{name}"), &yaml);
+        }
+        None => app.error = Some("helm release not found/decodable".into()),
+    }
+}
+
+async fn helm_rollback(app: &mut App, runtime: &mut Runtime) {
+    let Some(row) = app.selected_synthetic() else {
+        return;
+    };
+    let (Some(ns), Some(name)) = (row.first().cloned(), row.get(1).cloned()) else {
+        return;
+    };
+    if runtime.demo {
+        app.set_toast(format!("helm rollback {ns}/{name} (demo)"));
+        return;
+    }
+    match tokio::process::Command::new("helm")
+        .args(["rollback", &name, "-n", &ns])
+        .output()
+        .await
+    {
+        Ok(output) if output.status.success() => {
+            app.set_toast(format!("helm rollback {ns}/{name} done"));
+            load(app, runtime).await;
+        }
+        Ok(output) => {
+            app.error = Some(format!(
+                "helm rollback: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Err(e) => app.error = Some(format!("helm CLI not available: {e}")),
+    }
+}
+
+async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
+    let Some(row) = app.selected_synthetic() else {
+        return;
+    };
+    // Row: KIND SUBJECT ROLE NAMESPACE BINDING
+    let role = row.get(2).cloned().unwrap_or_default();
+    let ns = row.get(3).cloned().unwrap_or_default();
+    let mut body = String::new();
+    for (resource, scope) in [("roles", Some(ns.as_str())), ("clusterroles", None)] {
+        let roles = list_or_demo(
+            runtime,
+            "rbac.authorization.k8s.io",
+            "v1",
+            resource,
+            scope.filter(|s| !s.is_empty()),
+        )
+        .await;
+        for candidate in roles {
+            if obj_name(&candidate) == role {
+                body = serde_yaml_ng::to_string(&candidate).unwrap_or_default();
+            }
+        }
+    }
+    if body.is_empty() {
+        body = format!("role {role} not found (demo has no Role objects)");
+    }
+    app.show_text(format!("Policy {role}"), &body);
+}
+
+async fn scan_image(app: &mut App) {
+    let Some(row) = app.selected_synthetic() else {
+        return;
+    };
+    let Some(image) = row.get(3).cloned() else {
+        return;
+    };
+    for (tool, args) in [
+        ("trivy", vec!["image", "--quiet", image.as_str()]),
+        ("grype", vec![image.as_str()]),
+    ] {
+        match tokio::process::Command::new(tool)
+            .args(&args)
+            .output()
+            .await
+        {
+            Ok(output) => {
+                let body = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                app.show_text(format!("Scan {image} ({tool})"), &body);
+                return;
+            }
+            Err(_) => continue,
+        }
+    }
+    app.error = Some("image scan needs trivy or grype on PATH".into());
 }

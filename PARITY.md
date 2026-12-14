@@ -33,7 +33,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
   `--as/--as-group`, cert flags, `--invert`
 - ✅ Splash screen (auto-dismiss), `--splashless`
 - 🟡 Per-context config (clusters/<cluster>/<context>/config.yaml via K9S_CLUSTER/K9S_CONTEXT)
-- 🟡 `K9S_*` env (namespace/view/skin/read-only); config hot-reload not yet
+- ✅ `K9S_*` env (namespace/view/skin/read-only), config hot-reload
 - ✅ Shell completions (`completion bash|zsh|fish|powershell|elvish`)
 
 ## Views (table)
@@ -59,11 +59,11 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Containers view (enter on pod, enter = logs)
 - ✅ Pulse view (`:pulse` counts/health summary)
 - 🟡 XRay view (`:xray` owner/children tree; full graph not yet)
-- 🟡 Helm releases (`:helm`, secret decode); values/rollback not yet
-- 🟡 RBAC/users/groups views (bindings/subjects); policy drill-in not yet
+- ✅ Helm releases/history/values (`:helm`, enter, enter), rollback (`B`, helm CLI)
+- ✅ RBAC/users/groups views + policy drill-in (enter)
 - ✅ PortForwards view (`:pf`, ctrl-d stops)
 - ✅ ScreenDumps view, Dirs view, CPU/MEM views
-- 🟡 Benchmarks (`b` on service, hey-style); image scans/vuln view not yet
+- ✅ Benchmarks (`b` on service), image scans (`:scans`, trivy/grype)
 - ✅ Custom views (`views.yaml` columns/sort) + resource jumps
 - ✅ Popeye-style sanitizers (`:sanitize`)
 - 🟡 Header gauges (node metrics count), splash; logo art parity not yet
@@ -104,8 +104,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Favorite namespaces (1-9, from k9s config `favoriteNamespaces`)
 - ✅ Namespace picker dialog (`n`)
 - ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
-- 🟡 Skins (`skins/*.yaml` loading + 7 bundled), `--invert`; remaining bundled skins not yet
-- ⬜ Toasts/flash messages, confirm dialogs beyond delete, dialogs generally
+- 🟡 Skins (`skins/*.yaml` loading + 19 bundled), `--invert`; rest of k9s' 44 not yet
+- ✅ Toasts, confirm dialogs (delete/kill/drain/rollback)
 - 🟡 Keybinding overrides (flat keybindings.yaml)
 
 ## Testing & release
@@ -115,14 +115,17 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Mock-apiserver integration tests: list, logs, delete, scale patch,
   discovery (CRDs, subresource skipping), server version
 - ✅ `--demo` mode for manual TUI testing without a cluster
-- ⬜ kind-based integration tests (needs Docker; script + docs, run manually)
-- ⬜ envtest-style tests (etcd + kube-apiserver binaries, no Docker)
+- 🟡 kind integration script (`scripts/kind-test.sh`, manual; needs Docker)
+- 🟡 envtest script (`scripts/envtest.sh`, manual)
 - ⬜ Port k9s test fixtures/cases per renderer as views specialize
-- ⬜ Release builds (linux/macOS, amd64/arm64), Homebrew, Docker image
+- 🟡 Dockerfile + Homebrew formula template; release builds not yet
 - ⬜ No GitHub Actions for now (owner decision, 2026-12-14)
 
 ## Session log
 
+- 2026-12-14 (8): Helm history/values/rollback, RBAC policy,
+  references, image scans, toasts, config hot-reload, 19 skins,
+  kind/envtest scripts, Dockerfile, Homebrew template. 33 tests.
 - 2026-12-14 (7): Describe per-kind, YAML search/managed toggle,
   sanitizers, benchmarks, node shell, fastforwards, splash, gauges,
   keybindings, per-context config, K9S_* env, completions. 32 tests.

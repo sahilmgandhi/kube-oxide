@@ -4,10 +4,11 @@ A kubectl alternative written in Rust — a port of
 [k9s](https://github.com/derailed/k9s) for blazing-fast cluster management
 in your terminal.
 
-> Status: early. The core is in place (generic resource engine, TUI,
-> command/filter/help, YAML/describe/edit, logs, scale, delete, contexts,
-> CRDs via discovery), and everything not yet ported is tracked honestly
-> in [PARITY.md](PARITY.md). Parity target is k9s master.
+> Status: broad parity. Generic resource engine + watch, shell/attach,
+> streaming logs, port-forwarding, metrics, pulse/xray/RBAC/helm/
+> workloads/containers/sanitizers/scans views, skins, plugins, hotkeys,
+> custom views/jumps, node shell, benchmarks — remaining gaps tracked
+> honestly in [PARITY.md](PARITY.md). Parity target is k9s master.
 
 ## Try it
 
@@ -36,7 +37,9 @@ workload → pods), `d` describe + events, `y` YAML (`x` decodes secrets),
 `e` edit in `$EDITOR`, `l` streaming pod logs, `s` shell/scale,
 `a` attach, `f` port-forward, `ctrl-r` restart rollout,
 `c` cordon/uncordon, `D` drain, `K` kill, `t` trigger/rerun,
-`Y` copy name, `ctrl-d` delete, `0` all namespaces, `1-9` favorite
+`Y` copy name, `ctrl-d` delete, `space` mark + bulk delete,
+`L` label, `A` annotate, `i` set image, `B` rollback, `n` namespace
+picker, `b` benchmark service, mouse scroll/click, `0` all namespaces, `1-9` favorite
 namespaces, `[`/`]` back/forward, `r` refresh, `ctrl-c` quit.
 
 ## Benchmarks

@@ -172,6 +172,10 @@ pub enum Action {
     PickNamespace,
     NodeShell,
     Benchmark(String),
+    HelmValues,
+    HelmRollback,
+    RbacPolicy,
+    ScanImage,
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -217,6 +221,7 @@ pub struct App {
     pub keybindings: Vec<(String, String)>,
     pub splash: bool,
     pub gauges: String,
+    pub toast: Option<String>,
 }
 
 impl App {
@@ -259,7 +264,13 @@ impl App {
             keybindings: Vec::new(),
             splash: false,
             gauges: String::new(),
+            toast: None,
         }
+    }
+
+    pub fn set_toast(&mut self, message: String) {
+        self.status = message.clone();
+        self.toast = Some(message);
     }
 
     pub fn title(&self) -> String {
@@ -284,6 +295,8 @@ impl App {
                 SpecialView::Sanitizers => "Sanitizers".into(),
                 SpecialView::FastForwards => "FastForwards".into(),
                 SpecialView::Benchmarks => "Benchmarks".into(),
+                SpecialView::References => "References".into(),
+                SpecialView::Scans => "Scans".into(),
                 SpecialView::Help => "Help".into(),
                 other => other.name().to_string(),
             };
@@ -565,7 +578,9 @@ impl App {
             | SpecialView::HelmHistory
             | SpecialView::Sanitizers
             | SpecialView::FastForwards
-            | SpecialView::Benchmarks => {
+            | SpecialView::Benchmarks
+            | SpecialView::References
+            | SpecialView::Scans => {
                 self.push_history();
                 self.special = Some(special);
                 self.selected = 0;
@@ -579,13 +594,6 @@ impl App {
                 self.selected = 0;
                 self.filter.clear();
                 Action::Load
-            }
-            other => {
-                self.status = format!(
-                    ":{} is not implemented yet — tracked in PARITY.md",
-                    other.name()
-                );
-                Action::None
             }
         }
     }
@@ -936,6 +944,12 @@ impl App {
                 }
             }
             KeyCode::Char('B') => {
+                if matches!(
+                    self.special,
+                    Some(SpecialView::Helm) | Some(SpecialView::HelmHistory)
+                ) {
+                    return Action::HelmRollback;
+                }
                 if self.def.gvr.resource == "deployments" {
                     return self.confirm_mutation(Mutation::Rollback);
                 }
@@ -1010,6 +1024,25 @@ impl App {
                 }
                 Action::None
             }
+            Some(SpecialView::Helm) => {
+                if let Some(row) = self.selected_synthetic()
+                    && row.len() >= 2
+                {
+                    self.synthetic_context = Some(serde_json::json!({
+                        "metadata": {"name": row[1], "namespace": row[0]}
+                    }));
+                    self.push_history();
+                    self.special = Some(SpecialView::HelmHistory);
+                    self.selected = 0;
+                    return Action::Load;
+                }
+                Action::None
+            }
+            Some(SpecialView::HelmHistory) => Action::HelmValues,
+            Some(SpecialView::Rbac) | Some(SpecialView::Users) | Some(SpecialView::Groups) => {
+                Action::RbacPolicy
+            }
+            Some(SpecialView::Scans) => Action::ScanImage,
             Some(SpecialView::Aliases) => {
                 if let Some(row) = self.selected_synthetic()
                     && let Some(target) = row.get(1).cloned()
@@ -2634,6 +2667,19 @@ mod tests {
         let lines = describe_lines(&app.def, &pod);
         assert!(lines.iter().any(|l| l.starts_with("Containers:")));
         assert_eq!(parse_key_name("Shift-L").unwrap().code, KeyCode::Char('L'));
+    }
+
+    #[test]
+    fn helm_enter_opens_history() {
+        let mut app = app_with_pods();
+        app.special = Some(SpecialView::Helm);
+        app.synthetic = Some((
+            vec!["NAMESPACE".into(), "NAME".into()],
+            vec![vec!["default".into(), "web".into()]],
+        ));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::Load);
+        assert_eq!(app.special, Some(SpecialView::HelmHistory));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::HelmValues);
     }
 
     #[test]
