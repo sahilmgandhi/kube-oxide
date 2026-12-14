@@ -117,6 +117,11 @@ pub struct Cli {
     #[arg(long)]
     pub token: Option<String>,
 
+    /// File containing a bearer token (preferred over --token,
+    /// which is visible in process listings; or KUBE_OXIDE_TOKEN)
+    #[arg(long = "token-file", value_name = "PATH")]
+    pub token_file: Option<String>,
+
     /// Reveal Secret values in agent commands (redacted by default)
     #[arg(long = "show-secrets", global = true)]
     pub show_secrets: bool,

@@ -881,9 +881,8 @@ async fn handle_action(
             if runtime.demo {
                 app.status = format!("restarted {namespace}/{name} (demo)");
             } else if let Some(client) = &runtime.client {
-                let gvr = match resource.as_str() {
-                    "statefulsets" => kube_oxide::resource::Gvr::new("apps", "v1", "statefulsets"),
-                    "daemonsets" => kube_oxide::resource::Gvr::new("apps", "v1", "daemonsets"),
+                let gvr = match resolve(&resource, &app.user_aliases) {
+                    Some(Resolved::Resource(def)) => def.gvr,
                     _ => kube_oxide::resource::Gvr::new("apps", "v1", "deployments"),
                 };
                 let stamp = std::time::SystemTime::now()
@@ -924,7 +923,10 @@ async fn handle_action(
                 if runtime.demo {
                     app.status = format!("scaled {name} to {replicas} (demo)");
                 } else if let Some(client) = &runtime.client {
-                    let gvr = kube_oxide::resource::Gvr::new("apps", "v1", resource);
+                    let gvr = match resolve(resource, &app.user_aliases) {
+                        Some(Resolved::Resource(def)) => def.gvr,
+                        _ => kube_oxide::resource::Gvr::new("apps", "v1", resource),
+                    };
                     let patch = serde_json::json!({"spec": {"replicas": replicas}});
                     match client.merge_patch(&gvr, Some(&ns), &name, patch).await {
                         Ok(_) => app.status = format!("scaled {name} to {replicas}"),
@@ -2755,11 +2757,15 @@ async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
 /// Helm release secret: base64(gzip(base64(json))).
 fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
     use std::io::Read;
-    let gz = kube_oxide::app::base64_decode_pub(encoded)?;
-    let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
+    let gz = kube_oxide::app::base64_decode(encoded)?;
+    let decoder = flate2::read::GzDecoder::new(&gz[..]);
+    // Cap decompression: a crafted helm secret must not gzip-bomb us.
     let mut inner = String::new();
-    decoder.read_to_string(&mut inner).ok()?;
-    let json_bytes = kube_oxide::app::base64_decode_pub(inner.trim())?;
+    decoder
+        .take(16 * 1024 * 1024)
+        .read_to_string(&mut inner)
+        .ok()?;
+    let json_bytes = kube_oxide::app::base64_decode(inner.trim())?;
     serde_json::from_slice(&json_bytes).ok()
 }
 
@@ -2978,6 +2984,10 @@ async fn reload_logs(
 
 async fn benchmark(app: &mut App, url: &str) {
     // hey-style: 200 requests, 10 concurrent, report latency percentiles.
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        app.error = Some("benchmark URL must not contain whitespace/control characters".into());
+        return;
+    }
     let url = url.to_string();
     app.status = format!("benchmarking {url} ...");
     let result = tokio::task::spawn_blocking(move || {
@@ -3095,7 +3105,7 @@ async fn node_shell(
     let pod = serde_json::json!({
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": pod_name, "namespace": "default"},
+        "metadata": {"name": pod_name, "namespace": "default", "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
         "spec": {
             "nodeName": node_name,
             "hostNetwork": true,
@@ -3104,7 +3114,7 @@ async fn node_shell(
             "tolerations": [{"operator": "Exists"}],
             "containers": [{
                 "name": "shell",
-                "image": "busybox:latest",
+                "image": "busybox:1.37",
                 "command": ["sleep", "3600"],
                 "securityContext": {"privileged": true},
                 "volumeMounts": [{"name": "host", "mountPath": "/host"}]
@@ -3132,7 +3142,7 @@ async fn node_shell(
     }
     if running {
         app.synthetic_context = Some(serde_json::json!({
-            "metadata": {"name": pod_name, "namespace": "default"},
+            "metadata": {"name": pod_name, "namespace": "default", "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
             "spec": {"containers": [{"name": "shell"}]}
         }));
         shell_or_attach(terminal, app, runtime, Some("shell".into()), false).await?;

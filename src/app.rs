@@ -81,6 +81,9 @@ pub enum Mode {
         label: String,
         mutation: Mutation,
     },
+    ConfirmNodeShell {
+        label: String,
+    },
     ConfirmPlugin {
         label: String,
         idx: usize,
@@ -240,6 +243,20 @@ pub struct App {
     pub toast: Option<String>,
     pub sel_start: Option<usize>,
     pub sel_end: Option<usize>,
+}
+
+/// Workload kind name -> resource name; unknown kinds pass through
+/// (configurable workload resources use their resource name as kind).
+fn resource_for_kind(kind: &str) -> &str {
+    match kind {
+        "Deployment" => "deployments",
+        "StatefulSet" => "statefulsets",
+        "DaemonSet" => "daemonsets",
+        "ReplicaSet" => "replicasets",
+        "Job" => "jobs",
+        "CronJob" => "cronjobs",
+        other => other,
+    }
 }
 
 impl App {
@@ -705,6 +722,16 @@ impl App {
             Mode::ConfirmDelete => return self.on_key_confirm(key),
             Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
             Mode::ConfirmPlugin { .. } => return self.on_key_confirm_plugin(key),
+            Mode::ConfirmNodeShell { .. } => {
+                self.mode = Mode::Table;
+                return match key.code {
+                    KeyCode::Char('y') | KeyCode::Enter => Action::NodeShell,
+                    _ => {
+                        self.status = "cancelled".into();
+                        Action::None
+                    }
+                };
+            }
             Mode::Scale { .. } => return self.on_key_scale(key),
             Mode::PortForward { .. } => return self.on_key_port_forward(key),
             Mode::Prompt { .. } => return self.on_key_prompt(key),
@@ -921,7 +948,16 @@ impl App {
                     if self.readonly {
                         self.status = "read-only mode: node shell disabled".into();
                     } else {
-                        return Action::NodeShell;
+                        // Privileged host pod: confirm first.
+                        let node = self
+                            .selected_obj()
+                            .map(|o| obj_name(o).to_string())
+                            .unwrap_or_default();
+                        self.mode = Mode::ConfirmNodeShell {
+                            label: format!(
+                                "Start PRIVILEGED node shell pod on {node}? (host network/PID, host / mounted)"
+                            ),
+                        };
                     }
                 } else {
                     self.status =
@@ -1114,16 +1150,7 @@ impl App {
         if row.len() < 3 {
             return None;
         }
-        let resource = match row[1].as_str() {
-            "Deployment" => "deployments",
-            "StatefulSet" => "statefulsets",
-            "DaemonSet" => "daemonsets",
-            "ReplicaSet" => "replicasets",
-            "Job" => "jobs",
-            "CronJob" => "cronjobs",
-            other => other,
-        }
-        .to_string();
+        let resource = resource_for_kind(&row[1]).to_string();
         Some((resource, row[0].clone(), row[2].clone()))
     }
 
@@ -1155,13 +1182,9 @@ impl App {
                 {
                     let (ns, kind, name) = (row[0].clone(), row[1].clone(), row[2].clone());
                     self.scope = Scope::Namespace(ns);
-                    let resource = match kind.as_str() {
-                        "Deployment" => "deployments",
-                        "StatefulSet" => "statefulsets",
-                        "DaemonSet" => "daemonsets",
-                        "ReplicaSet" => "replicasets",
-                        "Job" => "jobs",
-                        "CronJob" => "cronjobs",
+                    let resource = match resource_for_kind(&kind) {
+                        known @ ("deployments" | "statefulsets" | "daemonsets" | "replicasets"
+                        | "jobs" | "cronjobs") => known,
                         _ => "pods",
                     };
                     if let Some(resolved) = resolve(resource, &self.user_aliases) {
@@ -2226,11 +2249,7 @@ pub fn decode_secret_data(obj: &Value) -> Value {
     out
 }
 
-pub fn base64_decode_pub(input: &str) -> Option<Vec<u8>> {
-    base64_decode(input)
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut vals = Vec::new();
     for c in input.bytes() {
@@ -2267,11 +2286,7 @@ pub fn key_name(key: KeyEvent) -> String {
     }
 }
 
-pub fn object_key_pub(obj: &Value) -> String {
-    object_key(obj)
-}
-
-fn object_key(obj: &Value) -> String {
+pub fn object_key(obj: &Value) -> String {
     if let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) {
         return uid.to_string();
     }

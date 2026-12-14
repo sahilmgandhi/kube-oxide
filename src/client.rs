@@ -92,8 +92,18 @@ impl KubeClient {
         if cli.insecure_skip_tls_verify {
             config.accept_invalid_certs = true;
         }
-        if let Some(token) = &cli.token {
-            config.auth_info.token = Some(token.clone().into());
+        let token = match (&cli.token, &cli.token_file) {
+            (Some(token), _) => Some(token.clone()),
+            (None, Some(path)) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|e| anyhow!("reading --token-file {path}: {e}"))?
+                    .trim()
+                    .to_string(),
+            ),
+            (None, None) => std::env::var("KUBE_OXIDE_TOKEN").ok(),
+        };
+        if let Some(token) = token {
+            config.auth_info.token = Some(token.into());
         }
         if let Some(ns) = &cli.namespace {
             config.default_namespace = ns.clone();

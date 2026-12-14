@@ -189,3 +189,11 @@ private (0700 dir, 0600 file, cleaned up); skin name path traversal
 refused; terminal escape injection from cluster-controlled text
 stripped in TUI; plugins blocked in read-only mode; panic hook
 restores terminal.
+
+Security review + adversarial round 2 + simplifying review
+2026-12-14: node shell needs confirmation, pinned busybox, labeled;
+helm decode capped at 16MiB (gzip bomb); --token-file/KUBE_OXIDE_TOKEN
+(--token visible in ps); benchmark URL validation; MCP instructions
+mark cluster content untrusted; Dockerfile --locked + .dockerignore;
+release SHA256SUMS. Simplifications: dropped pub-wrapper functions,
+deduped workload kind mapping, GVR lookup via registry resolve.

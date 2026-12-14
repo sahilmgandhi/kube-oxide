@@ -137,6 +137,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Mode::ConfirmAction { label, .. } = &app.mode {
         draw_confirm_label(frame, label);
     }
+    if let Mode::ConfirmNodeShell { label } = &app.mode {
+        draw_confirm_label(frame, label);
+    }
     if let Mode::ConfirmPlugin { label, .. } = &app.mode {
         draw_confirm_label(frame, label);
     }
@@ -342,7 +345,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                         }
                     }
                 }
-                if app.marked.contains(&crate::app::object_key_pub(obj))
+                if app.marked.contains(&crate::app::object_key(obj))
                     && let Some(name_cell) = cells.iter_mut().find(|c| *c == obj_name(obj))
                 {
                     *name_cell = format!("✓ {name_cell}");

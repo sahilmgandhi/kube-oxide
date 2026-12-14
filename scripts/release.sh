@@ -14,4 +14,5 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     echo "skip $target (rustup target add $target)"
   fi
 done
+(cd dist && sha256sum *.tar.gz > SHA256SUMS 2>/dev/null || shasum -a 256 *.tar.gz > SHA256SUMS)
 ls -la dist
