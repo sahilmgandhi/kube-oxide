@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Application state and key handling. Pure-ish: keys in, `Action` out;
+//! main.rs performs the async work (loads, deletes, logs, edit).
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
+
+use crate::resource::{
+    Gvr, Resolved, ResourceDef, SpecialView, columns_for, command_words, matches_filter, now_unix,
+    obj_name, obj_namespace, resolve, row_for,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    All,
+    Namespace(String),
+}
+
+impl Scope {
+    pub fn label(&self) -> String {
+        match self {
+            Scope::All => "all".into(),
+            Scope::Namespace(ns) => ns.clone(),
+        }
+    }
+    pub fn as_option(&self) -> Option<&str> {
+        match self {
+            Scope::All => None,
+            Scope::Namespace(ns) => Some(ns),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Mode {
+    Table,
+    Command {
+        input: String,
+    },
+    Filter {
+        input: String,
+    },
+    Text {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
+    ConfirmDelete,
+    Scale {
+        input: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    None,
+    Quit,
+    Load,
+    DeleteSelected,
+    ShowLogs { previous: bool },
+    EditSelected,
+    ScaleSelected(i64),
+    SwitchContext(String),
+}
+
+pub struct App {
+    pub def: ResourceDef,
+    pub special: Option<SpecialView>,
+    pub scope: Scope,
+    pub rows: Vec<Value>,
+    /// Synthetic rows for special views (aliases/contexts): pre-rendered.
+    pub synthetic: Option<(Vec<String>, Vec<Vec<String>>)>,
+    pub selected: usize,
+    pub filter: String,
+    pub sort_col: Option<usize>,
+    pub sort_reverse: bool,
+    pub mode: Mode,
+    pub status: String,
+    pub error: Option<String>,
+    pub readonly: bool,
+    pub demo: bool,
+    pub context_name: String,
+    pub cluster_url: String,
+    pub server_version: String,
+    pub user_aliases: Vec<(String, String)>,
+    pub history: Vec<(ResourceDef, Scope)>,
+    pub headless: bool,
+    pub logoless: bool,
+    pub crumbsless: bool,
+    pub loading: bool,
+}
+
+impl App {
+    pub fn new(def: ResourceDef, scope: Scope) -> Self {
+        Self {
+            def,
+            special: None,
+            scope,
+            rows: Vec::new(),
+            synthetic: None,
+            selected: 0,
+            filter: String::new(),
+            sort_col: None,
+            sort_reverse: false,
+            mode: Mode::Table,
+            status: String::new(),
+            error: None,
+            readonly: false,
+            demo: false,
+            context_name: String::new(),
+            cluster_url: String::new(),
+            server_version: String::new(),
+            user_aliases: Vec::new(),
+            history: Vec::new(),
+            headless: false,
+            logoless: false,
+            crumbsless: false,
+            loading: false,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        if let Some(special) = self.special {
+            return match special {
+                SpecialView::Aliases => "Aliases".into(),
+                SpecialView::Contexts => "Contexts".into(),
+                SpecialView::Help => "Help".into(),
+                other => other.name().to_string(),
+            };
+        }
+        self.def.title()
+    }
+
+    pub fn all_namespaces(&self) -> bool {
+        self.def.namespaced && self.scope == Scope::All
+    }
+
+    pub fn columns(&self) -> Vec<String> {
+        if let Some((cols, _)) = &self.synthetic {
+            return cols.clone();
+        }
+        columns_for(&self.def, self.all_namespaces())
+            .iter()
+            .map(|c| c.to_string())
+            .collect()
+    }
+
+    /// Indices into `rows` after filter + sort, in display order.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, obj)| matches_filter(obj, &self.filter))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(col) = self.sort_col {
+            let now = now_unix();
+            let all_ns = self.all_namespaces();
+            idx.sort_by(|&a, &b| {
+                let ra = row_for(&self.def, &self.rows[a], all_ns, now);
+                let rb = row_for(&self.def, &self.rows[b], all_ns, now);
+                let va = ra.get(col).cloned().unwrap_or_default();
+                let vb = rb.get(col).cloned().unwrap_or_default();
+                let ord = natural_cmp(&va, &vb);
+                if self.sort_reverse {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        } else {
+            idx.sort_by(|&a, &b| {
+                obj_namespace(&self.rows[a])
+                    .cmp(obj_namespace(&self.rows[b]))
+                    .then_with(|| obj_name(&self.rows[a]).cmp(obj_name(&self.rows[b])))
+            });
+        }
+        idx
+    }
+
+    pub fn visible_count(&self) -> usize {
+        if let Some((_, rows)) = &self.synthetic {
+            return rows
+                .iter()
+                .filter(|r| {
+                    self.filter.is_empty()
+                        || r.iter()
+                            .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
+                })
+                .count();
+        }
+        self.visible_indices().len()
+    }
+
+    pub fn selected_obj(&self) -> Option<&Value> {
+        let idx = self.visible_indices();
+        idx.get(self.selected).map(|&i| &self.rows[i])
+    }
+
+    pub fn selected_synthetic(&self) -> Option<Vec<String>> {
+        let (_, rows) = self.synthetic.as_ref()?;
+        let filtered: Vec<&Vec<String>> = rows
+            .iter()
+            .filter(|r| {
+                self.filter.is_empty()
+                    || r.iter()
+                        .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
+            })
+            .collect();
+        filtered.get(self.selected).map(|r| (*r).clone())
+    }
+
+    fn clamp_selection(&mut self) {
+        let count = self.visible_count();
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
+    }
+
+    pub fn set_rows(&mut self, rows: Vec<Value>) {
+        // Preserve selection by name across refreshes, like k9s.
+        let prev = self
+            .selected_obj()
+            .map(|o| (obj_namespace(o).to_string(), obj_name(o).to_string()));
+        self.rows = rows;
+        self.synthetic = None;
+        if let Some((ns, name)) = prev
+            && let Some(pos) = self.visible_indices().iter().position(|&i| {
+                obj_namespace(&self.rows[i]) == ns && obj_name(&self.rows[i]) == name
+            })
+        {
+            self.selected = pos;
+        }
+        self.clamp_selection();
+    }
+
+    fn push_history(&mut self) {
+        self.history.push((self.def.clone(), self.scope.clone()));
+        if self.history.len() > 50 {
+            self.history.remove(0);
+        }
+    }
+
+    /// Switch to a resolved command target. Returns an action for main.
+    pub fn goto(&mut self, resolved: Resolved) -> Action {
+        match resolved {
+            Resolved::Resource(def) => {
+                self.push_history();
+                self.def = def;
+                self.special = None;
+                self.synthetic = None;
+                self.rows.clear();
+                self.selected = 0;
+                self.filter.clear();
+                self.sort_col = None;
+                Action::Load
+            }
+            Resolved::Dynamic(gvr) => {
+                self.push_history();
+                self.def = ResourceDef {
+                    kind: gvr.resource.clone(),
+                    namespaced: true,
+                    aliases: &[],
+                    gvr,
+                };
+                self.special = None;
+                self.synthetic = None;
+                self.rows.clear();
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            Resolved::Special(special) => self.goto_special(special),
+        }
+    }
+
+    pub fn goto_special(&mut self, special: SpecialView) -> Action {
+        match special {
+            SpecialView::Quit => Action::Quit,
+            SpecialView::Help => {
+                self.mode = Mode::Text {
+                    title: "Help".into(),
+                    lines: help_lines(),
+                    scroll: 0,
+                };
+                Action::None
+            }
+            SpecialView::Aliases => {
+                self.push_history();
+                self.special = Some(special);
+                let mut rows: Vec<Vec<String>> = crate::config::builtin_aliases()
+                    .into_iter()
+                    .map(|(a, t)| vec![a, t])
+                    .collect();
+                for (a, t) in &self.user_aliases {
+                    rows.push(vec![a.clone(), t.clone()]);
+                }
+                rows.sort();
+                rows.dedup();
+                self.synthetic = Some((vec!["ALIAS".into(), "RESOURCE".into()], rows));
+                self.selected = 0;
+                self.filter.clear();
+                Action::None
+            }
+            SpecialView::Contexts => {
+                // main fills synthetic rows (needs kubeconfig access).
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            other => {
+                self.status = format!(
+                    ":{} is not implemented yet — tracked in PARITY.md",
+                    other.name()
+                );
+                Action::None
+            }
+        }
+    }
+
+    fn goto_command(&mut self, input: &str) -> Action {
+        let mut parts = input.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            return Action::None;
+        };
+        // `:po kube-system` scopes to a namespace; `:ns default` too.
+        if let Some(ns) = parts.next() {
+            if ns == "all" {
+                self.scope = Scope::All;
+            } else {
+                self.scope = Scope::Namespace(ns.to_string());
+            }
+        }
+        match resolve(cmd, &self.user_aliases) {
+            Some(resolved) => self.goto(resolved),
+            None => {
+                // Unknown word: treat as a resource name for discovery in
+                // main (CRDs). Encode as dynamic v1 guess; main refines.
+                self.goto(Resolved::Dynamic(Gvr::new("", "v1", cmd)))
+            }
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        match &self.mode {
+            Mode::Command { .. } => return self.on_key_command(key),
+            Mode::Filter { .. } => return self.on_key_filter(key),
+            Mode::Text { .. } => return self.on_key_text(key),
+            Mode::ConfirmDelete => return self.on_key_confirm(key),
+            Mode::Scale { .. } => return self.on_key_scale(key),
+            Mode::Table => {}
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return Action::Quit,
+            KeyCode::Char('e') if ctrl => {
+                self.headless = !self.headless;
+                return Action::None;
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.crumbsless = !self.crumbsless;
+                return Action::None;
+            }
+            KeyCode::Char('a') if ctrl => return self.goto_special(SpecialView::Aliases),
+            KeyCode::Char('d') if ctrl => return self.request_delete(),
+            KeyCode::Char('k') if ctrl => return self.request_delete(),
+            _ => {}
+        }
+        match key.code {
+            KeyCode::Char(':') => {
+                self.mode = Mode::Command {
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('/') => {
+                self.mode = Mode::Filter {
+                    input: self.filter.clone(),
+                };
+            }
+            KeyCode::Char('?') => return self.goto_special(SpecialView::Help),
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.clamp_selection();
+                } else if let Some((def, scope)) = self.history.pop() {
+                    self.def = def;
+                    self.scope = scope;
+                    self.special = None;
+                    self.synthetic = None;
+                    self.rows.clear();
+                    self.selected = 0;
+                    return Action::Load;
+                }
+            }
+            KeyCode::Char('[') => {
+                if let Some((def, scope)) = self.history.pop() {
+                    self.def = def;
+                    self.scope = scope;
+                    self.special = None;
+                    self.synthetic = None;
+                    self.rows.clear();
+                    self.selected = 0;
+                    return Action::Load;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = self.visible_count();
+                if count > 0 && self.selected + 1 < count {
+                    self.selected += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = (self.selected + 20).min(count - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.selected = self.selected.saturating_sub(20);
+            }
+            KeyCode::Char('g') => self.selected = 0,
+            KeyCode::Char('G') => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = count - 1;
+                }
+            }
+            KeyCode::Char('0') => {
+                self.scope = Scope::All;
+                self.status = "all namespaces".into();
+                return Action::Load;
+            }
+            KeyCode::Enter => return self.on_enter(),
+            KeyCode::Char('d') => self.show_describe(),
+            KeyCode::Char('y') => self.show_yaml(),
+            KeyCode::Char('e') => {
+                if self.readonly {
+                    self.status = "read-only mode: edit disabled".into();
+                } else if self.selected_obj().is_some() {
+                    return Action::EditSelected;
+                }
+            }
+            KeyCode::Char('l') => {
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    return Action::ShowLogs { previous: false };
+                }
+                self.status = "logs are available on pods".into();
+            }
+            KeyCode::Char('p') => {
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    return Action::ShowLogs { previous: true };
+                }
+            }
+            KeyCode::Char('s') => {
+                if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "replicasets"
+                ) && self.selected_obj().is_some()
+                {
+                    if self.readonly {
+                        self.status = "read-only mode: scale disabled".into();
+                    } else {
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                        };
+                    }
+                } else {
+                    self.status =
+                        "shell/scale: scale works on deployments/statefulsets; shell is in PARITY.md"
+                            .into();
+                }
+            }
+            KeyCode::Char('r') => return Action::Load,
+            KeyCode::Char('S') => {
+                let cols = self.columns().len();
+                if cols > 0 {
+                    let next = match self.sort_col {
+                        None => Some(0),
+                        Some(c) if c + 1 < cols => Some(c + 1),
+                        Some(_) => None,
+                    };
+                    self.sort_col = next;
+                    self.status = match next {
+                        Some(c) => format!("sort: {}", self.columns()[c]),
+                        None => "sort: name".into(),
+                    };
+                }
+            }
+            KeyCode::Char('R') => {
+                self.sort_reverse = !self.sort_reverse;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_enter(&mut self) -> Action {
+        match self.special {
+            Some(SpecialView::Contexts) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(name) = row.first()
+                {
+                    return Action::SwitchContext(name.clone());
+                }
+                Action::None
+            }
+            Some(SpecialView::Aliases) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(target) = row.get(1).cloned()
+                {
+                    return self.goto_command(&target);
+                }
+                Action::None
+            }
+            _ => {
+                // Enter on a namespace warps into it (k9s behavior).
+                if self.def.gvr.resource == "namespaces" {
+                    if let Some(obj) = self.selected_obj() {
+                        let ns = obj_name(obj).to_string();
+                        self.scope = Scope::Namespace(ns.clone());
+                        self.status = format!("namespace: {ns}");
+                        if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                            return self.goto(resolved);
+                        }
+                    }
+                    return Action::None;
+                }
+                // Enter on a deployment/statefulset/daemonset/job shows its pods.
+                if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "jobs"
+                ) {
+                    if let Some(obj) = self.selected_obj().cloned() {
+                        let ns = obj_namespace(&obj).to_string();
+                        if !ns.is_empty() {
+                            self.scope = Scope::Namespace(ns);
+                        }
+                        let name = obj_name(&obj).to_string();
+                        if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                            let action = self.goto(resolved);
+                            self.filter = name;
+                            return action;
+                        }
+                    }
+                    return Action::None;
+                }
+                self.show_yaml();
+                Action::None
+            }
+        }
+    }
+
+    fn request_delete(&mut self) -> Action {
+        if self.readonly {
+            self.status = "read-only mode: delete disabled".into();
+            return Action::None;
+        }
+        if self.selected_obj().is_some() {
+            self.mode = Mode::ConfirmDelete;
+        }
+        Action::None
+    }
+
+    fn show_yaml(&mut self) {
+        if let Some(obj) = self.selected_obj().cloned() {
+            let title = format!(
+                "{} {}/{}",
+                self.def.kind,
+                obj_namespace(&obj),
+                obj_name(&obj)
+            );
+            let yaml = serde_yaml_ng::to_string(&clean_for_display(&obj))
+                .unwrap_or_else(|_| format!("{obj:#}"));
+            self.mode = Mode::Text {
+                title,
+                lines: yaml.lines().map(|l| l.to_string()).collect(),
+                scroll: 0,
+            };
+        }
+    }
+
+    fn show_describe(&mut self) {
+        if let Some(obj) = self.selected_obj().cloned() {
+            let title = format!(
+                "Describe {} {}/{}",
+                self.def.kind,
+                obj_namespace(&obj),
+                obj_name(&obj)
+            );
+            self.mode = Mode::Text {
+                title,
+                lines: describe_lines(&self.def, &obj),
+                scroll: 0,
+            };
+        }
+    }
+
+    pub fn show_text(&mut self, title: String, body: &str) {
+        self.mode = Mode::Text {
+            title,
+            lines: body.lines().map(|l| l.to_string()).collect(),
+            scroll: 0,
+        };
+    }
+
+    fn on_key_command(&mut self, key: KeyEvent) -> Action {
+        let Mode::Command { input } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Enter => {
+                let input = input.clone();
+                self.mode = Mode::Table;
+                return self.goto_command(&input);
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Tab => {
+                let words = command_words(&self.user_aliases);
+                let prefix = input.clone();
+                if let Some(word) = words
+                    .iter()
+                    .find(|w| w.starts_with(&prefix) && *w != &prefix)
+                {
+                    *input = word.clone();
+                }
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_key_filter(&mut self, key: KeyEvent) -> Action {
+        let Mode::Filter { input } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.mode = Mode::Table;
+                self.clamp_selection();
+            }
+            KeyCode::Enter => {
+                self.filter = input.clone();
+                self.mode = Mode::Table;
+                self.selected = 0;
+                self.clamp_selection();
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                self.filter = input.clone();
+                self.clamp_selection();
+            }
+            KeyCode::Char(c) => {
+                input.push(c);
+                self.filter = input.clone();
+                self.selected = 0;
+                self.clamp_selection();
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_key_text(&mut self, key: KeyEvent) -> Action {
+        let Mode::Text { lines, scroll, .. } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if *scroll + 1 < lines.len() {
+                    *scroll += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+            KeyCode::Char('g') => *scroll = 0,
+            KeyCode::Char('G') => *scroll = lines.len().saturating_sub(1),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_key_confirm(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                self.mode = Mode::Table;
+                Action::DeleteSelected
+            }
+            _ => {
+                self.mode = Mode::Table;
+                self.status = "delete cancelled".into();
+                Action::None
+            }
+        }
+    }
+
+    fn on_key_scale(&mut self, key: KeyEvent) -> Action {
+        let Mode::Scale { input } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Enter => {
+                let parsed: Result<i64, _> = input.parse();
+                self.mode = Mode::Table;
+                match parsed {
+                    Ok(n) if n >= 0 => return Action::ScaleSelected(n),
+                    _ => self.status = "scale: enter a non-negative number".into(),
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => input.push(c),
+            _ => {}
+        }
+        Action::None
+    }
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<i64>(), b.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+/// Strip managedFields etc. for YAML display, like k9s does by default.
+pub fn clean_for_display(obj: &Value) -> Value {
+    let mut obj = obj.clone();
+    if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+    }
+    obj
+}
+
+/// A kubectl-describe-flavored summary. Full describe parity (events,
+/// per-kind sections) is tracked in PARITY.md.
+pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("Name:         {}", obj_name(obj)));
+    let ns = obj_namespace(obj);
+    if !ns.is_empty() {
+        lines.push(format!("Namespace:    {ns}"));
+    }
+    lines.push(format!(
+        "Kind:         {} ({})",
+        def.kind,
+        def.gvr.to_string_k9s()
+    ));
+    if let Some(created) = obj
+        .pointer("/metadata/creationTimestamp")
+        .and_then(Value::as_str)
+    {
+        lines.push(format!("Created:      {created}"));
+    }
+    if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
+        if labels.is_empty() {
+            lines.push("Labels:       <none>".into());
+        } else {
+            for (idx, (k, v)) in labels.iter().enumerate() {
+                let prefix = if idx == 0 {
+                    "Labels:       "
+                } else {
+                    "              "
+                };
+                lines.push(format!("{prefix}{k}={}", v.as_str().unwrap_or("")));
+            }
+        }
+    }
+    if let Some(owners) = obj
+        .pointer("/metadata/ownerReferences")
+        .and_then(Value::as_array)
+    {
+        for owner in owners {
+            lines.push(format!(
+                "Controlled By: {}/{}",
+                owner.get("kind").and_then(Value::as_str).unwrap_or(""),
+                owner.get("name").and_then(Value::as_str).unwrap_or("")
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push("Status:".into());
+    if let Some(status) = obj.get("status") {
+        let yaml = serde_yaml_ng::to_string(status).unwrap_or_default();
+        for line in yaml.lines() {
+            lines.push(format!("  {line}"));
+        }
+    } else {
+        lines.push("  <none>".into());
+    }
+    lines.push(String::new());
+    lines.push("Spec:".into());
+    if let Some(spec) = obj.get("spec") {
+        let yaml = serde_yaml_ng::to_string(spec).unwrap_or_default();
+        for line in yaml.lines() {
+            lines.push(format!("  {line}"));
+        }
+    } else {
+        lines.push("  <none>".into());
+    }
+    lines
+}
+
+pub fn help_lines() -> Vec<String> {
+    [
+        "kube-oxide key bindings (k9s-compatible subset; see PARITY.md)",
+        "",
+        "  :              command mode (e.g. :po, :deploy, :ns, :ctx, :quit)",
+        "  /              filter (substring, or label=value, or -l label=value)",
+        "  ?              this help",
+        "  ctrl-c         quit",
+        "  esc / [        back",
+        "  j/k, arrows    move        g/G  top/bottom    pgup/pgdn  page",
+        "  enter          drill in (namespace -> pods, workload -> pods, else YAML)",
+        "  d              describe    y    YAML          e  edit ($EDITOR)",
+        "  l              pod logs    p    previous logs",
+        "  s              scale (deployments/statefulsets/replicasets)",
+        "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
+        "  0              all namespaces",
+        "  r              refresh now",
+        "  S              cycle sort column    R  reverse sort",
+        "  ctrl-a         aliases     ctrl-e  toggle header   ctrl-g  toggle crumbs",
+        "",
+        "Commands: any resource or alias (po, svc, deploy, sts, ds, job, cj,",
+        "cm, sec, ing, ns, no, pvc, pv, sa, crd, ...), full GVRs",
+        "(apps/v1/deployments), CRDs by name, plus aliases, contexts, help,",
+        "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
+        "",
+        "Not yet implemented (PARITY.md): shell/exec, port-forward, attach,",
+        "helm, xray, pulse, benchmarks, image scans, plugins, skins,",
+        "hotkeys, custom views/jumps, node shell, drain/cordon, restart.",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn app_with_pods() -> App {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(vec![
+            json!({"metadata": {"name": "b-pod", "namespace": "default"}}),
+            json!({"metadata": {"name": "a-pod", "namespace": "default"}}),
+        ]);
+        app
+    }
+
+    #[test]
+    fn navigation_and_filter() {
+        let mut app = app_with_pods();
+        assert_eq!(obj_name(app.selected_obj().unwrap()), "a-pod");
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(obj_name(app.selected_obj().unwrap()), "b-pod");
+        app.on_key(key(KeyCode::Char('/')));
+        app.on_key(key(KeyCode::Char('a')));
+        app.on_key(key(KeyCode::Char('-')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.visible_count(), 1);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.visible_count(), 2);
+    }
+
+    #[test]
+    fn command_switches_view() {
+        let mut app = app_with_pods();
+        app.on_key(key(KeyCode::Char(':')));
+        for c in "svc".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let action = app.on_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::Load);
+        assert_eq!(app.def.gvr.resource, "services");
+    }
+
+    #[test]
+    fn readonly_blocks_delete() {
+        let mut app = app_with_pods();
+        app.readonly = true;
+        let action = app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(action, Action::None);
+        assert!(matches!(app.mode, Mode::Table));
+    }
+}
