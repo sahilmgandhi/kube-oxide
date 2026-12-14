@@ -89,6 +89,27 @@ struct Runtime {
     cli: Cli,
     client: Option<KubeClient>,
     demo: bool,
+    log_rx: Option<tokio::sync::mpsc::Receiver<String>>,
+    log_task: Option<tokio::task::JoinHandle<()>>,
+    watch_rx: Option<tokio::sync::mpsc::Receiver<serde_json::Value>>,
+    watch_task: Option<tokio::task::JoinHandle<()>>,
+    watch_key: String,
+}
+
+impl Runtime {
+    fn stop_logs(&mut self) {
+        if let Some(task) = self.log_task.take() {
+            task.abort();
+        }
+        self.log_rx = None;
+    }
+    fn stop_watch(&mut self) {
+        if let Some(task) = self.watch_task.take() {
+            task.abort();
+        }
+        self.watch_rx = None;
+        self.watch_key.clear();
+    }
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -153,6 +174,11 @@ async fn run(cli: Cli) -> Result<()> {
         cli,
         client,
         demo: app.demo,
+        log_rx: None,
+        log_task: None,
+        watch_rx: None,
+        watch_task: None,
+        watch_key: String::new(),
     };
 
     if let Some(client) = &runtime.client {
@@ -216,7 +242,36 @@ async fn event_loop(
             }
             last_refresh = Instant::now();
         }
-        if matches!(app.mode, Mode::Table)
+        // Streamed log lines.
+        if let Some(rx) = &mut runtime.log_rx {
+            let mut lines = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                lines.push(line);
+            }
+            if !lines.is_empty() {
+                app.push_log_lines(lines);
+            }
+        }
+        if !matches!(app.mode, Mode::Logs { .. }) && runtime.log_rx.is_some() {
+            runtime.stop_logs();
+        }
+        // Watch events.
+        let mut watch_broken = false;
+        if let Some(rx) = &mut runtime.watch_rx {
+            while let Ok(event) = rx.try_recv() {
+                if !app.apply_watch_event(&event) {
+                    watch_broken = true;
+                }
+            }
+        }
+        if watch_broken {
+            runtime.stop_watch();
+            load(app, runtime).await;
+            last_refresh = Instant::now();
+        }
+        // Polling fallback when no watch is running.
+        if runtime.watch_rx.is_none()
+            && matches!(app.mode, Mode::Table)
             && app.special.is_none()
             && last_refresh.elapsed() >= Duration::from_secs_f64(refresh_secs)
         {
@@ -262,29 +317,69 @@ async fn handle_action(
             }
             Ok(false)
         }
-        Action::ShowLogs { previous } => {
+        Action::ShowLogs {
+            previous,
+            container,
+        } => {
             if let Some(obj) = app.selected_obj().cloned() {
                 let ns = obj_namespace(&obj).to_string();
                 let name = obj_name(&obj).to_string();
-                let container = obj
-                    .pointer("/spec/containers/0/name")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let body = if runtime.demo {
-                    demo::demo_logs(&name)
+                let container = container.or_else(|| {
+                    obj.pointer("/spec/containers/0/name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                });
+                runtime.stop_logs();
+                if runtime.demo {
+                    app.show_logs(format!("Logs {ns}/{name}"), &demo::demo_logs(&name));
+                } else if previous {
+                    if let Some(client) = &runtime.client {
+                        let body = match client
+                            .pod_logs(&ns, &name, container.as_deref(), 500, true)
+                            .await
+                        {
+                            Ok(text) => text,
+                            Err(e) => format!("logs failed: {e}"),
+                        };
+                        app.show_logs(format!("Logs {ns}/{name} (previous)"), &body);
+                    }
                 } else if let Some(client) = &runtime.client {
                     match client
-                        .pod_logs(&ns, &name, container.as_deref(), 500, previous)
+                        .pod_logs_stream(&ns, &name, container.as_deref(), 500, false)
                         .await
                     {
-                        Ok(text) => text,
-                        Err(e) => format!("logs failed: {e}"),
+                        Ok(stream) => {
+                            app.show_logs(format!("Logs {ns}/{name}"), "");
+                            let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
+                            runtime.log_rx = Some(rx);
+                            runtime.log_task = Some(tokio::spawn(async move {
+                                use futures::StreamExt;
+                                use futures::io::AsyncBufReadExt;
+                                let mut lines = stream.lines();
+                                while let Some(Ok(line)) = lines.next().await {
+                                    if tx.send(line).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        Err(e) => {
+                            app.show_logs(
+                                format!("Logs {ns}/{name}"),
+                                &format!("logs failed: {e}"),
+                            );
+                        }
                     }
-                } else {
-                    "no client".into()
-                };
-                app.show_text(format!("Logs {ns}/{name}"), &body);
+                }
             }
+            Ok(false)
+        }
+        Action::Shell { container } => {
+            shell_or_attach(terminal, app, runtime, container, false).await?;
+            Ok(false)
+        }
+        Action::Attach { container } => {
+            shell_or_attach(terminal, app, runtime, container, true).await?;
             Ok(false)
         }
         Action::EditSelected => {
@@ -344,6 +439,7 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
     app.error = None;
     match app.special {
         Some(SpecialView::Contexts) => {
+            runtime.stop_watch();
             let contexts = list_contexts(&runtime.cli);
             let rows = contexts
                 .iter()
@@ -375,6 +471,7 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
             return;
         }
         Some(_) => {
+            runtime.stop_watch();
             app.loading = false;
             return;
         }
@@ -402,8 +499,11 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
     } else {
         None
     };
-    match client.list(&app.def.gvr, ns).await {
-        Ok(rows) => app.set_rows(rows),
+    match client.list_with_rv(&app.def.gvr, ns).await {
+        Ok((rows, rv)) => {
+            app.set_rows(rows);
+            start_watch(app, runtime, rv).await;
+        }
         Err(first_err) => {
             // Dynamic/CRD guess may have wrong scope or version: discover
             // and retry once with the real GVR.
@@ -509,6 +609,161 @@ async fn edit_selected(
             Err(e) => app.error = Some(format!("edit {name}: {e}")),
         }
     }
+    load(app, runtime).await;
+    Ok(())
+}
+
+/// Start (or restart) the watch for the current view from a resourceVersion.
+async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option<String>) {
+    let Some(rv) = rv else { return };
+    let Some(client) = runtime.client.clone() else {
+        return;
+    };
+    let key = format!("{}|{}", app.def.gvr.to_string_k9s(), app.scope.label());
+    if runtime.watch_key == key && runtime.watch_rx.is_some() {
+        return;
+    }
+    runtime.stop_watch();
+    let ns = if app.def.namespaced {
+        app.scope.as_option().map(|s| s.to_string())
+    } else {
+        None
+    };
+    match client.watch_stream(&app.def.gvr, ns.as_deref(), &rv).await {
+        Ok(stream) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(4096);
+            runtime.watch_rx = Some(rx);
+            runtime.watch_key = key;
+            runtime.watch_task = Some(tokio::spawn(async move {
+                use futures::StreamExt;
+                use futures::io::AsyncBufReadExt;
+                let mut lines = stream.lines();
+                while let Some(Ok(line)) = lines.next().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<serde_json::Value>(&line) {
+                        Ok(event) => {
+                            if tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                // Signal relist when the watch ends.
+                let _ = tx.send(serde_json::json!({"type": "ERROR"})).await;
+            }));
+        }
+        Err(_) => {
+            // Polling fallback covers us.
+            runtime.watch_key.clear();
+        }
+    }
+}
+
+/// Interactive shell/attach: suspend the TUI and pass the terminal through.
+async fn shell_or_attach(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+    container: Option<String>,
+    attach: bool,
+) -> Result<()> {
+    let Some(obj) = app.selected_obj().cloned() else {
+        return Ok(());
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let name = obj_name(&obj).to_string();
+    if runtime.demo {
+        app.status = format!(
+            "{} {ns}/{name}: demo mode has no shell — connect to a cluster",
+            if attach { "attach" } else { "shell" }
+        );
+        return Ok(());
+    }
+    let Some(client) = &runtime.client else {
+        return Ok(());
+    };
+    let mut attached = if attach {
+        client.attach(&ns, &name, container.as_deref()).await
+    } else {
+        client.exec_shell(&ns, &name, container.as_deref()).await
+    }
+    .inspect_err(|e| {
+        app.error = Some(e.to_string());
+    })?;
+
+    // Suspend TUI; keep raw mode so keystrokes pass through untouched.
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    println!(
+        "\r\n{} {ns}/{name}{} — exit the shell to return to kube-oxide\r",
+        if attach { "Attaching to" } else { "Shell in" },
+        container
+            .as_ref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default()
+    );
+
+    let stdin = attached.stdin();
+    let stdout = attached.stdout();
+    let stderr = attached.stderr();
+    let mut resize = attached.terminal_size();
+    let status = attached.take_status();
+
+    let stdin_task = tokio::spawn(async move {
+        if let Some(mut writer) = stdin {
+            let mut input = tokio::io::stdin();
+            let _ = tokio::io::copy(&mut input, &mut writer).await;
+        }
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut reader) = stdout {
+            let mut out = tokio::io::stdout();
+            let _ = tokio::io::copy(&mut reader, &mut out).await;
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut reader) = stderr {
+            let mut out = tokio::io::stderr();
+            let _ = tokio::io::copy(&mut reader, &mut out).await;
+        }
+    });
+    let resize_task = tokio::spawn(async move {
+        use futures::SinkExt;
+        let mut last = (0u16, 0u16);
+        loop {
+            if let Ok((w, h)) = crossterm::terminal::size()
+                && (w, h) != last
+            {
+                last = (w, h);
+                if let Some(tx) = resize.as_mut() {
+                    let _ = tx
+                        .send(kube::api::TerminalSize {
+                            width: w,
+                            height: h,
+                        })
+                        .await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+
+    if let Some(status) = status {
+        let _ = status.await;
+    } else {
+        let _ = attached.join().await;
+    }
+    stdin_task.abort();
+    stdout_task.abort();
+    stderr_task.abort();
+    resize_task.abort();
+
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    app.status = format!("{} session ended", if attach { "attach" } else { "shell" });
     load(app, runtime).await;
     Ok(())
 }

@@ -31,6 +31,13 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickerPurpose {
+    Shell,
+    Attach,
+    Logs,
+}
+
 #[derive(Clone, Debug)]
 pub enum Mode {
     Table,
@@ -45,6 +52,18 @@ pub enum Mode {
         lines: Vec<String>,
         scroll: usize,
     },
+    Logs {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+        follow: bool,
+    },
+    Picker {
+        title: String,
+        items: Vec<String>,
+        selected: usize,
+        purpose: PickerPurpose,
+    },
     ConfirmDelete,
     Scale {
         input: String,
@@ -57,7 +76,16 @@ pub enum Action {
     Quit,
     Load,
     DeleteSelected,
-    ShowLogs { previous: bool },
+    ShowLogs {
+        previous: bool,
+        container: Option<String>,
+    },
+    Shell {
+        container: Option<String>,
+    },
+    Attach {
+        container: Option<String>,
+    },
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -351,6 +379,8 @@ impl App {
             Mode::Command { .. } => return self.on_key_command(key),
             Mode::Filter { .. } => return self.on_key_filter(key),
             Mode::Text { .. } => return self.on_key_text(key),
+            Mode::Logs { .. } => return self.on_key_logs(key),
+            Mode::Picker { .. } => return self.on_key_picker(key),
             Mode::ConfirmDelete => return self.on_key_confirm(key),
             Mode::Scale { .. } => return self.on_key_scale(key),
             Mode::Table => {}
@@ -450,13 +480,25 @@ impl App {
             }
             KeyCode::Char('l') => {
                 if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
-                    return Action::ShowLogs { previous: false };
+                    return self.pick_container(PickerPurpose::Logs);
                 }
                 self.status = "logs are available on pods".into();
             }
             KeyCode::Char('p') => {
                 if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
-                    return Action::ShowLogs { previous: true };
+                    return Action::ShowLogs {
+                        previous: true,
+                        container: None,
+                    };
+                }
+            }
+            KeyCode::Char('a') => {
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: attach disabled".into();
+                    } else {
+                        return self.pick_container(PickerPurpose::Attach);
+                    }
                 }
             }
             KeyCode::Char('s') => {
@@ -472,9 +514,15 @@ impl App {
                             input: String::new(),
                         };
                     }
+                } else if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: shell disabled".into();
+                    } else {
+                        return self.pick_container(PickerPurpose::Shell);
+                    }
                 } else {
                     self.status =
-                        "shell/scale: scale works on deployments/statefulsets; shell is in PARITY.md"
+                        "scale works on deployments/statefulsets/replicasets; shell works on pods"
                             .into();
                 }
             }
@@ -611,6 +659,205 @@ impl App {
         };
     }
 
+    /// Container names of the selected pod.
+    pub fn selected_containers(&self) -> Vec<String> {
+        self.selected_obj()
+            .and_then(|obj| obj.pointer("/spec/containers"))
+            .and_then(Value::as_array)
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn pick_container(&mut self, purpose: PickerPurpose) -> Action {
+        let containers = self.selected_containers();
+        match containers.len() {
+            0 => match purpose {
+                PickerPurpose::Shell => Action::Shell { container: None },
+                PickerPurpose::Attach => Action::Attach { container: None },
+                PickerPurpose::Logs => Action::ShowLogs {
+                    previous: false,
+                    container: None,
+                },
+            },
+            1 => {
+                let container = Some(containers[0].clone());
+                match purpose {
+                    PickerPurpose::Shell => Action::Shell { container },
+                    PickerPurpose::Attach => Action::Attach { container },
+                    PickerPurpose::Logs => Action::ShowLogs {
+                        previous: false,
+                        container,
+                    },
+                }
+            }
+            _ => {
+                self.mode = Mode::Picker {
+                    title: "Select container".into(),
+                    items: containers,
+                    selected: 0,
+                    purpose,
+                };
+                Action::None
+            }
+        }
+    }
+
+    fn on_key_picker(&mut self, key: KeyEvent) -> Action {
+        let Mode::Picker {
+            items,
+            selected,
+            purpose,
+            ..
+        } = &mut self.mode
+        else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if *selected + 1 < items.len() {
+                    *selected += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+            KeyCode::Enter => {
+                let container = items.get(*selected).cloned();
+                let purpose = *purpose;
+                self.mode = Mode::Table;
+                return match purpose {
+                    PickerPurpose::Shell => Action::Shell { container },
+                    PickerPurpose::Attach => Action::Attach { container },
+                    PickerPurpose::Logs => Action::ShowLogs {
+                        previous: false,
+                        container,
+                    },
+                };
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_key_logs(&mut self, key: KeyEvent) -> Action {
+        let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            ..
+        } = &mut self.mode
+        else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
+            KeyCode::Char('f') => {
+                *follow = !*follow;
+                if *follow {
+                    *scroll = lines.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *follow = false;
+                if *scroll + 1 < lines.len() {
+                    *scroll += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                *follow = false;
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                *follow = false;
+                *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => {
+                *follow = false;
+                *scroll = scroll.saturating_sub(20);
+            }
+            KeyCode::Char('g') => {
+                *follow = false;
+                *scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                *follow = true;
+                *scroll = lines.len().saturating_sub(1);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Append streamed log lines, keeping follow pinned to the bottom.
+    pub fn push_log_lines(&mut self, new_lines: Vec<String>) {
+        if let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            ..
+        } = &mut self.mode
+        {
+            lines.extend(new_lines);
+            // Cap memory like k9s' log buffer.
+            const MAX_LOG_LINES: usize = 10_000;
+            if lines.len() > MAX_LOG_LINES {
+                let excess = lines.len() - MAX_LOG_LINES;
+                lines.drain(..excess);
+                *scroll = scroll.saturating_sub(excess);
+            }
+            if *follow {
+                *scroll = lines.len().saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn show_logs(&mut self, title: String, body: &str) {
+        let lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
+        let scroll = lines.len().saturating_sub(1);
+        self.mode = Mode::Logs {
+            title,
+            lines,
+            scroll,
+            follow: true,
+        };
+    }
+
+    /// Apply one watch event to the current rows. Returns false when the
+    /// watch is broken (ERROR / gone) and the caller should relist.
+    pub fn apply_watch_event(&mut self, event: &Value) -> bool {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "BOOKMARK" => true,
+            "ERROR" => false,
+            "ADDED" | "MODIFIED" => {
+                if let Some(obj) = event.get("object") {
+                    let key = object_key(obj);
+                    if let Some(existing) = self.rows.iter_mut().find(|o| object_key(o) == key) {
+                        *existing = obj.clone();
+                    } else {
+                        self.rows.push(obj.clone());
+                    }
+                    self.clamp_selection();
+                }
+                true
+            }
+            "DELETED" => {
+                if let Some(obj) = event.get("object") {
+                    let key = object_key(obj);
+                    self.rows.retain(|o| object_key(o) != key);
+                    self.clamp_selection();
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn on_key_command(&mut self, key: KeyEvent) -> Action {
         let Mode::Command { input } = &mut self.mode else {
             return Action::None;
@@ -734,6 +981,13 @@ impl App {
     }
 }
 
+fn object_key(obj: &Value) -> String {
+    if let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) {
+        return uid.to_string();
+    }
+    format!("{}/{}", obj_namespace(obj), obj_name(obj))
+}
+
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     match (a.parse::<i64>(), b.parse::<i64>()) {
         (Ok(x), Ok(y)) => x.cmp(&y),
@@ -831,7 +1085,8 @@ pub fn help_lines() -> Vec<String> {
         "  j/k, arrows    move        g/G  top/bottom    pgup/pgdn  page",
         "  enter          drill in (namespace -> pods, workload -> pods, else YAML)",
         "  d              describe    y    YAML          e  edit ($EDITOR)",
-        "  l              pod logs    p    previous logs",
+        "  l              pod logs (follow)   p  previous logs",
+        "  s              shell (pods) / scale (workloads)   a  attach",
         "  s              scale (deployments/statefulsets/replicasets)",
         "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
         "  0              all namespaces",
@@ -844,7 +1099,7 @@ pub fn help_lines() -> Vec<String> {
         "(apps/v1/deployments), CRDs by name, plus aliases, contexts, help,",
         "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
         "",
-        "Not yet implemented (PARITY.md): shell/exec, port-forward, attach,",
+        "Not yet implemented (PARITY.md): port-forward, node shell,",
         "helm, xray, pulse, benchmarks, image scans, plugins, skins,",
         "hotkeys, custom views/jumps, node shell, drain/cordon, restart.",
     ]
@@ -907,6 +1162,75 @@ mod tests {
         let action = app.on_key(key(KeyCode::Enter));
         assert_eq!(action, Action::Load);
         assert_eq!(app.def.gvr.resource, "services");
+    }
+
+    #[test]
+    fn watch_events_upsert_and_delete() {
+        let mut app = app_with_pods();
+        let added = json!({"type": "ADDED", "object": {
+            "metadata": {"name": "c-pod", "namespace": "default", "uid": "u3"}}});
+        assert!(app.apply_watch_event(&added));
+        assert_eq!(app.rows.len(), 3);
+        let modified = json!({"type": "MODIFIED", "object": {
+            "metadata": {"name": "c-pod", "namespace": "default", "uid": "u3"},
+            "status": {"phase": "Running"}}});
+        assert!(app.apply_watch_event(&modified));
+        assert_eq!(app.rows.len(), 3);
+        let deleted = json!({"type": "DELETED", "object": {
+            "metadata": {"name": "c-pod", "namespace": "default", "uid": "u3"}}});
+        assert!(app.apply_watch_event(&deleted));
+        assert_eq!(app.rows.len(), 2);
+        assert!(!app.apply_watch_event(&json!({"type": "ERROR"})));
+        assert!(app.apply_watch_event(&json!({"type": "BOOKMARK"})));
+    }
+
+    #[test]
+    fn multi_container_pod_opens_picker_for_shell() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(vec![json!({
+            "metadata": {"name": "multi", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}, {"name": "sidecar"}]}
+        })]);
+        let action = app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(action, Action::None);
+        assert!(matches!(app.mode, Mode::Picker { .. }));
+        app.on_key(key(KeyCode::Char('j')));
+        let action = app.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Action::Shell {
+                container: Some("sidecar".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn logs_follow_and_pause() {
+        let mut app = app_with_pods();
+        app.show_logs("Logs".into(), "one\ntwo");
+        app.push_log_lines(vec!["three".into()]);
+        match &app.mode {
+            Mode::Logs {
+                lines,
+                scroll,
+                follow,
+                ..
+            } => {
+                assert_eq!(lines.len(), 3);
+                assert_eq!(*scroll, 2);
+                assert!(*follow);
+            }
+            _ => panic!("expected logs mode"),
+        }
+        app.on_key(key(KeyCode::Char('k')));
+        match &app.mode {
+            Mode::Logs { follow, .. } => assert!(!follow),
+            _ => panic!("expected logs mode"),
+        }
     }
 
     #[test]

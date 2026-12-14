@@ -48,6 +48,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if matches!(app.mode, Mode::ConfirmDelete) {
         draw_confirm(frame, app);
     }
+    if let Mode::Picker {
+        title,
+        items,
+        selected,
+        ..
+    } = &app.mode
+    {
+        draw_picker(frame, title, items, *selected);
+    }
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -323,6 +332,18 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "<esc/q> back  <j/k> scroll  <g/G> top/bottom",
             Style::default().fg(DIM),
         )),
+        Mode::Logs { follow, .. } => Line::from(Span::styled(
+            if *follow {
+                "<esc/q> back  <f> pause follow  <j/k> scroll"
+            } else {
+                "<esc/q> back  <f> resume follow  <j/k> scroll  <G> bottom"
+            },
+            Style::default().fg(DIM),
+        )),
+        Mode::Picker { .. } => Line::from(Span::styled(
+            "<enter> select  <esc> cancel",
+            Style::default().fg(DIM),
+        )),
         _ => {
             if let Some(err) = &app.error {
                 Line::from(Span::styled(
@@ -357,6 +378,37 @@ fn draw_confirm(frame: &mut Frame, app: &App) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Red))
                 .title(" Confirm "),
+        ),
+        area,
+    );
+}
+
+fn draw_picker(frame: &mut Frame, title: &str, items: &[String], selected: usize) {
+    let height = (items.len() as u16 + 2).min(14);
+    let area = centered_rect(40, height, frame.area());
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if i == selected {
+                Line::from(Span::styled(
+                    format!("▸ {item}"),
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(format!("  {item}"))
+            }
+        })
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(format!(" {title} ")),
         ),
         area,
     );

@@ -47,6 +47,16 @@ fn mock_apiserver() -> (String, mpsc::Receiver<String>) {
 }
 
 fn route(method: &str, path: &str) -> (&'static str, String) {
+    if path.contains("watch=true") {
+        return (
+            "application/json",
+            concat!(
+                "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"new-pod\",\"namespace\":\"default\",\"uid\":\"u9\"}}}\n",
+                "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"42\"}}}\n"
+            )
+            .into(),
+        );
+    }
     let path_only = path.split('?').next().unwrap_or(path);
     match (method, path_only) {
         ("GET", "/version") => (
@@ -180,4 +190,28 @@ async fn scale_patch() {
         .await
         .unwrap();
     assert_eq!(patched["spec"]["replicas"], 5);
+}
+
+#[tokio::test]
+async fn watch_and_log_streams() {
+    use futures::StreamExt;
+    use futures::io::AsyncBufReadExt;
+    let (url, _requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let pods = Gvr::new("", "v1", "pods");
+
+    let stream = client
+        .watch_stream(&pods, Some("default"), "41")
+        .await
+        .unwrap();
+    let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("ADDED"));
+
+    let stream = client
+        .pod_logs_stream("default", "web-abc", Some("web"), 100, false)
+        .await
+        .unwrap();
+    let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
+    assert_eq!(lines, vec!["hello from web-abc".to_string()]);
 }
