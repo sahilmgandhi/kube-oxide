@@ -51,6 +51,8 @@ pub enum Mode {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+        source: Option<Box<Value>>,
+        decoded: bool,
     },
     Logs {
         title: String,
@@ -65,12 +67,42 @@ pub enum Mode {
         purpose: PickerPurpose,
     },
     ConfirmDelete,
+    ConfirmAction {
+        label: String,
+        mutation: Mutation,
+    },
     Scale {
         input: String,
     },
     PortForward {
         input: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mutation {
+    Restart,
+    Cordon(bool),
+    Drain,
+    Kill,
+    TriggerCronJob,
+    ToggleSuspendCronJob,
+    RerunJob,
+}
+
+impl Mutation {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mutation::Restart => "restart rollout",
+            Mutation::Cordon(true) => "cordon node",
+            Mutation::Cordon(false) => "uncordon node",
+            Mutation::Drain => "drain node (evict pods)",
+            Mutation::Kill => "kill (force delete, grace 0)",
+            Mutation::TriggerCronJob => "trigger cronjob now",
+            Mutation::ToggleSuspendCronJob => "suspend/resume cronjob",
+            Mutation::RerunJob => "rerun job",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +126,10 @@ pub enum Action {
         remote: u16,
     },
     StopForward,
+    Mutate(Mutation),
+    Copy(String),
+    ScreenDump,
+    DescribeEvents,
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -119,7 +155,13 @@ pub struct App {
     pub cluster_url: String,
     pub server_version: String,
     pub user_aliases: Vec<(String, String)>,
-    pub history: Vec<(ResourceDef, Scope)>,
+    pub history: Vec<(ResourceDef, Scope, Option<SpecialView>)>,
+    pub forward_history: Vec<(ResourceDef, Scope, Option<SpecialView>)>,
+    pub command_history: Vec<String>,
+    pub command_history_idx: Option<usize>,
+    pub favorite_namespaces: Vec<String>,
+    /// Backing object for synthetic views (e.g. pod behind containers).
+    pub synthetic_context: Option<Value>,
     pub metrics: std::collections::HashMap<String, (String, String)>,
     pub headless: bool,
     pub logoless: bool,
@@ -150,6 +192,11 @@ impl App {
             user_aliases: Vec::new(),
             metrics: std::collections::HashMap::new(),
             history: Vec::new(),
+            forward_history: Vec::new(),
+            command_history: Vec::new(),
+            command_history_idx: None,
+            favorite_namespaces: Vec::new(),
+            synthetic_context: None,
             headless: false,
             logoless: false,
             crumbsless: false,
@@ -163,6 +210,8 @@ impl App {
                 SpecialView::Aliases => "Aliases".into(),
                 SpecialView::Contexts => "Contexts".into(),
                 SpecialView::PortForwards => "PortForwards".into(),
+                SpecialView::Workloads => "Workloads".into(),
+                SpecialView::Containers => "Containers".into(),
                 SpecialView::Help => "Help".into(),
                 other => other.name().to_string(),
             };
@@ -237,6 +286,15 @@ impl App {
         idx.get(self.selected).map(|&i| &self.rows[i])
     }
 
+    /// Object actions operate on: synthetic context (containers view)
+    /// or the selected table row.
+    pub fn target_obj(&self) -> Option<Value> {
+        if let Some(ctx) = &self.synthetic_context {
+            return Some(ctx.clone());
+        }
+        self.selected_obj().cloned()
+    }
+
     pub fn selected_synthetic(&self) -> Option<Vec<String>> {
         let (_, rows) = self.synthetic.as_ref()?;
         let filtered: Vec<&Vec<String>> = rows
@@ -277,10 +335,46 @@ impl App {
     }
 
     fn push_history(&mut self) {
-        self.history.push((self.def.clone(), self.scope.clone()));
+        self.history
+            .push((self.def.clone(), self.scope.clone(), self.special));
         if self.history.len() > 50 {
             self.history.remove(0);
         }
+        self.forward_history.clear();
+    }
+
+    fn apply_history_entry(&mut self, entry: (ResourceDef, Scope, Option<SpecialView>)) -> Action {
+        let (def, scope, special) = entry;
+        self.def = def;
+        self.scope = scope;
+        self.special = special;
+        self.synthetic = None;
+        self.synthetic_context = None;
+        self.rows.clear();
+        self.selected = 0;
+        self.filter.clear();
+        match special {
+            Some(SpecialView::Aliases) => self.goto_special(SpecialView::Aliases),
+            _ => Action::Load,
+        }
+    }
+
+    fn go_back(&mut self) -> Action {
+        if let Some(entry) = self.history.pop() {
+            self.forward_history
+                .push((self.def.clone(), self.scope.clone(), self.special));
+            return self.apply_history_entry(entry);
+        }
+        Action::None
+    }
+
+    fn go_forward(&mut self) -> Action {
+        if let Some(entry) = self.forward_history.pop() {
+            self.history
+                .push((self.def.clone(), self.scope.clone(), self.special));
+            return self.apply_history_entry(entry);
+        }
+        Action::None
     }
 
     /// Switch to a resolved command target. Returns an action for main.
@@ -324,6 +418,8 @@ impl App {
                     title: "Help".into(),
                     lines: help_lines(),
                     scroll: 0,
+                    source: None,
+                    decoded: false,
                 };
                 Action::None
             }
@@ -345,6 +441,13 @@ impl App {
                 Action::None
             }
             SpecialView::PortForwards => {
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            SpecialView::Workloads | SpecialView::Containers => {
                 self.push_history();
                 self.special = Some(special);
                 self.selected = 0;
@@ -400,6 +503,7 @@ impl App {
             Mode::Logs { .. } => return self.on_key_logs(key),
             Mode::Picker { .. } => return self.on_key_picker(key),
             Mode::ConfirmDelete => return self.on_key_confirm(key),
+            Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
             Mode::Scale { .. } => return self.on_key_scale(key),
             Mode::PortForward { .. } => return self.on_key_port_forward(key),
             Mode::Table => {}
@@ -423,6 +527,10 @@ impl App {
                 return self.request_delete();
             }
             KeyCode::Char('k') if ctrl => return self.request_delete(),
+            KeyCode::Char('r') if ctrl => {
+                return self.request_mutation(Mutation::Restart);
+            }
+            KeyCode::Char('s') if ctrl => return Action::ScreenDump,
             _ => {}
         }
         match key.code {
@@ -441,27 +549,13 @@ impl App {
                 if !self.filter.is_empty() {
                     self.filter.clear();
                     self.clamp_selection();
-                } else if let Some((def, scope)) = self.history.pop() {
-                    self.def = def;
-                    self.scope = scope;
-                    self.special = None;
-                    self.synthetic = None;
-                    self.rows.clear();
-                    self.selected = 0;
-                    return Action::Load;
+                } else {
+                    return self.go_back();
                 }
             }
-            KeyCode::Char('[') => {
-                if let Some((def, scope)) = self.history.pop() {
-                    self.def = def;
-                    self.scope = scope;
-                    self.special = None;
-                    self.synthetic = None;
-                    self.rows.clear();
-                    self.selected = 0;
-                    return Action::Load;
-                }
-            }
+            KeyCode::Char('[') => return self.go_back(),
+            KeyCode::Char(']') => return self.go_forward(),
+            KeyCode::Char('-') => return self.go_back(),
             KeyCode::Down | KeyCode::Char('j') => {
                 let count = self.visible_count();
                 if count > 0 && self.selected + 1 < count {
@@ -493,7 +587,23 @@ impl App {
                 return Action::Load;
             }
             KeyCode::Enter => return self.on_enter(),
-            KeyCode::Char('d') => self.show_describe(),
+            KeyCode::Char('d') => {
+                if self.selected_obj().is_some() || self.synthetic_context.is_some() {
+                    return Action::DescribeEvents;
+                }
+            }
+            KeyCode::Char('Y') => {
+                if let Some(obj) = self.target_obj() {
+                    let ns = obj_namespace(&obj);
+                    let text = if ns.is_empty() {
+                        obj_name(&obj).to_string()
+                    } else {
+                        format!("{ns}/{}", obj_name(&obj))
+                    };
+                    self.status = format!("copied {text}");
+                    return Action::Copy(text);
+                }
+            }
             KeyCode::Char('y') => self.show_yaml(),
             KeyCode::Char('e') => {
                 if self.readonly {
@@ -566,6 +676,45 @@ impl App {
                     self.status = "port-forward works on pods and services".into();
                 }
             }
+            KeyCode::Char('c') => {
+                if self.def.gvr.resource == "nodes" {
+                    let unschedulable = self
+                        .selected_obj()
+                        .and_then(|o| o.pointer("/spec/unschedulable"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return self.request_mutation(Mutation::Cordon(!unschedulable));
+                }
+                self.status = "cordon works on nodes".into();
+            }
+            KeyCode::Char('D') => {
+                if self.def.gvr.resource == "nodes" {
+                    return self.confirm_mutation(Mutation::Drain);
+                }
+                self.status = "drain works on nodes".into();
+            }
+            KeyCode::Char('K') => return self.confirm_mutation(Mutation::Kill),
+            KeyCode::Char('t') => match self.def.gvr.resource.as_str() {
+                "cronjobs" => return self.request_mutation(Mutation::TriggerCronJob),
+                "jobs" => return self.request_mutation(Mutation::RerunJob),
+                _ => self.status = "t triggers cronjobs / reruns jobs".into(),
+            },
+            KeyCode::Char('u') => {
+                if self.def.gvr.resource == "cronjobs" {
+                    return self.request_mutation(Mutation::ToggleSuspendCronJob);
+                }
+                self.status = "u suspends/resumes cronjobs".into();
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = c as usize - '1' as usize;
+                if let Some(ns) = self.favorite_namespaces.get(idx).cloned() {
+                    self.scope = Scope::Namespace(ns.clone());
+                    self.status = format!("namespace: {ns}");
+                    return Action::Load;
+                }
+                self.status =
+                    "no favorite namespaces configured (k9s config favoriteNamespaces)".into();
+            }
             KeyCode::Char('r') => return Action::Load,
             KeyCode::Char('S') => {
                 let cols = self.columns().len();
@@ -600,6 +749,41 @@ impl App {
                 }
                 Action::None
             }
+            Some(SpecialView::Containers) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(container) = row.first().cloned()
+                {
+                    return Action::ShowLogs {
+                        previous: false,
+                        container: Some(container),
+                    };
+                }
+                Action::None
+            }
+            Some(SpecialView::Workloads) => {
+                // Row: NAMESPACE KIND NAME READY AGE
+                if let Some(row) = self.selected_synthetic()
+                    && row.len() >= 3
+                {
+                    let (ns, kind, name) = (row[0].clone(), row[1].clone(), row[2].clone());
+                    self.scope = Scope::Namespace(ns);
+                    let resource = match kind.as_str() {
+                        "Deployment" => "deployments",
+                        "StatefulSet" => "statefulsets",
+                        "DaemonSet" => "daemonsets",
+                        "ReplicaSet" => "replicasets",
+                        "Job" => "jobs",
+                        "CronJob" => "cronjobs",
+                        _ => "pods",
+                    };
+                    if let Some(resolved) = resolve(resource, &self.user_aliases) {
+                        let action = self.goto(resolved);
+                        self.filter = name;
+                        return action;
+                    }
+                }
+                Action::None
+            }
             Some(SpecialView::Aliases) => {
                 if let Some(row) = self.selected_synthetic()
                     && let Some(target) = row.get(1).cloned()
@@ -618,6 +802,18 @@ impl App {
                         if let Some(resolved) = resolve("pods", &self.user_aliases) {
                             return self.goto(resolved);
                         }
+                    }
+                    return Action::None;
+                }
+                // Enter on a pod shows its containers (k9s behavior).
+                if self.def.gvr.resource == "pods" {
+                    if let Some(obj) = self.selected_obj().cloned() {
+                        self.push_history();
+                        self.special = Some(SpecialView::Containers);
+                        self.synthetic_context = Some(obj);
+                        self.selected = 0;
+                        self.filter.clear();
+                        return Action::Load;
                     }
                     return Action::None;
                 }
@@ -641,6 +837,63 @@ impl App {
                     return Action::None;
                 }
                 self.show_yaml();
+                Action::None
+            }
+        }
+    }
+
+    fn request_mutation(&mut self, mutation: Mutation) -> Action {
+        if self.readonly {
+            self.status = format!("read-only mode: {} disabled", mutation.label());
+            return Action::None;
+        }
+        if self.target_obj().is_none() {
+            return Action::None;
+        }
+        let resource = self.def.gvr.resource.as_str();
+        let ok = match &mutation {
+            Mutation::Restart => matches!(resource, "deployments" | "statefulsets" | "daemonsets"),
+            Mutation::Cordon(_) | Mutation::Drain => resource == "nodes",
+            Mutation::Kill => true,
+            Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob => resource == "cronjobs",
+            Mutation::RerunJob => resource == "jobs",
+        };
+        if !ok {
+            self.status = format!("{} not available on {resource}", mutation.label());
+            return Action::None;
+        }
+        Action::Mutate(mutation)
+    }
+
+    fn confirm_mutation(&mut self, mutation: Mutation) -> Action {
+        if self.readonly {
+            self.status = format!("read-only mode: {} disabled", mutation.label());
+            return Action::None;
+        }
+        if let Some(obj) = self.target_obj() {
+            self.mode = Mode::ConfirmAction {
+                label: format!(
+                    "{} {}/{}?",
+                    mutation.label(),
+                    obj_namespace(&obj),
+                    obj_name(&obj)
+                ),
+                mutation,
+            };
+        }
+        Action::None
+    }
+
+    fn on_key_confirm_action(&mut self, key: KeyEvent) -> Action {
+        let Mode::ConfirmAction { mutation, .. } = &self.mode else {
+            return Action::None;
+        };
+        let mutation = mutation.clone();
+        self.mode = Mode::Table;
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => Action::Mutate(mutation),
+            _ => {
+                self.status = "cancelled".into();
                 Action::None
             }
         }
@@ -671,11 +924,13 @@ impl App {
                 title,
                 lines: yaml.lines().map(|l| l.to_string()).collect(),
                 scroll: 0,
+                source: Some(Box::new(obj)),
+                decoded: false,
             };
         }
     }
 
-    fn show_describe(&mut self) {
+    pub fn show_describe(&mut self) {
         if let Some(obj) = self.selected_obj().cloned() {
             let title = format!(
                 "Describe {} {}/{}",
@@ -687,6 +942,8 @@ impl App {
                 title,
                 lines: describe_lines(&self.def, &obj),
                 scroll: 0,
+                source: Some(Box::new(obj)),
+                decoded: false,
             };
         }
     }
@@ -696,12 +953,15 @@ impl App {
             title,
             lines: body.lines().map(|l| l.to_string()).collect(),
             scroll: 0,
+            source: None,
+            decoded: false,
         };
     }
 
     /// Container names of the selected pod.
     pub fn selected_containers(&self) -> Vec<String> {
-        self.selected_obj()
+        self.target_obj()
+            .as_ref()
             .and_then(|obj| obj.pointer("/spec/containers"))
             .and_then(Value::as_array)
             .map(|containers| {
@@ -960,7 +1220,33 @@ impl App {
             KeyCode::Enter => {
                 let input = input.clone();
                 self.mode = Mode::Table;
+                self.command_history_idx = None;
+                if !input.trim().is_empty() && self.command_history.last() != Some(&input) {
+                    self.command_history.push(input.clone());
+                }
                 return self.goto_command(&input);
+            }
+            KeyCode::Up => {
+                if !self.command_history.is_empty() {
+                    let idx = match self.command_history_idx {
+                        None => self.command_history.len() - 1,
+                        Some(0) => 0,
+                        Some(i) => i - 1,
+                    };
+                    self.command_history_idx = Some(idx);
+                    *input = self.command_history[idx].clone();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(idx) = self.command_history_idx {
+                    if idx + 1 < self.command_history.len() {
+                        self.command_history_idx = Some(idx + 1);
+                        *input = self.command_history[idx + 1].clone();
+                    } else {
+                        self.command_history_idx = None;
+                        input.clear();
+                    }
+                }
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -1014,6 +1300,37 @@ impl App {
     }
 
     fn on_key_text(&mut self, key: KeyEvent) -> Action {
+        if key.code == KeyCode::Char('Y')
+            && let Mode::Text { lines, .. } = &self.mode
+        {
+            let text = lines.join("\n");
+            self.status = "copied to clipboard".into();
+            return Action::Copy(text);
+        }
+        if key.code == KeyCode::Char('x') {
+            if let Mode::Text {
+                lines,
+                source: Some(source),
+                decoded,
+                ..
+            } = &mut self.mode
+            {
+                *decoded = !*decoded;
+                let obj = if *decoded {
+                    decode_secret_data(source)
+                } else {
+                    clean_for_display(source)
+                };
+                let yaml = serde_yaml_ng::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+                *lines = yaml.lines().map(|l| l.to_string()).collect();
+                self.status = if *decoded {
+                    "secret data decoded (x to re-encode)".into()
+                } else {
+                    "secret data encoded".into()
+                };
+            }
+            return Action::None;
+        }
         let Mode::Text { lines, scroll, .. } = &mut self.mode else {
             return Action::None;
         };
@@ -1072,6 +1389,47 @@ impl App {
         }
         Action::None
     }
+}
+
+/// Decode base64 `data:` values (secrets) for display.
+pub fn decode_secret_data(obj: &Value) -> Value {
+    let mut out = clean_for_display(obj);
+    if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
+        for (_, value) in data.iter_mut() {
+            if let Some(encoded) = value.as_str()
+                && let Some(decoded) = base64_decode(encoded)
+            {
+                *value = Value::String(String::from_utf8_lossy(&decoded).into_owned());
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut vals = Vec::new();
+    for c in input.bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        vals.push(TABLE.iter().position(|&t| t == c)? as u32);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let mut acc: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
 }
 
 fn object_key(obj: &Value) -> String {
@@ -1183,6 +1541,11 @@ pub fn help_lines() -> Vec<String> {
         "  s              scale (deployments/statefulsets/replicasets)",
         "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
         "  f              port-forward pod/service (local:remote), :pf lists",
+        "  enter          pod -> containers, workload -> pods, ns -> warp",
+        "  ctrl-r restart rollout   c cordon/uncordon node   D drain node",
+        "  K kill (force)   t trigger cronjob/rerun job   u suspend cronjob",
+        "  Y copy name    ctrl-s screen dump   [ ] back/forward   - last view",
+        "  1-9 favorite namespaces   filter: !inverse re:regex fz:fuzzy -l k=v",
         "  0              all namespaces",
         "  r              refresh now",
         "  S              cycle sort column    R  reverse sort",
@@ -1325,6 +1688,70 @@ mod tests {
             Mode::Logs { follow, .. } => assert!(!follow),
             _ => panic!("expected logs mode"),
         }
+    }
+
+    #[test]
+    fn enter_pod_opens_containers() {
+        let mut app = app_with_pods();
+        let action = app.on_key(key(KeyCode::Enter));
+        assert_eq!(action, Action::Load);
+        assert_eq!(app.special, Some(SpecialView::Containers));
+        assert!(app.synthetic_context.is_some());
+        // Back returns to pods.
+        app.on_key(key(KeyCode::Char('[')));
+        assert_eq!(app.special, None);
+        // Forward returns to containers.
+        app.on_key(key(KeyCode::Char(']')));
+        assert_eq!(app.special, Some(SpecialView::Containers));
+    }
+
+    #[test]
+    fn mutation_keys_and_confirm() {
+        let mut app = app_with_pods();
+        // Kill requires confirm.
+        let action = app.on_key(key(KeyCode::Char('K')));
+        assert_eq!(action, Action::None);
+        assert!(matches!(app.mode, Mode::ConfirmAction { .. }));
+        let action = app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(action, Action::Mutate(Mutation::Kill));
+        // Restart not available on pods.
+        let ctrl_r = KeyEvent {
+            code: KeyCode::Char('r'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(app.on_key(ctrl_r), Action::None);
+        assert!(app.status.contains("not available"));
+    }
+
+    #[test]
+    fn command_history_cycles() {
+        let mut app = app_with_pods();
+        for cmd in [":svc", ":deploy"] {
+            for c in cmd.chars() {
+                app.on_key(key(KeyCode::Char(c)));
+            }
+            app.on_key(key(KeyCode::Enter));
+        }
+        app.on_key(key(KeyCode::Char(':')));
+        app.on_key(key(KeyCode::Up));
+        match &app.mode {
+            Mode::Command { input } => assert_eq!(input, "deploy"),
+            _ => panic!("expected command mode"),
+        }
+        app.on_key(key(KeyCode::Up));
+        match &app.mode {
+            Mode::Command { input } => assert_eq!(input, "svc"),
+            _ => panic!("expected command mode"),
+        }
+    }
+
+    #[test]
+    fn secret_decode() {
+        let obj = json!({"data": {"password": "aHVudGVyMg=="}});
+        let decoded = decode_secret_data(&obj);
+        assert_eq!(decoded["data"]["password"], "hunter2");
     }
 
     #[test]

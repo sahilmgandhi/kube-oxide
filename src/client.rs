@@ -210,6 +210,58 @@ impl KubeClient {
             .await
     }
 
+    /// List with a field selector (e.g. pods on a node, events for an object).
+    pub async fn list_field_selector(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: &str,
+    ) -> Result<Vec<Value>> {
+        let encoded = selector.replace('=', "%3D").replace(',', "%2C");
+        let path = format!("{}?fieldSelector={encoded}", gvr.collection_path(namespace));
+        let doc = self.request_json(Method::GET, &path, None).await?;
+        Ok(doc
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Create an object in a collection.
+    pub async fn create(&self, gvr: &Gvr, namespace: Option<&str>, object: Value) -> Result<Value> {
+        self.request_json(Method::POST, &gvr.collection_path(namespace), Some(object))
+            .await
+    }
+
+    /// Force delete (grace period 0) — k9s "kill".
+    pub async fn kill(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "kind": "DeleteOptions",
+            "apiVersion": "v1",
+            "gracePeriodSeconds": 0,
+            "propagationPolicy": "Background"
+        });
+        self.request_json(
+            Method::DELETE,
+            &gvr.object_path(namespace, name),
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Evict a pod (drain).
+    pub async fn evict_pod(&self, namespace: &str, pod: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "kind": "Eviction",
+            "apiVersion": "policy/v1",
+            "metadata": {"name": pod, "namespace": namespace}
+        });
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}/eviction");
+        self.request_json(Method::POST, &path, Some(body)).await?;
+        Ok(())
+    }
+
     pub async fn delete(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<()> {
         let body = serde_json::json!({
             "kind": "DeleteOptions",

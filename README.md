@@ -28,13 +28,34 @@ cargo run --release -- --context my-ctx --readonly
 ## Keys
 
 k9s-compatible subset: `:` command (`:po`, `:deploy`, `:svc`, `:ns`,
-`:ctx`, `:quit`, full GVRs like `:apps/v1/deployments`, CRDs by name),
-`/` filter (substring or `label=value`), `?` help, `j/k` move,
-`enter` drill in, `d` describe, `y` YAML, `e` edit in `$EDITOR`,
-`l` streaming pod logs, `s` shell/scale, `a` attach, `f` port-forward,
-`ctrl-d` delete,
-`0` all namespaces,
-`r` refresh, `ctrl-c` quit.
+`:ctx`, `:workloads`, `:pf`, `:quit`, full GVRs like
+`:apps/v1/deployments`, CRDs by name),
+`/` filter (substring, `label=value`, `!inverse`, `re:regex`, `fz:fuzzy`),
+`?` help, `j/k` move, `enter` drill in (pod → containers,
+workload → pods), `d` describe + events, `y` YAML (`x` decodes secrets),
+`e` edit in `$EDITOR`, `l` streaming pod logs, `s` shell/scale,
+`a` attach, `f` port-forward, `ctrl-r` restart rollout,
+`c` cordon/uncordon, `D` drain, `K` kill, `t` trigger/rerun,
+`Y` copy name, `ctrl-d` delete, `0` all namespaces, `1-9` favorite
+namespaces, `[`/`]` back/forward, `r` refresh, `ctrl-c` quit.
+
+## Benchmarks
+
+Against k9s v0.60.0, both pointed at a mock apiserver serving 10,000
+pods (median of 5 runs, small 1.5-CPU VM; reproduce with
+`python3 scripts/benchmark.py --k9s /path/to/k9s`):
+
+| Metric | k9s | kube-oxide |
+|---|---|---|
+| Binary size | 139.4 MB | **8.8 MB** (16× smaller) |
+| `version` startup | ~78 ms | **~2.7 ms** (~29× faster) |
+| TUI first pods render (10k pods) | ~1.9–2.9 s | **~0.62 s** (~3–4.5× faster) |
+| RSS after settle (10k pods) | ~183 MB | **~120 MB** (~35% less) |
+
+Caveats: the mock apiserver is not a real cluster, and k9s does more
+work at startup (discovery, RBAC checks, metrics, CRD informers) that
+kube-oxide doesn't yet — so the render gap will narrow as parity grows.
+The size/startup/memory gaps are structural.
 
 ## Configuration
 

@@ -26,6 +26,7 @@ pub struct AppConfig {
     pub mouse: bool,
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
+    pub favorite_namespaces: Vec<String>,
     /// Where config was loaded from, for `info`.
     pub config_path: Option<PathBuf>,
     pub aliases_path: Option<PathBuf>,
@@ -45,6 +46,7 @@ impl Default for AppConfig {
             splashless: false,
             mouse: true,
             aliases: Vec::new(),
+            favorite_namespaces: Vec::new(),
             config_path: None,
             aliases_path: None,
         }
@@ -117,6 +119,12 @@ impl AppConfig {
         }
         if let Some(v) = k9s.get("defaultView").and_then(|v| v.as_str()) {
             self.default_view = v.to_string();
+        }
+        if let Some(list) = k9s.get("favoriteNamespaces").and_then(|v| v.as_sequence()) {
+            self.favorite_namespaces = list
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
         }
         if let Some(v) = k9s.get("defaultNamespace").and_then(|v| v.as_str()) {
             self.default_namespace = Some(v.to_string());
@@ -200,6 +208,9 @@ k9s:
   refreshRate: 5
   readOnly: true
   defaultView: deployments
+  favoriteNamespaces:
+    - kube-system
+    - prod
   ui:
     skin: dracula
     headless: true
@@ -212,6 +223,7 @@ k9s:
         assert_eq!(cfg.skin.as_deref(), Some("dracula"));
         assert!(cfg.headless);
         assert!(!cfg.mouse);
+        assert_eq!(cfg.favorite_namespaces, vec!["kube-system", "prod"]);
     }
 
     #[test]

@@ -215,3 +215,41 @@ async fn watch_and_log_streams() {
     let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
     assert_eq!(lines, vec!["hello from web-abc".to_string()]);
 }
+
+#[tokio::test]
+async fn kill_evict_create_and_field_selector() {
+    let (url, requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let pods = Gvr::new("", "v1", "pods");
+    client
+        .kill(&pods, Some("default"), "web-abc")
+        .await
+        .unwrap();
+    client.evict_pod("default", "web-abc").await.unwrap();
+    let jobs = Gvr::new("batch", "v1", "jobs");
+    client
+        .create(
+            &jobs,
+            Some("default"),
+            serde_json::json!({"apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": "manual-1"}}),
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .list_field_selector(&pods, None, "spec.nodeName=node-1")
+        .await
+        .unwrap();
+    let seen: Vec<String> = requests.try_iter().collect();
+    assert!(
+        seen.iter().any(|r| r.starts_with("DELETE")),
+        "kill request missing: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|r| r == "POST /apis/batch/v1/namespaces/default/jobs"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|r| r.contains("/eviction")), "{seen:?}");
+    assert!(seen.iter().any(|r| r.contains("fieldSelector")), "{seen:?}");
+}

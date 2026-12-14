@@ -11,7 +11,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use kube_oxide::app::{Action, App, Mode, Scope};
+use kube_oxide::app::{Action, App, Mode, Mutation, Scope};
 use kube_oxide::cli::{Cli, Sub};
 use kube_oxide::client::{KubeClient, list_contexts};
 use kube_oxide::config::AppConfig;
@@ -175,6 +175,7 @@ async fn run(cli: Cli) -> Result<()> {
     app.context_name = context_name;
     app.cluster_url = cluster_url;
     app.user_aliases = cfg.aliases.clone();
+    app.favorite_namespaces = cfg.favorite_namespaces.clone();
     app.headless = cli.headless || cfg.headless;
     app.logoless = cli.logoless || cfg.logoless;
     app.crumbsless = cli.crumbsless || cfg.crumbsless;
@@ -331,7 +332,7 @@ async fn handle_action(
             previous,
             container,
         } => {
-            if let Some(obj) = app.selected_obj().cloned() {
+            if let Some(obj) = app.target_obj() {
                 let ns = obj_namespace(&obj).to_string();
                 let name = obj_name(&obj).to_string();
                 let container = container.or_else(|| {
@@ -413,6 +414,25 @@ async fn handle_action(
                 }
             }
             load(app, runtime).await;
+            Ok(false)
+        }
+        Action::Mutate(mutation) => {
+            apply_mutation(app, runtime, mutation).await;
+            Ok(false)
+        }
+        Action::Copy(text) => {
+            copy_osc52(&text);
+            Ok(false)
+        }
+        Action::ScreenDump => {
+            match screen_dump(terminal, &runtime.cli) {
+                Ok(path) => app.status = format!("screen dump: {}", path.display()),
+                Err(e) => app.error = Some(format!("screen dump: {e}")),
+            }
+            Ok(false)
+        }
+        Action::DescribeEvents => {
+            describe_with_events(app, runtime).await;
             Ok(false)
         }
         Action::EditSelected => {
@@ -526,6 +546,39 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
                 ],
                 rows,
             ));
+            app.loading = false;
+            return;
+        }
+        Some(SpecialView::Containers) => {
+            runtime.stop_watch();
+            if app.synthetic_context.is_none() {
+                app.synthetic_context = app.selected_obj().cloned();
+            }
+            match &app.synthetic_context {
+                Some(pod) => {
+                    let rows = container_rows(pod);
+                    app.synthetic = Some((
+                        vec![
+                            "NAME".into(),
+                            "IMAGE".into(),
+                            "READY".into(),
+                            "RESTARTS".into(),
+                            "STATE".into(),
+                        ],
+                        rows,
+                    ));
+                }
+                None => {
+                    app.status = "containers: select a pod first (enter on a pod)".into();
+                    app.synthetic = Some((vec!["NAME".into()], Vec::new()));
+                }
+            }
+            app.loading = false;
+            return;
+        }
+        Some(SpecialView::Workloads) => {
+            runtime.stop_watch();
+            load_workloads(app, runtime).await;
             app.loading = false;
             return;
         }
@@ -751,7 +804,7 @@ async fn shell_or_attach(
     container: Option<String>,
     attach: bool,
 ) -> Result<()> {
-    let Some(obj) = app.selected_obj().cloned() else {
+    let Some(obj) = app.target_obj() else {
         return Ok(());
     };
     let ns = obj_namespace(&obj).to_string();
@@ -852,7 +905,7 @@ async fn shell_or_attach(
 /// Start a local TCP listener forwarding to a pod port. Services resolve
 /// to a backing pod via their selector.
 async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote: u16) {
-    let Some(obj) = app.selected_obj().cloned() else {
+    let Some(obj) = app.target_obj() else {
         return;
     };
     let ns = obj_namespace(&obj).to_string();
@@ -934,4 +987,399 @@ async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote:
         task,
     });
     app.status = format!("forwarding localhost:{local} -> {ns}/{pod}:{remote} (:pf to manage)");
+}
+
+fn container_rows(pod: &serde_json::Value) -> Vec<Vec<String>> {
+    let statuses = pod
+        .pointer("/status/containerStatuses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let containers = pod
+        .pointer("/spec/containers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    containers
+        .iter()
+        .map(|c| {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let image = c.get("image").and_then(|v| v.as_str()).unwrap_or("");
+            let status = statuses
+                .iter()
+                .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
+            let ready = status
+                .and_then(|s| s.get("ready"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let restarts = status
+                .and_then(|s| s.get("restartCount"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let state = status
+                .and_then(|s| s.get("state"))
+                .and_then(|s| s.as_object())
+                .and_then(|s| s.keys().next().cloned())
+                .unwrap_or_else(|| "unknown".into());
+            vec![
+                name.to_string(),
+                image.to_string(),
+                if ready { "true".into() } else { "false".into() },
+                restarts.to_string(),
+                state,
+            ]
+        })
+        .collect()
+}
+
+async fn load_workloads(app: &mut App, runtime: &mut Runtime) {
+    const KINDS: &[(&str, &str, &str, &str)] = &[
+        ("apps", "v1", "deployments", "Deployment"),
+        ("apps", "v1", "statefulsets", "StatefulSet"),
+        ("apps", "v1", "daemonsets", "DaemonSet"),
+        ("apps", "v1", "replicasets", "ReplicaSet"),
+        ("batch", "v1", "jobs", "Job"),
+        ("batch", "v1", "cronjobs", "CronJob"),
+    ];
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let ns = app.scope.as_option().map(|s| s.to_string());
+    for (group, version, resource, kind) in KINDS {
+        let gvr = kube_oxide::resource::Gvr::new(group, version, resource);
+        let items = if runtime.demo {
+            let mut items = demo::demo_objects(&gvr);
+            if let Some(ns) = &ns {
+                items.retain(|o| obj_namespace(o) == ns);
+            }
+            items
+        } else if let Some(client) = &runtime.client {
+            client.list(&gvr, ns.as_deref()).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for obj in items {
+            let ready = match *resource {
+                "deployments" | "statefulsets" | "replicasets" => format!(
+                    "{}/{}",
+                    obj.pointer("/status/readyReplicas")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    obj.pointer("/spec/replicas")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                ),
+                "daemonsets" => format!(
+                    "{}/{}",
+                    obj.pointer("/status/numberReady")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    obj.pointer("/status/desiredNumberScheduled")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                ),
+                "jobs" => format!(
+                    "{} succeeded",
+                    obj.pointer("/status/succeeded")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                ),
+                "cronjobs" => obj
+                    .pointer("/spec/schedule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            };
+            rows.push(vec![
+                obj_namespace(&obj).to_string(),
+                kind.to_string(),
+                obj_name(&obj).to_string(),
+                ready,
+            ]);
+        }
+    }
+    rows.sort();
+    app.synthetic = Some((
+        vec![
+            "NAMESPACE".into(),
+            "KIND".into(),
+            "NAME".into(),
+            "READY".into(),
+        ],
+        rows,
+    ));
+}
+
+/// OSC 52 clipboard copy (works over SSH, no external tools).
+fn copy_osc52(text: &str) {
+    use std::io::Write;
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let acc = (b[0] << 16) | (b[1] << 8) | b[2];
+        encoded.push(TABLE[(acc >> 18) as usize & 63] as char);
+        encoded.push(TABLE[(acc >> 12) as usize & 63] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[(acc >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            TABLE[acc as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+    let _ = out.flush();
+}
+
+fn screen_dump(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    cli: &Cli,
+) -> Result<std::path::PathBuf> {
+    let buffer = terminal.current_buffer_mut().clone();
+    let area = buffer.area;
+    let mut text = String::new();
+    for y in 0..area.height {
+        let mut line = String::new();
+        for x in 0..area.width {
+            line.push_str(buffer[(x, y)].symbol());
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    let dir = cli
+        .screen_dump_dir
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("kube-oxide-dumps"));
+    std::fs::create_dir_all(&dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("kube-oxide-{stamp}.txt"));
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
+    let Some(obj) = app.target_obj() else {
+        return;
+    };
+    app.show_describe();
+    if runtime.demo {
+        return;
+    }
+    let Some(client) = &runtime.client else {
+        return;
+    };
+    let name = obj_name(&obj).to_string();
+    let ns = obj_namespace(&obj).to_string();
+    let events_gvr = kube_oxide::resource::Gvr::new("", "v1", "events");
+    let selector = format!("involvedObject.name={name}");
+    let ns_opt = if ns.is_empty() {
+        None
+    } else {
+        Some(ns.as_str())
+    };
+    if let Ok(events) = client
+        .list_field_selector(&events_gvr, ns_opt, &selector)
+        .await
+        && !events.is_empty()
+        && let Mode::Text { lines, .. } = &mut app.mode
+    {
+        lines.push(String::new());
+        lines.push(format!("Events ({}):", events.len()));
+        for event in &events {
+            let kind = event
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Normal");
+            let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let message = event.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            let count = event.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+            lines.push(format!("  {kind} {reason} x{count}: {message}"));
+        }
+    }
+}
+
+async fn apply_mutation(app: &mut App, runtime: &mut Runtime, mutation: Mutation) {
+    let Some(obj) = app.target_obj() else {
+        return;
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let name = obj_name(&obj).to_string();
+    let label = mutation.label();
+    if runtime.demo {
+        app.status = format!("{label} {ns}/{name} (demo)");
+        return;
+    }
+    let Some(client) = runtime.client.clone() else {
+        return;
+    };
+    let ns_opt = if app.def.namespaced {
+        Some(ns.as_str())
+    } else {
+        None
+    };
+    let result: Result<String> = async {
+        match &mutation {
+            Mutation::Restart => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let patch = serde_json::json!({
+                    "spec": {"template": {"metadata": {"annotations": {
+                        "kubectl.kubernetes.io/restartedAt": stamp.to_string()
+                    }}}}
+                });
+                client
+                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .await?;
+                Ok(format!("restarting {name}"))
+            }
+            Mutation::Cordon(on) => {
+                let patch = serde_json::json!({"spec": {"unschedulable": on}});
+                client.merge_patch(&app.def.gvr, None, &name, patch).await?;
+                Ok(format!(
+                    "{} {name}",
+                    if *on { "cordoned" } else { "uncordoned" }
+                ))
+            }
+            Mutation::Drain => {
+                let patch = serde_json::json!({"spec": {"unschedulable": true}});
+                client.merge_patch(&app.def.gvr, None, &name, patch).await?;
+                let pods_gvr = kube_oxide::resource::Gvr::new("", "v1", "pods");
+                let pods = client
+                    .list_field_selector(&pods_gvr, None, &format!("spec.nodeName={name}"))
+                    .await?;
+                let mut evicted = 0;
+                let mut skipped = 0;
+                for pod in &pods {
+                    let pod_ns = obj_namespace(pod);
+                    let pod_name = obj_name(pod);
+                    let daemonset_owned = pod
+                        .pointer("/metadata/ownerReferences")
+                        .and_then(|v| v.as_array())
+                        .map(|owners| {
+                            owners.iter().any(|o| {
+                                o.get("kind").and_then(|v| v.as_str()) == Some("DaemonSet")
+                            })
+                        })
+                        .unwrap_or(false);
+                    let mirror = pod
+                        .pointer("/metadata/annotations")
+                        .and_then(|a| a.get("kubernetes.io/config.mirror"))
+                        .is_some();
+                    if daemonset_owned || mirror {
+                        skipped += 1;
+                        continue;
+                    }
+                    match client.evict_pod(pod_ns, pod_name).await {
+                        Ok(()) => evicted += 1,
+                        Err(_) => skipped += 1,
+                    }
+                }
+                Ok(format!(
+                    "draining {name}: evicted {evicted}, skipped {skipped}"
+                ))
+            }
+            Mutation::Kill => {
+                client.kill(&app.def.gvr, ns_opt, &name).await?;
+                Ok(format!("killed {name}"))
+            }
+            Mutation::TriggerCronJob => {
+                let template = obj
+                    .pointer("/spec/jobTemplate")
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("cronjob has no jobTemplate"))?;
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut job = template;
+                job["apiVersion"] = serde_json::json!("batch/v1");
+                job["kind"] = serde_json::json!("Job");
+                job["metadata"]["name"] = serde_json::json!(format!("{name}-manual-{stamp}"));
+                job["metadata"]["namespace"] = serde_json::json!(ns);
+                if let Some(meta) = job.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    meta.remove("creationTimestamp");
+                }
+                let jobs_gvr = kube_oxide::resource::Gvr::new("batch", "v1", "jobs");
+                let created = client.create(&jobs_gvr, Some(&ns), job).await?;
+                Ok(format!("triggered job {}", obj_name(&created)))
+            }
+            Mutation::ToggleSuspendCronJob => {
+                let suspended = obj
+                    .pointer("/spec/suspend")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let patch = serde_json::json!({"spec": {"suspend": !suspended}});
+                client
+                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .await?;
+                Ok(format!(
+                    "{} {name}",
+                    if suspended { "resumed" } else { "suspended" }
+                ))
+            }
+            Mutation::RerunJob => {
+                let mut job = obj.clone();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Some(meta) = job.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    meta.insert(
+                        "name".into(),
+                        serde_json::json!(format!("{name}-rerun-{stamp}")),
+                    );
+                    for key in [
+                        "uid",
+                        "resourceVersion",
+                        "creationTimestamp",
+                        "managedFields",
+                        "generation",
+                    ] {
+                        meta.remove(key);
+                    }
+                }
+                if let Some(spec) = job.get_mut("spec").and_then(|s| s.as_object_mut()) {
+                    spec.remove("selector");
+                    if let Some(template_meta) = spec
+                        .get_mut("template")
+                        .and_then(|t| t.get_mut("metadata"))
+                        .and_then(|m| m.as_object_mut())
+                        && let Some(labels) = template_meta
+                            .get_mut("labels")
+                            .and_then(|l| l.as_object_mut())
+                    {
+                        labels.remove("controller-uid");
+                        labels.remove("job-name");
+                    }
+                }
+                if let Some(obj_map) = job.as_object_mut() {
+                    obj_map.remove("status");
+                }
+                let jobs_gvr = kube_oxide::resource::Gvr::new("batch", "v1", "jobs");
+                let created = client.create(&jobs_gvr, Some(&ns), job).await?;
+                Ok(format!("rerun as {}", obj_name(&created)))
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok(message) => app.status = message,
+        Err(e) => app.error = Some(format!("{label} {name}: {e}")),
+    }
+    load(app, runtime).await;
 }

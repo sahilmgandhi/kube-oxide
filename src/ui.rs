@@ -35,6 +35,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             title,
             lines,
             scroll,
+            ..
         } => {
             draw_text(frame, title, lines, *scroll, chunks[1]);
         }
@@ -47,6 +48,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if matches!(app.mode, Mode::ConfirmDelete) {
         draw_confirm(frame, app);
+    }
+    if let Mode::ConfirmAction { label, .. } = &app.mode {
+        draw_confirm_label(frame, label);
     }
     if let Mode::Picker {
         title,
@@ -354,7 +358,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("▌", Style::default().fg(ACCENT)),
         ]),
         Mode::Text { .. } => Line::from(Span::styled(
-            "<esc/q> back  <j/k> scroll  <g/G> top/bottom",
+            "<esc/q> back  <j/k> scroll  <g/G> top/bottom  <x> decode secret  <Y> copy",
             Style::default().fg(DIM),
         )),
         Mode::Logs { follow, .. } => Line::from(Span::styled(
@@ -383,6 +387,30 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_confirm_label(frame: &mut Frame, label: &str) {
+    let area = centered_rect(50, 5, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                label.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "<y/enter> confirm  <esc> cancel",
+                Style::default().fg(DIM),
+            )),
+        ])
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Confirm "),
+        ),
+        area,
+    );
 }
 
 fn draw_confirm(frame: &mut Frame, app: &App) {

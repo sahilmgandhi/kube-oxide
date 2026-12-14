@@ -1199,9 +1199,14 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
     if f.is_empty() {
         return true;
     }
+    // Inverse: "!web" or "-web" (k9s inverse filter).
+    if let Some(rest) = f.strip_prefix('!') {
+        return !matches_filter(obj, rest);
+    }
     let f = f.strip_prefix("-l ").unwrap_or(f).trim();
     if let Some((key, val)) = f.split_once('=')
         && !key.contains(' ')
+        && !key.contains(':')
     {
         return obj
             .pointer("/metadata/labels")
@@ -1210,22 +1215,38 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
             .and_then(Value::as_str)
             == Some(val.trim());
     }
-    let needle = f.to_lowercase();
-    if obj_name(obj).to_lowercase().contains(&needle)
-        || obj_namespace(obj).to_lowercase().contains(&needle)
-    {
-        return true;
-    }
+    let mut haystacks = vec![obj_name(obj).to_string(), obj_namespace(obj).to_string()];
     if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
         for (k, v) in labels {
-            if k.to_lowercase().contains(&needle)
-                || v.as_str().unwrap_or("").to_lowercase().contains(&needle)
-            {
-                return true;
-            }
+            haystacks.push(k.clone());
+            haystacks.push(v.as_str().unwrap_or("").to_string());
         }
     }
-    false
+    // Regex: "re:^web-.*$"
+    if let Some(pattern) = f.strip_prefix("re:") {
+        return regex::Regex::new(pattern)
+            .map(|re| haystacks.iter().any(|h| re.is_match(h)))
+            .unwrap_or(false);
+    }
+    // Fuzzy subsequence: "fz:wb1" matches "web-abc".
+    if let Some(pattern) = f.strip_prefix("fz:") {
+        let pattern = pattern.to_lowercase();
+        return haystacks.iter().any(|h| {
+            let mut chars = pattern.chars();
+            let mut next = chars.next();
+            for c in h.to_lowercase().chars() {
+                if Some(c) == next {
+                    next = chars.next();
+                    if next.is_none() {
+                        return true;
+                    }
+                }
+            }
+            next.is_none()
+        });
+    }
+    let needle = f.to_lowercase();
+    haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
 }
 
 #[cfg(test)]
@@ -1318,5 +1339,11 @@ mod tests {
         assert!(matches_filter(&obj, "-l app=web"));
         assert!(!matches_filter(&obj, "app=api"));
         assert!(!matches_filter(&obj, "zzz"));
+        assert!(matches_filter(&obj, "!api"));
+        assert!(!matches_filter(&obj, "!web"));
+        assert!(matches_filter(&obj, "re:^web-.*"));
+        assert!(!matches_filter(&obj, "re:^api-"));
+        assert!(matches_filter(&obj, "fz:wb1"));
+        assert!(!matches_filter(&obj, "fz:xyz"));
     }
 }

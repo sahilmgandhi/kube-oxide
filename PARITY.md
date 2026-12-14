@@ -15,7 +15,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Watch-based live updates (list + resourceVersion watch, relist on error)
 - ✅ Polling fallback refresh (configurable, `-r/--refresh`, `r` manual)
 - ✅ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
-- ⬜ Benchmarks vs k9s: startup, memory, 10k-pod render (prove "blazing fast")
+- ✅ Benchmarks vs k9s (`scripts/benchmark.py`, results in README):
+  16× smaller binary, ~29× faster startup, ~3-4.5× faster 10k-pod
+  first render, ~35% less RSS (mock apiserver, 2026-12-14)
 - ⬜ Pagination/continue tokens for very large lists (currently limit=10000)
 
 ## CLI & config
@@ -51,12 +53,11 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Health coloring (red/yellow status), selection preserved on refresh
 - ✅ Aliases view (`:aliases`, ctrl-a), contexts view (`:ctx`, enter switches)
 - ✅ Help view (`?`)
-- 🟡 Describe: generic summary (metadata/labels/owners/status/spec);
-  k9s/kubectl per-kind sections + events not yet
-- 🟡 YAML view: managedFields stripped; no decode toggle for secrets,
+- 🟡 Describe: generic summary + events section; per-kind sections not yet
+- 🟡 YAML view: managedFields stripped, secret decode toggle (`x`);
   no managed-fields toggle, no search-in-YAML
-- ⬜ Workloads view (`:workloads` aggregate)
-- ⬜ Containers view (drill into pod containers)
+- ✅ Workloads view (`:workloads` aggregate, enter drills in)
+- ✅ Containers view (enter on pod, enter = logs)
 - ⬜ Pulse view (`:pulse` cluster health dashboard)
 - ⬜ XRay view (`:xray` resource tree)
 - ⬜ Helm releases/history/values/rollback (`:helm`)
@@ -83,13 +84,14 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ⬜ Node shell / SSH to node
 - ✅ Port-forward pods/services (`f`, local:remote, service→pod resolution)
 - ⬜ FastForwards config
-- ⬜ Restart rollout, rollback, set image, cordon/uncordon, drain node
-- ⬜ Kill (force delete, grace period 0) distinct from delete
-- ⬜ Copy to clipboard (name/namespace/YAML), screen dump
+- ✅ Restart rollout (ctrl-r), cordon/uncordon (`c`), drain node (`D`, evicts, skips DaemonSet/mirror)
+- ⬜ Rollback, set image
+- ✅ Kill (`K`, force delete grace 0, confirm)
+- ✅ Copy to clipboard (`Y`, OSC 52), screen dump (ctrl-s)
 - ⬜ Plugins (`plugins.yaml`, scopes, shortcuts, background/output modes)
 - ⬜ Hotkeys (`hotkeys.yaml`)
 - ⬜ Mark/flag rows, bulk delete, label/annotate editing
-- ⬜ Trigger cronjob, suspend/resume cronjob, job rerun
+- ✅ Trigger cronjob (`t`), suspend/resume (`u`), job rerun (`t`)
 
 ## Navigation & UX
 
@@ -98,10 +100,11 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ j/k/arrows, g/G, pgup/pgdn, esc/[ back, history stack
 - ✅ Sort column cycling (`S`), reverse (`R`)
 - ✅ Toggle header (ctrl-e) / crumbs (ctrl-g), mouse capture on/off
-- 🟡 Filter: substring only (k9s supports regex + inverse + fuzzy modes)
+- ✅ Filter: substring, `label=value`, `!inverse`, `re:regex`, `fz:fuzzy`
 - ⬜ Mouse click/scroll interaction, text selection
-- ⬜ Favorite namespaces (1-9 keys), namespace picker dialog
-- ⬜ Command history / forward (`]`), last view (`-`)
+- ✅ Favorite namespaces (1-9, from k9s config `favoriteNamespaces`)
+- ⬜ Namespace picker dialog
+- ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
 - ⬜ Skins (`skins/*.yaml` loading + all 44 bundled skins), `--invert`
 - ⬜ Toasts/flash messages, confirm dialogs beyond delete, dialogs generally
 - ⬜ Keybinding customization
@@ -121,6 +124,10 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (4): Workloads/containers views, restart/cordon/drain/kill,
+  cronjob trigger/suspend, job rerun, filter modes, command history,
+  favorite namespaces, clipboard/screen-dump, describe events, secret
+  decode, benchmark script vs k9s. 25 tests.
 - 2026-12-14 (3): Port-forwarding + :pf view, CPU/MEM metrics columns.
   Pushes batched per chunk (owner approval per push). 20 tests.
 - 2026-12-14 (2): Shell/exec + attach with container picker, streaming
