@@ -133,7 +133,7 @@ async fn list_logs_delete_and_version() {
     assert_eq!(items[0]["metadata"]["name"], "web-abc");
 
     let logs = client
-        .pod_logs("default", "web-abc", Some("web"), 100, false)
+        .pod_logs("default", "web-abc", Some("web"), 100, false, Some(300))
         .await
         .unwrap();
     assert!(logs.contains("hello from web-abc"));
@@ -209,7 +209,7 @@ async fn watch_and_log_streams() {
     assert!(lines[0].contains("ADDED"));
 
     let stream = client
-        .pod_logs_stream("default", "web-abc", Some("web"), 100, false)
+        .pod_logs_stream("default", "web-abc", Some("web"), 100, false, None)
         .await
         .unwrap();
     let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;

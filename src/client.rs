@@ -352,6 +352,7 @@ impl KubeClient {
         container: Option<&str>,
         tail_lines: u32,
         previous: bool,
+        since_seconds: Option<u64>,
     ) -> Result<String> {
         let mut path = format!(
             "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={tail_lines}&timestamps=false"
@@ -361,6 +362,9 @@ impl KubeClient {
         }
         if previous {
             path.push_str("&previous=true");
+        }
+        if let Some(since) = since_seconds {
+            path.push_str(&format!("&sinceSeconds={since}"));
         }
         let req = Request::builder()
             .method(Method::GET)
@@ -382,12 +386,16 @@ impl KubeClient {
         container: Option<&str>,
         tail_lines: u32,
         timestamps: bool,
+        since_seconds: Option<u64>,
     ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
         let mut path = format!(
             "/api/v1/namespaces/{namespace}/pods/{pod}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}"
         );
         if let Some(c) = container {
             path.push_str(&format!("&container={c}"));
+        }
+        if let Some(since) = since_seconds {
+            path.push_str(&format!("&sinceSeconds={since}"));
         }
         let req = Request::builder()
             .method(Method::GET)

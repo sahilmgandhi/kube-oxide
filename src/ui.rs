@@ -120,6 +120,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Mode::ConfirmAction { label, .. } = &app.mode {
         draw_confirm_label(frame, label);
     }
+    if let Mode::ConfirmPlugin { label, .. } = &app.mode {
+        draw_confirm_label(frame, label);
+    }
     if let Mode::Picker {
         title,
         items,

@@ -65,6 +65,7 @@ pub enum Mode {
         follow: bool,
         timestamps: bool,
         wrap: bool,
+        since_seconds: Option<u64>,
         search: String,
         searching: bool,
     },
@@ -78,6 +79,10 @@ pub enum Mode {
     ConfirmAction {
         label: String,
         mutation: Mutation,
+    },
+    ConfirmPlugin {
+        label: String,
+        idx: usize,
     },
     Scale {
         input: String,
@@ -167,6 +172,7 @@ pub enum Action {
     ReloadLogs {
         all_containers: bool,
         timestamps: bool,
+        since_seconds: Option<u64>,
     },
     SaveLogs,
     PickNamespace,
@@ -651,6 +657,7 @@ impl App {
             Mode::Picker { .. } => return self.on_key_picker(key),
             Mode::ConfirmDelete => return self.on_key_confirm(key),
             Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
+            Mode::ConfirmPlugin { .. } => return self.on_key_confirm_plugin(key),
             Mode::Scale { .. } => return self.on_key_scale(key),
             Mode::PortForward { .. } => return self.on_key_port_forward(key),
             Mode::Prompt { .. } => return self.on_key_prompt(key),
@@ -1173,6 +1180,21 @@ impl App {
         }
     }
 
+    fn on_key_confirm_plugin(&mut self, key: KeyEvent) -> Action {
+        let Mode::ConfirmPlugin { idx, .. } = &self.mode else {
+            return Action::None;
+        };
+        let idx = *idx;
+        self.mode = Mode::Table;
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => Action::RunPlugin(idx),
+            _ => {
+                self.status = "cancelled".into();
+                Action::None
+            }
+        }
+    }
+
     fn request_delete(&mut self) -> Action {
         if self.readonly {
             self.status = "read-only mode: delete disabled".into();
@@ -1344,6 +1366,7 @@ impl App {
             follow,
             timestamps,
             wrap,
+            since_seconds,
             search,
             searching,
             ..
@@ -1388,15 +1411,32 @@ impl App {
                 return Action::ReloadLogs {
                     all_containers: false,
                     timestamps: *timestamps,
+                    since_seconds: *since_seconds,
                 };
             }
             KeyCode::Char('a') => {
                 return Action::ReloadLogs {
                     all_containers: true,
                     timestamps: *timestamps,
+                    since_seconds: *since_seconds,
                 };
             }
             KeyCode::Char('w') => *wrap = !*wrap,
+            KeyCode::Char('1') => {
+                // Cycle since window: all -> 1m -> 5m -> 15m -> 1h -> all.
+                *since_seconds = match *since_seconds {
+                    None => Some(60),
+                    Some(60) => Some(300),
+                    Some(300) => Some(900),
+                    Some(900) => Some(3600),
+                    _ => None,
+                };
+                return Action::ReloadLogs {
+                    all_containers: false,
+                    timestamps: *timestamps,
+                    since_seconds: *since_seconds,
+                };
+            }
             KeyCode::Char('/') => {
                 *searching = true;
                 search.clear();
@@ -1565,6 +1605,7 @@ impl App {
             follow: true,
             timestamps: false,
             wrap: false,
+            since_seconds: None,
             search: String::new(),
             searching: false,
         };
@@ -1732,7 +1773,11 @@ impl App {
                     }))
             {
                 if plugin.confirm {
-                    self.status = format!("plugin {} (confirm not yet; running)", plugin.name);
+                    self.mode = Mode::ConfirmPlugin {
+                        label: format!("run plugin {}?", plugin.name),
+                        idx,
+                    };
+                    return Some(Action::None);
                 }
                 return Some(Action::RunPlugin(idx));
             }

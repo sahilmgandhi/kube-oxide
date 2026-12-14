@@ -470,7 +470,7 @@ async fn handle_action(
                 } else if previous {
                     if let Some(client) = &runtime.client {
                         let body = match client
-                            .pod_logs(&ns, &name, container.as_deref(), 500, true)
+                            .pod_logs(&ns, &name, container.as_deref(), 500, true, None)
                             .await
                         {
                             Ok(text) => text,
@@ -480,7 +480,7 @@ async fn handle_action(
                     }
                 } else if let Some(client) = &runtime.client {
                     match client
-                        .pod_logs_stream(&ns, &name, container.as_deref(), 500, false)
+                        .pod_logs_stream(&ns, &name, container.as_deref(), 500, false, None)
                         .await
                     {
                         Ok(stream) => {
@@ -587,8 +587,9 @@ async fn handle_action(
         Action::ReloadLogs {
             all_containers,
             timestamps,
+            since_seconds,
         } => {
-            reload_logs(app, runtime, all_containers, timestamps).await;
+            reload_logs(app, runtime, all_containers, timestamps, since_seconds).await;
             Ok(false)
         }
         Action::SaveLogs => {
@@ -2398,7 +2399,13 @@ async fn load_xray(app: &mut App, runtime: &mut Runtime) {
     ));
 }
 
-async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool, timestamps: bool) {
+async fn reload_logs(
+    app: &mut App,
+    runtime: &mut Runtime,
+    all_containers: bool,
+    timestamps: bool,
+    since_seconds: Option<u64>,
+) {
     let Some((ns, name, containers)) = runtime.log_target.clone() else {
         return;
     };
@@ -2419,11 +2426,13 @@ async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool,
         if let Mode::Logs {
             timestamps: ts,
             wrap: w,
+            since_seconds: ss,
             ..
         } = &mut app.mode
         {
             *ts = timestamps;
             *w = wrap;
+            *ss = since_seconds;
         }
         return;
     }
@@ -2435,7 +2444,7 @@ async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool,
     let mut tasks = Vec::new();
     for container in &containers {
         match client
-            .pod_logs_stream(&ns, &name, Some(container), 500, timestamps)
+            .pod_logs_stream(&ns, &name, Some(container), 500, timestamps, since_seconds)
             .await
         {
             Ok(stream) => {
@@ -2469,11 +2478,13 @@ async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool,
     if let Mode::Logs {
         timestamps: ts,
         wrap: w,
+        since_seconds: ss,
         ..
     } = &mut app.mode
     {
         *ts = timestamps;
         *w = wrap;
+        *ss = since_seconds;
     }
     runtime.log_target = Some((ns, name, containers));
 }
@@ -2498,32 +2509,54 @@ async fn benchmark(app: &mut App, url: &str) {
         } else {
             format!("{hostport}:80")
         };
-        let mut latencies: Vec<f64> = Vec::new();
-        let mut errors = 0usize;
+        // 200 requests, 10 concurrent workers (hey-style).
         let started = std::time::Instant::now();
-        for _ in 0..200 {
-            let req_start = std::time::Instant::now();
-            match std::net::TcpStream::connect(&hostport) {
-                Ok(mut stream) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let request = format!(
-                        "GET {path} HTTP/1.0\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
-                    );
-                    if stream.write_all(request.as_bytes()).is_err() {
-                        errors += 1;
-                        continue;
-                    }
-                    let mut buf = Vec::new();
-                    let _ = stream.read_to_end(&mut buf);
-                    if buf.starts_with(b"HTTP/") {
-                        latencies.push(req_start.elapsed().as_secs_f64() * 1000.0);
-                    } else {
-                        errors += 1;
-                    }
+        let (mut latencies, errors) = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..10)
+                .map(|_| {
+                    let hostport = &hostport;
+                    let path = &path;
+                    scope.spawn(move || {
+                        let mut lat = Vec::new();
+                        let mut errs = 0usize;
+                        for _ in 0..20 {
+                            let req_start = std::time::Instant::now();
+                            match std::net::TcpStream::connect(hostport) {
+                                Ok(mut stream) => {
+                                    let _ =
+                                        stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                    let request = format!(
+                                        "GET {path} HTTP/1.0\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    if stream.write_all(request.as_bytes()).is_err() {
+                                        errs += 1;
+                                        continue;
+                                    }
+                                    let mut buf = Vec::new();
+                                    let _ = stream.read_to_end(&mut buf);
+                                    if buf.starts_with(b"HTTP/") {
+                                        lat.push(req_start.elapsed().as_secs_f64() * 1000.0);
+                                    } else {
+                                        errs += 1;
+                                    }
+                                }
+                                Err(_) => errs += 1,
+                            }
+                        }
+                        (lat, errs)
+                    })
+                })
+                .collect();
+            let mut all_lat = Vec::new();
+            let mut all_errs = 0usize;
+            for handle in handles {
+                if let Ok((lat, errs)) = handle.join() {
+                    all_lat.extend(lat);
+                    all_errs += errs;
                 }
-                Err(_) => errors += 1,
             }
-        }
+            (all_lat, all_errs)
+        });
         let total = started.elapsed().as_secs_f64();
         latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let pct = |p: f64| -> f64 {
@@ -2534,7 +2567,7 @@ async fn benchmark(app: &mut App, url: &str) {
             }
         };
         format!(
-            "Benchmark {url}\nrequests: 200  errors: {errors}\n             total: {total:.2}s  rps: {:.1}\n             latency ms: p50 {:.1}  p90 {:.1}  p99 {:.1}  max {:.1}",
+            "Benchmark {url}\nrequests: 200  concurrency: 10  errors: {errors}\n             total: {total:.2}s  rps: {:.1}\n             latency ms: p50 {:.1}  p90 {:.1}  p99 {:.1}  max {:.1}",
             200.0 / total.max(0.001),
             pct(0.50),
             pct(0.90),
