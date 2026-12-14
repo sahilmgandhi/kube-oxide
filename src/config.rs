@@ -27,6 +27,8 @@ pub struct AppConfig {
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
     pub favorite_namespaces: Vec<String>,
+    /// Extra resources for :workloads (k9s #4089), GVR or bare names.
+    pub workload_resources: Vec<String>,
     pub plugins: Vec<Plugin>,
     pub hotkeys: Vec<Hotkey>,
     pub palette: Palette,
@@ -54,6 +56,7 @@ impl Default for AppConfig {
             mouse: true,
             aliases: Vec::new(),
             favorite_namespaces: Vec::new(),
+            workload_resources: Vec::new(),
             plugins: Vec::new(),
             hotkeys: Vec::new(),
             palette: Palette::default(),
@@ -214,6 +217,12 @@ impl AppConfig {
         }
         if let Some(list) = k9s.get("favoriteNamespaces").and_then(|v| v.as_sequence()) {
             self.favorite_namespaces = list
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+        }
+        if let Some(list) = k9s.get("workloads").and_then(|v| v.as_sequence()) {
+            self.workload_resources = list
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();

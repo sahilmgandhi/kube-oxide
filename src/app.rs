@@ -187,6 +187,12 @@ pub enum Action {
     ScaleSelected(i64),
     SwitchContext(String),
     CycleContext(i32),
+    /// Restart a workload row directly from :workloads (k9s #4401).
+    WorkloadRestart {
+        resource: String,
+        namespace: String,
+        name: String,
+    },
 }
 
 pub struct App {
@@ -214,6 +220,8 @@ pub struct App {
     pub command_history: Vec<String>,
     pub command_history_idx: Option<usize>,
     pub favorite_namespaces: Vec<String>,
+    pub workload_resources: Vec<String>,
+    completion_state: Option<(String, usize)>,
     /// Backing object for synthetic views (e.g. pod behind containers).
     pub synthetic_context: Option<Value>,
     pub palette: crate::config::Palette,
@@ -261,6 +269,8 @@ impl App {
             command_history: Vec::new(),
             command_history_idx: None,
             favorite_namespaces: Vec::new(),
+            workload_resources: Vec::new(),
+            completion_state: None,
             synthetic_context: None,
             palette: crate::config::Palette::default(),
             plugins: Vec::new(),
@@ -651,6 +661,23 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        // ctrl-u/ctrl-d half-page scroll in text/logs (k9s #4241).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('d'))
+        {
+            let down = key.code == KeyCode::Char('d');
+            match &mut self.mode {
+                Mode::Text { lines, scroll, .. } | Mode::Logs { lines, scroll, .. } => {
+                    if down {
+                        *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+                    } else {
+                        *scroll = scroll.saturating_sub(20);
+                    }
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         // ctrl-u clears any text input (command/filter/prompt/scale/pf).
         if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
             match &mut self.mode {
@@ -710,6 +737,17 @@ impl App {
             }
             KeyCode::Char('k') if ctrl => return self.request_delete(),
             KeyCode::Char('r') if ctrl => {
+                if let Some((resource, namespace, name)) = self.workload_target() {
+                    if self.readonly {
+                        self.status = "read-only mode: restart disabled".into();
+                        return Action::None;
+                    }
+                    return Action::WorkloadRestart {
+                        resource,
+                        namespace,
+                        name,
+                    };
+                }
                 return self.request_mutation(Mutation::Restart);
             }
             KeyCode::Char('s') if ctrl => return Action::ScreenDump,
@@ -814,6 +852,14 @@ impl App {
                 }
             }
             KeyCode::Char('l') => {
+                if let Some((_, namespace, name)) = self.workload_target() {
+                    self.scope = Scope::Namespace(namespace);
+                    if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                        let action = self.goto(resolved);
+                        self.filter = name;
+                        return action;
+                    }
+                }
                 if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
                     return self.pick_container(PickerPurpose::Logs);
                 }
@@ -837,7 +883,23 @@ impl App {
                 }
             }
             KeyCode::Char('s') => {
-                if matches!(
+                if let Some((resource, namespace, name)) = self.workload_target() {
+                    if self.readonly {
+                        self.status = "read-only mode: scale disabled".into();
+                    } else if matches!(
+                        resource.as_str(),
+                        "deployments" | "statefulsets" | "replicasets"
+                    ) {
+                        self.synthetic_context = Some(serde_json::json!({
+                            "workload": {"resource": resource, "namespace": namespace, "name": name}
+                        }));
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                        };
+                    } else {
+                        self.status = "scale works on deployments/statefulsets/replicasets".into();
+                    }
+                } else if matches!(
                     self.def.gvr.resource.as_str(),
                     "deployments" | "statefulsets" | "replicasets"
                 ) && self.selected_obj().is_some()
@@ -1041,6 +1103,28 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// (resource, namespace, name) for the selected :workloads row.
+    pub fn workload_target(&self) -> Option<(String, String, String)> {
+        if self.special != Some(SpecialView::Workloads) {
+            return None;
+        }
+        let row = self.selected_synthetic()?;
+        if row.len() < 3 {
+            return None;
+        }
+        let resource = match row[1].as_str() {
+            "Deployment" => "deployments",
+            "StatefulSet" => "statefulsets",
+            "DaemonSet" => "daemonsets",
+            "ReplicaSet" => "replicasets",
+            "Job" => "jobs",
+            "CronJob" => "cronjobs",
+            other => other,
+        }
+        .to_string();
+        Some((resource, row[0].clone(), row[2].clone()))
     }
 
     fn on_enter(&mut self) -> Action {
@@ -1848,6 +1932,9 @@ impl App {
     }
 
     fn on_key_command(&mut self, key: KeyEvent) -> Action {
+        if key.code != KeyCode::Tab {
+            self.completion_state = None;
+        }
         let Mode::Command { input } = &mut self.mode else {
             return Action::None;
         };
@@ -1888,13 +1975,18 @@ impl App {
                 input.pop();
             }
             KeyCode::Tab => {
+                // Cycle through completion candidates (k9s #4206).
                 let words = command_words(&self.user_aliases);
-                let prefix = input.clone();
-                if let Some(word) = words
-                    .iter()
-                    .find(|w| w.starts_with(&prefix) && *w != &prefix)
-                {
-                    *input = word.clone();
+                let (prefix, idx) = match &self.completion_state {
+                    Some((prefix, idx)) => (prefix.clone(), *idx),
+                    None => (input.clone(), 0),
+                };
+                let candidates: Vec<&String> =
+                    words.iter().filter(|w| w.starts_with(&prefix)).collect();
+                if !candidates.is_empty() {
+                    let next = idx % candidates.len();
+                    *input = candidates[next].clone();
+                    self.completion_state = Some((prefix, next + 1));
                 }
             }
             KeyCode::Char(c) => input.push(c),

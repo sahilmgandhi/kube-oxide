@@ -162,7 +162,14 @@ cronjob trigger/suspend honor marked rows (#4254), SECURITY.md
 (#4400), empty config values don't panic (#4319, #4321), pulse
 shows Gateway API + Ingresses (#4271), `name:` filter (#4199),
 plugin `$FILTER` substitution/env (#4126), cluster-level view
-configs (#4392), bracketed paste can't trigger keybindings (#4292).
+configs (#4392), bracketed paste can't trigger keybindings (#4292),
+workload-view scale/restart/logs actions (#4401), configurable
+workload resources incl. CRDs via `k9s.workloads` (#4089), helm
+view latest revision only (#4375), tab completion cycling (#4206),
+ctrl-u/ctrl-d half-page scroll in text/logs (#4241), plugin shortcut
+conflict warning (#4234), port-forward binds IPv4+IPv6 loopback
+(#4398), scale via merge patch not scale subresource (#4341),
+`-c <special-view>` startup (e.g. `-c workloads`).
 Gauge percentages already round (#4449); views.yaml column matching
 is exact-name (#4465); discovery retries per command so new CRDs
 are picked up (#4274).

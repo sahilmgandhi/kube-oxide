@@ -181,12 +181,22 @@ async fn run(cli: Cli) -> Result<()> {
         .command
         .clone()
         .unwrap_or_else(|| cfg.default_view.clone());
-    let def = match resolve(&initial, &cfg.aliases) {
-        Some(Resolved::Resource(def)) => def,
-        _ => match resolve("pods", &[]) {
-            Some(Resolved::Resource(def)) => def,
-            _ => unreachable!("pods is in the registry"),
-        },
+    let (def, initial_special) = match resolve(&initial, &cfg.aliases) {
+        Some(Resolved::Resource(def)) => (def, None),
+        Some(Resolved::Special(special)) => (
+            match resolve("pods", &[]) {
+                Some(Resolved::Resource(def)) => def,
+                _ => unreachable!("pods is in the registry"),
+            },
+            Some(special),
+        ),
+        _ => (
+            match resolve("pods", &[]) {
+                Some(Resolved::Resource(def)) => def,
+                _ => unreachable!("pods is in the registry"),
+            },
+            None,
+        ),
     };
     let scope = if cli.all_namespaces {
         Scope::All
@@ -199,6 +209,7 @@ async fn run(cli: Cli) -> Result<()> {
     };
 
     let mut app = App::new(def, scope);
+    app.special = initial_special;
     app.readonly = if cli.write {
         false
     } else if cli.readonly {
@@ -211,6 +222,30 @@ async fn run(cli: Cli) -> Result<()> {
     app.cluster_url = cluster_url;
     app.user_aliases = cfg.aliases.clone();
     app.favorite_namespaces = cfg.favorite_namespaces.clone();
+    app.workload_resources = cfg.workload_resources.clone();
+    // Warn on plugin shortcuts that collide with built-in keys (#4234).
+    const BUILTIN_KEYS: &[&str] = &[
+        ":", "/", "?", "d", "y", "e", "l", "p", "s", "a", "f", "b", "n", "r", "g", "G", "j", "k",
+        "q", "c", "D", "K", "t", "u", "L", "A", "i", "B", "Y", "S", "R", "0", " ", "Shift-L",
+        "Shift-A", "Shift-D", "Shift-K", "Shift-G", "Shift-S", "Shift-R", "Shift-Y", "Shift-B",
+        "Ctrl-D", "Ctrl-R", "Ctrl-C", "Ctrl-A", "Ctrl-E", "Ctrl-G", "Ctrl-S", "Ctrl-K",
+    ];
+    let conflicts: Vec<String> = cfg
+        .plugins
+        .iter()
+        .filter(|pl| {
+            BUILTIN_KEYS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&pl.shortcut))
+        })
+        .map(|pl| format!("{} ({})", pl.name, pl.shortcut))
+        .collect();
+    if !conflicts.is_empty() {
+        app.status = format!(
+            "warning: plugin shortcuts collide with built-in keys: {}",
+            conflicts.join(", ")
+        );
+    }
     app.plugins = cfg.plugins.clone();
     app.hotkeys = cfg.hotkeys.clone();
     app.views = cfg.views.clone();
@@ -320,6 +355,7 @@ async fn event_loop(
             app.views = cfg.views.clone();
             app.keybindings = cfg.keybindings.clone();
             app.favorite_namespaces = cfg.favorite_namespaces.clone();
+            app.workload_resources = cfg.workload_resources.clone();
             app.palette = cfg.palette;
             runtime.fast_forwards = cfg.fast_forwards.clone();
             app.set_toast("config reloaded".into());
@@ -679,7 +715,67 @@ async fn handle_action(
             edit_selected(terminal, app, runtime).await?;
             Ok(false)
         }
+        Action::WorkloadRestart {
+            resource,
+            namespace,
+            name,
+        } => {
+            if runtime.demo {
+                app.status = format!("restarted {namespace}/{name} (demo)");
+            } else if let Some(client) = &runtime.client {
+                let gvr = match resource.as_str() {
+                    "statefulsets" => kube_oxide::resource::Gvr::new("apps", "v1", "statefulsets"),
+                    "daemonsets" => kube_oxide::resource::Gvr::new("apps", "v1", "daemonsets"),
+                    _ => kube_oxide::resource::Gvr::new("apps", "v1", "deployments"),
+                };
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let patch = serde_json::json!({
+                    "spec": {"template": {"metadata": {"annotations": {
+                        "kubectl.kubernetes.io/restartedAt": stamp.to_string()
+                    }}}}
+                });
+                match client
+                    .merge_patch(&gvr, Some(&namespace), &name, patch)
+                    .await
+                {
+                    Ok(_) => app.status = format!("restarted {namespace}/{name}"),
+                    Err(e) => app.error = Some(format!("restart {name}: {e}")),
+                }
+            }
+            load(app, runtime).await;
+            Ok(false)
+        }
         Action::ScaleSelected(replicas) => {
+            // Scale from :workloads row (synthetic context target).
+            if let Some(target) = app
+                .synthetic_context
+                .as_ref()
+                .and_then(|c| c.get("workload"))
+                .cloned()
+            {
+                let resource = target["resource"].as_str().unwrap_or("deployments");
+                let ns = target["namespace"]
+                    .as_str()
+                    .unwrap_or("default")
+                    .to_string();
+                let name = target["name"].as_str().unwrap_or("").to_string();
+                app.synthetic_context = None;
+                if runtime.demo {
+                    app.status = format!("scaled {name} to {replicas} (demo)");
+                } else if let Some(client) = &runtime.client {
+                    let gvr = kube_oxide::resource::Gvr::new("apps", "v1", resource);
+                    let patch = serde_json::json!({"spec": {"replicas": replicas}});
+                    match client.merge_patch(&gvr, Some(&ns), &name, patch).await {
+                        Ok(_) => app.status = format!("scaled {name} to {replicas}"),
+                        Err(e) => app.error = Some(format!("scale {name}: {e}")),
+                    }
+                }
+                load(app, runtime).await;
+                return Ok(false);
+            }
             if let Some(obj) = app.selected_obj().cloned() {
                 let ns = obj_namespace(&obj).to_string();
                 let name = obj_name(&obj).to_string();
@@ -1277,30 +1373,54 @@ async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote:
         app.error = Some(format!("local port {local} already forwarding"));
         return;
     }
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+    // Bind IPv4 and IPv6 loopback (k9s #4398: IPv6-only clients
+    // reported the port unavailable when only 127.0.0.1 was bound).
+    let listener_v4 = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
         Ok(listener) => listener,
         Err(e) => {
             app.error = Some(format!("bind 127.0.0.1:{local}: {e}"));
             return;
         }
     };
+    let listener_v6 = tokio::net::TcpListener::bind(("::1", local)).await.ok();
     let forward_ns = ns.clone();
     let forward_pod = pod.clone();
     let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let client = client.clone();
-            let ns = forward_ns.clone();
-            let pod = forward_pod.clone();
-            tokio::spawn(async move {
-                if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
-                    && let Some(mut stream) = forwarder.take_stream(remote)
-                {
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
-                }
-            });
+        let accept_loop = |listener: tokio::net::TcpListener,
+                           client: kube_oxide::client::KubeClient,
+                           ns: String,
+                           pod: String| async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let client = client.clone();
+                let ns = ns.clone();
+                let pod = pod.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                        && let Some(mut stream) = forwarder.take_stream(remote)
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+        };
+        match listener_v6 {
+            Some(v6) => {
+                tokio::join!(
+                    accept_loop(
+                        listener_v4,
+                        client.clone(),
+                        forward_ns.clone(),
+                        forward_pod.clone()
+                    ),
+                    accept_loop(v6, client, forward_ns, forward_pod)
+                );
+            }
+            None => {
+                accept_loop(listener_v4, client, forward_ns, forward_pod).await;
+            }
         }
     });
     runtime.forwards.push(Forward {
@@ -1365,9 +1485,33 @@ async fn load_workloads(app: &mut App, runtime: &mut Runtime) {
         ("batch", "v1", "jobs", "Job"),
         ("batch", "v1", "cronjobs", "CronJob"),
     ];
+    // Configurable extra workload resources incl. CRDs (k9s #4089):
+    // config `k9s.workloads: [apps/v1/deployments, example.com/v1/widgets]`
+    let mut kinds: Vec<(String, String, String, String)> = KINDS
+        .iter()
+        .map(|(g, v, r, k)| (g.to_string(), v.to_string(), r.to_string(), k.to_string()))
+        .collect();
+    for extra in app.workload_resources.clone() {
+        let parts: Vec<&str> = extra.split('/').collect();
+        let (group, version, resource) = match parts.as_slice() {
+            [g, v, r] => (g.to_string(), v.to_string(), r.to_string()),
+            [r] => (String::new(), "v1".to_string(), r.to_string()),
+            _ => continue,
+        };
+        if kinds.iter().any(|(_, _, r, _)| *r == resource) {
+            continue;
+        }
+        kinds.push((group, version, resource.clone(), resource));
+    }
     let mut rows: Vec<Vec<String>> = Vec::new();
     let ns = app.scope.as_option().map(|s| s.to_string());
-    for (group, version, resource, kind) in KINDS {
+    for (group, version, resource, kind) in &kinds {
+        let (group, version, resource, kind) = (
+            group.as_str(),
+            version.as_str(),
+            resource.as_str(),
+            kind.as_str(),
+        );
         let gvr = kube_oxide::resource::Gvr::new(group, version, resource);
         let items = if runtime.demo {
             let mut items = demo::demo_objects(&gvr);
@@ -1381,7 +1525,7 @@ async fn load_workloads(app: &mut App, runtime: &mut Runtime) {
             Vec::new()
         };
         for obj in items {
-            let ready = match *resource {
+            let ready = match resource {
                 "deployments" | "statefulsets" | "replicasets" => format!(
                     "{}/{}",
                     obj.pointer("/status/readyReplicas")
@@ -2392,6 +2536,24 @@ async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
         ]);
     }
     rows.sort();
+    if app.special == Some(SpecialView::Helm) {
+        // Latest revision per release only (k9s #4375); history
+        // view keeps every revision.
+        let mut latest: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let key = (row[0].clone(), row[1].clone());
+            let rev: u64 = row[3].parse().unwrap_or(0);
+            match latest.get(&key) {
+                Some(existing) if existing[3].parse::<u64>().unwrap_or(0) >= rev => {}
+                _ => {
+                    latest.insert(key, row);
+                }
+            }
+        }
+        rows = latest.into_values().collect();
+        rows.sort();
+    }
     app.synthetic = Some((
         vec![
             "NAMESPACE".into(),
