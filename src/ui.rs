@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rendering. Layout follows k9s: cluster info + menu + logo header,
+//! resource table, crumbs, prompt/status line.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
+
+use crate::app::{App, Mode, Scope};
+use crate::resource::{now_unix, obj_name, row_for, row_health};
+
+const ACCENT: Color = Color::Cyan;
+const DIM: Color = Color::DarkGray;
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let header_h = if app.headless { 0 } else { 5 };
+    let crumbs_h = if app.crumbsless { 0 } else { 1 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_h),
+            Constraint::Min(3),
+            Constraint::Length(crumbs_h),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+
+    if header_h > 0 {
+        draw_header(frame, app, chunks[0]);
+    }
+    match &app.mode {
+        Mode::Text {
+            title,
+            lines,
+            scroll,
+        } => {
+            draw_text(frame, title, lines, *scroll, chunks[1]);
+        }
+        _ => draw_table(frame, app, chunks[1]),
+    }
+    if crumbs_h > 0 {
+        draw_crumbs(frame, app, chunks[2]);
+    }
+    draw_footer(frame, app, chunks[3]);
+
+    if matches!(app.mode, Mode::ConfirmDelete) {
+        draw_confirm(frame, app);
+    }
+}
+
+fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(42),
+            Constraint::Min(20),
+            Constraint::Length(24),
+        ])
+        .split(area);
+
+    let ns = match &app.scope {
+        Scope::All => "all".to_string(),
+        Scope::Namespace(ns) => ns.clone(),
+    };
+    let info = vec![
+        Line::from(vec![
+            Span::styled("Context: ", Style::default().fg(DIM)),
+            Span::raw(if app.context_name.is_empty() {
+                "n/a".into()
+            } else {
+                app.context_name.clone()
+            }),
+        ]),
+        Line::from(vec![
+            Span::styled("Cluster: ", Style::default().fg(DIM)),
+            Span::raw(if app.cluster_url.is_empty() {
+                "n/a".into()
+            } else {
+                app.cluster_url.clone()
+            }),
+        ]),
+        Line::from(vec![
+            Span::styled("Namespace: ", Style::default().fg(DIM)),
+            Span::raw(ns),
+            Span::styled("  K8s Rev: ", Style::default().fg(DIM)),
+            Span::raw(if app.server_version.is_empty() {
+                "n/a".into()
+            } else {
+                app.server_version.clone()
+            }),
+        ]),
+        Line::from(vec![
+            Span::styled("Mode: ", Style::default().fg(DIM)),
+            Span::styled(
+                if app.demo {
+                    "demo"
+                } else if app.readonly {
+                    "read-only"
+                } else {
+                    "read/write"
+                },
+                Style::default().fg(if app.readonly {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                }),
+            ),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(info), cols[0]);
+
+    let menu = vec![
+        Line::from("<:> command   </> filter   <?> help   <ctrl-c> quit"),
+        Line::from("<d> describe  <y> yaml     <e> edit   <l> logs"),
+        Line::from("<s> scale     <0> all ns   <r> refresh"),
+        Line::from("<ctrl-d> delete            <esc> back"),
+    ];
+    frame.render_widget(
+        Paragraph::new(menu).style(Style::default().fg(DIM)),
+        cols[1],
+    );
+
+    if !app.logoless {
+        let logo = vec![
+            Line::from(Span::styled(
+                "  _          _           ",
+                Style::default().fg(ACCENT),
+            )),
+            Line::from(Span::styled(
+                " | | ___   _| |__   ___  ",
+                Style::default().fg(ACCENT),
+            )),
+            Line::from(Span::styled(
+                " | |/ / | | | '_ \\ / _ \\ ",
+                Style::default().fg(ACCENT),
+            )),
+            Line::from(Span::styled(
+                " |   <| |_| | |_) |  __/ ",
+                Style::default().fg(ACCENT),
+            )),
+            Line::from(Span::styled(
+                " |_|\\_\\\\__,_|_.__/ \\___| oxide",
+                Style::default().fg(ACCENT),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(logo), cols[2]);
+    }
+}
+
+fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
+    let columns = app.columns();
+    let count = app.visible_count();
+    let title = format!(
+        " {}({}){} ",
+        app.title(),
+        count,
+        if app.filter.is_empty() {
+            String::new()
+        } else {
+            format!(" filter:{}", app.filter)
+        }
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            title,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+
+    let header = Row::new(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let label = if app.sort_col == Some(i) {
+                    format!("{c}{}", if app.sort_reverse { "↓" } else { "↑" })
+                } else {
+                    c.clone()
+                };
+                Cell::from(label)
+            })
+            .collect::<Vec<_>>(),
+    )
+    .style(
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let now = now_unix();
+    let rows: Vec<Row> = if let Some((_, synthetic)) = &app.synthetic {
+        synthetic
+            .iter()
+            .filter(|r| {
+                app.filter.is_empty()
+                    || r.iter()
+                        .any(|c| c.to_lowercase().contains(&app.filter.to_lowercase()))
+            })
+            .map(|r| Row::new(r.iter().cloned().map(Cell::from).collect::<Vec<_>>()))
+            .collect()
+    } else {
+        app.visible_indices()
+            .iter()
+            .map(|&i| {
+                let obj = &app.rows[i];
+                let cells = row_for(&app.def, obj, app.all_namespaces(), now);
+                let health = row_health(&app.def, obj);
+                Row::new(
+                    cells
+                        .into_iter()
+                        .enumerate()
+                        .map(|(col, text)| {
+                            let style = if health == 2
+                                && (text == obj_name(obj) || col == status_col(app))
+                            {
+                                Style::default().fg(Color::Red)
+                            } else if health == 1 && col == status_col(app) {
+                                Style::default().fg(Color::Yellow)
+                            } else {
+                                Style::default()
+                            };
+                            Cell::from(text).style(style)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+    };
+
+    let widths: Vec<Constraint> = columns
+        .iter()
+        .map(|c| match c.as_str() {
+            "NAME" => Constraint::Min(28),
+            "NAMESPACE" => Constraint::Length(18),
+            "MESSAGE" => Constraint::Min(30),
+            "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
+            "STATUS" => Constraint::Length(20),
+            _ => Constraint::Length(16),
+        })
+        .collect();
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+
+    let mut state = TableState::default();
+    if count > 0 {
+        state.select(Some(app.selected.min(count - 1)));
+    }
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn status_col(app: &App) -> usize {
+    app.columns()
+        .iter()
+        .position(|c| c == "STATUS")
+        .unwrap_or(usize::MAX)
+}
+
+fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    let height = area.height.saturating_sub(2) as usize;
+    let visible: Vec<Line> = lines
+        .iter()
+        .skip(scroll)
+        .take(height.max(1))
+        .map(|l| Line::from(l.clone()))
+        .collect();
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
+    let mut crumbs = vec![app.context_name.clone()];
+    if app.context_name.is_empty() {
+        crumbs[0] = "kube-oxide".into();
+    }
+    crumbs.push(app.scope.label());
+    crumbs.push(app.title().to_lowercase());
+    let text = crumbs
+        .iter()
+        .map(|c| format!("<{c}>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, Style::default().fg(ACCENT))),
+        area,
+    );
+}
+
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let line = match &app.mode {
+        Mode::Command { input } => Line::from(vec![
+            Span::styled(":", Style::default().fg(ACCENT)),
+            Span::raw(input.clone()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Mode::Filter { input } => Line::from(vec![
+            Span::styled("/", Style::default().fg(ACCENT)),
+            Span::raw(input.clone()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Mode::Scale { input } => Line::from(vec![
+            Span::styled("Scale replicas: ", Style::default().fg(ACCENT)),
+            Span::raw(input.clone()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Mode::Text { .. } => Line::from(Span::styled(
+            "<esc/q> back  <j/k> scroll  <g/G> top/bottom",
+            Style::default().fg(DIM),
+        )),
+        _ => {
+            if let Some(err) = &app.error {
+                Line::from(Span::styled(
+                    format!("💣 {err}"),
+                    Style::default().fg(Color::Red),
+                ))
+            } else if app.loading {
+                Line::from(Span::styled("loading…", Style::default().fg(DIM)))
+            } else {
+                Line::from(Span::styled(app.status.clone(), Style::default().fg(DIM)))
+            }
+        }
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_confirm(frame: &mut Frame, app: &App) {
+    let area = centered_rect(60, 7, frame.area());
+    let name = app
+        .selected_obj()
+        .map(|o| format!("{}/{}", crate::resource::obj_namespace(o), obj_name(o)))
+        .unwrap_or_default();
+    let text = vec![
+        Line::from(format!("Delete {} {name}?", app.def.kind)),
+        Line::from(""),
+        Line::from("<y/enter> confirm    <esc> cancel"),
+    ];
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(text).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red))
+                .title(" Confirm "),
+        ),
+        area,
+    );
+}
+
+fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(area.height.saturating_sub(height) / 2),
+            Constraint::Length(height),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Scope;
+    use crate::resource::registry;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    #[test]
+    fn renders_pod_table() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.context_name = "demo".into();
+        app.set_rows(vec![json!({
+            "metadata": {"name": "web-abc", "namespace": "default",
+                         "creationTimestamp": "2026-12-14T00:00:00Z"},
+            "status": {"phase": "Running", "containerStatuses": [
+                {"name": "web", "ready": true, "restartCount": 0}]}
+        })]);
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(text.contains("web-abc"), "table should show pod name");
+        assert!(text.contains("Pods(1)"), "title should show count: {text}");
+    }
+}
