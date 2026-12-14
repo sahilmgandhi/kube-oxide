@@ -467,6 +467,8 @@ pub enum SpecialView {
     Workloads,
     Containers,
     Xrays,
+    Sanitizers,
+    FastForwards,
 }
 
 impl SpecialView {
@@ -493,6 +495,8 @@ impl SpecialView {
             "workloads" | "workload" | "wk" => Self::Workloads,
             "containers" | "container" | "co" => Self::Containers,
             "xrays" | "xray" | "x" => Self::Xrays,
+            "sanitizers" | "sanitize" | "popeye" | "san" => Self::Sanitizers,
+            "fastforwards" | "fastforward" | "ff" => Self::FastForwards,
             _ => return None,
         })
     }
@@ -520,6 +524,8 @@ impl SpecialView {
             Self::Workloads => "workloads",
             Self::Containers => "containers",
             Self::Xrays => "xrays",
+            Self::Sanitizers => "sanitizers",
+            Self::FastForwards => "fastforwards",
         }
     }
 }
@@ -613,6 +619,8 @@ pub fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
         "workloads",
         "containers",
         "xrays",
+        "sanitizers",
+        "fastforwards",
     ] {
         words.push(name.to_string());
     }

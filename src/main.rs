@@ -35,6 +35,24 @@ async fn main() -> Result<()> {
             print_info(&cli);
             return Ok(());
         }
+        Some(Sub::Completion { shell }) => {
+            use clap::CommandFactory;
+            let shell = match shell.to_lowercase().as_str() {
+                "bash" => clap_complete::Shell::Bash,
+                "zsh" => clap_complete::Shell::Zsh,
+                "fish" => clap_complete::Shell::Fish,
+                "powershell" => clap_complete::Shell::PowerShell,
+                "elvish" => clap_complete::Shell::Elvish,
+                other => anyhow::bail!("unknown shell {other} (bash|zsh|fish|powershell|elvish)"),
+            };
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "kube-oxide",
+                &mut std::io::stdout(),
+            );
+            return Ok(());
+        }
         None => {}
     }
     run(cli).await
@@ -96,6 +114,7 @@ struct Runtime {
     watch_key: String,
     forwards: Vec<Forward>,
     log_target: Option<(String, String, Vec<String>)>,
+    fast_forwards: Vec<kube_oxide::config::FastForward>,
 }
 
 struct Forward {
@@ -195,6 +214,8 @@ async fn run(cli: Cli) -> Result<()> {
     app.plugins = cfg.plugins.clone();
     app.hotkeys = cfg.hotkeys.clone();
     app.views = cfg.views.clone();
+    app.keybindings = cfg.keybindings.clone();
+    app.splash = !cli.splashless && !cfg.splashless;
     app.palette = if cli.invert {
         cfg.palette.inverted()
     } else {
@@ -215,6 +236,7 @@ async fn run(cli: Cli) -> Result<()> {
         watch_key: String::new(),
         forwards: Vec::new(),
         log_target: None,
+        fast_forwards: cfg.fast_forwards.clone(),
     };
 
     if let Some(client) = &runtime.client {
@@ -262,8 +284,12 @@ async fn event_loop(
     refresh_secs: f64,
 ) -> Result<()> {
     load(app, runtime).await;
+    let splash_until = Instant::now() + Duration::from_millis(1500);
     let mut last_refresh = Instant::now();
     loop {
+        if app.splash && Instant::now() >= splash_until {
+            app.splash = false;
+        }
         terminal.draw(|frame| kube_oxide::ui::draw(frame, app))?;
 
         if event::poll(Duration::from_millis(200))? {
@@ -534,6 +560,14 @@ async fn handle_action(
             }
             Ok(false)
         }
+        Action::NodeShell => {
+            node_shell(terminal, app, runtime).await?;
+            Ok(false)
+        }
+        Action::Benchmark(url) => {
+            benchmark(app, &url).await;
+            Ok(false)
+        }
         Action::EditSelected => {
             edit_selected(terminal, app, runtime).await?;
             Ok(false)
@@ -692,7 +726,10 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
             | SpecialView::Cpu
             | SpecialView::Memory
             | SpecialView::Helm
-            | SpecialView::HelmHistory,
+            | SpecialView::HelmHistory
+            | SpecialView::Sanitizers
+            | SpecialView::FastForwards
+            | SpecialView::Benchmarks,
         ) => {
             runtime.stop_watch();
             load_special(app, runtime).await;
@@ -752,6 +789,9 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
                     None
                 };
                 app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
+                if app.def.gvr.resource == "nodes" && !app.metrics.is_empty() {
+                    app.gauges = format!("nodes with metrics: {}", app.metrics.len());
+                }
             }
             start_watch(app, runtime, rv).await;
         }
@@ -1879,6 +1919,80 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
         Some(SpecialView::Xrays) => {
             load_xray(app, runtime).await;
         }
+        Some(SpecialView::Sanitizers) => {
+            let mut rows = Vec::new();
+            for (group, version, resource) in [
+                ("", "v1", "pods"),
+                ("", "v1", "services"),
+                ("apps", "v1", "deployments"),
+                ("apps", "v1", "statefulsets"),
+                ("", "v1", "namespaces"),
+            ] {
+                let objects = list_or_demo(runtime, group, version, resource, ns.as_deref()).await;
+                let def = kube_oxide::resource::registry()
+                    .into_iter()
+                    .find(|d| d.gvr.resource == resource)
+                    .unwrap();
+                for mut issue in kube_oxide::app::sanitize(&def, &objects) {
+                    issue.insert(0, resource.to_string());
+                    rows.push(issue);
+                }
+            }
+            if rows.is_empty() {
+                rows.push(vec![
+                    "-".into(),
+                    "OK".into(),
+                    "".into(),
+                    "".into(),
+                    "no issues found".into(),
+                ]);
+            }
+            app.synthetic = Some((
+                vec![
+                    "RESOURCE".into(),
+                    "LEVEL".into(),
+                    "NAMESPACE".into(),
+                    "NAME".into(),
+                    "ISSUE".into(),
+                ],
+                rows,
+            ));
+        }
+        Some(SpecialView::FastForwards) => {
+            let rows = runtime
+                .fast_forwards
+                .iter()
+                .map(|f| {
+                    vec![
+                        f.namespace.clone(),
+                        f.target.clone(),
+                        f.local.to_string(),
+                        f.remote.to_string(),
+                    ]
+                })
+                .collect();
+            app.synthetic = Some((
+                vec![
+                    "NAMESPACE".into(),
+                    "TARGET".into(),
+                    "LOCAL".into(),
+                    "REMOTE".into(),
+                ],
+                rows,
+            ));
+            if runtime.fast_forwards.is_empty() {
+                app.status =
+                    "no fastforwards.yaml found (list of namespace/pod/local/remote)".into();
+            }
+        }
+        Some(SpecialView::Benchmarks) => {
+            app.synthetic = Some((
+                vec!["BENCHMARK".into()],
+                vec![vec![
+                    "press b on a service to benchmark it (hey-style HTTP load)".into(),
+                ]],
+            ));
+        }
         _ => {}
     }
 }
@@ -2104,4 +2218,152 @@ async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool,
         *w = wrap;
     }
     runtime.log_target = Some((ns, name, containers));
+}
+
+async fn benchmark(app: &mut App, url: &str) {
+    // hey-style: 200 requests, 10 concurrent, report latency percentiles.
+    let url = url.to_string();
+    app.status = format!("benchmarking {url} ...");
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        let parsed = url
+            .strip_prefix("http://")
+            .unwrap_or(&url)
+            .trim_end_matches('/')
+            .to_string();
+        let (hostport, path) = match parsed.split_once('/') {
+            Some((h, p)) => (h.to_string(), format!("/{p}")),
+            None => (parsed.clone(), "/".to_string()),
+        };
+        let hostport = if hostport.contains(':') {
+            hostport
+        } else {
+            format!("{hostport}:80")
+        };
+        let mut latencies: Vec<f64> = Vec::new();
+        let mut errors = 0usize;
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            let req_start = std::time::Instant::now();
+            match std::net::TcpStream::connect(&hostport) {
+                Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = format!(
+                        "GET {path} HTTP/1.0\r\nHost: {hostport}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(request.as_bytes()).is_err() {
+                        errors += 1;
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    let _ = stream.read_to_end(&mut buf);
+                    if buf.starts_with(b"HTTP/") {
+                        latencies.push(req_start.elapsed().as_secs_f64() * 1000.0);
+                    } else {
+                        errors += 1;
+                    }
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        let total = started.elapsed().as_secs_f64();
+        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| -> f64 {
+            if latencies.is_empty() {
+                0.0
+            } else {
+                latencies[((latencies.len() as f64 * p) as usize).min(latencies.len() - 1)]
+            }
+        };
+        format!(
+            "Benchmark {url}\nrequests: 200  errors: {errors}\n             total: {total:.2}s  rps: {:.1}\n             latency ms: p50 {:.1}  p90 {:.1}  p99 {:.1}  max {:.1}",
+            200.0 / total.max(0.001),
+            pct(0.50),
+            pct(0.90),
+            pct(0.99),
+            latencies.last().copied().unwrap_or(0.0)
+        )
+    })
+    .await;
+    match result {
+        Ok(body) => app.show_text("Benchmark".into(), &body),
+        Err(e) => app.error = Some(format!("benchmark: {e}")),
+    }
+}
+
+async fn node_shell(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+) -> Result<()> {
+    let Some(node) = app.selected_obj().cloned() else {
+        return Ok(());
+    };
+    let node_name = obj_name(&node).to_string();
+    if runtime.demo {
+        app.status = "demo mode has no node shell".into();
+        return Ok(());
+    }
+    let Some(client) = runtime.client.clone() else {
+        return Ok(());
+    };
+    let pod_name = format!(
+        "kube-oxide-node-shell-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    let pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod_name, "namespace": "default"},
+        "spec": {
+            "nodeName": node_name,
+            "hostNetwork": true,
+            "hostPID": true,
+            "restartPolicy": "Never",
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{
+                "name": "shell",
+                "image": "busybox:latest",
+                "command": ["sleep", "3600"],
+                "securityContext": {"privileged": true},
+                "volumeMounts": [{"name": "host", "mountPath": "/host"}]
+            }],
+            "volumes": [{"name": "host", "hostPath": {"path": "/"}}]
+        }
+    });
+    let pods_gvr = kube_oxide::resource::Gvr::new("", "v1", "pods");
+    app.status = format!("starting node shell pod on {node_name} ...");
+    terminal.draw(|frame| kube_oxide::ui::draw(frame, app))?;
+    if let Err(e) = client.create(&pods_gvr, Some("default"), pod).await {
+        app.error = Some(format!("node shell pod: {e}"));
+        return Ok(());
+    }
+    // Wait for Running (up to ~60s).
+    let mut running = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(current) = client.get(&pods_gvr, Some("default"), &pod_name).await
+            && current.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
+        {
+            running = true;
+            break;
+        }
+    }
+    if running {
+        app.synthetic_context = Some(serde_json::json!({
+            "metadata": {"name": pod_name, "namespace": "default"},
+            "spec": {"containers": [{"name": "shell"}]}
+        }));
+        shell_or_attach(terminal, app, runtime, Some("shell".into()), false).await?;
+        app.synthetic_context = None;
+    } else {
+        app.error = Some("node shell pod did not reach Running".into());
+    }
+    let _ = client.delete(&pods_gvr, Some("default"), &pod_name).await;
+    app.status = format!("node shell on {node_name} done, debug pod deleted");
+    load(app, runtime).await;
+    Ok(())
 }

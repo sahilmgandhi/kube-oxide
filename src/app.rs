@@ -54,6 +54,9 @@ pub enum Mode {
         scroll: usize,
         source: Option<Box<Value>>,
         decoded: bool,
+        search: String,
+        searching: bool,
+        managed: bool,
     },
     Logs {
         title: String,
@@ -94,6 +97,7 @@ pub enum PromptKind {
     Label,
     Annotate,
     SetImage,
+    Benchmark,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +170,8 @@ pub enum Action {
     },
     SaveLogs,
     PickNamespace,
+    NodeShell,
+    Benchmark(String),
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -208,6 +214,9 @@ pub struct App {
     pub logoless: bool,
     pub crumbsless: bool,
     pub loading: bool,
+    pub keybindings: Vec<(String, String)>,
+    pub splash: bool,
+    pub gauges: String,
 }
 
 impl App {
@@ -247,6 +256,9 @@ impl App {
             logoless: false,
             crumbsless: false,
             loading: false,
+            keybindings: Vec::new(),
+            splash: false,
+            gauges: String::new(),
         }
     }
 
@@ -269,6 +281,9 @@ impl App {
                 SpecialView::Memory => "Memory".into(),
                 SpecialView::Helm => "Helm".into(),
                 SpecialView::HelmHistory => "HelmHistory".into(),
+                SpecialView::Sanitizers => "Sanitizers".into(),
+                SpecialView::FastForwards => "FastForwards".into(),
+                SpecialView::Benchmarks => "Benchmarks".into(),
                 SpecialView::Help => "Help".into(),
                 other => other.name().to_string(),
             };
@@ -505,6 +520,9 @@ impl App {
                     scroll: 0,
                     source: None,
                     decoded: false,
+                    search: String::new(),
+                    searching: false,
+                    managed: false,
                 };
                 Action::None
             }
@@ -544,7 +562,10 @@ impl App {
             | SpecialView::Cpu
             | SpecialView::Memory
             | SpecialView::Helm
-            | SpecialView::HelmHistory => {
+            | SpecialView::HelmHistory
+            | SpecialView::Sanitizers
+            | SpecialView::FastForwards
+            | SpecialView::Benchmarks => {
                 self.push_history();
                 self.special = Some(special);
                 self.selected = 0;
@@ -593,6 +614,20 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.splash {
+            self.splash = false;
+            return Action::None;
+        }
+        // Keybinding overrides: pressed key -> canonical key.
+        let pressed = key_name(key);
+        let key = match self
+            .keybindings
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(&pressed))
+        {
+            Some((_, to)) => parse_key_name(to).unwrap_or(key),
+            None => key,
+        };
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
@@ -766,10 +801,36 @@ impl App {
                     } else {
                         return self.pick_container(PickerPurpose::Shell);
                     }
+                } else if self.def.gvr.resource == "nodes" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: node shell disabled".into();
+                    } else {
+                        return Action::NodeShell;
+                    }
                 } else {
                     self.status =
                         "scale works on deployments/statefulsets/replicasets; shell works on pods"
                             .into();
+                }
+            }
+            KeyCode::Char('b') => {
+                if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
+                    let obj = self.selected_obj().cloned().unwrap();
+                    let port = obj
+                        .pointer("/spec/ports/0/port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(80);
+                    self.mode = Mode::Prompt {
+                        label: "Benchmark URL".into(),
+                        input: format!(
+                            "http://{}.{}.svc:{port}/",
+                            obj_name(&obj),
+                            obj_namespace(&obj)
+                        ),
+                        kind: PromptKind::Benchmark,
+                    };
+                } else {
+                    self.status = "benchmark (b) works on services".into();
                 }
             }
             KeyCode::Char('f') => {
@@ -1102,6 +1163,9 @@ impl App {
                 scroll: 0,
                 source: Some(Box::new(obj)),
                 decoded: false,
+                search: String::new(),
+                searching: false,
+                managed: false,
             };
         }
     }
@@ -1120,6 +1184,9 @@ impl App {
                 scroll: 0,
                 source: Some(Box::new(obj)),
                 decoded: false,
+                search: String::new(),
+                searching: false,
+                managed: false,
             };
         }
     }
@@ -1131,6 +1198,9 @@ impl App {
             scroll: 0,
             source: None,
             decoded: false,
+            search: String::new(),
+            searching: false,
+            managed: false,
         };
     }
 
@@ -1525,6 +1595,7 @@ impl App {
                 let kind = *kind;
                 self.mode = Mode::Table;
                 return match kind {
+                    PromptKind::Benchmark => Action::Benchmark(input),
                     PromptKind::SetImage => {
                         if input.contains('=') {
                             Action::Mutate(Mutation::SetImage(input))
@@ -1685,6 +1756,98 @@ impl App {
     }
 
     fn on_key_text(&mut self, key: KeyEvent) -> Action {
+        if let Mode::Text {
+            lines,
+            scroll,
+            search,
+            searching,
+            ..
+        } = &mut self.mode
+            && *searching
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    *searching = false;
+                    search.clear();
+                }
+                KeyCode::Enter => {
+                    *searching = false;
+                    if let Some(idx) = lines
+                        .iter()
+                        .position(|l| l.to_lowercase().contains(&search.to_lowercase()))
+                    {
+                        *scroll = idx;
+                    }
+                }
+                KeyCode::Backspace => {
+                    search.pop();
+                }
+                KeyCode::Char(c) => search.push(c),
+                _ => {}
+            }
+            return Action::None;
+        }
+        if key.code == KeyCode::Char('/') {
+            if let Mode::Text {
+                search, searching, ..
+            } = &mut self.mode
+            {
+                *searching = true;
+                search.clear();
+            }
+            return Action::None;
+        }
+        if matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            if let Mode::Text {
+                lines,
+                scroll,
+                search,
+                ..
+            } = &mut self.mode
+                && !search.is_empty()
+            {
+                let needle = search.to_lowercase();
+                let hits: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                    .map(|(i, _)| i)
+                    .collect();
+                let next = if key.code == KeyCode::Char('n') {
+                    hits.iter().find(|&&i| i > *scroll).or(hits.first())
+                } else {
+                    hits.iter().rev().find(|&&i| i < *scroll).or(hits.last())
+                };
+                if let Some(idx) = next {
+                    *scroll = *idx;
+                }
+            }
+            return Action::None;
+        }
+        if key.code == KeyCode::Char('m') {
+            if let Mode::Text {
+                lines,
+                source: Some(source),
+                managed,
+                ..
+            } = &mut self.mode
+            {
+                *managed = !*managed;
+                let obj = if *managed {
+                    (**source).clone()
+                } else {
+                    clean_for_display(source)
+                };
+                let yaml = serde_yaml_ng::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+                *lines = yaml.lines().map(|l| l.to_string()).collect();
+                self.status = if *managed {
+                    "managedFields shown (m to hide)".into()
+                } else {
+                    "managedFields hidden".into()
+                };
+            }
+            return Action::None;
+        }
         if key.code == KeyCode::Char('Y')
             && let Mode::Text { lines, .. } = &self.mode
         {
@@ -1905,6 +2068,7 @@ pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
             ));
         }
     }
+    lines.extend(describe_sections(def, obj));
     lines.push(String::new());
     lines.push("Status:".into());
     if let Some(status) = obj.get("status") {
@@ -1962,13 +2126,265 @@ pub fn help_lines() -> Vec<String> {
         "(apps/v1/deployments), CRDs by name, plus aliases, contexts, help,",
         "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
         "",
-        "Not yet implemented (PARITY.md): node shell, helm, xray, pulse,",
-        "helm, xray, pulse, benchmarks, image scans, plugins, skins,",
-        "hotkeys, custom views/jumps, node shell, drain/cordon, restart.",
+        "Views: :pulse :xray :rbac :helm :workloads :containers :pf",
+        "Logs: t timestamps, a all-containers, w wrap, / search, s save",
+        "Text: / search, n/N next/prev, m managedFields, x decode secret",
     ]
     .iter()
     .map(|l| l.to_string())
     .collect()
+}
+
+fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&Value>) {
+    if let Some(value) = value {
+        lines.push(String::new());
+        lines.push(format!("{title}:"));
+        let yaml = serde_yaml_ng::to_string(value).unwrap_or_default();
+        for line in yaml.lines() {
+            lines.push(format!("  {line}"));
+        }
+    }
+}
+
+/// Per-kind describe sections (kubectl describe style highlights).
+pub fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    match def.gvr.resource.as_str() {
+        "pods" => {
+            yaml_section(&mut lines, "Containers", obj.pointer("/spec/containers"));
+            yaml_section(
+                &mut lines,
+                "Init Containers",
+                obj.pointer("/spec/initContainers"),
+            );
+            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+            yaml_section(&mut lines, "Volumes", obj.pointer("/spec/volumes"));
+            if let Some(node) = obj.pointer("/spec/nodeName").and_then(Value::as_str) {
+                lines.push(format!("Node:         {node}"));
+            }
+            if let Some(ip) = obj.pointer("/status/podIP").and_then(Value::as_str) {
+                lines.push(format!("IP:           {ip}"));
+            }
+        }
+        "services" => {
+            yaml_section(&mut lines, "Ports", obj.pointer("/spec/ports"));
+            yaml_section(&mut lines, "Selector", obj.pointer("/spec/selector"));
+            if let Some(ip) = obj.pointer("/spec/clusterIP").and_then(Value::as_str) {
+                lines.push(format!("ClusterIP:    {ip}"));
+            }
+        }
+        "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
+            yaml_section(&mut lines, "Strategy", obj.pointer("/spec/strategy"));
+            yaml_section(
+                &mut lines,
+                "Pod Template Containers",
+                obj.pointer("/spec/template/spec/containers"),
+            );
+            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+        }
+        "nodes" => {
+            yaml_section(&mut lines, "Capacity", obj.pointer("/status/capacity"));
+            yaml_section(
+                &mut lines,
+                "Allocatable",
+                obj.pointer("/status/allocatable"),
+            );
+            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+            yaml_section(&mut lines, "Taints", obj.pointer("/spec/taints"));
+            yaml_section(&mut lines, "Addresses", obj.pointer("/status/addresses"));
+        }
+        "ingresses" => {
+            yaml_section(&mut lines, "Rules", obj.pointer("/spec/rules"));
+            yaml_section(&mut lines, "TLS", obj.pointer("/spec/tls"));
+            yaml_section(
+                &mut lines,
+                "Load Balancer",
+                obj.pointer("/status/loadBalancer"),
+            );
+        }
+        "persistentvolumeclaims" | "persistentvolumes" => {
+            yaml_section(&mut lines, "Capacity", obj.pointer("/status/capacity"));
+            yaml_section(&mut lines, "Access Modes", obj.pointer("/spec/accessModes"));
+            yaml_section(
+                &mut lines,
+                "Storage Class",
+                obj.pointer("/spec/storageClassName"),
+            );
+        }
+        "jobs" => {
+            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+            yaml_section(
+                &mut lines,
+                "Pod Template Containers",
+                obj.pointer("/spec/template/spec/containers"),
+            );
+        }
+        "cronjobs" => {
+            if let Some(schedule) = obj.pointer("/spec/schedule").and_then(Value::as_str) {
+                lines.push(format!("Schedule:     {schedule}"));
+            }
+            yaml_section(&mut lines, "Active Jobs", obj.pointer("/status/active"));
+        }
+        "secrets" | "configmaps" => {
+            if let Some(data) = obj.get("data").and_then(Value::as_object) {
+                lines.push(String::new());
+                lines.push("Data keys:".into());
+                for key in data.keys() {
+                    lines.push(format!("  {key}"));
+                }
+            }
+        }
+        "roles" | "clusterroles" => {
+            yaml_section(&mut lines, "Rules", obj.get("rules"));
+        }
+        "rolebindings" | "clusterrolebindings" => {
+            yaml_section(&mut lines, "Role Ref", obj.get("roleRef"));
+            yaml_section(&mut lines, "Subjects", obj.get("subjects"));
+        }
+        "horizontalpodautoscalers" => {
+            yaml_section(
+                &mut lines,
+                "Scale Target",
+                obj.pointer("/spec/scaleTargetRef"),
+            );
+            yaml_section(&mut lines, "Metrics", obj.pointer("/spec/metrics"));
+            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// Popeye-style lint checks over a set of objects. Returns issue lines.
+pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
+    let mut issues = Vec::new();
+    let mut push = |obj: &Value, level: &str, issue: &str| {
+        issues.push(vec![
+            level.to_string(),
+            crate::resource::obj_namespace(obj).to_string(),
+            crate::resource::obj_name(obj).to_string(),
+            issue.to_string(),
+        ]);
+    };
+    for obj in objects {
+        match def.gvr.resource.as_str() {
+            "pods" => {
+                if let Some(containers) = obj.pointer("/spec/containers").and_then(Value::as_array)
+                {
+                    for container in containers {
+                        let name = container.get("name").and_then(Value::as_str).unwrap_or("");
+                        let image = container.get("image").and_then(Value::as_str).unwrap_or("");
+                        if image.ends_with(":latest") || !image.contains(':') {
+                            push(
+                                obj,
+                                "WARN",
+                                &format!("container {name} uses unpinned image {image}"),
+                            );
+                        }
+                        if container.pointer("/resources/limits").is_none() {
+                            push(
+                                obj,
+                                "WARN",
+                                &format!("container {name} has no resource limits"),
+                            );
+                        }
+                        if container.pointer("/resources/requests").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no resource requests"),
+                            );
+                        }
+                        if container.get("livenessProbe").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no liveness probe"),
+                            );
+                        }
+                        if container.get("readinessProbe").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no readiness probe"),
+                            );
+                        }
+                        if container
+                            .pointer("/securityContext/runAsUser")
+                            .and_then(Value::as_u64)
+                            == Some(0)
+                        {
+                            push(obj, "WARN", &format!("container {name} runs as root"));
+                        }
+                    }
+                }
+                let restarts: u64 = obj
+                    .pointer("/status/containerStatuses")
+                    .and_then(Value::as_array)
+                    .map(|statuses| {
+                        statuses
+                            .iter()
+                            .filter_map(|s| s.get("restartCount").and_then(Value::as_u64))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                if restarts > 5 {
+                    push(obj, "WARN", &format!("high restart count ({restarts})"));
+                }
+            }
+            "services" => {
+                if obj.pointer("/spec/selector").is_none()
+                    && obj.pointer("/spec/type").and_then(Value::as_str) != Some("ExternalName")
+                {
+                    push(obj, "WARN", "service has no selector");
+                }
+            }
+            "deployments" | "statefulsets" => {
+                if obj.pointer("/spec/replicas").and_then(Value::as_u64) == Some(1) {
+                    push(obj, "INFO", "single replica (no HA)");
+                }
+                if obj
+                    .pointer("/spec/template/spec/containers/0/resources/limits")
+                    .is_none()
+                {
+                    push(obj, "WARN", "pod template has no resource limits");
+                }
+            }
+            "namespaces"
+                if obj.pointer("/status/phase").and_then(Value::as_str) == Some("Terminating") =>
+            {
+                push(obj, "WARN", "namespace stuck terminating");
+            }
+            _ => {}
+        }
+    }
+    issues
+}
+
+/// Parse "Shift-L", "Ctrl-X", or a single char into a key event.
+pub fn parse_key_name(name: &str) -> Option<KeyEvent> {
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    let (code, modifiers) = if let Some(rest) = name.strip_prefix("Ctrl-") {
+        (
+            KeyCode::Char(rest.chars().next()?.to_ascii_lowercase()),
+            KeyModifiers::CONTROL,
+        )
+    } else if let Some(rest) = name.strip_prefix("Shift-") {
+        (
+            KeyCode::Char(rest.chars().next()?.to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+        )
+    } else if name.chars().count() == 1 {
+        (KeyCode::Char(name.chars().next()?), KeyModifiers::NONE)
+    } else {
+        return None;
+    };
+    Some(KeyEvent {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
 }
 
 #[cfg(test)]
@@ -2203,6 +2619,21 @@ mod tests {
                 annotate: false,
             })
         );
+    }
+
+    #[test]
+    fn sanitize_and_describe_sections() {
+        let app = app_with_pods();
+        let pod = json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"containers": [{"name": "web", "image": "nginx:latest"}]}
+        });
+        let issues = sanitize(&app.def, std::slice::from_ref(&pod));
+        assert!(issues.iter().any(|i| i[3].contains("limits")));
+        assert!(issues.iter().any(|i| i[3].contains("unpinned")));
+        let lines = describe_lines(&app.def, &pod);
+        assert!(lines.iter().any(|l| l.starts_with("Containers:")));
+        assert_eq!(parse_key_name("Shift-L").unwrap().code, KeyCode::Char('L'));
     }
 
     #[test]

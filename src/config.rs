@@ -31,6 +31,9 @@ pub struct AppConfig {
     pub hotkeys: Vec<Hotkey>,
     pub palette: Palette,
     pub views: Vec<CustomView>,
+    pub fast_forwards: Vec<FastForward>,
+    /// key name -> replacement key name (keybindings.yaml, flat form)
+    pub keybindings: Vec<(String, String)>,
     /// Where config was loaded from, for `info`.
     pub config_path: Option<PathBuf>,
     pub aliases_path: Option<PathBuf>,
@@ -55,6 +58,8 @@ impl Default for AppConfig {
             hotkeys: Vec::new(),
             palette: Palette::default(),
             views: Vec::new(),
+            fast_forwards: Vec::new(),
+            keybindings: Vec::new(),
             config_path: None,
             aliases_path: None,
         }
@@ -110,9 +115,36 @@ impl AppConfig {
         {
             cfg.hotkeys = parse_hotkeys(&text);
         }
-        if let Some(path) = first_existing(&data_dirs(), "views.yaml") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                cfg.views = parse_views(&text);
+        if let Some(path) = first_existing(&data_dirs(), "views.yaml")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            cfg.views = parse_views(&text);
+        }
+        if let Some(path) = first_existing(&data_dirs(), "fastforwards.yaml")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            cfg.fast_forwards = parse_fast_forwards(&text);
+        }
+        if let Some(path) = first_existing(&data_dirs(), "keybindings.yaml")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            cfg.keybindings = parse_keybindings(&text);
+        }
+        // Per-context config: clusters/<cluster>/<context>/config.yaml
+        // overrides global when K9S_CONTEXT/K9S_CLUSTER identify it.
+        if let (Ok(cluster), Ok(context)) =
+            (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
+        {
+            for dir in data_dirs() {
+                let path = dir
+                    .join("clusters")
+                    .join(&cluster)
+                    .join(&context)
+                    .join("config.yaml");
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    cfg.apply_yaml(&text);
+                    break;
+                }
             }
         }
         if let Some(skin) = cfg.skin.clone() {
@@ -123,6 +155,20 @@ impl AppConfig {
             && !ns.is_empty()
         {
             cfg.default_namespace = Some(ns);
+        }
+        if let Ok(view) = std::env::var("K9S_DEFAULT_VIEW")
+            && !view.is_empty()
+        {
+            cfg.default_view = view;
+        }
+        if let Ok(skin) = std::env::var("K9S_SKIN")
+            && !skin.is_empty()
+        {
+            cfg.skin = Some(skin.clone());
+            cfg.palette = load_skin(&skin);
+        }
+        if std::env::var("K9S_READ_ONLY").is_ok_and(|v| v == "true" || v == "1") {
+            cfg.read_only = true;
         }
         cfg
     }
@@ -623,5 +669,62 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
             jumps,
         });
     }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FastForward {
+    pub namespace: String,
+    pub target: String,
+    pub local: u16,
+    pub remote: u16,
+}
+
+/// Parse `fastforwards.yaml`: list of {namespace, pod|service, local, remote}.
+pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return Vec::new();
+    };
+    let list = doc
+        .get("fastForwards")
+        .and_then(|v| v.as_sequence())
+        .or_else(|| doc.as_sequence());
+    let Some(list) = list else { return Vec::new() };
+    list.iter()
+        .filter_map(|item| {
+            Some(FastForward {
+                namespace: item
+                    .get("namespace")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    .to_string(),
+                target: item
+                    .get("pod")
+                    .or_else(|| item.get("service"))
+                    .or_else(|| item.get("target"))
+                    .and_then(|v| v.as_str())?
+                    .to_string(),
+                local: item.get("local").and_then(|v| v.as_u64())? as u16,
+                remote: item.get("remote").and_then(|v| v.as_u64())? as u16,
+            })
+        })
+        .collect()
+}
+
+/// Parse flat `keybindings.yaml`: map of pressed key -> action key.
+pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return Vec::new();
+    };
+    let map = doc
+        .get("keyBindings")
+        .and_then(|v| v.as_mapping())
+        .or_else(|| doc.as_mapping());
+    let Some(map) = map else { return Vec::new() };
+    let mut out: Vec<(String, String)> = map
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_string())))
+        .collect();
+    out.sort();
     out
 }

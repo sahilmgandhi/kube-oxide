@@ -92,6 +92,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_footer(frame, app, chunks[3]);
 
+    if app.splash {
+        draw_splash(frame);
+    }
     if matches!(app.mode, Mode::ConfirmDelete) {
         draw_confirm(frame, app);
     }
@@ -165,6 +168,14 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Color::Green
                 }),
+            ),
+            Span::styled(
+                if app.gauges.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", app.gauges)
+                },
+                Style::default().fg(dim()),
             ),
         ]),
     ];
@@ -445,10 +456,22 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
-        Mode::Text { .. } => Line::from(Span::styled(
-            "<esc/q> back  <j/k> scroll  <g/G> top/bottom  <x> decode secret  <Y> copy",
-            Style::default().fg(dim()),
-        )),
+        Mode::Text {
+            searching, search, ..
+        } => {
+            if *searching {
+                Line::from(vec![
+                    Span::styled("/", Style::default().fg(accent())),
+                    Span::raw(search.clone()),
+                    Span::styled("▌", Style::default().fg(accent())),
+                ])
+            } else {
+                Line::from(Span::styled(
+                    "<esc/q> back <j/k> scroll </> search <n/N> next/prev <m> managedFields <x> decode <Y> copy",
+                    Style::default().fg(dim()),
+                ))
+            }
+        }
         Mode::Logs {
             follow,
             searching,
@@ -587,6 +610,39 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+fn draw_splash(frame: &mut Frame) {
+    let area = frame.area();
+    let width = 46.min(area.width);
+    let height = 9.min(area.height);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    let text = vec![
+        Line::from(Span::styled(
+            "kube-oxide",
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("A Rust port of k9s"),
+        Line::from(""),
+        Line::from(Span::styled("press any key", Style::default().fg(dim()))),
+    ];
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(text)
+            .alignment(ratatui::layout::Alignment::Center)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(accent())),
+            ),
+        rect,
+    );
 }
 
 #[cfg(test)]

@@ -31,10 +31,10 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Reads k9s `aliases.yaml`; user aliases override built-ins
 - ✅ Flags: `--logFile/--logLevel`, `--request-timeout`,
   `--as/--as-group`, cert flags, `--invert`
-- 🟡 `--splashless` parsed; no splash screen yet
-- ⬜ Per-context config (`$XDG_DATA_HOME/k9s/clusters/<cluster>/<context>/`)
-- ⬜ Config hot-reload, `K9S_*` env vars beyond `K9S_DEFAULT_NAMESPACE`
-- ⬜ Shell completions (context/cluster/user/namespace)
+- ✅ Splash screen (auto-dismiss), `--splashless`
+- 🟡 Per-context config (clusters/<cluster>/<context>/config.yaml via K9S_CLUSTER/K9S_CONTEXT)
+- 🟡 `K9S_*` env (namespace/view/skin/read-only); config hot-reload not yet
+- ✅ Shell completions (`completion bash|zsh|fish|powershell|elvish`)
 
 ## Views (table)
 
@@ -52,9 +52,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Health coloring (red/yellow status), selection preserved on refresh
 - ✅ Aliases view (`:aliases`, ctrl-a), contexts view (`:ctx`, enter switches)
 - ✅ Help view (`?`)
-- 🟡 Describe: generic summary + events section; per-kind sections not yet
-- 🟡 YAML view: managedFields stripped, secret decode toggle (`x`);
-  no managed-fields toggle, no search-in-YAML
+- ✅ Describe: per-kind sections + events
+- ✅ YAML view: secret decode (`x`), managedFields toggle (`m`),
+  search (`/`, n/N)
 - ✅ Workloads view (`:workloads` aggregate, enter drills in)
 - ✅ Containers view (enter on pod, enter = logs)
 - ✅ Pulse view (`:pulse` counts/health summary)
@@ -63,10 +63,10 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - 🟡 RBAC/users/groups views (bindings/subjects); policy drill-in not yet
 - ✅ PortForwards view (`:pf`, ctrl-d stops)
 - ✅ ScreenDumps view, Dirs view, CPU/MEM views
-- ⬜ Benchmarks view (hey-style load tests), image scans/vuln view
+- 🟡 Benchmarks (`b` on service, hey-style); image scans/vuln view not yet
 - ✅ Custom views (`views.yaml` columns/sort) + resource jumps
-- ⬜ Popeye sanitizers (lint checks + report)
-- ⬜ Header CPU/MEM gauges, cluster info polish, splash screen, logo art parity
+- ✅ Popeye-style sanitizers (`:sanitize`)
+- 🟡 Header gauges (node metrics count), splash; logo art parity not yet
 
 ## Actions
 
@@ -80,9 +80,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
   (`a`), wrap (`w`), search (`/`, n/N), save (`s`); since not yet
 - ✅ Shell/exec into pod/container (`s` on pods, container picker, TTY
   passthrough + resize), attach (`a`)
-- ⬜ Node shell / SSH to node
+- ✅ Node shell (`s` on node, privileged debug pod, auto-delete)
 - ✅ Port-forward pods/services (`f`, local:remote, service→pod resolution)
-- ⬜ FastForwards config
+- ✅ FastForwards (`:ff`, fastforwards.yaml)
 - ✅ Restart rollout (ctrl-r), cordon/uncordon (`c`), drain node (`D`, evicts, skips DaemonSet/mirror)
 - ✅ Rollback (`B`), set image (`i`)
 - ✅ Kill (`K`, force delete grace 0, confirm)
@@ -106,7 +106,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
 - 🟡 Skins (`skins/*.yaml` loading + 7 bundled), `--invert`; remaining bundled skins not yet
 - ⬜ Toasts/flash messages, confirm dialogs beyond delete, dialogs generally
-- ⬜ Keybinding customization
+- 🟡 Keybinding overrides (flat keybindings.yaml)
 
 ## Testing & release
 
@@ -123,6 +123,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (7): Describe per-kind, YAML search/managed toggle,
+  sanitizers, benchmarks, node shell, fastforwards, splash, gauges,
+  keybindings, per-context config, K9S_* env, completions. 32 tests.
 - 2026-12-14 (6): Logs timestamps/all-containers/wrap/search/save,
   mouse scroll/click, namespace picker, custom views/jumps, CLI flags
   (impersonation, timeout, certs, log file), list pagination. 31 tests.

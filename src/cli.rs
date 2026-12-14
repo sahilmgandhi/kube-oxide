@@ -132,4 +132,9 @@ pub enum Sub {
     Version,
     /// Print runtime info (config, log and data locations)
     Info,
+    /// Generate shell completions
+    Completion {
+        /// Shell: bash, zsh, fish, powershell, elvish
+        shell: String,
+    },
 }
