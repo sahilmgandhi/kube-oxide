@@ -31,7 +31,8 @@ k9s-compatible subset: `:` command (`:po`, `:deploy`, `:svc`, `:ns`,
 `:ctx`, `:quit`, full GVRs like `:apps/v1/deployments`, CRDs by name),
 `/` filter (substring or `label=value`), `?` help, `j/k` move,
 `enter` drill in, `d` describe, `y` YAML, `e` edit in `$EDITOR`,
-`l` pod logs, `s` scale, `ctrl-d` delete, `0` all namespaces,
+`l` streaming pod logs, `s` shell/scale, `a` attach, `ctrl-d` delete,
+`0` all namespaces,
 `r` refresh, `ctrl-c` quit.
 
 ## Configuration

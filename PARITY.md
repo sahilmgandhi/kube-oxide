@@ -12,8 +12,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Dynamic JSON client over kube-rs (auth/TLS/exec-plugins/cloud auth)
 - ✅ Generic resource registry: GVR, scope, aliases, columns per resource
 - ✅ API discovery fallback (CRDs and unknown resources by name/GVR)
-- ✅ Polling refresh (configurable, `-r/--refresh`, `r` manual)
-- ⬜ Watch/informer-based live updates (replace polling; k9s uses informers)
+- ✅ Watch-based live updates (list + resourceVersion watch, relist on error)
+- ✅ Polling fallback refresh (configurable, `-r/--refresh`, `r` manual)
 - ⬜ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
 - ⬜ Benchmarks vs k9s: startup, memory, 10k-pod render (prove "blazing fast")
 - ⬜ Pagination/continue tokens for very large lists (currently limit=10000)
@@ -72,12 +72,13 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Delete (ctrl-d/ctrl-k, confirm dialog, read-only guard)
 - ✅ Edit in `$EDITOR` (suspend TUI, apply via replace)
 - ✅ Scale deployments/statefulsets/replicasets (`s`)
-- ✅ Pod logs (`l`, tail 500; `p` previous)
+- ✅ Pod logs (`l`, streaming follow with `f` pause/resume; `p` previous)
 - ✅ Namespace warp (enter on namespace), workload → pods (enter),
   `0` all namespaces, `:po <ns>` scoping
-- 🟡 Logs: no follow/streaming, no multi-container/all-containers,
-  no since/timestamps/wrap toggles, no log search/save
-- ⬜ Shell/exec into pod/container (`s` on pods), attach
+- 🟡 Logs: container picker done; no all-containers, since/timestamps/
+  wrap toggles, log search/save yet
+- ✅ Shell/exec into pod/container (`s` on pods, container picker, TTY
+  passthrough + resize), attach (`a`)
 - ⬜ Node shell / SSH to node
 - ⬜ Port-forward (incl. FastForwards config)
 - ⬜ Restart rollout, rollback, set image, cordon/uncordon, drain node
@@ -118,6 +119,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (2): Shell/exec + attach with container picker, streaming
+  follow logs, watch-based live updates with polling fallback. 19 tests.
 - 2026-12-14: Initial port. Core engine, TUI, CLI/config compat, demo
   mode, mock-apiserver tests. ~4.2k lines of Rust, 15 tests passing,
   clippy/fmt clean, demo TUI smoke-tested in a pty.
