@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -95,6 +95,7 @@ struct Runtime {
     watch_task: Option<tokio::task::JoinHandle<()>>,
     watch_key: String,
     forwards: Vec<Forward>,
+    log_target: Option<(String, String, Vec<String>)>,
 }
 
 struct Forward {
@@ -122,6 +123,21 @@ impl Runtime {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(path) = &cli.log_file {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                file,
+                "kube-oxide {} starting (logLevel={})",
+                env!("CARGO_PKG_VERSION"),
+                cli.log_level.as_deref().unwrap_or("info")
+            );
+        }
+    }
     let cfg = AppConfig::load();
     let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs).max(0.5);
 
@@ -178,6 +194,7 @@ async fn run(cli: Cli) -> Result<()> {
     app.favorite_namespaces = cfg.favorite_namespaces.clone();
     app.plugins = cfg.plugins.clone();
     app.hotkeys = cfg.hotkeys.clone();
+    app.views = cfg.views.clone();
     app.palette = if cli.invert {
         cfg.palette.inverted()
     } else {
@@ -197,6 +214,7 @@ async fn run(cli: Cli) -> Result<()> {
         watch_task: None,
         watch_key: String::new(),
         forwards: Vec::new(),
+        log_target: None,
     };
 
     if let Some(client) = &runtime.client {
@@ -248,17 +266,36 @@ async fn event_loop(
     loop {
         terminal.draw(|frame| kube_oxide::ui::draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(200))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind == KeyEventKind::Release {
-                continue;
+        if event::poll(Duration::from_millis(200))? {
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    let action = app.on_key(key);
+                    if handle_action(terminal, app, runtime, action).await? {
+                        return Ok(());
+                    }
+                    last_refresh = Instant::now();
+                }
+                Event::Mouse(mouse) => {
+                    let header = if app.headless { 0 } else { 5 };
+                    // Table border + header row occupy 2 lines.
+                    let row = (mouse.row as usize)
+                        .checked_sub(header + 2)
+                        .filter(|_| matches!(app.mode, Mode::Table));
+                    let action = match mouse.kind {
+                        MouseEventKind::ScrollDown => app.on_mouse(Some(true), None),
+                        MouseEventKind::ScrollUp => app.on_mouse(Some(false), None),
+                        MouseEventKind::Down(MouseButton::Left) => app.on_mouse(None, row),
+                        _ => Action::None,
+                    };
+                    if handle_action(terminal, app, runtime, action).await? {
+                        return Ok(());
+                    }
+                }
+                _ => {}
             }
-            let action = app.on_key(key);
-            if handle_action(terminal, app, runtime, action).await? {
-                return Ok(());
-            }
-            last_refresh = Instant::now();
         }
         // Streamed log lines.
         if let Some(rx) = &mut runtime.log_rx {
@@ -348,6 +385,11 @@ async fn handle_action(
                         .map(|s| s.to_string())
                 });
                 runtime.stop_logs();
+                runtime.log_target = Some((
+                    ns.clone(),
+                    name.clone(),
+                    container.clone().into_iter().collect(),
+                ));
                 if runtime.demo {
                     app.show_logs(format!("Logs {ns}/{name}"), &demo::demo_logs(&name));
                 } else if previous {
@@ -448,6 +490,48 @@ async fn handle_action(
         }
         Action::BulkDelete => {
             bulk_delete(app, runtime).await;
+            Ok(false)
+        }
+        Action::PickNamespace => {
+            let namespaces = list_or_demo(runtime, "", "v1", "namespaces", None).await;
+            let mut items = vec!["all".to_string()];
+            items.extend(
+                namespaces
+                    .iter()
+                    .map(|n| obj_name(n).to_string())
+                    .collect::<Vec<_>>(),
+            );
+            app.mode = Mode::Picker {
+                title: "Select namespace".into(),
+                items,
+                selected: 0,
+                purpose: kube_oxide::app::PickerPurpose::Namespace,
+            };
+            Ok(false)
+        }
+        Action::ReloadLogs {
+            all_containers,
+            timestamps,
+        } => {
+            reload_logs(app, runtime, all_containers, timestamps).await;
+            Ok(false)
+        }
+        Action::SaveLogs => {
+            if let Mode::Logs { title, lines, .. } = &app.mode {
+                let dir = std::env::temp_dir().join("kube-oxide-logs");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!(
+                    "logs-{}.log",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ));
+                match std::fs::write(&path, lines.join("\n")) {
+                    Ok(()) => app.status = format!("saved {title} to {}", path.display()),
+                    Err(e) => app.error = Some(format!("save logs: {e}")),
+                }
+            }
             Ok(false)
         }
         Action::EditSelected => {
@@ -1940,4 +2024,84 @@ async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         vec!["XRAY".into()],
         lines.into_iter().map(|l| vec![l]).collect(),
     ));
+}
+
+async fn reload_logs(app: &mut App, runtime: &mut Runtime, all_containers: bool, timestamps: bool) {
+    let Some((ns, name, containers)) = runtime.log_target.clone() else {
+        return;
+    };
+    let containers: Vec<String> = if all_containers {
+        app.selected_containers()
+    } else {
+        containers
+    };
+    runtime.stop_logs();
+    if runtime.demo {
+        let body = containers
+            .iter()
+            .map(|c| format!("[{c}] {}", demo::demo_logs(&name)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
+        app.show_logs(format!("Logs {ns}/{name}"), &body);
+        if let Mode::Logs {
+            timestamps: ts,
+            wrap: w,
+            ..
+        } = &mut app.mode
+        {
+            *ts = timestamps;
+            *w = wrap;
+        }
+        return;
+    }
+    let Some(client) = &runtime.client else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
+    runtime.log_rx = Some(rx);
+    let mut tasks = Vec::new();
+    for container in &containers {
+        match client
+            .pod_logs_stream(&ns, &name, Some(container), 500, timestamps)
+            .await
+        {
+            Ok(stream) => {
+                let tx = tx.clone();
+                let prefix = if containers.len() > 1 {
+                    format!("[{container}] ")
+                } else {
+                    String::new()
+                };
+                tasks.push(tokio::spawn(async move {
+                    use futures::StreamExt;
+                    use futures::io::AsyncBufReadExt;
+                    let mut lines = stream.lines();
+                    while let Some(Ok(line)) = lines.next().await {
+                        if tx.send(format!("{prefix}{line}")).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(e) => app.error = Some(format!("logs {container}: {e}")),
+        }
+    }
+    runtime.log_task = Some(tokio::spawn(async move {
+        for task in tasks {
+            let _ = task.await;
+        }
+    }));
+    let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
+    app.show_logs(format!("Logs {ns}/{name}"), "");
+    if let Mode::Logs {
+        timestamps: ts,
+        wrap: w,
+        ..
+    } = &mut app.mode
+    {
+        *ts = timestamps;
+        *w = wrap;
+    }
+    runtime.log_target = Some((ns, name, containers));
 }

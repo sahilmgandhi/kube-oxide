@@ -18,7 +18,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Benchmarks vs k9s (`scripts/benchmark.py`, results in README):
   16× smaller binary, ~29× faster startup, ~3-4.5× faster 10k-pod
   first render, ~35% less RSS (mock apiserver, 2026-12-14)
-- ⬜ Pagination/continue tokens for very large lists (currently limit=10000)
+- ✅ Pagination/continue tokens (1000/page)
 
 ## CLI & config
 
@@ -29,10 +29,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Reads k9s `config.yaml` (refreshRate, readOnly, defaultView,
   defaultNamespace, ui.skin/headless/logoless/crumbsless/splashless/mouse)
 - ✅ Reads k9s `aliases.yaml`; user aliases override built-ins
-- 🟡 Flags parsed but not yet acted on: `--logFile`, `--logLevel`,
-  `--splashless` (no splash yet),
-  `--request-timeout`, `--as/--as-group` (impersonation),
-  `--certificate-authority/--client-key/--client-certificate`
+- ✅ Flags: `--logFile/--logLevel`, `--request-timeout`,
+  `--as/--as-group`, cert flags, `--invert`
+- 🟡 `--splashless` parsed; no splash screen yet
 - ⬜ Per-context config (`$XDG_DATA_HOME/k9s/clusters/<cluster>/<context>/`)
 - ⬜ Config hot-reload, `K9S_*` env vars beyond `K9S_DEFAULT_NAMESPACE`
 - ⬜ Shell completions (context/cluster/user/namespace)
@@ -65,7 +64,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ PortForwards view (`:pf`, ctrl-d stops)
 - ✅ ScreenDumps view, Dirs view, CPU/MEM views
 - ⬜ Benchmarks view (hey-style load tests), image scans/vuln view
-- ⬜ Custom views (`views.yaml` columns), resource jumps (`jumps.yaml`)
+- ✅ Custom views (`views.yaml` columns/sort) + resource jumps
 - ⬜ Popeye sanitizers (lint checks + report)
 - ⬜ Header CPU/MEM gauges, cluster info polish, splash screen, logo art parity
 
@@ -77,8 +76,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Pod logs (`l`, streaming follow with `f` pause/resume; `p` previous)
 - ✅ Namespace warp (enter on namespace), workload → pods (enter),
   `0` all namespaces, `:po <ns>` scoping
-- 🟡 Logs: container picker done; no all-containers, since/timestamps/
-  wrap toggles, log search/save yet
+- ✅ Logs: picker, follow, previous, timestamps (`t`), all-containers
+  (`a`), wrap (`w`), search (`/`, n/N), save (`s`); since not yet
 - ✅ Shell/exec into pod/container (`s` on pods, container picker, TTY
   passthrough + resize), attach (`a`)
 - ⬜ Node shell / SSH to node
@@ -101,9 +100,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Sort column cycling (`S`), reverse (`R`)
 - ✅ Toggle header (ctrl-e) / crumbs (ctrl-g), mouse capture on/off
 - ✅ Filter: substring, `label=value`, `!inverse`, `re:regex`, `fz:fuzzy`
-- ⬜ Mouse click/scroll interaction, text selection
+- 🟡 Mouse scroll + click-to-select; text selection not yet
 - ✅ Favorite namespaces (1-9, from k9s config `favoriteNamespaces`)
-- ⬜ Namespace picker dialog
+- ✅ Namespace picker dialog (`n`)
 - ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
 - 🟡 Skins (`skins/*.yaml` loading + 7 bundled), `--invert`; remaining bundled skins not yet
 - ⬜ Toasts/flash messages, confirm dialogs beyond delete, dialogs generally
@@ -124,6 +123,9 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (6): Logs timestamps/all-containers/wrap/search/save,
+  mouse scroll/click, namespace picker, custom views/jumps, CLI flags
+  (impersonation, timeout, certs, log file), list pagination. 31 tests.
 - 2026-12-14 (5): Pulse/xray/RBAC/users/groups/dirs/screendumps/cpu/mem
   views, helm release decode, skins + invert, plugins, hotkeys, mark/
   bulk delete, label/annotate, set image, rollback. Fixed logs rendering

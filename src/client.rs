@@ -98,6 +98,27 @@ impl KubeClient {
         if let Some(ns) = &cli.namespace {
             config.default_namespace = ns.clone();
         }
+        if let Some(user) = &cli.impersonate {
+            config.auth_info.impersonate = Some(user.clone());
+        }
+        if !cli.impersonate_group.is_empty() {
+            config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
+        }
+        if let Some(timeout) = &cli.request_timeout {
+            if let Some(secs) = parse_duration_secs(timeout) {
+                config.read_timeout = Some(std::time::Duration::from_secs_f64(secs));
+                config.connect_timeout = Some(std::time::Duration::from_secs_f64(secs));
+            }
+        }
+        if let Some(path) = &cli.certificate_authority {
+            config.root_cert_file = Some(std::path::PathBuf::from(path));
+        }
+        if let Some(path) = &cli.client_certificate {
+            config.auth_info.client_certificate = Some(path.clone());
+        }
+        if let Some(path) = &cli.client_key {
+            config.auth_info.client_key = Some(path.clone());
+        }
         let cluster_url = config.cluster_url.to_string();
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config).context("building kubernetes client")?;
@@ -161,17 +182,33 @@ impl KubeClient {
         gvr: &Gvr,
         namespace: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
-        let path = format!("{}?limit=10000", gvr.collection_path(namespace));
-        let doc = self.request_json(Method::GET, &path, None).await?;
-        let rv = doc
-            .pointer("/metadata/resourceVersion")
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-        let items = doc
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let mut items = Vec::new();
+        let mut rv = None;
+        let mut cont: Option<String> = None;
+        loop {
+            let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
+            if let Some(token) = &cont {
+                path.push_str(&format!("&continue={}", url_encode(token)));
+            }
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            if rv.is_none() {
+                rv = doc
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+            }
+            if let Some(page) = doc.get("items").and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            cont = doc
+                .pointer("/metadata/continue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if cont.is_none() {
+                break;
+            }
+        }
         Ok((items, rv))
     }
 
@@ -643,5 +680,44 @@ mod quantity_tests {
         assert_eq!(parse_memory_bytes("128Mi"), 128.0 * 1024.0 * 1024.0);
         assert_eq!(format_memory(128.0 * 1024.0 * 1024.0), "128Mi");
         assert_eq!(format_memory(2.0 * 1024.0_f64.powi(3)), "2.0Gi");
+    }
+}
+
+pub fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// "30s", "2m", "500ms", or bare seconds.
+pub fn parse_duration_secs(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if let Some(v) = text.strip_suffix("ms") {
+        return v.parse::<f64>().ok().map(|v| v / 1000.0);
+    }
+    if let Some(v) = text.strip_suffix('s') {
+        return v.parse().ok();
+    }
+    if let Some(v) = text.strip_suffix('m') {
+        return v.parse::<f64>().ok().map(|v| v * 60.0);
+    }
+    text.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_and_encoding() {
+        assert_eq!(parse_duration_secs("30s"), Some(30.0));
+        assert_eq!(parse_duration_secs("2m"), Some(120.0));
+        assert_eq!(parse_duration_secs("500ms"), Some(0.5));
+        assert_eq!(url_encode("a/b+c="), "a%2Fb%2Bc%3D");
     }
 }

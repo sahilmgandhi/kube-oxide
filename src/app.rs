@@ -36,6 +36,7 @@ pub enum PickerPurpose {
     Shell,
     Attach,
     Logs,
+    Namespace,
 }
 
 #[derive(Clone, Debug)]
@@ -59,6 +60,10 @@ pub enum Mode {
         lines: Vec<String>,
         scroll: usize,
         follow: bool,
+        timestamps: bool,
+        wrap: bool,
+        search: String,
+        searching: bool,
     },
     Picker {
         title: String,
@@ -155,6 +160,12 @@ pub enum Action {
     DescribeEvents,
     RunPlugin(usize),
     BulkDelete,
+    ReloadLogs {
+        all_containers: bool,
+        timestamps: bool,
+    },
+    SaveLogs,
+    PickNamespace,
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -191,6 +202,7 @@ pub struct App {
     pub plugins: Vec<crate::config::Plugin>,
     pub hotkeys: Vec<crate::config::Hotkey>,
     pub marked: std::collections::HashSet<String>,
+    pub views: Vec<crate::config::CustomView>,
     pub metrics: std::collections::HashMap<String, (String, String)>,
     pub headless: bool,
     pub logoless: bool,
@@ -230,6 +242,7 @@ impl App {
             plugins: Vec::new(),
             hotkeys: Vec::new(),
             marked: std::collections::HashSet::new(),
+            views: Vec::new(),
             headless: false,
             logoless: false,
             crumbsless: false,
@@ -267,14 +280,42 @@ impl App {
         self.def.namespaced && self.scope == Scope::All
     }
 
+    pub fn custom_view(&self) -> Option<&crate::config::CustomView> {
+        let gvr_key = if self.def.gvr.group.is_empty() {
+            format!("{}/{}", self.def.gvr.version, self.def.gvr.resource)
+        } else {
+            format!(
+                "{}/{}/{}",
+                self.def.gvr.group, self.def.gvr.version, self.def.gvr.resource
+            )
+        };
+        self.views
+            .iter()
+            .find(|v| v.key == gvr_key || v.key == self.def.gvr.resource)
+    }
+
     pub fn columns(&self) -> Vec<String> {
         if let Some((cols, _)) = &self.synthetic {
             return cols.clone();
         }
-        columns_for(&self.def, self.all_namespaces())
+        let all: Vec<String> = columns_for(&self.def, self.all_namespaces())
             .iter()
             .map(|c| c.to_string())
-            .collect()
+            .collect();
+        if let Some(view) = self.custom_view()
+            && !view.columns.is_empty()
+        {
+            let picked: Vec<String> = view
+                .columns
+                .iter()
+                .filter(|c| all.contains(c))
+                .cloned()
+                .collect();
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+        all
     }
 
     /// Indices into `rows` after filter + sort, in display order.
@@ -651,6 +692,7 @@ impl App {
                     self.selected = count - 1;
                 }
             }
+            KeyCode::Char('n') => return Action::PickNamespace,
             KeyCode::Char('0') => {
                 self.scope = Scope::All;
                 self.status = "all namespaces".into();
@@ -1114,7 +1156,7 @@ impl App {
             0 => match purpose {
                 PickerPurpose::Shell => Action::Shell { container: None },
                 PickerPurpose::Attach => Action::Attach { container: None },
-                PickerPurpose::Logs => Action::ShowLogs {
+                PickerPurpose::Logs | PickerPurpose::Namespace => Action::ShowLogs {
                     previous: false,
                     container: None,
                 },
@@ -1124,7 +1166,7 @@ impl App {
                 match purpose {
                     PickerPurpose::Shell => Action::Shell { container },
                     PickerPurpose::Attach => Action::Attach { container },
-                    PickerPurpose::Logs => Action::ShowLogs {
+                    PickerPurpose::Namespace | PickerPurpose::Logs => Action::ShowLogs {
                         previous: false,
                         container,
                     },
@@ -1171,6 +1213,16 @@ impl App {
                         previous: false,
                         container,
                     },
+                    PickerPurpose::Namespace => {
+                        if let Some(ns) = container {
+                            self.scope = if ns == "all" {
+                                Scope::All
+                            } else {
+                                Scope::Namespace(ns)
+                            };
+                        }
+                        Action::Load
+                    }
                 };
             }
             _ => {}
@@ -1183,11 +1235,39 @@ impl App {
             lines,
             scroll,
             follow,
+            timestamps,
+            wrap,
+            search,
+            searching,
             ..
         } = &mut self.mode
         else {
             return Action::None;
         };
+        if *searching {
+            match key.code {
+                KeyCode::Esc => {
+                    *searching = false;
+                    search.clear();
+                }
+                KeyCode::Enter => {
+                    *searching = false;
+                    if let Some(idx) = lines
+                        .iter()
+                        .position(|l| l.to_lowercase().contains(&search.to_lowercase()))
+                    {
+                        *scroll = idx;
+                        *follow = false;
+                    }
+                }
+                KeyCode::Backspace => {
+                    search.pop();
+                }
+                KeyCode::Char(c) => search.push(c),
+                _ => {}
+            }
+            return Action::None;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
             KeyCode::Char('f') => {
@@ -1196,6 +1276,44 @@ impl App {
                     *scroll = lines.len().saturating_sub(1);
                 }
             }
+            KeyCode::Char('t') => {
+                *timestamps = !*timestamps;
+                return Action::ReloadLogs {
+                    all_containers: false,
+                    timestamps: *timestamps,
+                };
+            }
+            KeyCode::Char('a') => {
+                return Action::ReloadLogs {
+                    all_containers: true,
+                    timestamps: *timestamps,
+                };
+            }
+            KeyCode::Char('w') => *wrap = !*wrap,
+            KeyCode::Char('/') => {
+                *searching = true;
+                search.clear();
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if !search.is_empty() {
+                    let needle = search.to_lowercase();
+                    let range: Vec<usize> = lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if let Some(next) = if key.code == KeyCode::Char('n') {
+                        range.iter().find(|&&i| i > *scroll).or(range.first())
+                    } else {
+                        range.iter().rev().find(|&&i| i < *scroll).or(range.last())
+                    } {
+                        *scroll = *next;
+                        *follow = false;
+                    }
+                }
+            }
+            KeyCode::Char('s') => return Action::SaveLogs,
             KeyCode::Down | KeyCode::Char('j') => {
                 *follow = false;
                 if *scroll + 1 < lines.len() {
@@ -1225,6 +1343,45 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Mouse: scroll moves selection/log scroll; click selects a row.
+    pub fn on_mouse(&mut self, scroll_down: Option<bool>, click_row: Option<usize>) -> Action {
+        match &mut self.mode {
+            Mode::Logs {
+                scroll,
+                follow,
+                lines,
+                ..
+            } => {
+                if let Some(down) = scroll_down {
+                    *follow = false;
+                    if down {
+                        *scroll = (*scroll + 3).min(lines.len().saturating_sub(1));
+                    } else {
+                        *scroll = scroll.saturating_sub(3);
+                    }
+                }
+                Action::None
+            }
+            Mode::Table => {
+                if let Some(down) = scroll_down {
+                    let count = self.visible_count();
+                    if down && self.selected + 1 < count {
+                        self.selected += 1;
+                    } else if !down {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                }
+                if let Some(row) = click_row
+                    && row < self.visible_count()
+                {
+                    self.selected = row;
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
     }
 
     /// Append streamed log lines, keeping follow pinned to the bottom.
@@ -1258,6 +1415,10 @@ impl App {
             lines,
             scroll,
             follow: true,
+            timestamps: false,
+            wrap: false,
+            search: String::new(),
+            searching: false,
         };
     }
 
@@ -1396,6 +1557,22 @@ impl App {
 
     fn match_plugin_or_hotkey(&mut self, key: KeyEvent) -> Option<Action> {
         let pressed = key_name(key);
+        if let Some(view) = self.custom_view().cloned() {
+            for (jump_key, target) in &view.jumps {
+                if jump_key.eq_ignore_ascii_case(&pressed) {
+                    let name = self
+                        .target_obj()
+                        .as_ref()
+                        .map(|o| crate::resource::obj_name(o).to_string())
+                        .unwrap_or_default();
+                    let action = self.goto_command(target);
+                    if !name.is_empty() {
+                        self.filter = name;
+                    }
+                    return Some(action);
+                }
+            }
+        }
         for (idx, plugin) in self.plugins.iter().enumerate() {
             if plugin.shortcut.eq_ignore_ascii_case(&pressed)
                 && (plugin.scopes.is_empty()

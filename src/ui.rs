@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
 use crate::app::{App, Mode, Scope};
-use crate::resource::{now_unix, obj_name, row_for, row_health};
+use crate::resource::{columns_for, now_unix, obj_name, row_for, row_health};
 
 thread_local! {
     static PALETTE: std::cell::Cell<crate::config::Palette> =
@@ -70,9 +70,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
             lines,
             scroll,
             follow,
+            wrap,
+            search,
+            ..
         } => {
-            let title = format!("{title}{}", if *follow { " [follow]" } else { "" });
-            draw_text(frame, &title, lines, *scroll, chunks[1]);
+            let title = format!(
+                "{title}{}{}",
+                if *follow { " [follow]" } else { "" },
+                if search.is_empty() {
+                    String::new()
+                } else {
+                    format!(" /{search}")
+                }
+            );
+            draw_text_wrap(frame, &title, lines, *scroll, chunks[1], *wrap);
         }
         _ => draw_table(frame, app, chunks[1]),
     }
@@ -280,6 +291,20 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                 {
                     *name_cell = format!("✓ {name_cell}");
                 }
+                // Custom views: subset/reorder cells to chosen columns.
+                let full = columns_for(&app.def, app.all_namespaces());
+                let wanted = app.columns();
+                if wanted.len() != full.len() {
+                    cells = wanted
+                        .iter()
+                        .map(|col| {
+                            full.iter()
+                                .position(|c| c == col)
+                                .and_then(|idx| cells.get(idx).cloned())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                }
                 let health = row_health(&app.def, obj);
                 Row::new(
                     cells
@@ -340,6 +365,17 @@ fn status_col(app: &App) -> usize {
 }
 
 fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, area: Rect) {
+    draw_text_wrap(frame, title, lines, scroll, area, false);
+}
+
+fn draw_text_wrap(
+    frame: &mut Frame,
+    title: &str,
+    lines: &[String],
+    scroll: usize,
+    area: Rect,
+    wrap: bool,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent()))
@@ -357,7 +393,11 @@ fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, ar
         .take(height.max(1))
         .map(|l| Line::from(l.clone()))
         .collect();
-    frame.render_widget(Paragraph::new(visible).block(block), area);
+    let mut paragraph = Paragraph::new(visible).block(block);
+    if wrap {
+        paragraph = paragraph.wrap(ratatui::widgets::Wrap { trim: false });
+    }
+    frame.render_widget(paragraph, area);
 }
 
 fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
@@ -409,14 +449,29 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "<esc/q> back  <j/k> scroll  <g/G> top/bottom  <x> decode secret  <Y> copy",
             Style::default().fg(dim()),
         )),
-        Mode::Logs { follow, .. } => Line::from(Span::styled(
-            if *follow {
-                "<esc/q> back  <f> pause follow  <j/k> scroll"
+        Mode::Logs {
+            follow,
+            searching,
+            search,
+            ..
+        } => {
+            if *searching {
+                Line::from(vec![
+                    Span::styled("/", Style::default().fg(accent())),
+                    Span::raw(search.clone()),
+                    Span::styled("▌", Style::default().fg(accent())),
+                ])
             } else {
-                "<esc/q> back  <f> resume follow  <j/k> scroll  <G> bottom"
-            },
-            Style::default().fg(dim()),
-        )),
+                Line::from(Span::styled(
+                    if *follow {
+                        "<esc> back <f> pause <t> timestamps <a> all <w> wrap </> search <s> save"
+                    } else {
+                        "<esc> back <f> follow <G> bottom <t> timestamps <a> all <w> wrap </> search <n/N> next/prev <s> save"
+                    },
+                    Style::default().fg(dim()),
+                ))
+            }
+        }
         Mode::Picker { .. } => Line::from(Span::styled(
             "<enter> select  <esc> cancel",
             Style::default().fg(dim()),

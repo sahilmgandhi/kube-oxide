@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub plugins: Vec<Plugin>,
     pub hotkeys: Vec<Hotkey>,
     pub palette: Palette,
+    pub views: Vec<CustomView>,
     /// Where config was loaded from, for `info`.
     pub config_path: Option<PathBuf>,
     pub aliases_path: Option<PathBuf>,
@@ -53,6 +54,7 @@ impl Default for AppConfig {
             plugins: Vec::new(),
             hotkeys: Vec::new(),
             palette: Palette::default(),
+            views: Vec::new(),
             config_path: None,
             aliases_path: None,
         }
@@ -107,6 +109,11 @@ impl AppConfig {
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.hotkeys = parse_hotkeys(&text);
+        }
+        if let Some(path) = first_existing(&data_dirs(), "views.yaml") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                cfg.views = parse_views(&text);
+            }
         }
         if let Some(skin) = cfg.skin.clone() {
             cfg.palette = load_skin(&skin);
@@ -259,6 +266,15 @@ k9s:
         let hotkeys =
             parse_hotkeys("hotKeys:\n  shift-1:\n    description: Pods\n    command: pods\n");
         assert_eq!(hotkeys[0].command, "pods");
+    }
+
+    #[test]
+    fn parses_views() {
+        let views = parse_views(
+            "views:\n  v1/pods:\n    columns: [NAME, STATUS, AGE]\n    sortColumn: NAME:asc\n    jumps:\n      shift-p: {resource: deployments}\n",
+        );
+        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
+        assert_eq!(views[0].jumps[0].1, "deployments");
     }
 
     #[test]
@@ -543,5 +559,69 @@ pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
         });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomView {
+    /// "v1/pods", "apps/v1/deployments", or bare resource name.
+    pub key: String,
+    pub columns: Vec<String>,
+    pub sort_column: Option<String>,
+    /// (key, target resource/command)
+    pub jumps: Vec<(String, String)>,
+}
+
+/// Parse k9s `views.yaml` (custom columns, sort, jumps).
+pub fn parse_views(text: &str) -> Vec<CustomView> {
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(map) = doc
+        .get("views")
+        .and_then(|v| v.as_mapping())
+        .or_else(|| doc.as_mapping())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, spec) in map {
+        let Some(key) = key.as_str() else { continue };
+        let columns = spec
+            .get("columns")
+            .and_then(|v| v.as_sequence())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_uppercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let jumps = spec
+            .get("jumps")
+            .and_then(|v| v.as_mapping())
+            .map(|jumps| {
+                jumps
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let target = v
+                            .get("resource")
+                            .and_then(|r| r.as_str())
+                            .or_else(|| v.get("command").and_then(|r| r.as_str()))
+                            .or_else(|| v.as_str())?;
+                        Some((k.as_str()?.to_string(), target.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CustomView {
+            key: key.to_string(),
+            columns,
+            sort_column: spec
+                .get("sortColumn")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            jumps,
+        });
+    }
     out
 }
