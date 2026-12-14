@@ -10,6 +10,11 @@ repository = "https://github.com/sahilmgandhi/kube-oxide"
 name = "kube-oxide"
 path = "src/main.rs"
 
+# Short name, same binary: `ko` is to kube-oxide what `k` is to kubectl.
+[[bin]]
+name = "ko"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

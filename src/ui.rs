@@ -236,7 +236,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         .constraints([
             Constraint::Length(42),
             Constraint::Min(20),
-            Constraint::Length(24),
+            Constraint::Length(27),
         ])
         .split(area);
 
@@ -329,7 +329,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(accent()),
             )),
             Line::from(Span::styled(
-                " |_|\\_\\\\__,_|_.__/ \\___| oxide",
+                " |_|\\_\\\\__,_|_.__/ \\___|",
                 Style::default().fg(accent()),
             )),
         ];
@@ -467,10 +467,11 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|c| match c.as_str() {
             "NAME" => Constraint::Min(28),
-            "NAMESPACE" => Constraint::Length(18),
+            "NAMESPACE" => Constraint::Length(16),
             "MESSAGE" => Constraint::Min(30),
             "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
-            "STATUS" => Constraint::Length(20),
+            "STATUS" => Constraint::Length(22),
+            "CPU" | "MEM" => Constraint::Length(10),
             _ => Constraint::Length(16),
         })
         .collect();

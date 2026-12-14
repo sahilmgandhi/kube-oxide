@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1216" height="676" viewBox="0 0 1216 676" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15">
+<rect width="1216" height="676" fill="rgb(10, 12, 16)"/>
+<rect x="14" y="14" width="81" height="18" fill="rgb(0, 0, 0)"/>
+<text x="14" y="29" fill="rgb(128, 128, 128)" xml:space="preserve">Context: </text>
+<rect x="95" y="14" width="297" height="18" fill="rgb(0, 0, 0)"/>
+<text x="95" y="29" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
+<rect x="392" y="14" width="567" height="18" fill="rgb(0, 0, 0)"/>
+<text x="392" y="29" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;:&gt; command   &lt;/&gt; filter   &lt;?&gt; help   &lt;ctrl-c&gt; quit            </text>
+<rect x="959" y="14" width="225" height="18" fill="rgb(0, 0, 0)"/>
+<text x="959" y="29" fill="rgb(0, 255, 255)" xml:space="preserve">  _          _           </text>
+<text x="14" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">Cluster: </text>
+<text x="95" y="47" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
+<text x="392" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;d&gt; describe  &lt;y&gt; yaml     &lt;e&gt; edit   &lt;l&gt; logs                 </text>
+<text x="959" y="47" fill="rgb(0, 255, 255)" xml:space="preserve"> | | ___   _| |__   ___  </text>
+<text x="14" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">Namespace: </text>
+<text x="113" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">all</text>
+<text x="140" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">  K8s Rev: </text>
+<text x="239" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">demo             </text>
+<text x="392" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;s&gt; scale     &lt;0&gt; all ns   &lt;r&gt; refresh                         </text>
+<text x="959" y="65" fill="rgb(0, 255, 255)" xml:space="preserve"> | |/ / | | | '_ \ / _ \ </text>
+<text x="14" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">Mode: </text>
+<text x="68" y="83" fill="rgb(0, 205, 0)" xml:space="preserve">demo</text>
+<text x="392" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;ctrl-d&gt; delete            &lt;esc&gt; back                          </text>
+<text x="959" y="83" fill="rgb(0, 255, 255)" xml:space="preserve"> |   &lt;| |_| | |_) |  __/ </text>
+<text x="959" y="101" fill="rgb(0, 255, 255)" xml:space="preserve"> |_|\_\\__,_|_.__/ \___|</text>
+<text x="14" y="119" fill="rgb(0, 255, 255)" xml:space="preserve">┌</text>
+<text x="23" y="119" fill="rgb(0, 255, 255)" font-weight="bold" xml:space="preserve"> Describe Pod default/api-5b8f7c9d6-ghi56 </text>
+<rect x="401" y="104" width="801" height="18" fill="rgb(0, 0, 0)"/>
+<text x="401" y="119" fill="rgb(0, 255, 255)" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="14" y="137" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="137" fill="rgb(255, 255, 255)" xml:space="preserve">Name:         api-5b8f7c9d6-ghi56                                                                                                 </text>
+<text x="1193" y="137" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="155" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="155" fill="rgb(255, 255, 255)" xml:space="preserve">Namespace:    default                                                                                                             </text>
+<text x="1193" y="155" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="173" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="173" fill="rgb(255, 255, 255)" xml:space="preserve">Kind:         Pod (v1/pods)                                                                                                       </text>
+<text x="1193" y="173" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="191" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="191" fill="rgb(255, 255, 255)" xml:space="preserve">Created:      2026-12-14T09:17:30Z                                                                                                </text>
+<text x="1193" y="191" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="209" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="209" fill="rgb(255, 255, 255)" xml:space="preserve">Labels:       app=api                                                                                                             </text>
+<text x="1193" y="209" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="227" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="1193" y="227" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="245" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="245" fill="rgb(255, 255, 255)" xml:space="preserve">Containers:                                                                                                                       </text>
+<text x="1193" y="245" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="263" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="263" fill="rgb(255, 255, 255)" xml:space="preserve">  - image: api:1.2.3                                                                                                              </text>
+<text x="1193" y="263" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="281" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="281" fill="rgb(255, 255, 255)" xml:space="preserve">    name: api                                                                                                                     </text>
+<text x="1193" y="281" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="299" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="299" fill="rgb(255, 255, 255)" xml:space="preserve">    ports:                                                                                                                        </text>
+<text x="1193" y="299" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="317" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="317" fill="rgb(255, 255, 255)" xml:space="preserve">    - containerPort: 8080                                                                                                         </text>
+<text x="1193" y="317" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="335" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="335" fill="rgb(255, 255, 255)" xml:space="preserve">Node:         node-1                                                                                                              </text>
+<text x="1193" y="335" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="353" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="353" fill="rgb(255, 255, 255)" xml:space="preserve">IP:           10.0.0.17                                                                                                           </text>
+<text x="1193" y="353" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="371" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="1193" y="371" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="389" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="389" fill="rgb(255, 255, 255)" xml:space="preserve">Status:                                                                                                                           </text>
+<text x="1193" y="389" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="407" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="407" fill="rgb(255, 255, 255)" xml:space="preserve">  containerStatuses:                                                                                                              </text>
+<text x="1193" y="407" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="425" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="425" fill="rgb(255, 255, 255)" xml:space="preserve">  - image: api:1.2.3                                                                                                              </text>
+<text x="1193" y="425" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="443" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="443" fill="rgb(255, 255, 255)" xml:space="preserve">    name: api                                                                                                                     </text>
+<text x="1193" y="443" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="461" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="461" fill="rgb(255, 255, 255)" xml:space="preserve">    ready: false                                                                                                                  </text>
+<text x="1193" y="461" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="479" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="479" fill="rgb(255, 255, 255)" xml:space="preserve">    restartCount: 14                                                                                                              </text>
+<text x="1193" y="479" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="497" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="497" fill="rgb(255, 255, 255)" xml:space="preserve">    state:                                                                                                                        </text>
+<text x="1193" y="497" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="515" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="515" fill="rgb(255, 255, 255)" xml:space="preserve">      waiting:                                                                                                                    </text>
+<text x="1193" y="515" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="533" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="533" fill="rgb(255, 255, 255)" xml:space="preserve">        message: back-off 5m0s restarting failed container                                                                        </text>
+<text x="1193" y="533" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="551" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="551" fill="rgb(255, 255, 255)" xml:space="preserve">        reason: CrashLoopBackOff                                                                                                  </text>
+<text x="1193" y="551" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="569" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="569" fill="rgb(255, 255, 255)" xml:space="preserve">  hostIP: 192.168.1.10                                                                                                            </text>
+<text x="1193" y="569" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="587" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="587" fill="rgb(255, 255, 255)" xml:space="preserve">  phase: Running                                                                                                                  </text>
+<text x="1193" y="587" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="605" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
+<text x="23" y="605" fill="rgb(255, 255, 255)" xml:space="preserve">  podIP: 10.0.0.17                                                                                                                </text>
+<text x="1193" y="605" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
+<text x="14" y="623" fill="rgb(220, 220, 220)" xml:space="preserve">└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="14" y="641" fill="rgb(220, 220, 220)" xml:space="preserve">&lt;demo&gt; &lt;all&gt; &lt;pods&gt;</text>
+<text x="14" y="659" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;esc/q&gt; back &lt;j/k&gt; scroll &lt;/&gt; search &lt;n/N&gt; next/prev &lt;m&gt; managedFields &lt;x&gt; decode &lt;Y&gt; copy</text>
+</svg>

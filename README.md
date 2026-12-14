@@ -10,6 +10,11 @@ cover, and what does that buy you? The answer so far is most of it.
 isn't there yet, feature by feature. If something in k9s matters to
 you and isn't working here, that file will say so.
 
+![Pods view](docs/images/pods.svg)
+
+The binary is `kube-oxide`, and it also builds as `ko` if you want
+the short form. Same program either way.
+
 ## Try it
 
 You need a Rust toolchain. No cluster handy? Demo mode runs against
@@ -55,6 +60,18 @@ If you know k9s, you know these. The short version:
 - `b` benchmark a service, `Y` copy name, mouse scroll/click,
   double-click a row to open it, `ctrl-left/right` switch context
 - `r` refresh, `ctrl-c` quit
+
+Describe (`d`) shows the object with its events:
+
+![Describe view](docs/images/describe.svg)
+
+Logs (`l`) stream with follow on:
+
+![Logs view](docs/images/logs.svg)
+
+And `:pulse` is the at-a-glance health check:
+
+![Pulse view](docs/images/pulse.svg)
 
 ## Benchmarks
 
