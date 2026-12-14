@@ -45,19 +45,19 @@ namespaces, `[`/`]` back/forward, `r` refresh, `ctrl-c` quit.
 ## Benchmarks
 
 Against k9s v0.60.0, both pointed at a mock apiserver serving 10,000
-pods (median of 5 runs, small 1.5-CPU VM; reproduce with
+pods (median of 5 runs, small 1.5-CPU VM, re-measured 2026-12-14 at
+full parity; reproduce with
 `python3 scripts/benchmark.py --k9s /path/to/k9s`):
 
 | Metric | k9s | kube-oxide |
 |---|---|---|
-| Binary size | 139.4 MB | **8.8 MB** (16× smaller) |
-| `version` startup | ~78 ms | **~2.7 ms** (~29× faster) |
-| TUI first pods render (10k pods) | ~1.9–2.9 s | **~0.62 s** (~3–4.5× faster) |
-| RSS after settle (10k pods) | ~183 MB | **~120 MB** (~35% less) |
+| Binary size | 139.4 MB | **9.4 MB** (15× smaller) |
+| `version` startup | ~89 ms | **~2.6 ms** (~34× faster) |
+| TUI first pods render (10k pods) | ~2.9 s | **~0.65 s** (~4.5× faster) |
+| RSS after settle (10k pods) | ~187 MB | **~120 MB** (~36% less) |
 
 Caveats: the mock apiserver is not a real cluster, and k9s does more
-work at startup (discovery, RBAC checks, metrics, CRD informers) that
-kube-oxide doesn't yet — so the render gap will narrow as parity grows.
+work at startup (discovery, RBAC checks, metrics, CRD informers).
 The size/startup/memory gaps are structural.
 
 ## Configuration

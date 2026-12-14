@@ -423,7 +423,7 @@ impl KubeClient {
             container: container.map(|c| c.to_string()),
             stdin: true,
             stdout: true,
-            stderr: true,
+            stderr: false, // tty merges stderr into stdout
             tty: true,
             ..AttachParams::default()
         };
@@ -457,7 +457,7 @@ impl KubeClient {
             container: container.map(|c| c.to_string()),
             stdin: true,
             stdout: true,
-            stderr: true,
+            stderr: false, // tty merges stderr into stdout
             tty: true,
             ..AttachParams::default()
         };

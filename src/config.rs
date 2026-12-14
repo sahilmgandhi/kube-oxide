@@ -136,15 +136,23 @@ impl AppConfig {
             (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
         {
             if let Some(dir) = data_dirs().into_iter().next() {
-                let path = dir
-                    .join("clusters")
-                    .join(&cluster)
-                    .join(&context)
-                    .join("config.yaml");
+                // Cluster-level files (context-agnostic, k9s #4392)
+                // load first; per-context files override them.
+                let cluster_dir = dir.join("clusters").join(&cluster);
+                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("config.yaml")) {
+                    cfg.apply_yaml(&text);
+                }
+                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("views.yaml")) {
+                    cfg.views = parse_views(&text);
+                }
+                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("aliases.yaml")) {
+                    cfg.aliases = parse_aliases(&text);
+                }
+                let path = cluster_dir.join(&context).join("config.yaml");
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     cfg.apply_yaml(&text);
                 }
-                let ctx_dir = dir.join("clusters").join(&cluster).join(&context);
+                let ctx_dir = cluster_dir.join(&context);
                 if let Ok(text) = std::fs::read_to_string(ctx_dir.join("aliases.yaml")) {
                     cfg.aliases = parse_aliases(&text);
                 }
@@ -347,6 +355,18 @@ k9s:
         );
         assert!(bindings.contains(&("Ctrl-Q".into(), "Ctrl-C".into())));
         assert!(bindings.contains(&("Shift-D".into(), "d".into())));
+    }
+
+    #[test]
+    fn empty_config_values_do_not_panic() {
+        // k9s #4319/#4321: null entries in aliases/thresholds/config.
+        let _ = parse_aliases("aliases:\n  po:\n  svc: services\n");
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  thresholds:\n    cpu:\n      warn:\n");
+        cfg.apply_yaml("k9s:\n  ui:\n    skin:\n");
+        let _ = parse_plugins("plugins:\n  empty:\n");
+        let _ = parse_views("views:\n  v1/pods:\n");
+        let _ = parse_keybindings("keyBindings:\n  quit:\n");
     }
 
     #[test]

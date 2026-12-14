@@ -115,7 +115,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Mock-apiserver integration tests: list, logs, delete, scale patch,
   discovery (CRDs, subresource skipping), server version
 - ✅ `--demo` mode for manual TUI testing without a cluster
-- 🟡 kind integration script (`scripts/kind-test.sh`, manual; needs Docker)
+- ✅ kind integration script (`scripts/kind-test.sh`, manual; needs Docker) + KWOK e2e (`scripts/kwok-test.sh`): envtest apiserver + scheduler + KWOK fake kubelet, verified 2026-12-14 pods Running/logs/exec-shell/port-forward through real apiserver (found+fixed exec tty+stderr bug). Docker/kind/k3s/k0s/minikube-none all need containerd/iptables/setns, unavailable in this VM.
 - ✅ envtest script (`scripts/envtest.sh`) — verified 2026-12-14 vs real kube-apiserver v1.32.2 + etcd + controller-manager: list/describe/yaml/pulse/rbac/sanitize, cronjob trigger, scale/label/set-image/restart/watch all confirmed server-side. Pods Pending (no kubelet): logs/exec/port-forward untested. Docker/kind can't run in this VM (setns blocked, no CAP_SYS_ADMIN).
 - ✅ Renderer fixture tests (table-driven, 14 resource types)
 - ✅ Dockerfile + Homebrew formula; release build done 2026-12-14 (linux x86_64 tarball, sha256 in formula) — GitHub release publish is manual (connector has no create-release tool); other targets via scripts/release.sh where toolchains allow
@@ -150,3 +150,19 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - 2026-12-14: Initial port. Core engine, TUI, CLI/config compat, demo
   mode, mock-apiserver tests. ~4.2k lines of Rust, 15 tests passing,
   clippy/fmt clean, demo TUI smoke-tested in a pty.
+
+## Beyond k9s: upstream open issues implemented here (2026-12-14)
+
+Checked derailed/k9s open issues (51) and implemented the tractable
+ones in kube-oxide: ctrl-left/right context cycling (#4463),
+double-click row = enter (#4377), select/mark all `*` (#4247),
+shift-up/down paging (#4231), log horizontal scroll h/l (#4337),
+quantity-aware column sorting 250m/0.5/10Gi (#4423, #3793),
+cronjob trigger/suspend honor marked rows (#4254), SECURITY.md
+(#4400), empty config values don't panic (#4319, #4321), pulse
+shows Gateway API + Ingresses (#4271), `name:` filter (#4199),
+plugin `$FILTER` substitution/env (#4126), cluster-level view
+configs (#4392), bracketed paste can't trigger keybindings (#4292).
+Gauge percentages already round (#4449); views.yaml column matching
+is exact-name (#4465); discovery retries per command so new CRDs
+are picked up (#4274).

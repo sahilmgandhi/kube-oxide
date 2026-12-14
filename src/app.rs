@@ -66,6 +66,7 @@ pub enum Mode {
         timestamps: bool,
         wrap: bool,
         since_seconds: Option<u64>,
+        h_offset: usize,
         search: String,
         searching: bool,
     },
@@ -185,6 +186,7 @@ pub enum Action {
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
+    CycleContext(i32),
 }
 
 pub struct App {
@@ -739,6 +741,15 @@ impl App {
             KeyCode::Char('[') => return self.go_back(),
             KeyCode::Char(']') => return self.go_forward(),
             KeyCode::Char('-') => return self.go_back(),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = (self.selected + 20).min(count - 1);
+                }
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.selected = self.selected.saturating_sub(20);
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 let count = self.visible_count();
                 if count > 0 && self.selected + 1 < count {
@@ -756,6 +767,12 @@ impl App {
             }
             KeyCode::PageUp => {
                 self.selected = self.selected.saturating_sub(20);
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Action::CycleContext(1);
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Action::CycleContext(-1);
             }
             KeyCode::Char('g') => self.selected = 0,
             KeyCode::Char('G') => {
@@ -924,6 +941,24 @@ impl App {
                 }
                 self.status =
                     "no favorite namespaces configured (k9s config favoriteNamespaces)".into();
+            }
+            KeyCode::Char('*') => {
+                // Mark/unmark all visible rows (k9s #4247 select-all).
+                let visible: Vec<String> = self
+                    .visible_indices()
+                    .iter()
+                    .map(|&i| object_key(&self.rows[i]))
+                    .collect();
+                if visible.iter().all(|k| self.marked.contains(k)) && !visible.is_empty() {
+                    for k in &visible {
+                        self.marked.remove(k);
+                    }
+                } else {
+                    for k in visible {
+                        self.marked.insert(k);
+                    }
+                }
+                self.status = format!("{} marked", self.marked.len());
             }
             KeyCode::Char(' ') => {
                 if let Some(obj) = self.selected_obj().cloned() {
@@ -1385,6 +1420,7 @@ impl App {
             timestamps,
             wrap,
             since_seconds,
+            h_offset,
             search,
             searching,
             ..
@@ -1440,6 +1476,8 @@ impl App {
                 };
             }
             KeyCode::Char('w') => *wrap = !*wrap,
+            KeyCode::Char('l') | KeyCode::Right => *h_offset += 20,
+            KeyCode::Char('h') | KeyCode::Left => *h_offset = h_offset.saturating_sub(20),
             KeyCode::Char('1') => {
                 // Cycle since window: all -> 1m -> 5m -> 15m -> 1h -> all.
                 *since_seconds = match *since_seconds {
@@ -1624,6 +1662,7 @@ impl App {
             timestamps: false,
             wrap: false,
             since_seconds: None,
+            h_offset: 0,
             search: String::new(),
             searching: false,
         };
@@ -2147,9 +2186,29 @@ fn object_key(obj: &Value) -> String {
     format!("{}/{}", obj_namespace(obj), obj_name(obj))
 }
 
+/// Parse a k8s-ish quantity for sorting: 250m, 0.5, 10Gi, 128Mi, 50%.
+fn parse_quantity(s: &str) -> Option<f64> {
+    let s = s.trim().trim_end_matches('%');
+    for (suffix, mult) in [
+        ("Ki", 1024.0),
+        ("Mi", 1024.0_f64.powi(2)),
+        ("Gi", 1024.0_f64.powi(3)),
+        ("Ti", 1024.0_f64.powi(4)),
+        ("K", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("m", 0.001),
+    ] {
+        if let Some(num) = s.strip_suffix(suffix) {
+            return num.parse::<f64>().ok().map(|v| v * mult);
+        }
+    }
+    s.parse::<f64>().ok()
+}
+
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<i64>(), b.parse::<i64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
+    match (parse_quantity(a), parse_quantity(b)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
         _ => a.cmp(b),
     }
 }
@@ -2270,7 +2329,8 @@ pub fn help_lines() -> Vec<String> {
         "Views: :pulse :xray :rbac :helm :workloads :containers :pf",
         "Logs: t timestamps, a all-containers, w wrap, / search, s save, 1 since",
         "b benchmark service   mouse: scroll/click, drag-select in text/logs",
-        "ctrl-u clear input",
+        "ctrl-u clear input   * mark all   shift-up/down page",
+        "ctrl-left/right cycle contexts   double-click row = enter",
         "Text: / search, n/N next/prev, m managedFields, x decode secret",
     ]
     .iter()

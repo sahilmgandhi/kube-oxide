@@ -257,6 +257,9 @@ fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Bracketed paste: pasted text arrives as one event, so it can't
+    // trigger keybindings like the scale dialog (k9s #4292).
+    let _ = execute!(stdout, crossterm::event::EnableBracketedPaste);
     if mouse {
         execute!(stdout, crossterm::event::EnableMouseCapture)?;
     }
@@ -272,6 +275,10 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mouse: bo
             crossterm::event::DisableMouseCapture
         )?;
     }
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
@@ -288,6 +295,7 @@ async fn event_loop(
     let mut toast_until: Option<Instant> = None;
     let mut last_config_mtime = config_mtime();
     let mut last_refresh = Instant::now();
+    let mut last_click: Option<(Instant, usize)> = None;
     loop {
         if app.splash && Instant::now() >= splash_until {
             app.splash = false;
@@ -330,6 +338,20 @@ async fn event_loop(
                     }
                     last_refresh = Instant::now();
                 }
+                Event::Paste(text) => {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    match &mut app.mode {
+                        Mode::Command { input }
+                        | Mode::Filter { input }
+                        | Mode::Prompt { input, .. } => input.push_str(&clean),
+                        _ => {}
+                    }
+                    if matches!(app.mode, Mode::Filter { .. })
+                        && let Mode::Filter { input } = &app.mode
+                    {
+                        app.filter = input.clone();
+                    }
+                }
                 Event::Mouse(mouse) => {
                     let header = if app.headless { 0 } else { 5 };
                     // Table border + header row occupy 2 lines.
@@ -353,7 +375,26 @@ async fn event_loop(
                         MouseEventKind::ScrollUp => app.on_mouse(Some(false), None),
                         MouseEventKind::Down(MouseButton::Left) => match text_line {
                             Some(line) => app.mouse_select(line, 0),
-                            None => app.on_mouse(None, row),
+                            None => {
+                                // Double-click row = Enter (k9s #4377).
+                                let now = Instant::now();
+                                let double = matches!(
+                                    (last_click, row),
+                                    (Some((at, r)), Some(cur))
+                                        if r == cur
+                                            && now.duration_since(at)
+                                                < Duration::from_millis(400)
+                                );
+                                last_click = row.map(|r| (now, r));
+                                if double {
+                                    app.on_key(crossterm::event::KeyEvent::new(
+                                        crossterm::event::KeyCode::Enter,
+                                        crossterm::event::KeyModifiers::NONE,
+                                    ))
+                                } else {
+                                    app.on_mouse(None, row)
+                                }
+                            }
                         },
                         MouseEventKind::Drag(MouseButton::Left) => match text_line {
                             Some(line) => app.mouse_select(line, 1),
@@ -658,6 +699,27 @@ async fn handle_action(
             }
             Ok(false)
         }
+        Action::CycleContext(dir) => {
+            // Ctrl-Left/Right cycles kubeconfig contexts (k9s #4463).
+            let contexts = list_contexts(&runtime.cli);
+            if contexts.len() > 1 {
+                let cur = contexts
+                    .iter()
+                    .position(|c| c.name == app.context_name)
+                    .unwrap_or(0) as i32;
+                let next = (cur + dir).rem_euclid(contexts.len() as i32) as usize;
+                let name = contexts[next].name.clone();
+                return Box::pin(handle_action(
+                    terminal,
+                    app,
+                    runtime,
+                    Action::SwitchContext(name),
+                ))
+                .await;
+            }
+            app.status = "only one context".into();
+            Ok(false)
+        }
         Action::SwitchContext(name) => {
             if runtime.demo {
                 app.status = "context switching needs a real kubeconfig".into();
@@ -949,6 +1011,10 @@ async fn edit_selected(
 
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
@@ -1083,6 +1149,10 @@ async fn shell_or_attach(
     })?;
 
     // Suspend TUI; keep raw mode so keystrokes pass through untouched.
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     println!(
@@ -1466,9 +1536,35 @@ async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
 }
 
 async fn apply_mutation(app: &mut App, runtime: &mut Runtime, mutation: Mutation) {
+    // Cronjob trigger/suspend honor marked rows (k9s #4254).
+    if matches!(
+        mutation,
+        Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob
+    ) && !app.marked.is_empty()
+    {
+        let objects = app.marked_objects();
+        let count = objects.len();
+        for obj in objects {
+            apply_mutation_to(app, runtime, mutation.clone(), obj, false).await;
+        }
+        app.marked.clear();
+        app.status = format!("{} {count} marked cronjobs", mutation.label());
+        load(app, runtime).await;
+        return;
+    }
     let Some(obj) = app.target_obj() else {
         return;
     };
+    apply_mutation_to(app, runtime, mutation, obj, true).await;
+}
+
+async fn apply_mutation_to(
+    app: &mut App,
+    runtime: &mut Runtime,
+    mutation: Mutation,
+    obj: serde_json::Value,
+    reload: bool,
+) {
     let ns = obj_namespace(&obj).to_string();
     let name = obj_name(&obj).to_string();
     let label = mutation.label();
@@ -1719,7 +1815,9 @@ async fn apply_mutation(app: &mut App, runtime: &mut Runtime, mutation: Mutation
         Ok(message) => app.status = message,
         Err(e) => app.error = Some(format!("{label} {name}: {e}")),
     }
-    load(app, runtime).await;
+    if reload {
+        load(app, runtime).await;
+    }
 }
 
 async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
@@ -1786,6 +1884,7 @@ async fn run_plugin(
             .replace("$CONTEXT", &app.context_name)
             .replace("$IMAGE", &image)
             .replace("$RESOURCE_NAME", &app.def.gvr.resource)
+            .replace("$FILTER", &app.filter)
     };
     let command = substitute(&plugin.command);
     let args: Vec<String> = plugin.args.iter().map(|a| substitute(a)).collect();
@@ -1794,7 +1893,8 @@ async fn run_plugin(
         cmd.args(&args)
             .env("NAME", &name)
             .env("NAMESPACE", &namespace)
-            .env("CONTEXT", &app.context_name);
+            .env("CONTEXT", &app.context_name)
+            .env("FILTER", &app.filter);
         match cmd.output().await {
             Ok(output) => {
                 let body = format!(
@@ -1810,6 +1910,10 @@ async fn run_plugin(
     }
     // Foreground: suspend TUI, run attached, resume.
     disable_raw_mode()?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     let status = std::process::Command::new(&command)
         .args(&args)
@@ -1867,13 +1971,48 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
                 .iter()
                 .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("Warning"))
                 .count();
-            let rows = vec![
+            let mut rows = vec![
                 vec!["Pods".into(), format!("{running}/{} running", pods.len())],
                 vec!["Nodes".into(), format!("{}", nodes.len())],
                 vec!["Namespaces".into(), format!("{}", namespaces.len())],
                 vec!["Deployments".into(), format!("{}", deployments.len())],
                 vec!["Warning events".into(), format!("{warnings}")],
             ];
+            // Gateway API alongside Ingress (k9s #4271); absent CRDs
+            // list empty and are omitted.
+            let gateways = list_or_demo(
+                runtime,
+                "gateway.networking.k8s.io",
+                "v1",
+                "gateways",
+                ns.as_deref(),
+            )
+            .await;
+            if !gateways.is_empty() {
+                rows.push(vec!["Gateways".into(), format!("{}", gateways.len())]);
+            }
+            let routes = list_or_demo(
+                runtime,
+                "gateway.networking.k8s.io",
+                "v1",
+                "httproutes",
+                ns.as_deref(),
+            )
+            .await;
+            if !routes.is_empty() {
+                rows.push(vec!["HTTPRoutes".into(), format!("{}", routes.len())]);
+            }
+            let ingresses = list_or_demo(
+                runtime,
+                "networking.k8s.io",
+                "v1",
+                "ingresses",
+                ns.as_deref(),
+            )
+            .await;
+            if !ingresses.is_empty() {
+                rows.push(vec!["Ingresses".into(), format!("{}", ingresses.len())]);
+            }
             app.synthetic = Some((vec!["RESOURCE".into(), "STATUS".into()], rows));
         }
         Some(SpecialView::Cpu) | Some(SpecialView::Memory) => {

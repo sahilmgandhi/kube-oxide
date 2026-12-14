@@ -71,6 +71,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             scroll,
             follow,
             wrap,
+            h_offset,
             search,
             ..
         } => {
@@ -83,7 +84,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     format!(" /{search}")
                 }
             );
-            draw_text_wrap(frame, &title, lines, *scroll, chunks[1], *wrap);
+            draw_text_wrap(frame, &title, lines, *scroll, chunks[1], *wrap, *h_offset);
         }
         _ => draw_table(frame, app, chunks[1]),
     }
@@ -398,7 +399,7 @@ fn status_col(app: &App) -> usize {
 }
 
 fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, area: Rect) {
-    draw_text_wrap(frame, title, lines, scroll, area, false);
+    draw_text_wrap(frame, title, lines, scroll, area, false, 0);
 }
 
 fn draw_text_wrap(
@@ -408,6 +409,7 @@ fn draw_text_wrap(
     scroll: usize,
     area: Rect,
     wrap: bool,
+    h_offset: usize,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -424,7 +426,7 @@ fn draw_text_wrap(
         .iter()
         .skip(start)
         .take(height.max(1))
-        .map(|l| Line::from(l.clone()))
+        .map(|l| Line::from(l.chars().skip(h_offset).collect::<String>()))
         .collect();
     let mut paragraph = Paragraph::new(visible).block(block);
     if wrap {

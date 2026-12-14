@@ -1230,6 +1230,12 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
             haystacks.push(v.as_str().unwrap_or("").to_string());
         }
     }
+    // Name-only filter: "name:web" (k9s #4199).
+    if let Some(pattern) = f.strip_prefix("name:") {
+        return obj_name(obj)
+            .to_lowercase()
+            .contains(&pattern.trim().to_lowercase());
+    }
     // Regex: "re:^web-.*$"
     if let Some(pattern) = f.strip_prefix("re:") {
         return regex::Regex::new(pattern)
@@ -1496,6 +1502,8 @@ mod tests {
         assert!(matches_filter(&obj, "re:^web-.*"));
         assert!(!matches_filter(&obj, "re:^api-"));
         assert!(matches_filter(&obj, "fz:wb1"));
+        assert!(matches_filter(&obj, "name:web"));
+        assert!(!matches_filter(&obj, "name:prod"));
         assert!(!matches_filter(&obj, "fz:xyz"));
     }
 }
