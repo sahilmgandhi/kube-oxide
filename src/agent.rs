@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Agent-friendly surface: structured, non-interactive queries shared by
+//! the CLI subcommands (`list`, `get`, `describe`, `logs`, `pulse`, ...)
+//! and the MCP stdio server (`mcp`). Everything returns JSON values so
+//! agents never parse terminal output. Mutations require `write: true`
+//! (CLI `--write` / `mcp --write`); read-only is the default.
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+use crate::client::KubeClient;
+use crate::demo;
+use crate::resource::{
+    Gvr, Resolved, ResourceDef, columns_for, matches_filter, obj_name, obj_namespace, registry,
+    resolve, row_for,
+};
+
+pub struct Agent {
+    pub client: Option<KubeClient>,
+    pub demo: bool,
+    pub write: bool,
+    pub aliases: Vec<(String, String)>,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Strip noise agents don't need (managedFields is huge).
+fn clean(mut obj: Value) -> Value {
+    if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        meta.remove("managedFields");
+    }
+    obj
+}
+
+impl Agent {
+    pub fn resolve_def(&self, resource: &str) -> Result<ResourceDef> {
+        match resolve(resource, &self.aliases) {
+            Some(Resolved::Resource(def)) => Ok(def),
+            Some(Resolved::Dynamic(gvr)) => Ok(ResourceDef {
+                kind: gvr.resource.clone(),
+                namespaced: true,
+                aliases: &[],
+                gvr,
+            }),
+            Some(Resolved::Special(_)) => {
+                bail!("{resource} is a special view; use pulse/sanitize/top instead")
+            }
+            None => bail!(
+                "unknown resource {resource:?}; try `resources` for the catalog or a full GVR like apps/v1/deployments"
+            ),
+        }
+    }
+
+    async fn list_objects(&self, def: &ResourceDef, namespace: Option<&str>) -> Result<Vec<Value>> {
+        let ns = if def.namespaced { namespace } else { None };
+        if self.demo {
+            let mut items = demo::demo_objects(&def.gvr);
+            if let Some(ns) = ns {
+                items.retain(|o| obj_namespace(o) == ns);
+            }
+            return Ok(items);
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection (use --demo or a kubeconfig)"))?;
+        match client.list(&def.gvr, ns).await {
+            Ok(items) => Ok(items),
+            // Cluster-scoped fallback for discovered CRDs guessed namespaced.
+            Err(e) if ns.is_some() => client
+                .list(&def.gvr, None)
+                .await
+                .map_err(|_| anyhow::anyhow!("list {}: {e}", def.gvr.resource)),
+            Err(e) => Err(anyhow::anyhow!("list {}: {e}", def.gvr.resource)),
+        }
+    }
+
+    /// Catalog of known resources + aliases, for agent discovery.
+    pub fn resources(&self) -> Value {
+        let items: Vec<Value> = registry()
+            .iter()
+            .map(|def| {
+                json!({
+                    "resource": def.gvr.resource,
+                    "group": def.gvr.group,
+                    "version": def.gvr.version,
+                    "kind": def.kind,
+                    "namespaced": def.namespaced,
+                    "aliases": def.aliases,
+                })
+            })
+            .collect();
+        json!({"resources": items, "count": items.len()})
+    }
+
+    pub async fn list(
+        &self,
+        resource: &str,
+        namespace: Option<&str>,
+        filter: Option<&str>,
+        raw: bool,
+    ) -> Result<Value> {
+        let def = self.resolve_def(resource)?;
+        let mut items = self.list_objects(&def, namespace).await?;
+        if let Some(filter) = filter {
+            items.retain(|o| matches_filter(o, filter));
+        }
+        let all_ns = namespace.is_none() && def.namespaced;
+        let columns = columns_for(&def, all_ns);
+        let now = now_secs();
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|obj| {
+                let cells = row_for(&def, obj, all_ns, now);
+                let mut map = serde_json::Map::new();
+                for (col, cell) in columns.iter().zip(cells.iter()) {
+                    map.insert(col.to_lowercase(), json!(cell));
+                }
+                let mut row = json!({
+                    "namespace": obj_namespace(obj),
+                    "name": obj_name(obj),
+                    "columns": Value::Object(map),
+                });
+                if raw {
+                    row["object"] = clean(obj.clone());
+                }
+                row
+            })
+            .collect();
+        Ok(json!({
+            "resource": def.gvr.resource,
+            "group": def.gvr.group,
+            "version": def.gvr.version,
+            "kind": def.kind,
+            "namespace": namespace,
+            "count": rows.len(),
+            "items": rows,
+        }))
+    }
+
+    pub async fn get(&self, resource: &str, namespace: Option<&str>, name: &str) -> Result<Value> {
+        let def = self.resolve_def(resource)?;
+        if self.demo {
+            let items = self.list_objects(&def, namespace).await?;
+            let found = items
+                .into_iter()
+                .find(|o| obj_name(o) == name)
+                .ok_or_else(|| anyhow::anyhow!("{} {name} not found (demo)", def.gvr.resource))?;
+            return Ok(clean(found));
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
+        let ns = if def.namespaced { namespace } else { None };
+        Ok(clean(client.get(&def.gvr, ns, name).await?))
+    }
+
+    pub async fn describe(
+        &self,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Value> {
+        let def = self.resolve_def(resource)?;
+        let obj = self.get(resource, namespace, name).await?;
+        let lines = crate::app::describe_lines(&def, &obj);
+        // Related events, like kubectl describe.
+        let mut events = Vec::new();
+        if !self.demo
+            && let Some(client) = &self.client
+        {
+            let gvr = Gvr::new("", "v1", "events");
+            let selector = format!("involvedObject.name={name}");
+            if let Ok(found) = client.list_field_selector(&gvr, namespace, &selector).await {
+                events = found.iter().map(|e| clean(e.clone())).collect();
+            }
+        }
+        Ok(json!({
+            "resource": def.gvr.resource,
+            "namespace": obj_namespace(&obj),
+            "name": obj_name(&obj),
+            "describe": lines.join("\n"),
+            "events": events,
+            "object": obj,
+        }))
+    }
+
+    pub async fn logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let text = if self.demo {
+            demo::demo_logs(pod)
+        } else {
+            let client = self
+                .client
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
+            client
+                .pod_logs(namespace, pod, container, tail, previous, since_seconds)
+                .await?
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        Ok(json!({
+            "namespace": namespace,
+            "pod": pod,
+            "container": container,
+            "line_count": lines.len(),
+            "lines": lines,
+        }))
+    }
+
+    pub async fn events(&self, namespace: Option<&str>, warnings_only: bool) -> Result<Value> {
+        let def = self.resolve_def("events")?;
+        let mut items = self.list_objects(&def, namespace).await?;
+        if warnings_only {
+            items.retain(|e| e.get("type").and_then(|v| v.as_str()) == Some("Warning"));
+        }
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|e| {
+                json!({
+                    "namespace": obj_namespace(e),
+                    "type": e.get("type"),
+                    "reason": e.get("reason"),
+                    "message": e.get("message"),
+                    "object": e.pointer("/involvedObject/name"),
+                    "count": e.get("count"),
+                    "last_seen": e.get("lastTimestamp").or_else(|| e.get("eventTime")),
+                })
+            })
+            .collect();
+        Ok(json!({"count": rows.len(), "events": rows}))
+    }
+
+    pub async fn pulse(&self, namespace: Option<&str>) -> Result<Value> {
+        let count = |resource: &str, ns: Option<&str>| {
+            let resource = resource.to_string();
+            let ns = ns.map(|s| s.to_string());
+            async move {
+                match self.resolve_def(&resource) {
+                    Ok(def) => self
+                        .list_objects(&def, ns.as_deref())
+                        .await
+                        .map(|v| v.len())
+                        .unwrap_or(0),
+                    Err(_) => 0,
+                }
+            }
+        };
+        let pods_def = self.resolve_def("pods")?;
+        let pods = self.list_objects(&pods_def, namespace).await?;
+        let running = pods
+            .iter()
+            .filter(|p| p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+            .count();
+        let warnings = self.events(namespace, true).await?["count"]
+            .as_u64()
+            .unwrap_or(0);
+        Ok(json!({
+            "namespace": namespace,
+            "pods": {"running": running, "total": pods.len()},
+            "nodes": count("nodes", None).await,
+            "namespaces": count("namespaces", None).await,
+            "deployments": count("deployments", namespace).await,
+            "services": count("services", namespace).await,
+            "warning_events": warnings,
+        }))
+    }
+
+    /// Popeye-style findings as structured data.
+    pub async fn sanitize(&self, namespace: Option<&str>) -> Result<Value> {
+        let pods_def = self.resolve_def("pods")?;
+        let pods = self.list_objects(&pods_def, namespace).await?;
+        let mut findings = Vec::new();
+        for pod in &pods {
+            let ns = obj_namespace(pod);
+            let name = obj_name(pod);
+            let containers = pod
+                .pointer("/spec/containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for c in &containers {
+                let cname = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let image = c.get("image").and_then(|v| v.as_str()).unwrap_or("");
+                let mut add = |issue: &str| {
+                    findings.push(json!({
+                        "namespace": ns, "pod": name, "container": cname, "issue": issue,
+                    }));
+                };
+                if !image.contains(':') || image.ends_with(":latest") {
+                    add("image unpinned or :latest");
+                }
+                if c.pointer("/resources/limits").is_none() {
+                    add("no resource limits");
+                }
+                if c.pointer("/resources/requests").is_none() {
+                    add("no resource requests");
+                }
+                if c.get("livenessProbe").is_none() && c.get("readinessProbe").is_none() {
+                    add("no probes");
+                }
+                if c.pointer("/securityContext/runAsUser")
+                    .and_then(|v| v.as_u64())
+                    == Some(0)
+                {
+                    add("runs as root");
+                }
+            }
+            let restarts: u64 = pod
+                .pointer("/status/containerStatuses")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.get("restartCount").and_then(|v| v.as_u64()))
+                        .sum()
+                })
+                .unwrap_or(0);
+            if restarts >= 5 {
+                findings.push(json!({
+                    "namespace": ns, "pod": name, "container": null,
+                    "issue": format!("{restarts} restarts"),
+                }));
+            }
+        }
+        Ok(json!({"count": findings.len(), "findings": findings}))
+    }
+
+    fn require_write(&self) -> Result<()> {
+        if self.write || self.demo {
+            Ok(())
+        } else {
+            bail!("read-only: restart/scale/delete need --write (CLI) or `mcp --write`")
+        }
+    }
+
+    pub async fn scale(
+        &self,
+        resource: &str,
+        namespace: &str,
+        name: &str,
+        replicas: u64,
+    ) -> Result<Value> {
+        self.require_write()?;
+        let def = self.resolve_def(resource)?;
+        if self.demo {
+            return Ok(json!({"scaled": name, "replicas": replicas, "demo": true}));
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
+        let patch = json!({"spec": {"replicas": replicas}});
+        client
+            .merge_patch(&def.gvr, Some(namespace), name, patch)
+            .await?;
+        Ok(json!({"scaled": name, "namespace": namespace, "replicas": replicas}))
+    }
+
+    pub async fn restart(&self, resource: &str, namespace: &str, name: &str) -> Result<Value> {
+        self.require_write()?;
+        let def = self.resolve_def(resource)?;
+        if self.demo {
+            return Ok(json!({"restarted": name, "demo": true}));
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
+        let patch = json!({
+            "spec": {"template": {"metadata": {"annotations": {
+                "kubectl.kubernetes.io/restartedAt": now_secs().to_string()
+            }}}}
+        });
+        client
+            .merge_patch(&def.gvr, Some(namespace), name, patch)
+            .await?;
+        Ok(json!({"restarted": name, "namespace": namespace}))
+    }
+
+    pub async fn delete(
+        &self,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Value> {
+        self.require_write()?;
+        let def = self.resolve_def(resource)?;
+        if self.demo {
+            return Ok(json!({"deleted": name, "demo": true}));
+        }
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
+        let ns = if def.namespaced { namespace } else { None };
+        client.delete(&def.gvr, ns, name).await?;
+        Ok(json!({"deleted": name, "namespace": namespace}))
+    }
+}
+
+/// MCP tool definitions (name, description, input schema, write-gated).
+pub fn mcp_tools(write: bool) -> Vec<Value> {
+    let ns = json!({"type": "string", "description": "namespace; omit for all namespaces"});
+    let mut tools = vec![
+        json!({"name": "resources", "description": "Catalog of known Kubernetes resources, kinds, aliases. Call first to discover what can be listed.",
+               "inputSchema": {"type": "object", "properties": {}}}),
+        json!({"name": "list", "description": "List resources as structured rows (same columns as the k9s table). Resource accepts aliases (po, deploy), names, kinds, or full GVR (apps/v1/deployments). Filter supports substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse.",
+               "inputSchema": {"type": "object", "required": ["resource"], "properties": {
+                   "resource": {"type": "string"}, "namespace": ns,
+                   "filter": {"type": "string"}, "raw": {"type": "boolean", "description": "include full objects"}}}}),
+        json!({"name": "get", "description": "Get one object as JSON (managedFields stripped).",
+               "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
+                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+        json!({"name": "describe", "description": "kubectl-style describe text plus related events and the object.",
+               "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
+                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+        json!({"name": "logs", "description": "Pod logs as an array of lines.",
+               "inputSchema": {"type": "object", "required": ["namespace", "pod"], "properties": {
+                   "namespace": {"type": "string"}, "pod": {"type": "string"},
+                   "container": {"type": "string"}, "tail": {"type": "integer", "default": 200},
+                   "previous": {"type": "boolean"}, "since_seconds": {"type": "integer"}}}}),
+        json!({"name": "events", "description": "Cluster events; warnings_only filters to Warning type.",
+               "inputSchema": {"type": "object", "properties": {
+                   "namespace": ns, "warnings_only": {"type": "boolean"}}}}),
+        json!({"name": "pulse", "description": "Cluster health summary: pods running/total, nodes, namespaces, deployments, services, warning events.",
+               "inputSchema": {"type": "object", "properties": {"namespace": ns}}}),
+        json!({"name": "sanitize", "description": "Popeye-style findings: unpinned images, missing limits/requests/probes, root containers, high restarts.",
+               "inputSchema": {"type": "object", "properties": {"namespace": ns}}}),
+    ];
+    if write {
+        tools.push(json!({"name": "scale", "description": "Scale a workload (merge patch spec.replicas).",
+               "inputSchema": {"type": "object", "required": ["resource", "namespace", "name", "replicas"], "properties": {
+                   "resource": {"type": "string"}, "namespace": {"type": "string"},
+                   "name": {"type": "string"}, "replicas": {"type": "integer"}}}}));
+        tools.push(json!({"name": "restart", "description": "Rollout-restart a workload via restartedAt annotation.",
+               "inputSchema": {"type": "object", "required": ["resource", "namespace", "name"], "properties": {
+                   "resource": {"type": "string"}, "namespace": {"type": "string"}, "name": {"type": "string"}}}}));
+        tools.push(
+            json!({"name": "delete", "description": "Delete one object.",
+               "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
+                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+        );
+    }
+    tools
+}
+
+impl Agent {
+    /// Dispatch one MCP tool call.
+    pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        let s = |key: &str| args.get(key).and_then(|v| v.as_str());
+        let req =
+            |key: &str| s(key).ok_or_else(|| anyhow::anyhow!("missing required argument {key:?}"));
+        match name {
+            "resources" => Ok(self.resources()),
+            "list" => {
+                self.list(
+                    req("resource")?,
+                    s("namespace"),
+                    s("filter"),
+                    args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false),
+                )
+                .await
+            }
+            "get" => {
+                self.get(req("resource")?, s("namespace"), req("name")?)
+                    .await
+            }
+            "describe" => {
+                self.describe(req("resource")?, s("namespace"), req("name")?)
+                    .await
+            }
+            "logs" => {
+                self.logs(
+                    req("namespace")?,
+                    req("pod")?,
+                    s("container"),
+                    args.get("tail").and_then(|v| v.as_u64()).unwrap_or(200) as u32,
+                    args.get("previous")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    args.get("since_seconds").and_then(|v| v.as_u64()),
+                )
+                .await
+            }
+            "events" => {
+                self.events(
+                    s("namespace"),
+                    args.get("warnings_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                )
+                .await
+            }
+            "pulse" => self.pulse(s("namespace")).await,
+            "sanitize" => self.sanitize(s("namespace")).await,
+            "scale" => {
+                self.scale(
+                    req("resource")?,
+                    req("namespace")?,
+                    req("name")?,
+                    args.get("replicas")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| anyhow::anyhow!("missing required argument \"replicas\""))?,
+                )
+                .await
+            }
+            "restart" => {
+                self.restart(req("resource")?, req("namespace")?, req("name")?)
+                    .await
+            }
+            "delete" => {
+                self.delete(req("resource")?, s("namespace"), req("name")?)
+                    .await
+            }
+            other => bail!("unknown tool {other:?}"),
+        }
+    }
+}
+
+/// MCP server over stdio: newline-delimited JSON-RPC 2.0.
+/// Handles initialize, ping, tools/list, tools/call.
+pub async fn run_mcp(agent: Agent) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        // Notifications (no id) need no reply.
+        let Some(id) = id else { continue };
+        let result: Result<Value> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "kube-oxide",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": "Kubernetes cluster access via kube-oxide (k9s port). Start with `resources` to discover kinds, `pulse` for health, `list`/`describe`/`logs` to investigate. Mutations only exist when started with --write.",
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": mcp_tools(agent.write || agent.demo)})),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match agent.call_tool(name, &args).await {
+                    Ok(value) => Ok(json!({
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string_pretty(&value)
+                                .unwrap_or_else(|_| value.to_string()),
+                        }],
+                        "structuredContent": value,
+                        "isError": false,
+                    })),
+                    Err(e) => Ok(json!({
+                        "content": [{"type": "text", "text": format!("error: {e:#}")}],
+                        "isError": true,
+                    })),
+                }
+            }
+            other => Err(anyhow::anyhow!("method not found: {other}")),
+        };
+        let response = match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(e) => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": format!("{e:#}")},
+            }),
+        };
+        writeln!(stdout, "{response}")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_agent() -> Agent {
+        Agent {
+            client: None,
+            demo: true,
+            write: false,
+            aliases: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn demo_list_and_pulse() {
+        let agent = demo_agent();
+        let list = agent.list("po", None, None, false).await.unwrap();
+        assert_eq!(list["resource"], "pods");
+        assert!(list["count"].as_u64().unwrap() >= 3);
+        assert!(list["items"][0]["columns"]["status"].is_string());
+        let filtered = agent
+            .list("pods", None, Some("name:web"), false)
+            .await
+            .unwrap();
+        assert!(filtered["count"].as_u64().unwrap() >= 1);
+        let pulse = agent.pulse(None).await.unwrap();
+        assert!(pulse["pods"]["total"].as_u64().unwrap() >= 3);
+    }
+
+    #[tokio::test]
+    async fn write_gated_without_write() {
+        let agent = Agent {
+            client: None,
+            demo: false,
+            write: false,
+            aliases: Vec::new(),
+        };
+        assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
+        assert!(mcp_tools(false).iter().all(|t| t["name"] != "delete"));
+        assert!(mcp_tools(true).iter().any(|t| t["name"] == "delete"));
+    }
+
+    #[tokio::test]
+    async fn tool_dispatch() {
+        let agent = demo_agent();
+        let out = agent
+            .call_tool("list", &json!({"resource": "deployments"}))
+            .await
+            .unwrap();
+        assert_eq!(out["resource"], "deployments");
+        assert!(agent.call_tool("nope", &json!({})).await.is_err());
+        assert!(agent.call_tool("list", &json!({})).await.is_err());
+    }
+}

@@ -53,9 +53,147 @@ async fn main() -> Result<()> {
             );
             return Ok(());
         }
+        Some(_) => {
+            return run_agent_command(&cli).await;
+        }
         None => {}
     }
     run(cli).await
+}
+
+/// Non-interactive agent commands + MCP server. JSON by default;
+/// errors go to stderr as JSON with a non-zero exit.
+async fn run_agent_command(cli: &Cli) -> Result<()> {
+    let cfg = AppConfig::load();
+    let client = if cli.demo {
+        None
+    } else {
+        Some(KubeClient::connect(cli).await?)
+    };
+    let agent = kube_oxide::agent::Agent {
+        client,
+        demo: cli.demo,
+        write: cli.write,
+        aliases: cfg.aliases.clone(),
+    };
+    let ns = if cli.all_namespaces {
+        None
+    } else {
+        cli.namespace.as_deref()
+    };
+    let default_ns = cli.namespace.as_deref().unwrap_or("default");
+    let (value, output) = match &cli.subcommand {
+        Some(Sub::List {
+            resource,
+            filter,
+            raw,
+            output,
+        }) => (
+            agent.list(resource, ns, filter.as_deref(), *raw).await,
+            output.clone(),
+        ),
+        Some(Sub::Get {
+            resource,
+            name,
+            output,
+        }) => (agent.get(resource, ns, name).await, output.clone()),
+        Some(Sub::Describe {
+            resource,
+            name,
+            output,
+        }) => (agent.describe(resource, ns, name).await, output.clone()),
+        Some(Sub::Logs {
+            pod,
+            container,
+            tail,
+            previous,
+            since_seconds,
+            output,
+        }) => (
+            agent
+                .logs(
+                    default_ns,
+                    pod,
+                    container.as_deref(),
+                    *tail,
+                    *previous,
+                    *since_seconds,
+                )
+                .await,
+            output.clone(),
+        ),
+        Some(Sub::Events {
+            warnings_only,
+            output,
+        }) => (agent.events(ns, *warnings_only).await, output.clone()),
+        Some(Sub::Pulse { output }) => (agent.pulse(ns).await, output.clone()),
+        Some(Sub::Sanitize { output }) => (agent.sanitize(ns).await, output.clone()),
+        Some(Sub::Resources { output }) => (Ok(agent.resources()), output.clone()),
+        Some(Sub::Scale {
+            resource,
+            name,
+            replicas,
+        }) => (
+            agent.scale(resource, default_ns, name, *replicas).await,
+            "json".into(),
+        ),
+        Some(Sub::Restart { resource, name }) => (
+            agent.restart(resource, default_ns, name).await,
+            "json".into(),
+        ),
+        Some(Sub::Delete { resource, name }) => {
+            (agent.delete(resource, ns, name).await, "json".into())
+        }
+        Some(Sub::Mcp) => return kube_oxide::agent::run_mcp(agent).await,
+        _ => unreachable!("handled above"),
+    };
+    match value {
+        Ok(value) => {
+            print_agent_output(&value, &output)?;
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
+    match output {
+        "json" => println!("{}", serde_json::to_string_pretty(value)?),
+        "yaml" => print!("{}", serde_yaml_ng::to_string(value)?),
+        "table" => {
+            if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    let cols = item
+                        .get("columns")
+                        .and_then(|c| c.as_object())
+                        .map(|m| {
+                            m.values()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join("  ")
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{}/{}  {}",
+                        item["namespace"].as_str().unwrap_or(""),
+                        item["name"].as_str().unwrap_or(""),
+                        cols
+                    );
+                }
+            } else if let Some(lines) = value.get("lines").and_then(|v| v.as_array()) {
+                for line in lines {
+                    println!("{}", line.as_str().unwrap_or(""));
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(value)?);
+            }
+        }
+        other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
+    }
+    Ok(())
 }
 
 fn print_info(cli: &Cli) {

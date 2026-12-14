@@ -173,3 +173,11 @@ conflict warning (#4234), port-forward binds IPv4+IPv6 loopback
 Gauge percentages already round (#4449); views.yaml column matching
 is exact-name (#4465); discovery retries per command so new CRDs
 are picked up (#4274).
+
+## Beyond k9s: agent surface (2026-12-14)
+
+Non-interactive CLI (`list/get/describe/logs/events/pulse/sanitize/
+resources/scale/restart/delete`, JSON default, `-o yaml|table`,
+JSON errors + non-zero exit, global flags anywhere) and an MCP stdio
+server (`kube-oxide mcp`, read-only unless `--write`) sharing one
+query layer (`src/agent.rs`).

@@ -5,6 +5,7 @@
 //! port is k9s master @ abdf5a7 (2026-12-12); re-sync that file whenever
 //! upstream moves.
 
+pub mod agent;
 pub mod app;
 pub mod cli;
 pub mod client;

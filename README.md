@@ -60,6 +60,50 @@ Caveats: the mock apiserver is not a real cluster, and k9s does more
 work at startup (discovery, RBAC checks, metrics, CRD informers).
 The size/startup/memory gaps are structural.
 
+## For AI agents
+
+kube-oxide is agent-friendly: no terminal scraping, structured data
+everywhere, read-only by default.
+
+**CLI** (JSON by default, `-o yaml|table` also available; global
+flags like `-A`, `-n`, `--demo`, `--write` work before or after the
+subcommand; errors are JSON on stderr with a non-zero exit):
+
+```sh
+kube-oxide resources                    # catalog: kinds, aliases, GVRs
+kube-oxide pulse                        # cluster health summary
+kube-oxide list po -A --filter name:web # rows with k9s table columns
+kube-oxide list deploy --raw            # include full objects
+kube-oxide describe pod web-abc         # describe text + events + object
+kube-oxide logs web-abc -n default --tail 100
+kube-oxide events --warnings-only
+kube-oxide sanitize                     # Popeye-style findings
+kube-oxide --write scale deploy web 3   # mutations need --write
+kube-oxide --demo list po               # no cluster needed
+```
+
+Filters match the TUI: substring, `label=value`, `name:foo`,
+`re:regex`, `fz:fuzzy`, `!inverse`. Resources accept aliases (`po`),
+names, kinds, or full GVRs (`apps/v1/deployments`).
+
+**MCP server** (stdio, for Claude Code / Cursor / any MCP client):
+
+```json
+{
+  "mcpServers": {
+    "kube-oxide": {
+      "command": "kube-oxide",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Tools: `resources`, `list`, `get`, `describe`, `logs`, `events`,
+`pulse`, `sanitize`. Add `"--write"` to args to also expose
+`scale`, `restart`, `delete`. Without it the server cannot mutate
+the cluster. `--demo` serves demo data, handy for trying it out.
+
 ## Configuration
 
 Existing k9s config carries over: kube-oxide reads

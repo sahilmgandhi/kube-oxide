@@ -46,7 +46,7 @@ pub struct Cli {
     pub invert: bool,
 
     /// Launch in all namespaces
-    #[arg(short = 'A', long = "all-namespaces")]
+    #[arg(short = 'A', long = "all-namespaces", global = true)]
     pub all_namespaces: bool,
 
     /// Overrides the default resource to load when the application launches
@@ -54,11 +54,11 @@ pub struct Cli {
     pub command: Option<String>,
 
     /// Sets readOnly mode by overriding readOnly configuration setting
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub readonly: bool,
 
     /// Sets write mode by overriding the readOnly configuration setting
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub write: bool,
 
     /// Sets a path to a dir for screen dumps
@@ -66,7 +66,7 @@ pub struct Cli {
     pub screen_dump_dir: Option<String>,
 
     /// Path to the kubeconfig file to use for CLI requests
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub kubeconfig: Option<String>,
 
     /// The length of time to wait before giving up on a single server request
@@ -74,7 +74,7 @@ pub struct Cli {
     pub request_timeout: Option<String>,
 
     /// The name of the kubeconfig context to use
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub context: Option<String>,
 
     /// The name of the kubeconfig cluster to use
@@ -86,7 +86,7 @@ pub struct Cli {
     pub user: Option<String>,
 
     /// If present, the namespace scope for this CLI request
-    #[arg(short = 'n', long)]
+    #[arg(short = 'n', long, global = true)]
     pub namespace: Option<String>,
 
     /// Username to impersonate for the operation
@@ -119,7 +119,7 @@ pub struct Cli {
 
     /// Run against built-in demo data instead of a cluster
     /// (kube-oxide extra; k9s has no equivalent)
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub demo: bool,
 
     #[command(subcommand)]
@@ -137,4 +137,80 @@ pub enum Sub {
         /// Shell: bash, zsh, fish, powershell, elvish
         shell: String,
     },
+    /// List resources as structured data (agent-friendly, no TUI)
+    List {
+        /// Resource: alias (po), name, kind, or GVR (apps/v1/deployments)
+        resource: String,
+        /// Filter: substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse
+        #[arg(long)]
+        filter: Option<String>,
+        /// Include full objects
+        #[arg(long)]
+        raw: bool,
+        /// Output format: json (default), yaml, table
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Get one object as JSON/YAML
+    Get {
+        resource: String,
+        name: String,
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Describe one object (text + events + object)
+    Describe {
+        resource: String,
+        name: String,
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Pod logs as structured lines
+    Logs {
+        pod: String,
+        #[arg(short = 'c', long)]
+        container: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        tail: u32,
+        #[arg(long)]
+        previous: bool,
+        #[arg(long = "since-seconds")]
+        since_seconds: Option<u64>,
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Cluster events
+    Events {
+        #[arg(long)]
+        warnings_only: bool,
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Cluster health summary
+    Pulse {
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Popeye-style findings
+    Sanitize {
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Catalog of known resources and aliases
+    Resources {
+        #[arg(short = 'o', long = "output", default_value = "json")]
+        output: String,
+    },
+    /// Scale a workload (needs --write)
+    Scale {
+        resource: String,
+        name: String,
+        replicas: u64,
+    },
+    /// Rollout-restart a workload (needs --write)
+    Restart { resource: String, name: String },
+    /// Delete one object (needs --write)
+    Delete { resource: String, name: String },
+    /// MCP server over stdio for AI agents (read-only unless --write)
+    Mcp,
 }

@@ -38,3 +38,5 @@ done, partial, and still to do — update it in the same commit as the work.
 - `src/ui.rs` — ratatui rendering, k9s-style layout.
 - `src/config.rs` — reads k9s config/aliases so existing setups carry over.
 - `src/demo.rs` — built-in demo data (`--demo`).
+- `src/agent.rs` — agent surface: structured CLI subcommands + MCP
+  stdio server (`kube-oxide mcp`), read-only unless `--write`.
