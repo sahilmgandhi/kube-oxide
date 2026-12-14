@@ -20,8 +20,84 @@ thread_local! {
         }) };
 }
 
+/// Truecolor support: COLORTERM, known modern terminals (Ghostty/
+/// cmux/Rex, kitty, WezTerm...), or multiplexer env hints. Inside
+/// tmux/screen without it, quantize skin colors to the xterm 256
+/// palette ourselves instead of letting the multiplexer guess
+/// (k9s #4285: skin hex colors mangled under TERM=tmux-256color).
+fn truecolor() -> bool {
+    use std::sync::OnceLock;
+    static TRUECOLOR: OnceLock<bool> = OnceLock::new();
+    *TRUECOLOR.get_or_init(|| {
+        if matches!(
+            std::env::var("COLORTERM").as_deref(),
+            Ok("truecolor") | Ok("24bit")
+        ) {
+            return true;
+        }
+        if std::env::var_os("REX_BLOCK").is_some()
+            || std::env::var_os("REX_SERVER").is_some()
+            || std::env::var_os("CMUX_WORKSPACE_ID").is_some()
+            || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        {
+            return true;
+        }
+        let term = std::env::var("TERM").unwrap_or_default();
+        [
+            "ghostty",
+            "kitty",
+            "wezterm",
+            "alacritty",
+            "foot",
+            "contour",
+            "rio",
+            "direct",
+        ]
+        .iter()
+        .any(|name| term.contains(name))
+    })
+}
+
+/// Nearest xterm 256-color index for an RGB triple.
+fn quantize_256((r, g, b): (u8, u8, u8)) -> u8 {
+    let cube = |v: u8| -> (u8, u8) {
+        // (index 0-5, level)
+        let levels = [0u8, 95, 135, 175, 215, 255];
+        let mut best = 0;
+        for (i, level) in levels.iter().enumerate() {
+            if v.abs_diff(*level) < v.abs_diff(levels[best]) {
+                best = i;
+            }
+        }
+        (best as u8, levels[best])
+    };
+    let (ri, rl) = cube(r);
+    let (gi, gl) = cube(g);
+    let (bi, bl) = cube(b);
+    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
+    let cube_dist = (r as i32 - rl as i32).pow(2)
+        + (g as i32 - gl as i32).pow(2)
+        + (b as i32 - bl as i32).pow(2);
+    // Grayscale ramp 232-255, levels 8 + 10*i.
+    let gray_avg = (r as u16 + g as u16 + b as u16) / 3;
+    let gi2 = ((gray_avg.saturating_sub(8) + 5) / 10).min(23) as u8;
+    let gray_level = 8 + 10 * gi2 as u16;
+    let gray_dist = (r as i32 - gray_level as i32).pow(2)
+        + (g as i32 - gray_level as i32).pow(2)
+        + (b as i32 - gray_level as i32).pow(2);
+    if gray_dist < cube_dist {
+        232 + gi2
+    } else {
+        cube_idx
+    }
+}
+
 fn rgb(c: (u8, u8, u8)) -> Color {
-    Color::Rgb(c.0, c.1, c.2)
+    if truecolor() {
+        Color::Rgb(c.0, c.1, c.2)
+    } else {
+        Color::Indexed(quantize_256(c))
+    }
 }
 fn accent() -> Color {
     PALETTE.with(|p| rgb(p.get().accent))
@@ -705,6 +781,14 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    #[test]
+    fn quantize_256_basics() {
+        assert_eq!(quantize_256((0, 0, 0)), 16);
+        assert_eq!(quantize_256((255, 255, 255)), 231);
+        assert_eq!(quantize_256((255, 0, 0)), 196);
+        assert_eq!(quantize_256((128, 128, 128)), 244);
+    }
 
     #[test]
     fn renders_pod_table() {

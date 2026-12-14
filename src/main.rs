@@ -483,6 +483,7 @@ async fn event_loop(
     let mut last_config_mtime = config_mtime();
     let mut last_refresh = Instant::now();
     let mut last_click: Option<(Instant, usize)> = None;
+    let mut last_title = String::new();
     loop {
         if app.splash && Instant::now() >= splash_until {
             app.splash = false;
@@ -511,6 +512,24 @@ async fn event_loop(
             app.palette = cfg.palette;
             runtime.fast_forwards = cfg.fast_forwards.clone();
             app.set_toast("config reloaded".into());
+        }
+        // Pane/window title for multiplexers (tmux, cmux, Rex):
+        // context + view + namespace, updated only on change.
+        let title = format!(
+            "kube-oxide {} {} {}",
+            app.context_name,
+            app.title(),
+            match &app.scope {
+                Scope::All => "all-namespaces".to_string(),
+                Scope::Namespace(ns) => ns.clone(),
+            }
+        );
+        if title != last_title {
+            use std::io::Write;
+            let clean: String = title.chars().filter(|c| !c.is_control()).collect();
+            let _ = write!(io::stdout(), "\x1b]2;{clean}\x07");
+            let _ = io::stdout().flush();
+            last_title = title;
         }
         terminal.draw(|frame| kube_oxide::ui::draw(frame, app))?;
 
@@ -1788,7 +1807,20 @@ fn copy_osc52(text: &str) {
         });
     }
     let mut out = std::io::stdout();
-    let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+    // Inside tmux/screen, wrap in DCS passthrough so the sequence
+    // reaches the outer terminal even when the multiplexer isn't
+    // configured to forward OSC 52 (set-clipboard). cmux/Rex speak
+    // OSC 52 natively and need no wrapping.
+    if std::env::var_os("TMUX").is_some() {
+        let _ = write!(out, "\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\");
+    } else if std::env::var("TERM")
+        .map(|term| term.starts_with("screen"))
+        .unwrap_or(false)
+    {
+        let _ = write!(out, "\x1bP\x1b]52;c;{encoded}\x07\x1b\\");
+    } else {
+        let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+    }
     let _ = out.flush();
 }
 

@@ -121,6 +121,34 @@ Secret values are redacted in this output by default. Pass
 `--show-secrets` on the CLI, or `show_secrets: true` on an MCP call
 against a `--write` server, if you actually need them.
 
+## Terminal multiplexers
+
+kube-oxide runs fine inside tmux, cmux, and Rex. A few things worth
+knowing:
+
+- The pane title follows you: `kube-oxide <context> <view>
+  <namespace>`, updated as you move around.
+- Copy (`Y`, or drag-select in YAML/log views) uses OSC 52, so it
+  lands on your local clipboard even over SSH. Inside tmux the
+  sequence is wrapped in DCS passthrough, so it works even without
+  `set-clipboard on`. cmux and Rex handle OSC 52 natively.
+- Colors: if your terminal reports truecolor (`COLORTERM`, Ghostty/
+  cmux/Rex, kitty, WezTerm), skin colors are sent as-is. Inside
+  tmux or screen without truecolor, they're quantized to the
+  nearest xterm 256 color instead of being mangled. For full color
+  in tmux, the usual config helps:
+
+  ```tmux
+  set -g default-terminal "tmux-256color"
+  set -as terminal-features ",xterm*:RGB"
+  set -g mouse on
+  set -g set-clipboard on
+  ```
+
+- Mouse, bracketed paste, and resize all work. In tmux, mouse
+  support needs `set -g mouse on`; hold Shift while dragging if you
+  want tmux's own selection instead of kube-oxide's.
+
 ## Configuration
 
 Your existing k9s setup carries over. kube-oxide reads

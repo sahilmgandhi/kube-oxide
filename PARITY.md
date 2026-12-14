@@ -205,3 +205,10 @@ VM): no known vulnerabilities. Two informational notices: ring
 (RUSTSEC-2024-0449, unmaintained). Migrating YAML parsing to a
 maintained safe-Rust parser (saphyr/serde-saphyr) is worth doing at
 some point; it parses config files and edited object YAML.
+
+Terminal multiplexers 2026-12-14: verified in tmux 3.4 (render,
+keys, resize, copy, title). OSC 52 wrapped in DCS passthrough inside
+tmux/screen; pane title tracks context/view/namespace; skin colors
+quantized to xterm-256 when no truecolor (COLORTERM/Ghostty/cmux/Rex
+detected). cmux/Rex are libghostty-based and speak OSC 52 + truecolor
+natively; not testable from this VM.
