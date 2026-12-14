@@ -66,7 +66,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Benchmarks (`b` on service), image scans (`:scans`, trivy/grype)
 - ✅ Custom views (`views.yaml` columns/sort) + resource jumps
 - ✅ Popeye-style sanitizers (`:sanitize`)
-- ✅ Header CPU/MEM gauges (% of allocatable), splash; logo art not yet
+- ✅ Header CPU/MEM gauges (% of allocatable), splash
 
 ## Actions
 
@@ -77,7 +77,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Namespace warp (enter on namespace), workload → pods (enter),
   `0` all namespaces, `:po <ns>` scoping
 - ✅ Logs: picker, follow, previous, timestamps (`t`), all-containers
-  (`a`), wrap (`w`), search (`/`, n/N), save (`s`); since not yet
+  (`a`), wrap (`w`), search (`/`, n/N), save (`s`); since window (`1` cycles 1m/5m/15m/1h)
 - ✅ Shell/exec into pod/container (`s` on pods, container picker, TTY
   passthrough + resize), attach (`a`)
 - ✅ Node shell (`s` on node, privileged debug pod, auto-delete)

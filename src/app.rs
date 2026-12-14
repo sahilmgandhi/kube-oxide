@@ -649,6 +649,24 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        // ctrl-u clears any text input (command/filter/prompt/scale/pf).
+        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match &mut self.mode {
+                Mode::Command { input }
+                | Mode::Filter { input }
+                | Mode::Scale { input }
+                | Mode::PortForward { input }
+                | Mode::Prompt { input, .. } => {
+                    input.clear();
+                    if matches!(self.mode, Mode::Filter { .. }) {
+                        self.filter.clear();
+                        self.clamp_selection();
+                    }
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
         match &self.mode {
             Mode::Command { .. } => return self.on_key_command(key),
             Mode::Filter { .. } => return self.on_key_filter(key),
@@ -2250,7 +2268,9 @@ pub fn help_lines() -> Vec<String> {
         "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
         "",
         "Views: :pulse :xray :rbac :helm :workloads :containers :pf",
-        "Logs: t timestamps, a all-containers, w wrap, / search, s save",
+        "Logs: t timestamps, a all-containers, w wrap, / search, s save, 1 since",
+        "b benchmark service   mouse: scroll/click, drag-select in text/logs",
+        "ctrl-u clear input",
         "Text: / search, n/N next/prev, m managedFields, x decode secret",
     ]
     .iter()
