@@ -103,6 +103,9 @@ Tools: `resources`, `list`, `get`, `describe`, `logs`, `events`,
 `pulse`, `sanitize`. Add `"--write"` to args to also expose
 `scale`, `restart`, `delete`. Without it the server cannot mutate
 the cluster. `--demo` serves demo data, handy for trying it out.
+Secret values are redacted in agent output by default; opt in with
+`--show-secrets` (CLI) or `show_secrets: true` on MCP calls made
+against a `--write` server.
 
 ## Configuration
 

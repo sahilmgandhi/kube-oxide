@@ -137,37 +137,36 @@ impl AppConfig {
         // overrides global when K9S_CONTEXT/K9S_CLUSTER identify it.
         if let (Ok(cluster), Ok(context)) =
             (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
+            && let Some(dir) = data_dirs().into_iter().next()
         {
-            if let Some(dir) = data_dirs().into_iter().next() {
-                // Cluster-level files (context-agnostic, k9s #4392)
-                // load first; per-context files override them.
-                let cluster_dir = dir.join("clusters").join(&cluster);
-                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("config.yaml")) {
-                    cfg.apply_yaml(&text);
-                }
-                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("views.yaml")) {
-                    cfg.views = parse_views(&text);
-                }
-                if let Ok(text) = std::fs::read_to_string(cluster_dir.join("aliases.yaml")) {
-                    cfg.aliases = parse_aliases(&text);
-                }
-                let path = cluster_dir.join(&context).join("config.yaml");
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    cfg.apply_yaml(&text);
-                }
-                let ctx_dir = cluster_dir.join(&context);
-                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("aliases.yaml")) {
-                    cfg.aliases = parse_aliases(&text);
-                }
-                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("plugins.yaml")) {
-                    cfg.plugins = parse_plugins(&text);
-                }
-                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("views.yaml")) {
-                    cfg.views = parse_views(&text);
-                }
-                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("keybindings.yaml")) {
-                    cfg.keybindings = parse_keybindings(&text);
-                }
+            // Cluster-level files (context-agnostic, k9s #4392)
+            // load first; per-context files override them.
+            let cluster_dir = dir.join("clusters").join(&cluster);
+            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("config.yaml")) {
+                cfg.apply_yaml(&text);
+            }
+            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("views.yaml")) {
+                cfg.views = parse_views(&text);
+            }
+            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("aliases.yaml")) {
+                cfg.aliases = parse_aliases(&text);
+            }
+            let path = cluster_dir.join(&context).join("config.yaml");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                cfg.apply_yaml(&text);
+            }
+            let ctx_dir = cluster_dir.join(&context);
+            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("aliases.yaml")) {
+                cfg.aliases = parse_aliases(&text);
+            }
+            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("plugins.yaml")) {
+                cfg.plugins = parse_plugins(&text);
+            }
+            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("views.yaml")) {
+                cfg.views = parse_views(&text);
+            }
+            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("keybindings.yaml")) {
+                cfg.keybindings = parse_keybindings(&text);
             }
         }
         if let Some(skin) = cfg.skin.clone() {
@@ -670,6 +669,15 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
 }
 
 pub fn load_skin(name: &str) -> Palette {
+    // Skin names come from config/env; refuse path traversal.
+    if name.is_empty()
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Palette::default();
+    }
     for dir in data_dirs() {
         let path = dir.join("skins").join(format!("{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path) {

@@ -20,6 +20,9 @@ pub struct Agent {
     pub demo: bool,
     pub write: bool,
     pub aliases: Vec<(String, String)>,
+    /// Secret values are redacted unless explicitly opted in
+    /// (CLI `--show-secrets`; MCP only honors it with `--write`).
+    pub show_secrets: bool,
 }
 
 fn now_secs() -> i64 {
@@ -29,12 +32,29 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Strip noise agents don't need (managedFields is huge).
+/// Strip noise agents don't need (managedFields is huge) and redact
+/// Secret data/stringData values unless opted in: an agent with read
+/// access to the cluster should not silently exfiltrate credentials.
 fn clean(mut obj: Value) -> Value {
+    clean_with(&mut obj, false);
+    obj
+}
+
+fn clean_with(obj: &mut Value, show_secrets: bool) {
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         meta.remove("managedFields");
     }
-    obj
+    let is_secret = obj.get("kind").and_then(|v| v.as_str()) == Some("Secret");
+    if is_secret && !show_secrets {
+        for field in ["data", "stringData"] {
+            if let Some(map) = obj.get_mut(field).and_then(|d| d.as_object_mut()) {
+                for value in map.values_mut() {
+                    let len = value.as_str().map(|s| s.len()).unwrap_or(0);
+                    *value = json!(format!("<redacted {len} bytes>"));
+                }
+            }
+        }
+    }
 }
 
 impl Agent {
@@ -127,7 +147,9 @@ impl Agent {
                     "columns": Value::Object(map),
                 });
                 if raw {
-                    row["object"] = clean(obj.clone());
+                    let mut object = obj.clone();
+                    clean_with(&mut object, self.show_secrets);
+                    row["object"] = object;
                 }
                 row
             })
@@ -151,14 +173,18 @@ impl Agent {
                 .into_iter()
                 .find(|o| obj_name(o) == name)
                 .ok_or_else(|| anyhow::anyhow!("{} {name} not found (demo)", def.gvr.resource))?;
-            return Ok(clean(found));
+            let mut found = found;
+            clean_with(&mut found, self.show_secrets);
+            return Ok(found);
         }
         let client = self
             .client
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
         let ns = if def.namespaced { namespace } else { None };
-        Ok(clean(client.get(&def.gvr, ns, name).await?))
+        let mut obj = client.get(&def.gvr, ns, name).await?;
+        clean_with(&mut obj, self.show_secrets);
+        Ok(obj)
     }
 
     pub async fn describe(
@@ -420,7 +446,7 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
         json!({"name": "list", "description": "List resources as structured rows (same columns as the k9s table). Resource accepts aliases (po, deploy), names, kinds, or full GVR (apps/v1/deployments). Filter supports substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse.",
                "inputSchema": {"type": "object", "required": ["resource"], "properties": {
                    "resource": {"type": "string"}, "namespace": ns,
-                   "filter": {"type": "string"}, "raw": {"type": "boolean", "description": "include full objects"}}}}),
+                   "filter": {"type": "string"}, "raw": {"type": "boolean", "description": "include full objects"}, "show_secrets": {"type": "boolean", "description": "reveal Secret values (only honored with --write); redacted by default"}}}}),
         json!({"name": "get", "description": "Get one object as JSON (managedFields stripped).",
                "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
                    "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
@@ -532,7 +558,7 @@ impl Agent {
 
 /// MCP server over stdio: newline-delimited JSON-RPC 2.0.
 /// Handles initialize, ping, tools/list, tools/call.
-pub async fn run_mcp(agent: Agent) -> Result<()> {
+pub async fn run_mcp(mut agent: Agent) -> Result<()> {
     use std::io::{BufRead, Write};
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -541,8 +567,28 @@ pub async fn run_mcp(agent: Agent) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+        if line.len() > 1_000_000 {
+            writeln!(
+                stdout,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": null,
+                       "error": {"code": -32600, "message": "request too large"}})
+            )?;
+            stdout.flush()?;
             continue;
+        }
+        let req = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => req,
+            Err(e) => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": null,
+                           "error": {"code": -32700, "message": format!("parse error: {e}")}})
+                )?;
+                stdout.flush()?;
+                continue;
+            }
         };
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -570,7 +616,18 @@ pub async fn run_mcp(agent: Agent) -> Result<()> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match agent.call_tool(name, &args).await {
+                let restore = agent.show_secrets;
+                if args
+                    .get("show_secrets")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && agent.write
+                {
+                    agent.show_secrets = true;
+                }
+                let call_result = agent.call_tool(name, &args).await;
+                agent.show_secrets = restore;
+                match call_result {
                     Ok(value) => Ok(json!({
                         "content": [{
                             "type": "text",
@@ -611,6 +668,7 @@ mod tests {
             demo: true,
             write: false,
             aliases: Vec::new(),
+            show_secrets: false,
         }
     }
 
@@ -637,10 +695,29 @@ mod tests {
             demo: false,
             write: false,
             aliases: Vec::new(),
+            show_secrets: false,
         };
         assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
         assert!(mcp_tools(false).iter().all(|t| t["name"] != "delete"));
         assert!(mcp_tools(true).iter().any(|t| t["name"] == "delete"));
+    }
+
+    #[tokio::test]
+    async fn secrets_redacted_by_default() {
+        let agent = demo_agent();
+        let got = agent
+            .get("secrets", Some("default"), "api-token")
+            .await
+            .unwrap();
+        let token = got["data"]["token"].as_str().unwrap();
+        assert!(token.starts_with("<redacted"), "got {token}");
+        let mut agent = demo_agent();
+        agent.show_secrets = true;
+        let got = agent
+            .get("secrets", Some("default"), "api-token")
+            .await
+            .unwrap();
+        assert_eq!(got["data"]["token"], "ZGVtby10b2tlbg==");
     }
 
     #[tokio::test]

@@ -30,6 +30,22 @@ fn dim() -> Color {
     PALETTE.with(|p| rgb(p.get().dim))
 }
 
+/// Strip terminal control characters from cluster-controlled text
+/// (object names, labels, log lines, messages) so a malicious or
+/// compromised workload can't inject escape sequences into the
+/// operator's terminal.
+pub fn clean_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     PALETTE.with(|p| p.set(app.palette));
     // Skin background/foreground across the whole frame.
@@ -107,7 +123,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         };
         frame.render_widget(Clear, rect);
         frame.render_widget(
-            Paragraph::new(toast.clone()).block(
+            Paragraph::new(clean_text(toast)).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(accent())),
@@ -292,7 +308,13 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                     || r.iter()
                         .any(|c| c.to_lowercase().contains(&app.filter.to_lowercase()))
             })
-            .map(|r| Row::new(r.iter().cloned().map(Cell::from).collect::<Vec<_>>()))
+            .map(|r| {
+                Row::new(
+                    r.iter()
+                        .map(|c| Cell::from(clean_text(c)))
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect()
     } else {
         app.visible_indices()
@@ -354,7 +376,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                             } else {
                                 Style::default()
                             };
-                            Cell::from(text).style(style)
+                            Cell::from(clean_text(&text)).style(style)
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -415,7 +437,7 @@ fn draw_text_wrap(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent()))
         .title(Span::styled(
-            format!(" {title} "),
+            clean_text(&format!(" {title} ")),
             Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ));
     let height = area.height.saturating_sub(2) as usize;
@@ -526,13 +548,16 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         _ => {
             if let Some(err) = &app.error {
                 Line::from(Span::styled(
-                    format!("💣 {err}"),
+                    clean_text(&format!("💣 {err}")),
                     Style::default().fg(Color::Red),
                 ))
             } else if app.loading {
                 Line::from(Span::styled("loading…", Style::default().fg(dim())))
             } else {
-                Line::from(Span::styled(app.status.clone(), Style::default().fg(dim())))
+                Line::from(Span::styled(
+                    clean_text(&app.status),
+                    Style::default().fg(dim()),
+                ))
             }
         }
     };
@@ -545,7 +570,7 @@ fn draw_confirm_label(frame: &mut Frame, label: &str) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
-                label.to_string(),
+                clean_text(label),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(

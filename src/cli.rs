@@ -117,6 +117,10 @@ pub struct Cli {
     #[arg(long)]
     pub token: Option<String>,
 
+    /// Reveal Secret values in agent commands (redacted by default)
+    #[arg(long = "show-secrets", global = true)]
+    pub show_secrets: bool,
+
     /// Run against built-in demo data instead of a cluster
     /// (kube-oxide extra; k9s has no equivalent)
     #[arg(long, global = true)]

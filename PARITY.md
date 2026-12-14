@@ -181,3 +181,11 @@ resources/scale/restart/delete`, JSON default, `-o yaml|table`,
 JSON errors + non-zero exit, global flags anywhere) and an MCP stdio
 server (`kube-oxide mcp`, read-only unless `--write`) sharing one
 query layer (`src/agent.rs`).
+
+Adversarial review 2026-12-14 fixes: Secret values redacted in
+agent/MCP output by default (`--show-secrets` opt-in, MCP only with
+`--write`); MCP parse errors + 1MB request cap; edit/log temp files
+private (0700 dir, 0600 file, cleaned up); skin name path traversal
+refused; terminal escape injection from cluster-controlled text
+stripped in TUI; plugins blocked in read-only mode; panic hook
+restores terminal.

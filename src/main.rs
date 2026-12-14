@@ -75,6 +75,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
         demo: cli.demo,
         write: cli.write,
         aliases: cfg.aliases.clone(),
+        show_secrets: cli.show_secrets,
     };
     let ns = if cli.all_namespaces {
         None
@@ -427,6 +428,19 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
+    // Restore the terminal even on panic, so a crash doesn't leave
+    // the user's shell in raw mode / alternate screen.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            crossterm::event::DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        hook(info);
+    }));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -809,8 +823,14 @@ async fn handle_action(
         }
         Action::SaveLogs => {
             if let Mode::Logs { title, lines, .. } = &app.mode {
-                let dir = std::env::temp_dir().join("kube-oxide-logs");
+                let dir =
+                    std::env::temp_dir().join(format!("kube-oxide-logs-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&dir);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
                 let path = dir.join(format!(
                     "logs-{}.log",
                     std::time::SystemTime::now()
@@ -1240,8 +1260,29 @@ async fn edit_selected(
     let yaml = serde_yaml_ng::to_string(&kube_oxide::app::clean_for_display(&obj))
         .context("serializing object to YAML")?;
 
-    let path = std::env::temp_dir().join(format!("kube-oxide-edit-{name}.yaml"));
+    // Private temp file: object YAML can contain Secret data, so no
+    // predictable world-readable path in shared /tmp.
+    let dir = std::env::temp_dir().join(format!(
+        "kube-oxide-edit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{name}.yaml"));
     std::fs::write(&path, &yaml)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
@@ -1266,16 +1307,19 @@ async fn edit_selected(
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
+            let _ = std::fs::remove_dir_all(&dir);
             app.status = format!("editor exited with {s}; no changes applied");
             return Ok(());
         }
         Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
             app.error = Some(format!("running editor {editor}: {e}"));
             return Ok(());
         }
     }
 
     let edited = std::fs::read_to_string(&path)?;
+    let _ = std::fs::remove_dir_all(&dir);
     if edited == yaml {
         app.status = "no changes".into();
         return Ok(());
@@ -2145,6 +2189,10 @@ async fn run_plugin(
     let Some(plugin) = app.plugins.get(idx).cloned() else {
         return Ok(());
     };
+    if app.readonly {
+        app.status = "read-only mode: plugins disabled (they can mutate)".into();
+        return Ok(());
+    }
     let obj = app.target_obj();
     let name = obj
         .as_ref()
