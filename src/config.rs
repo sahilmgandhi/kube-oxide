@@ -135,7 +135,7 @@ impl AppConfig {
         if let (Ok(cluster), Ok(context)) =
             (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
         {
-            for dir in data_dirs() {
+            if let Some(dir) = data_dirs().into_iter().next() {
                 let path = dir
                     .join("clusters")
                     .join(&cluster)
@@ -143,7 +143,19 @@ impl AppConfig {
                     .join("config.yaml");
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     cfg.apply_yaml(&text);
-                    break;
+                }
+                let ctx_dir = dir.join("clusters").join(&cluster).join(&context);
+                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("aliases.yaml")) {
+                    cfg.aliases = parse_aliases(&text);
+                }
+                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("plugins.yaml")) {
+                    cfg.plugins = parse_plugins(&text);
+                }
+                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("views.yaml")) {
+                    cfg.views = parse_views(&text);
+                }
+                if let Ok(text) = std::fs::read_to_string(ctx_dir.join("keybindings.yaml")) {
+                    cfg.keybindings = parse_keybindings(&text);
                 }
             }
         }
@@ -321,6 +333,20 @@ k9s:
         );
         assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
         assert_eq!(views[0].jumps[0].1, "deployments");
+    }
+
+    #[test]
+    fn all_bundled_skins_parse() {
+        assert!(bundled_skin_names().len() >= 44);
+        for name in bundled_skin_names() {
+            assert!(bundled_skin(name).is_some(), "{name}");
+            let _ = parse_skin(bundled_skin(name).unwrap());
+        }
+        let bindings = parse_keybindings(
+            "views:\n  all:\n    keyBindings:\n      quit: {key: ctrl-q}\n      describe: {key: shift-d}\n",
+        );
+        assert!(bindings.contains(&("Ctrl-Q".into(), "Ctrl-C".into())));
+        assert!(bindings.contains(&("Shift-D".into(), "d".into())));
     }
 
     #[test]
@@ -522,6 +548,90 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
         }
         "dracula-light" | "alucard" => {
             "k9s:\n  body: {fgColor: '#1f1f1f', bgColor: '#fffbeb', logoColor: '#644ac9'}\n  info: {sectionColor: '#a3144d'}\n  frame:\n    menu: {fgColor: '#6c664b'}\n    status: {completedColor: '#14710a', modifyColor: '#846e15', errorColor: '#cb3a2a'}\n"
+        }
+        "stock" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#000000', logoColor: '#00ffff'}\n  info: {sectionColor: '#00ffff'}\n  frame:\n    menu: {fgColor: '#808080'}\n    status: {completedColor: '#00ff00', modifyColor: '#ffff00', errorColor: '#ff0000'}\n"
+        }
+        "flash" => {
+            "k9s:\n  body: {fgColor: '#000000', bgColor: '#ffff00', logoColor: '#ff0000'}\n  info: {sectionColor: '#ff0000'}\n  frame:\n    menu: {fgColor: '#555555'}\n    status: {completedColor: '#008000', modifyColor: '#ff8c00', errorColor: '#ff0000'}\n"
+        }
+        "hotdog" => {
+            "k9s:\n  body: {fgColor: '#ffff00', bgColor: '#ff0000', logoColor: '#ffffff'}\n  info: {sectionColor: '#ffffff'}\n  frame:\n    menu: {fgColor: '#ffd700'}\n    status: {completedColor: '#00ff00', modifyColor: '#ffa500', errorColor: '#8b0000'}\n"
+        }
+        "inverse" => {
+            "k9s:\n  body: {fgColor: '#000000', bgColor: '#ffffff', logoColor: '#0000ff'}\n  info: {sectionColor: '#0000ff'}\n  frame:\n    menu: {fgColor: '#666666'}\n    status: {completedColor: '#008000', modifyColor: '#b8860b', errorColor: '#ff0000'}\n"
+        }
+        "molokai" => {
+            "k9s:\n  body: {fgColor: '#f8f8f2', bgColor: '#1b1d1e', logoColor: '#f92672'}\n  info: {sectionColor: '#f92672'}\n  frame:\n    menu: {fgColor: '#75715e'}\n    status: {completedColor: '#a6e22e', modifyColor: '#e6db74', errorColor: '#f92672'}\n"
+        }
+        "papercolor-dark" => {
+            "k9s:\n  body: {fgColor: '#d0d0d0', bgColor: '#1c1c1c', logoColor: '#5fafd7'}\n  info: {sectionColor: '#5fafd7'}\n  frame:\n    menu: {fgColor: '#808080'}\n    status: {completedColor: '#afd787', modifyColor: '#d7af5f', errorColor: '#d75f5f'}\n"
+        }
+        "papercolor-light" => {
+            "k9s:\n  body: {fgColor: '#444444', bgColor: '#eeeeee', logoColor: '#005f87'}\n  info: {sectionColor: '#005f87'}\n  frame:\n    menu: {fgColor: '#878787'}\n    status: {completedColor: '#5f8700', modifyColor: '#af8700', errorColor: '#af0000'}\n"
+        }
+        "pink" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#2d1b2e', logoColor: '#ff69b4'}\n  info: {sectionColor: '#ff69b4'}\n  frame:\n    menu: {fgColor: '#b088b0'}\n    status: {completedColor: '#7fff9f', modifyColor: '#ffd1dc', errorColor: '#ff3366'}\n"
+        }
+        "pumpkin" => {
+            "k9s:\n  body: {fgColor: '#ffe8cc', bgColor: '#2b1608', logoColor: '#ff7518'}\n  info: {sectionColor: '#ff7518'}\n  frame:\n    menu: {fgColor: '#a67c52'}\n    status: {completedColor: '#a3be8c', modifyColor: '#ffb347', errorColor: '#ff4500'}\n"
+        }
+        "red" => {
+            "k9s:\n  body: {fgColor: '#ffd7d7', bgColor: '#2b0000', logoColor: '#ff3333'}\n  info: {sectionColor: '#ff3333'}\n  frame:\n    menu: {fgColor: '#a66'}\n    status: {completedColor: '#7fff7f', modifyColor: '#ffb347', errorColor: '#ff0000'}\n"
+        }
+        "solarflare" => {
+            "k9s:\n  body: {fgColor: '#d7d7af', bgColor: '#18262d', logoColor: '#d7af5f'}\n  info: {sectionColor: '#d7af5f'}\n  frame:\n    menu: {fgColor: '#5f8787'}\n    status: {completedColor: '#afd787', modifyColor: '#d7af5f', errorColor: '#d75f5f'}\n"
+        }
+        "ubuntu" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#300a24', logoColor: '#e95420'}\n  info: {sectionColor: '#e95420'}\n  frame:\n    menu: {fgColor: '#aea79f'}\n    status: {completedColor: '#8ae234', modifyColor: '#fce94f', errorColor: '#ef2929'}\n"
+        }
+        "vim" => {
+            "k9s:\n  body: {fgColor: '#d0d0d0', bgColor: '#1c1c1c', logoColor: '#87afd7'}\n  info: {sectionColor: '#87afd7'}\n  frame:\n    menu: {fgColor: '#808080'}\n    status: {completedColor: '#87d787', modifyColor: '#d7d787', errorColor: '#d78787'}\n"
+        }
+        "vscode-dark" => {
+            "k9s:\n  body: {fgColor: '#d4d4d4', bgColor: '#1e1e1e', logoColor: '#569cd6'}\n  info: {sectionColor: '#569cd6'}\n  frame:\n    menu: {fgColor: '#858585'}\n    status: {completedColor: '#6a9955', modifyColor: '#dcdcaa', errorColor: '#f44747'}\n"
+        }
+        "vscode-light" => {
+            "k9s:\n  body: {fgColor: '#333333', bgColor: '#ffffff', logoColor: '#0000ff'}\n  info: {sectionColor: '#0000ff'}\n  frame:\n    menu: {fgColor: '#767676'}\n    status: {completedColor: '#008000', modifyColor: '#795e26', errorColor: '#cd3131'}\n"
+        }
+        "gruvbox-light" => {
+            "k9s:\n  body: {fgColor: '#3c3836', bgColor: '#fbf1c7', logoColor: '#d79921'}\n  info: {sectionColor: '#d79921'}\n  frame:\n    menu: {fgColor: '#928374'}\n    status: {completedColor: '#79740e', modifyColor: '#b57614', errorColor: '#cc241d'}\n"
+        }
+        "solarized-light" => {
+            "k9s:\n  body: {fgColor: '#657b83', bgColor: '#fdf6e3', logoColor: '#268bd2'}\n  info: {sectionColor: '#268bd2'}\n  frame:\n    menu: {fgColor: '#93a1a1'}\n    status: {completedColor: '#859900', modifyColor: '#b58900', errorColor: '#dc322f'}\n"
+        }
+        "catppuccin-latte" => {
+            "k9s:\n  body: {fgColor: '#4c4f69', bgColor: '#eff1f5', logoColor: '#8839ef'}\n  info: {sectionColor: '#8839ef'}\n  frame:\n    menu: {fgColor: '#9ca0b0'}\n    status: {completedColor: '#40a02b', modifyColor: '#df8e1d', errorColor: '#d20f39'}\n"
+        }
+        "catppuccin-frappe" => {
+            "k9s:\n  body: {fgColor: '#c6d0f5', bgColor: '#303446', logoColor: '#ca9ee6'}\n  info: {sectionColor: '#ca9ee6'}\n  frame:\n    menu: {fgColor: '#838ba7'}\n    status: {completedColor: '#a6d189', modifyColor: '#e5c890', errorColor: '#e78284'}\n"
+        }
+        "catppuccin-macchiato" => {
+            "k9s:\n  body: {fgColor: '#cad3f5', bgColor: '#24273a', logoColor: '#c6a0f6'}\n  info: {sectionColor: '#c6a0f6'}\n  frame:\n    menu: {fgColor: '#8087a2'}\n    status: {completedColor: '#a6da95', modifyColor: '#eed49f', errorColor: '#ed8796'}\n"
+        }
+        "tokyo-night-light" => {
+            "k9s:\n  body: {fgColor: '#3760bf', bgColor: '#e1e2e7', logoColor: '#2e7de9'}\n  info: {sectionColor: '#2e7de9'}\n  frame:\n    menu: {fgColor: '#848cb5'}\n    status: {completedColor: '#587539', modifyColor: '#8c6c3e', errorColor: '#f52a65'}\n"
+        }
+        "one-light" => {
+            "k9s:\n  body: {fgColor: '#383a42', bgColor: '#fafafa', logoColor: '#4078f2'}\n  info: {sectionColor: '#4078f2'}\n  frame:\n    menu: {fgColor: '#a0a1a7'}\n    status: {completedColor: '#50a14f', modifyColor: '#c18401', errorColor: '#e45649'}\n"
+        }
+        "ayu-light" => {
+            "k9s:\n  body: {fgColor: '#5c6166', bgColor: '#fafafa', logoColor: '#ff9940'}\n  info: {sectionColor: '#ff9940'}\n  frame:\n    menu: {fgColor: '#abb0b6'}\n    status: {completedColor: '#86b300', modifyColor: '#f29718', errorColor: '#f07171'}\n"
+        }
+        "nightfox-light" => {
+            "k9s:\n  body: {fgColor: '#3d2b5a', bgColor: '#faf4ed', logoColor: '#286983'}\n  info: {sectionColor: '#286983'}\n  frame:\n    menu: {fgColor: '#9893a5'}\n    status: {completedColor: '#56949f', modifyColor: '#ea9d34', errorColor: '#b4637a'}\n"
+        }
+        "rose-pine-dawn" => {
+            "k9s:\n  body: {fgColor: '#575279', bgColor: '#faf4ed', logoColor: '#907aa9'}\n  info: {sectionColor: '#907aa9'}\n  frame:\n    menu: {fgColor: '#9893a5'}\n    status: {completedColor: '#56949f', modifyColor: '#ea9d34', errorColor: '#b4637a'}\n"
+        }
+        "github-light" => {
+            "k9s:\n  body: {fgColor: '#24292f', bgColor: '#ffffff', logoColor: '#0969da'}\n  info: {sectionColor: '#0969da'}\n  frame:\n    menu: {fgColor: '#57606a'}\n    status: {completedColor: '#1a7f37', modifyColor: '#9a6700', errorColor: '#cf222e'}\n"
+        }
+        "sula" => {
+            "k9s:\n  body: {fgColor: '#e6e6fa', bgColor: '#1a1a2e', logoColor: '#9370db'}\n  info: {sectionColor: '#9370db'}\n  frame:\n    menu: {fgColor: '#7a7a9e'}\n    status: {completedColor: '#98fb98', modifyColor: '#f0e68c', errorColor: '#ff6b6b'}\n"
+        }
+        "xterm" => {
+            "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#000000', logoColor: '#00cdcd'}\n  info: {sectionColor: '#00cdcd'}\n  frame:\n    menu: {fgColor: '#7f7f7f'}\n    status: {completedColor: '#00cd00', modifyColor: '#cdcd00', errorColor: '#cd0000'}\n"
         }
         "transparent" => {
             "k9s:\n  body: {fgColor: '#ffffff', bgColor: '#000000', logoColor: '#00ffff'}\n"
@@ -753,6 +863,26 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
     let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
         return Vec::new();
     };
+    // k9s format: views: {all: {keyBindings: {quit: {key: ctrl-c}}}}
+    if let Some(views) = doc.get("views").and_then(|v| v.as_mapping()) {
+        let mut out = Vec::new();
+        for (_, view) in views {
+            if let Some(bindings) = view.get("keyBindings").and_then(|v| v.as_mapping()) {
+                for (action, spec) in bindings {
+                    let (Some(action), Some(key)) =
+                        (action.as_str(), spec.get("key").and_then(|v| v.as_str()))
+                    else {
+                        continue;
+                    };
+                    if let Some(canonical) = canonical_key_for_action(action) {
+                        out.push((normalize_key_name(key), canonical.to_string()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        return out;
+    }
     let map = doc
         .get("keyBindings")
         .and_then(|v| v.as_mapping())
@@ -764,4 +894,87 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
         .collect();
     out.sort();
     out
+}
+
+fn normalize_key_name(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("ctrl-") {
+        format!("Ctrl-{}", rest.to_uppercase())
+    } else if let Some(rest) = key.strip_prefix("shift-") {
+        format!("Shift-{}", rest.to_uppercase())
+    } else {
+        key.to_string()
+    }
+}
+
+fn canonical_key_for_action(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "quit" => "Ctrl-C",
+        "help" => "?",
+        "command" => ":",
+        "filter" => "/",
+        "describe" => "d",
+        "yaml" => "y",
+        "edit" => "e",
+        "logs" => "l",
+        "shell" => "s",
+        "attach" => "a",
+        "delete" => "Ctrl-D",
+        "refresh" => "r",
+        "back" => "[",
+        "forward" => "]",
+        _ => return None,
+    })
+}
+
+/// All bundled skin names.
+pub fn bundled_skin_names() -> Vec<&'static str> {
+    vec![
+        "ayu-dark",
+        "ayu-light",
+        "catppuccin",
+        "catppuccin-frappe",
+        "catppuccin-latte",
+        "catppuccin-macchiato",
+        "cobalt2",
+        "dracula",
+        "dracula-light",
+        "everforest",
+        "flash",
+        "github-dark",
+        "github-light",
+        "gruvbox-dark",
+        "gruvbox-light",
+        "hotdog",
+        "inverse",
+        "kanagawa",
+        "material",
+        "molokai",
+        "monokai",
+        "nightfox",
+        "nightfox-light",
+        "nord",
+        "one-dark",
+        "one-light",
+        "papercolor-dark",
+        "papercolor-light",
+        "pink",
+        "pumpkin",
+        "red",
+        "rose-pine",
+        "rose-pine-dawn",
+        "snazzy",
+        "solarflare",
+        "solarized-dark",
+        "solarized-light",
+        "stock",
+        "sula",
+        "tokyo-night",
+        "tokyo-night-light",
+        "transparent",
+        "ubuntu",
+        "vim",
+        "vscode-dark",
+        "vscode-light",
+        "xterm",
+    ]
 }

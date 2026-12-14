@@ -336,10 +336,33 @@ async fn event_loop(
                     let row = (mouse.row as usize)
                         .checked_sub(header + 2)
                         .filter(|_| matches!(app.mode, Mode::Table));
+                    // Text/logs drag selection: line = scroll + offset.
+                    let text_line =
+                        (mouse.row as usize)
+                            .checked_sub(header + 1)
+                            .and_then(|offset| {
+                                let scroll = match &app.mode {
+                                    Mode::Text { scroll, .. } => Some(*scroll),
+                                    Mode::Logs { scroll, .. } => Some(*scroll),
+                                    _ => None,
+                                }?;
+                                Some(scroll + offset)
+                            });
                     let action = match mouse.kind {
                         MouseEventKind::ScrollDown => app.on_mouse(Some(true), None),
                         MouseEventKind::ScrollUp => app.on_mouse(Some(false), None),
-                        MouseEventKind::Down(MouseButton::Left) => app.on_mouse(None, row),
+                        MouseEventKind::Down(MouseButton::Left) => match text_line {
+                            Some(line) => app.mouse_select(line, 0),
+                            None => app.on_mouse(None, row),
+                        },
+                        MouseEventKind::Drag(MouseButton::Left) => match text_line {
+                            Some(line) => app.mouse_select(line, 1),
+                            None => Action::None,
+                        },
+                        MouseEventKind::Up(MouseButton::Left) => match text_line {
+                            Some(line) => app.mouse_select(line, 2),
+                            None => Action::None,
+                        },
                         _ => Action::None,
                     };
                     if handle_action(terminal, app, runtime, action).await? {

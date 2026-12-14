@@ -222,6 +222,8 @@ pub struct App {
     pub splash: bool,
     pub gauges: String,
     pub toast: Option<String>,
+    pub sel_start: Option<usize>,
+    pub sel_end: Option<usize>,
 }
 
 impl App {
@@ -265,6 +267,8 @@ impl App {
             splash: false,
             gauges: String::new(),
             toast: None,
+            sel_start: None,
+            sel_end: None,
         }
     }
 
@@ -1446,6 +1450,47 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+
+    /// Drag selection in text/logs: phase 0=down,1=drag,2=up(copy).
+    pub fn mouse_select(&mut self, line: usize, phase: u8) -> Action {
+        let lines = match &self.mode {
+            Mode::Text { lines, .. } => lines.clone(),
+            Mode::Logs { lines, .. } => lines.clone(),
+            _ => return Action::None,
+        };
+        match phase {
+            0 => {
+                self.sel_start = Some(line);
+                self.sel_end = Some(line);
+                Action::None
+            }
+            1 => {
+                self.sel_end = Some(line);
+                Action::None
+            }
+            _ => {
+                let (Some(start), Some(end)) = (self.sel_start, self.sel_end) else {
+                    return Action::None;
+                };
+                self.sel_start = None;
+                self.sel_end = None;
+                let (lo, hi) = (start.min(end), start.max(end));
+                let text = lines
+                    .iter()
+                    .skip(lo)
+                    .take(hi - lo + 1)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    Action::None
+                } else {
+                    self.set_toast(format!("copied {} lines", hi - lo + 1));
+                    Action::Copy(text)
+                }
+            }
+        }
     }
 
     /// Mouse: scroll moves selection/log scroll; click selects a row.

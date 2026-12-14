@@ -32,7 +32,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Flags: `--logFile/--logLevel`, `--request-timeout`,
   `--as/--as-group`, cert flags, `--invert`
 - ✅ Splash screen (auto-dismiss), `--splashless`
-- 🟡 Per-context config (clusters/<cluster>/<context>/config.yaml via K9S_CLUSTER/K9S_CONTEXT)
+- ✅ Per-context config + aliases/plugins/views/keybindings (clusters/<cluster>/<context>/ via K9S_CLUSTER/K9S_CONTEXT)
 - ✅ `K9S_*` env (namespace/view/skin/read-only), config hot-reload
 - ✅ Shell completions (`completion bash|zsh|fish|powershell|elvish`)
 
@@ -100,13 +100,13 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Sort column cycling (`S`), reverse (`R`)
 - ✅ Toggle header (ctrl-e) / crumbs (ctrl-g), mouse capture on/off
 - ✅ Filter: substring, `label=value`, `!inverse`, `re:regex`, `fz:fuzzy`
-- 🟡 Mouse scroll + click-to-select; text selection not yet
+- ✅ Mouse scroll, click-to-select, drag text selection + copy in text/logs
 - ✅ Favorite namespaces (1-9, from k9s config `favoriteNamespaces`)
 - ✅ Namespace picker dialog (`n`)
 - ✅ Command history (up/down in `:`), forward (`]`), last view (`-`)
-- 🟡 Skins (`skins/*.yaml` loading + 19 bundled), `--invert`; rest of k9s' 44 not yet
+- ✅ Skins (`skins/*.yaml` loading + 47 bundled), `--invert`
 - ✅ Toasts, confirm dialogs (delete/kill/drain/rollback)
-- 🟡 Keybinding overrides (flat keybindings.yaml)
+- ✅ Keybinding overrides (flat keybindings.yaml + k9s views.all.keyBindings format)
 
 ## Testing & release
 
@@ -116,7 +116,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
   discovery (CRDs, subresource skipping), server version
 - ✅ `--demo` mode for manual TUI testing without a cluster
 - 🟡 kind integration script (`scripts/kind-test.sh`, manual; needs Docker)
-- 🟡 envtest script (`scripts/envtest.sh`, manual)
+- ✅ envtest script (`scripts/envtest.sh`) — verified 2026-12-14 vs real kube-apiserver v1.32.2 + etcd + controller-manager: list/describe/yaml/pulse/rbac/sanitize, cronjob trigger, scale/label/set-image/restart/watch all confirmed server-side. Pods Pending (no kubelet): logs/exec/port-forward untested. Docker/kind can't run in this VM (setns blocked, no CAP_SYS_ADMIN).
 - 🟡 Renderer fixture tests (table-driven); more per-view cases welcome
 - 🟡 Dockerfile + Homebrew formula template; release builds not yet
 - ⬜ No GitHub Actions for now (owner decision, 2026-12-14)
