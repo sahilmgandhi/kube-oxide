@@ -104,11 +104,11 @@ impl KubeClient {
         if !cli.impersonate_group.is_empty() {
             config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
         }
-        if let Some(timeout) = &cli.request_timeout {
-            if let Some(secs) = parse_duration_secs(timeout) {
-                config.read_timeout = Some(std::time::Duration::from_secs_f64(secs));
-                config.connect_timeout = Some(std::time::Duration::from_secs_f64(secs));
-            }
+        if let Some(timeout) = &cli.request_timeout
+            && let Some(secs) = parse_duration_secs(timeout)
+        {
+            config.read_timeout = Some(std::time::Duration::from_secs_f64(secs));
+            config.connect_timeout = Some(std::time::Duration::from_secs_f64(secs));
         }
         if let Some(path) = &cli.certificate_authority {
             config.root_cert_file = Some(std::path::PathBuf::from(path));

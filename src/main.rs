@@ -834,7 +834,36 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
                 };
                 app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
                 if app.def.gvr.resource == "nodes" && !app.metrics.is_empty() {
-                    app.gauges = format!("nodes with metrics: {}", app.metrics.len());
+                    let (mut cpu_used, mut cpu_total, mut mem_used, mut mem_total) =
+                        (0.0, 0.0, 0.0, 0.0);
+                    for node in &app.rows {
+                        if let Some((cpu, mem)) = app.metrics.get(obj_name(node)) {
+                            cpu_used += kube_oxide::client::parse_cpu_millis(cpu);
+                            mem_used += kube_oxide::client::parse_memory_bytes(mem);
+                        }
+                        cpu_total += kube_oxide::client::parse_cpu_millis(
+                            node.pointer("/status/allocatable/cpu")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0"),
+                        );
+                        mem_total += kube_oxide::client::parse_memory_bytes(
+                            node.pointer("/status/allocatable/memory")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0"),
+                        );
+                    }
+                    let pct = |used: f64, total: f64| {
+                        if total > 0.0 {
+                            used / total * 100.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    app.gauges = format!(
+                        "CPU {:.0}%  MEM {:.0}%",
+                        pct(cpu_used, cpu_total),
+                        pct(mem_used, mem_total)
+                    );
                 }
             }
             start_watch(app, runtime, rv).await;
@@ -2286,6 +2315,55 @@ async fn load_xray(app: &mut App, runtime: &mut Runtime) {
                     }
                 }
             }
+        }
+    }
+    // Service -> pods via selector; Ingress -> backend services;
+    // Pod -> node/serviceaccount.
+    if kind == "Service"
+        && let Some(selector) = root.pointer("/spec/selector").and_then(|v| v.as_object())
+    {
+        let pods = list_or_demo(runtime, "", "v1", "pods", Some(&ns)).await;
+        for pod in pods {
+            let labels = pod.pointer("/metadata/labels").and_then(|v| v.as_object());
+            let matches = labels.is_some_and(|labels| {
+                selector
+                    .iter()
+                    .all(|(k, v)| labels.get(k).and_then(|x| x.as_str()) == v.as_str())
+            });
+            if matches {
+                lines.push(format!(
+                    "  └─ Pod {}/{}",
+                    obj_namespace(&pod),
+                    obj_name(&pod)
+                ));
+            }
+        }
+    }
+    if kind == "Ingress"
+        && let Some(rules) = root.pointer("/spec/rules").and_then(|v| v.as_array())
+    {
+        for rule in rules {
+            if let Some(paths) = rule.pointer("/http/paths").and_then(|v| v.as_array()) {
+                for path in paths {
+                    if let Some(svc) = path
+                        .pointer("/backend/service/name")
+                        .and_then(|v| v.as_str())
+                    {
+                        lines.push(format!("  └─ Service {ns}/{svc}"));
+                    }
+                }
+            }
+        }
+    }
+    if kind == "Pod" {
+        if let Some(node) = root.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
+            lines.push(format!("  └─ Node {node}"));
+        }
+        if let Some(sa) = root
+            .pointer("/spec/serviceAccountName")
+            .and_then(|v| v.as_str())
+        {
+            lines.push(format!("  └─ ServiceAccount {ns}/{sa}"));
         }
     }
     if lines.len() == 1 {

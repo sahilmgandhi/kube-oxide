@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Build release tarballs for linux/macOS (amd64/arm64) where toolchains allow.
+set -euo pipefail
+VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
+mkdir -p dist
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+              x86_64-apple-darwin aarch64-apple-darwin; do
+  if rustup target list --installed | grep -qx "$target"; then
+    echo "== $target"
+    cargo build --release --target "$target"
+    tar -czf "dist/kube-oxide_${VERSION}_${target}.tar.gz" \
+      -C "target/$target/release" kube-oxide
+  else
+    echo "skip $target (rustup target add $target)"
+  fi
+done
+ls -la dist

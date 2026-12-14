@@ -58,7 +58,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Workloads view (`:workloads` aggregate, enter drills in)
 - ✅ Containers view (enter on pod, enter = logs)
 - ✅ Pulse view (`:pulse` counts/health summary)
-- 🟡 XRay view (`:xray` owner/children tree; full graph not yet)
+- ✅ XRay view (`:xray` owner/children, svc→pods, ingress→svc, pod→node/sa)
 - ✅ Helm releases/history/values (`:helm`, enter, enter), rollback (`B`, helm CLI)
 - ✅ RBAC/users/groups views + policy drill-in (enter)
 - ✅ PortForwards view (`:pf`, ctrl-d stops)
@@ -66,7 +66,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Benchmarks (`b` on service), image scans (`:scans`, trivy/grype)
 - ✅ Custom views (`views.yaml` columns/sort) + resource jumps
 - ✅ Popeye-style sanitizers (`:sanitize`)
-- 🟡 Header gauges (node metrics count), splash; logo art parity not yet
+- ✅ Header CPU/MEM gauges (% of allocatable), splash; logo art not yet
 
 ## Actions
 
@@ -117,12 +117,14 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ `--demo` mode for manual TUI testing without a cluster
 - 🟡 kind integration script (`scripts/kind-test.sh`, manual; needs Docker)
 - 🟡 envtest script (`scripts/envtest.sh`, manual)
-- ⬜ Port k9s test fixtures/cases per renderer as views specialize
+- 🟡 Renderer fixture tests (table-driven); more per-view cases welcome
 - 🟡 Dockerfile + Homebrew formula template; release builds not yet
 - ⬜ No GitHub Actions for now (owner decision, 2026-12-14)
 
 ## Session log
 
+- 2026-12-14 (9): Deeper xray, gauge percentages, renderer fixtures,
+  release script. 34 tests.
 - 2026-12-14 (8): Helm history/values/rollback, RBAC policy,
   references, image scans, toasts, config hot-reload, 19 skins,
   kind/envtest scripts, Dockerfile, Homebrew template. 33 tests.

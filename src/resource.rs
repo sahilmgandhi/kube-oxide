@@ -1287,6 +1287,62 @@ mod tests {
     }
 
     #[test]
+    fn renderer_fixtures() {
+        // Table-driven renderer checks (k9s fixture style).
+        let now = parse_rfc3339_unix("2026-12-14T04:00:00Z").unwrap();
+        let cases: Vec<(&str, Value, &str, &str)> = vec![
+            (
+                "pods",
+                json!({"metadata": {"name": "web-1", "namespace": "default",
+                        "creationTimestamp": "2026-12-14T03:00:00Z"},
+                       "spec": {"containers": [{"name": "web"}]},
+                       "status": {"phase": "Running",
+                                  "containerStatuses": [{"ready": true, "restartCount": 2}]}}),
+                "STATUS",
+                "Running",
+            ),
+            (
+                "deployments",
+                json!({"metadata": {"name": "web", "namespace": "default",
+                        "creationTimestamp": "2026-12-14T03:00:00Z"},
+                       "spec": {"replicas": 3},
+                       "status": {"readyReplicas": 2, "availableReplicas": 2}}),
+                "READY",
+                "2/3",
+            ),
+            (
+                "services",
+                json!({"metadata": {"name": "web", "namespace": "default",
+                        "creationTimestamp": "2026-12-14T03:00:00Z"},
+                       "spec": {"type": "ClusterIP", "clusterIP": "10.0.0.1",
+                                "ports": [{"port": 80}]}}),
+                "CLUSTER-IP",
+                "10.0.0.1",
+            ),
+            (
+                "nodes",
+                json!({"metadata": {"name": "node-1",
+                        "creationTimestamp": "2026-12-14T03:00:00Z",
+                        "labels": {"node-role.kubernetes.io/control-plane": ""}},
+                       "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                                  "nodeInfo": {"kubeletVersion": "v1.34.0"}}}),
+                "STATUS",
+                "Ready",
+            ),
+        ];
+        for (resource, obj, column, expected) in cases {
+            let def = registry()
+                .into_iter()
+                .find(|d| d.gvr.resource == resource)
+                .unwrap();
+            let cols = columns_for(&def, true);
+            let idx = cols.iter().position(|c| *c == column).unwrap();
+            let row = row_for(&def, &obj, true, now);
+            assert_eq!(row[idx], expected, "{resource} {column}");
+        }
+    }
+
+    #[test]
     fn user_alias_wins() {
         let aliases = vec![("po".to_string(), "services".to_string())];
         assert!(
