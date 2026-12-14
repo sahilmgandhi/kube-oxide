@@ -90,9 +90,14 @@ pub enum Mode {
     },
     Scale {
         input: String,
+        /// Current replicas, shown as a hint (not prefilled, so
+        /// typing replaces rather than appends).
+        current: String,
     },
     PortForward {
         input: String,
+        /// Default local:remote, used when input is empty.
+        hint: String,
     },
     Prompt {
         label: String,
@@ -206,6 +211,9 @@ pub struct App {
     /// Synthetic rows for special views (aliases/contexts): pre-rendered.
     pub synthetic: Option<(Vec<String>, Vec<Vec<String>>)>,
     pub selected: usize,
+    /// First visible table row from the last render (mouse clicks
+    /// are viewport-relative; selection is absolute).
+    pub table_offset: std::cell::Cell<usize>,
     pub filter: String,
     pub sort_col: Option<usize>,
     pub sort_reverse: bool,
@@ -268,6 +276,7 @@ impl App {
             rows: Vec::new(),
             synthetic: None,
             selected: 0,
+            table_offset: std::cell::Cell::new(0),
             filter: String::new(),
             sort_col: None,
             sort_reverse: false,
@@ -505,6 +514,7 @@ impl App {
         self.rows.clear();
         self.selected = 0;
         self.filter.clear();
+        self.marked.clear();
         match special {
             Some(SpecialView::Aliases) => self.goto_special(SpecialView::Aliases),
             _ => Action::Load,
@@ -531,6 +541,7 @@ impl App {
 
     /// Switch to a resolved command target. Returns an action for main.
     pub fn goto(&mut self, resolved: Resolved) -> Action {
+        self.marked.clear();
         match resolved {
             Resolved::Resource(def) => {
                 self.push_history();
@@ -563,6 +574,7 @@ impl App {
     }
 
     pub fn goto_special(&mut self, special: SpecialView) -> Action {
+        self.marked.clear();
         match special {
             SpecialView::Quit => Action::Quit,
             SpecialView::Help => {
@@ -700,8 +712,8 @@ impl App {
             match &mut self.mode {
                 Mode::Command { input }
                 | Mode::Filter { input }
-                | Mode::Scale { input }
-                | Mode::PortForward { input }
+                | Mode::Scale { input, .. }
+                | Mode::PortForward { input, .. }
                 | Mode::Prompt { input, .. } => {
                     input.clear();
                     if matches!(self.mode, Mode::Filter { .. }) {
@@ -928,7 +940,10 @@ impl App {
                             .and_then(|ready| ready.split('/').next())
                             .unwrap_or("")
                             .to_string();
-                        self.mode = Mode::Scale { input: current };
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                            current,
+                        };
                     } else {
                         self.status = "scale works on deployments/statefulsets/replicasets".into();
                     }
@@ -946,7 +961,10 @@ impl App {
                             .and_then(|v| v.as_u64())
                             .map(|n| n.to_string())
                             .unwrap_or_default();
-                        self.mode = Mode::Scale { input: current };
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                            current,
+                        };
                     }
                 } else if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
                     if self.readonly {
@@ -1004,7 +1022,8 @@ impl App {
                     } else {
                         let port = self.default_forward_port();
                         self.mode = Mode::PortForward {
-                            input: format!("{port}:{port}"),
+                            input: String::new(),
+                            hint: format!("{port}:{port}"),
                         };
                     }
                 } else {
@@ -1232,7 +1251,8 @@ impl App {
                 }
                 Action::None
             }
-            _ => {
+            Some(_) => Action::None,
+            None => {
                 // Enter on a namespace warps into it (k9s behavior).
                 if self.def.gvr.resource == "namespaces" {
                     if let Some(obj) = self.selected_obj() {
@@ -1834,13 +1854,17 @@ impl App {
     }
 
     fn on_key_port_forward(&mut self, key: KeyEvent) -> Action {
-        let Mode::PortForward { input } = &mut self.mode else {
+        let Mode::PortForward { input, hint } = &mut self.mode else {
             return Action::None;
         };
         match key.code {
             KeyCode::Esc => self.mode = Mode::Table,
             KeyCode::Enter => {
-                let input = input.clone();
+                let input = if input.trim().is_empty() {
+                    hint.clone()
+                } else {
+                    input.clone()
+                };
                 self.mode = Mode::Table;
                 let parsed = match input.split_once(':') {
                     Some((local, remote)) => {
@@ -1852,10 +1876,10 @@ impl App {
                     None => input.trim().parse::<u16>().ok().map(|port| (port, port)),
                 };
                 match parsed {
-                    Some((local, remote)) => {
+                    Some((local, remote)) if local > 0 && remote > 0 => {
                         return Action::PortForward { local, remote };
                     }
-                    None => {
+                    _ => {
                         self.status = "port-forward: enter local:remote, e.g. 8080:80".into();
                     }
                 }
@@ -2221,7 +2245,7 @@ impl App {
     }
 
     fn on_key_scale(&mut self, key: KeyEvent) -> Action {
-        let Mode::Scale { input } = &mut self.mode else {
+        let Mode::Scale { input, .. } = &mut self.mode else {
             return Action::None;
         };
         match key.code {
@@ -2734,6 +2758,47 @@ mod tests {
             json!({"metadata": {"name": "a-pod", "namespace": "default"}}),
         ]);
         app
+    }
+
+    #[test]
+    fn scale_and_pf_hints_do_not_append() {
+        // Regression: prefilled scale "3" + typing "0" scaled to 30.
+        let mut app = app_with_pods();
+        app.mode = Mode::Scale {
+            input: String::new(),
+            current: "3".into(),
+        };
+        app.on_key(key(KeyCode::Char('0')));
+        let action = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(action, Action::ScaleSelected(0)));
+        // Port-forward: empty input uses hint, typed replaces it.
+        app.mode = Mode::PortForward {
+            input: String::new(),
+            hint: "8080:80".into(),
+        };
+        let action = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(
+            action,
+            Action::PortForward {
+                local: 8080,
+                remote: 80
+            }
+        ));
+        app.mode = Mode::PortForward {
+            input: "0:80".into(),
+            hint: "8080:80".into(),
+        };
+        let action = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(action, Action::None));
+    }
+
+    #[test]
+    fn enter_in_pulse_does_not_jump_to_containers() {
+        let mut app = app_with_pods();
+        app.special = Some(SpecialView::Pulses);
+        let action = app.on_key(key(KeyCode::Enter));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.special, Some(SpecialView::Pulses));
     }
 
     #[test]

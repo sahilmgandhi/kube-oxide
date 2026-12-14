@@ -509,6 +509,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         state.select(Some(app.selected.min(count - 1)));
     }
     frame.render_stateful_widget(table, area, &mut state);
+    app.table_offset.set(state.offset());
 }
 
 fn status_col(app: &App) -> usize {
@@ -585,8 +586,15 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
-        Mode::Scale { input } => Line::from(vec![
-            Span::styled("Scale replicas: ", Style::default().fg(accent())),
+        Mode::Scale { input, current } => Line::from(vec![
+            Span::styled(
+                if current.is_empty() {
+                    "Scale replicas: ".to_string()
+                } else {
+                    format!("Scale replicas (current {current}): ")
+                },
+                Style::default().fg(accent()),
+            ),
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
@@ -595,8 +603,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
-        Mode::PortForward { input } => Line::from(vec![
-            Span::styled("Port-forward local:remote: ", Style::default().fg(accent())),
+        Mode::PortForward { input, hint } => Line::from(vec![
+            Span::styled(
+                format!("Port-forward local:remote [{hint}]: "),
+                Style::default().fg(accent()),
+            ),
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(accent())),
         ]),

@@ -177,16 +177,22 @@ fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
                                 .join("  ")
                         })
                         .unwrap_or_default();
+                    // Cluster-controlled text: strip escapes so a
+                    // crafted object name can't inject terminal codes
+                    // into whoever reads this table.
                     println!(
                         "{}/{}  {}",
-                        item["namespace"].as_str().unwrap_or(""),
-                        item["name"].as_str().unwrap_or(""),
-                        cols
+                        kube_oxide::ui::clean_text(item["namespace"].as_str().unwrap_or("")),
+                        kube_oxide::ui::clean_text(item["name"].as_str().unwrap_or("")),
+                        kube_oxide::ui::clean_text(&cols)
                     );
                 }
             } else if let Some(lines) = value.get("lines").and_then(|v| v.as_array()) {
                 for line in lines {
-                    println!("{}", line.as_str().unwrap_or(""));
+                    println!(
+                        "{}",
+                        kube_oxide::ui::clean_text(line.as_str().unwrap_or(""))
+                    );
                 }
             } else {
                 println!("{}", serde_json::to_string_pretty(value)?);
@@ -564,6 +570,7 @@ async fn event_loop(
                     // Table border + header row occupy 2 lines.
                     let row = (mouse.row as usize)
                         .checked_sub(header + 2)
+                        .map(|r| r + app.table_offset.get())
                         .filter(|_| matches!(app.mode, Mode::Table));
                     // Text/logs drag selection: line = scroll + offset.
                     let text_line =
@@ -1159,6 +1166,12 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
     }
 
     if runtime.demo {
+        let known = kube_oxide::resource::registry()
+            .iter()
+            .any(|d| d.gvr.resource == app.def.gvr.resource);
+        if !known {
+            app.error = Some(format!("unknown resource: {}", app.def.gvr.resource));
+        }
         let mut rows = demo::demo_objects(&app.def.gvr);
         if let Scope::Namespace(ns) = &app.scope
             && app.def.namespaced
@@ -2252,12 +2265,13 @@ async fn run_plugin(
         .unwrap_or("")
         .to_string();
     let substitute = |text: &str| {
-        text.replace("$NAME", &name)
+        // Longest first: $NAME is a prefix of $NAMESPACE.
+        text.replace("$RESOURCE_NAME", &app.def.gvr.resource)
             .replace("$NAMESPACE", &namespace)
             .replace("$CONTEXT", &app.context_name)
-            .replace("$IMAGE", &image)
-            .replace("$RESOURCE_NAME", &app.def.gvr.resource)
             .replace("$FILTER", &app.filter)
+            .replace("$IMAGE", &image)
+            .replace("$NAME", &name)
     };
     let command = substitute(&plugin.command);
     let args: Vec<String> = plugin.args.iter().map(|a| substitute(a)).collect();

@@ -592,6 +592,16 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
                 continue;
             }
         };
+        if !req.is_object() {
+            writeln!(
+                stdout,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": null,
+                       "error": {"code": -32600, "message": "invalid request: expected a JSON-RPC object"}})
+            )?;
+            stdout.flush()?;
+            continue;
+        }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
