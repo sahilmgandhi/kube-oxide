@@ -215,7 +215,27 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|&i| {
                 let obj = &app.rows[i];
-                let cells = row_for(&app.def, obj, app.all_namespaces(), now);
+                let mut cells = row_for(&app.def, obj, app.all_namespaces(), now);
+                if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+                    let key = if app.def.gvr.resource == "pods" {
+                        format!("{}/{}", crate::resource::obj_namespace(obj), obj_name(obj))
+                    } else {
+                        obj_name(obj).to_string()
+                    };
+                    if let Some((cpu, mem)) = app.metrics.get(&key) {
+                        let cols = app.columns();
+                        if let Some(idx) = cols.iter().position(|c| c == "CPU")
+                            && let Some(cell) = cells.get_mut(idx)
+                        {
+                            *cell = cpu.clone();
+                        }
+                        if let Some(idx) = cols.iter().position(|c| c == "MEM")
+                            && let Some(cell) = cells.get_mut(idx)
+                        {
+                            *cell = mem.clone();
+                        }
+                    }
+                }
                 let health = row_health(&app.def, obj);
                 Row::new(
                     cells
@@ -325,6 +345,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Mode::Scale { input } => Line::from(vec![
             Span::styled("Scale replicas: ", Style::default().fg(ACCENT)),
+            Span::raw(input.clone()),
+            Span::styled("▌", Style::default().fg(ACCENT)),
+        ]),
+        Mode::PortForward { input } => Line::from(vec![
+            Span::styled("Port-forward local:remote: ", Style::default().fg(ACCENT)),
             Span::raw(input.clone()),
             Span::styled("▌", Style::default().fg(ACCENT)),
         ]),

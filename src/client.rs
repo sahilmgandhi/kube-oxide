@@ -371,6 +371,87 @@ impl KubeClient {
         Ok(attached)
     }
 
+    /// Open a port-forward stream to a pod port.
+    pub async fn portforward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<kube::api::Portforwarder> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::Api;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let forwarder = pods
+            .portforward(pod, &[port])
+            .await
+            .map_err(|e| anyhow!("port-forward {namespace}/{pod}:{port}: {e}"))?;
+        Ok(forwarder)
+    }
+
+    /// Pod/node metrics from metrics-server, keyed by "namespace/name"
+    /// (pods) or "name" (nodes) -> (cpu, memory) display strings.
+    pub async fn metrics(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> std::collections::HashMap<String, (String, String)> {
+        let gvr = Gvr::new("metrics.k8s.io", "v1beta1", kind);
+        let mut out = std::collections::HashMap::new();
+        let Ok(items) = self.list(&gvr, namespace).await else {
+            return out;
+        };
+        for item in items {
+            let name = item
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let ns = item
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let key = if ns.is_empty() {
+                name
+            } else {
+                format!("{ns}/{name}")
+            };
+            let (cpu, mem) = if kind == "pods" {
+                let mut cpu_m = 0.0;
+                let mut mem_b = 0.0;
+                if let Some(containers) = item.get("containers").and_then(Value::as_array) {
+                    for c in containers {
+                        cpu_m += parse_cpu_millis(
+                            c.pointer("/usage/cpu")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0"),
+                        );
+                        mem_b += parse_memory_bytes(
+                            c.pointer("/usage/memory")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0"),
+                        );
+                    }
+                }
+                (format_cpu(cpu_m), format_memory(mem_b))
+            } else {
+                (
+                    format_cpu(parse_cpu_millis(
+                        item.pointer("/usage/cpu")
+                            .and_then(Value::as_str)
+                            .unwrap_or("0"),
+                    )),
+                    format_memory(parse_memory_bytes(
+                        item.pointer("/usage/memory")
+                            .and_then(Value::as_str)
+                            .unwrap_or("0"),
+                    )),
+                )
+            };
+            out.insert(key, (cpu, mem));
+        }
+        out
+    }
+
     pub async fn server_version(&self) -> Result<String> {
         let doc = self.request_json(Method::GET, "/version", None).await?;
         Ok(doc
@@ -438,5 +519,77 @@ fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<(Gvr
             .unwrap_or("")
             .to_string();
         out.push((Gvr::new(group, version, name), namespaced, kind));
+    }
+}
+
+/// Parse a k8s CPU quantity ("250m", "1", "1500m", "0.5") to millicores.
+pub fn parse_cpu_millis(q: &str) -> f64 {
+    if let Some(m) = q.strip_suffix('m') {
+        m.parse().unwrap_or(0.0)
+    } else if let Some(n) = q.strip_suffix('n') {
+        n.parse::<f64>().unwrap_or(0.0) / 1_000_000.0
+    } else if let Some(u) = q.strip_suffix('u') {
+        u.parse::<f64>().unwrap_or(0.0) / 1_000.0
+    } else {
+        q.parse::<f64>().unwrap_or(0.0) * 1000.0
+    }
+}
+
+/// Parse a k8s memory quantity ("128Mi", "1Gi", "500M", "1024") to bytes.
+pub fn parse_memory_bytes(q: &str) -> f64 {
+    const UNITS: &[(&str, f64)] = &[
+        ("Ki", 1024.0),
+        ("Mi", 1_048_576.0),
+        ("Gi", 1_073_741_824.0),
+        ("Ti", 1_099_511_627_776.0),
+        ("K", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+    ];
+    for (suffix, mult) in UNITS {
+        if let Some(v) = q.strip_suffix(suffix) {
+            return v.parse::<f64>().unwrap_or(0.0) * mult;
+        }
+    }
+    q.parse().unwrap_or(0.0)
+}
+
+pub fn format_cpu(millis: f64) -> String {
+    if millis >= 1000.0 {
+        format!("{:.1}", millis / 1000.0)
+    } else {
+        format!("{}m", millis.round() as i64)
+    }
+}
+
+pub fn format_memory(bytes: f64) -> String {
+    const MI: f64 = 1024.0 * 1024.0;
+    const GI: f64 = MI * 1024.0;
+    if bytes >= GI {
+        format!("{:.1}Gi", bytes / GI)
+    } else if bytes >= MI {
+        format!("{}Mi", (bytes / MI).round() as i64)
+    } else if bytes >= 1024.0 {
+        format!("{}Ki", (bytes / 1024.0).round() as i64)
+    } else {
+        format!("{}B", bytes as i64)
+    }
+}
+
+#[cfg(test)]
+mod quantity_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_and_memory_quantities() {
+        assert_eq!(parse_cpu_millis("250m"), 250.0);
+        assert_eq!(parse_cpu_millis("2"), 2000.0);
+        assert_eq!(parse_cpu_millis("1500000n"), 1.5);
+        assert_eq!(format_cpu(250.0), "250m");
+        assert_eq!(format_cpu(1500.0), "1.5");
+        assert_eq!(parse_memory_bytes("128Mi"), 128.0 * 1024.0 * 1024.0);
+        assert_eq!(format_memory(128.0 * 1024.0 * 1024.0), "128Mi");
+        assert_eq!(format_memory(2.0 * 1024.0_f64.powi(3)), "2.0Gi");
     }
 }

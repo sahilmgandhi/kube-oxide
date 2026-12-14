@@ -14,7 +14,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ API discovery fallback (CRDs and unknown resources by name/GVR)
 - ✅ Watch-based live updates (list + resourceVersion watch, relist on error)
 - ✅ Polling fallback refresh (configurable, `-r/--refresh`, `r` manual)
-- ⬜ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
+- ✅ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
 - ⬜ Benchmarks vs k9s: startup, memory, 10k-pod render (prove "blazing fast")
 - ⬜ Pagination/continue tokens for very large lists (currently limit=10000)
 
@@ -61,7 +61,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ⬜ XRay view (`:xray` resource tree)
 - ⬜ Helm releases/history/values/rollback (`:helm`)
 - ⬜ RBAC view (`:rbac`, users/groups, policy rules drill-in)
-- ⬜ PortForwards view, ScreenDumps view, Dirs view
+- ✅ PortForwards view (`:pf`, ctrl-d stops)
+- ⬜ ScreenDumps view, Dirs view
 - ⬜ Benchmarks view (hey-style load tests), image scans/vuln view
 - ⬜ Custom views (`views.yaml` columns), resource jumps (`jumps.yaml`)
 - ⬜ Popeye sanitizers (lint checks + report)
@@ -80,7 +81,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Shell/exec into pod/container (`s` on pods, container picker, TTY
   passthrough + resize), attach (`a`)
 - ⬜ Node shell / SSH to node
-- ⬜ Port-forward (incl. FastForwards config)
+- ✅ Port-forward pods/services (`f`, local:remote, service→pod resolution)
+- ⬜ FastForwards config
 - ⬜ Restart rollout, rollback, set image, cordon/uncordon, drain node
 - ⬜ Kill (force delete, grace period 0) distinct from delete
 - ⬜ Copy to clipboard (name/namespace/YAML), screen dump
@@ -119,6 +121,8 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 
 ## Session log
 
+- 2026-12-14 (3): Port-forwarding + :pf view, CPU/MEM metrics columns.
+  Pushes batched per chunk (owner approval per push). 20 tests.
 - 2026-12-14 (2): Shell/exec + attach with container picker, streaming
   follow logs, watch-based live updates with polling fallback. 19 tests.
 - 2026-12-14: Initial port. Core engine, TUI, CLI/config compat, demo

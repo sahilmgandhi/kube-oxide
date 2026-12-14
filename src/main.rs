@@ -94,6 +94,15 @@ struct Runtime {
     watch_rx: Option<tokio::sync::mpsc::Receiver<serde_json::Value>>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     watch_key: String,
+    forwards: Vec<Forward>,
+}
+
+struct Forward {
+    namespace: String,
+    pod: String,
+    local: u16,
+    remote: u16,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Runtime {
@@ -179,6 +188,7 @@ async fn run(cli: Cli) -> Result<()> {
         watch_rx: None,
         watch_task: None,
         watch_key: String::new(),
+        forwards: Vec::new(),
     };
 
     if let Some(client) = &runtime.client {
@@ -382,6 +392,29 @@ async fn handle_action(
             shell_or_attach(terminal, app, runtime, container, true).await?;
             Ok(false)
         }
+        Action::PortForward { local, remote } => {
+            start_forward(app, runtime, local, remote).await;
+            Ok(false)
+        }
+        Action::StopForward => {
+            if let Some(row) = app.selected_synthetic() {
+                // Row: NAMESPACE POD LOCAL REMOTE
+                if let (Some(ns), Some(pod), Some(local)) = (row.first(), row.get(1), row.get(2)) {
+                    let local: u16 = local.parse().unwrap_or(0);
+                    if let Some(pos) = runtime
+                        .forwards
+                        .iter()
+                        .position(|f| &f.namespace == ns && &f.pod == pod && f.local == local)
+                    {
+                        let forward = runtime.forwards.remove(pos);
+                        forward.task.abort();
+                        app.status = format!("stopped forward {ns}/{pod} :{}", forward.local);
+                    }
+                }
+            }
+            load(app, runtime).await;
+            Ok(false)
+        }
         Action::EditSelected => {
             edit_selected(terminal, app, runtime).await?;
             Ok(false)
@@ -438,6 +471,32 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
     app.loading = true;
     app.error = None;
     match app.special {
+        Some(SpecialView::PortForwards) => {
+            runtime.stop_watch();
+            let rows = runtime
+                .forwards
+                .iter()
+                .map(|f| {
+                    vec![
+                        f.namespace.clone(),
+                        f.pod.clone(),
+                        f.local.to_string(),
+                        f.remote.to_string(),
+                    ]
+                })
+                .collect();
+            app.synthetic = Some((
+                vec![
+                    "NAMESPACE".into(),
+                    "POD".into(),
+                    "LOCAL".into(),
+                    "REMOTE".into(),
+                ],
+                rows,
+            ));
+            app.loading = false;
+            return;
+        }
         Some(SpecialView::Contexts) => {
             runtime.stop_watch();
             let contexts = list_contexts(&runtime.cli);
@@ -486,6 +545,20 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
             rows.retain(|o| obj_namespace(o) == ns);
         }
         app.set_rows(rows);
+        if app.def.gvr.resource == "pods" {
+            app.metrics = [
+                (
+                    "default/web-7d9c4b6f8-abc12".into(),
+                    ("12m".into(), "48Mi".into()),
+                ),
+                (
+                    "default/api-5b8f7c9d6-ghi56".into(),
+                    ("3m".into(), "22Mi".into()),
+                ),
+            ]
+            .into_iter()
+            .collect();
+        }
         app.loading = false;
         return;
     }
@@ -502,6 +575,14 @@ async fn load(app: &mut App, runtime: &mut Runtime) {
     match client.list_with_rv(&app.def.gvr, ns).await {
         Ok((rows, rv)) => {
             app.set_rows(rows);
+            if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+                let ns = if app.def.namespaced {
+                    app.scope.as_option()
+                } else {
+                    None
+                };
+                app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
+            }
             start_watch(app, runtime, rv).await;
         }
         Err(first_err) => {
@@ -766,4 +847,91 @@ async fn shell_or_attach(
     app.status = format!("{} session ended", if attach { "attach" } else { "shell" });
     load(app, runtime).await;
     Ok(())
+}
+
+/// Start a local TCP listener forwarding to a pod port. Services resolve
+/// to a backing pod via their selector.
+async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote: u16) {
+    let Some(obj) = app.selected_obj().cloned() else {
+        return;
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let mut pod = obj_name(&obj).to_string();
+    if runtime.demo {
+        app.status =
+            format!("port-forward localhost:{local} -> {ns}/{pod}:{remote} (demo, not bound)");
+        return;
+    }
+    let Some(client) = runtime.client.clone() else {
+        return;
+    };
+    if app.def.gvr.resource == "services" {
+        // Resolve service -> first pod matching its selector.
+        let selector = obj.pointer("/spec/selector").cloned();
+        let pods_gvr = kube_oxide::resource::Gvr::new("", "v1", "pods");
+        match client.list(&pods_gvr, Some(&ns)).await {
+            Ok(pods) => {
+                let matched = pods.iter().find(|candidate| {
+                    let Some(selector) = selector.as_ref().and_then(|s| s.as_object()) else {
+                        return false;
+                    };
+                    selector.iter().all(|(k, v)| {
+                        candidate
+                            .pointer("/metadata/labels")
+                            .and_then(|labels| labels.get(k))
+                            == Some(v)
+                    })
+                });
+                match matched {
+                    Some(candidate) => pod = obj_name(candidate).to_string(),
+                    None => {
+                        app.error = Some(format!("no backing pod found for service {pod}"));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                app.error = Some(format!("resolving service {pod}: {e}"));
+                return;
+            }
+        }
+    }
+    if runtime.forwards.iter().any(|f| f.local == local) {
+        app.error = Some(format!("local port {local} already forwarding"));
+        return;
+    }
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            app.error = Some(format!("bind 127.0.0.1:{local}: {e}"));
+            return;
+        }
+    };
+    let forward_ns = ns.clone();
+    let forward_pod = pod.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let client = client.clone();
+            let ns = forward_ns.clone();
+            let pod = forward_pod.clone();
+            tokio::spawn(async move {
+                if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                    && let Some(mut stream) = forwarder.take_stream(remote)
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                }
+            });
+        }
+    });
+    runtime.forwards.push(Forward {
+        namespace: ns.clone(),
+        pod: pod.clone(),
+        local,
+        remote,
+        task,
+    });
+    app.status = format!("forwarding localhost:{local} -> {ns}/{pod}:{remote} (:pf to manage)");
 }

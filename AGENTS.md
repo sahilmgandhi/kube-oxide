@@ -7,6 +7,8 @@ done, partial, and still to do — update it in the same commit as the work.
 ## Rules
 
 - Small commits with clean 1-line commit messages.
+- Push less frequently: batch work locally and push once per chunk/session,
+  since each push needs owner approval. One push = one approval.
 - Ask questions for things you are unsure of, and give confidence levels (%).
 - Be brief/concise. Do not start implementation work until the plan is
   approved. Enter plan mode first and interview when things are unclear;

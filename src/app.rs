@@ -68,6 +68,9 @@ pub enum Mode {
     Scale {
         input: String,
     },
+    PortForward {
+        input: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +89,11 @@ pub enum Action {
     Attach {
         container: Option<String>,
     },
+    PortForward {
+        local: u16,
+        remote: u16,
+    },
+    StopForward,
     EditSelected,
     ScaleSelected(i64),
     SwitchContext(String),
@@ -112,6 +120,7 @@ pub struct App {
     pub server_version: String,
     pub user_aliases: Vec<(String, String)>,
     pub history: Vec<(ResourceDef, Scope)>,
+    pub metrics: std::collections::HashMap<String, (String, String)>,
     pub headless: bool,
     pub logoless: bool,
     pub crumbsless: bool,
@@ -139,6 +148,7 @@ impl App {
             cluster_url: String::new(),
             server_version: String::new(),
             user_aliases: Vec::new(),
+            metrics: std::collections::HashMap::new(),
             history: Vec::new(),
             headless: false,
             logoless: false,
@@ -152,6 +162,7 @@ impl App {
             return match special {
                 SpecialView::Aliases => "Aliases".into(),
                 SpecialView::Contexts => "Contexts".into(),
+                SpecialView::PortForwards => "PortForwards".into(),
                 SpecialView::Help => "Help".into(),
                 other => other.name().to_string(),
             };
@@ -333,6 +344,13 @@ impl App {
                 self.filter.clear();
                 Action::None
             }
+            SpecialView::PortForwards => {
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
             SpecialView::Contexts => {
                 // main fills synthetic rows (needs kubeconfig access).
                 self.push_history();
@@ -383,6 +401,7 @@ impl App {
             Mode::Picker { .. } => return self.on_key_picker(key),
             Mode::ConfirmDelete => return self.on_key_confirm(key),
             Mode::Scale { .. } => return self.on_key_scale(key),
+            Mode::PortForward { .. } => return self.on_key_port_forward(key),
             Mode::Table => {}
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -397,7 +416,12 @@ impl App {
                 return Action::None;
             }
             KeyCode::Char('a') if ctrl => return self.goto_special(SpecialView::Aliases),
-            KeyCode::Char('d') if ctrl => return self.request_delete(),
+            KeyCode::Char('d') if ctrl => {
+                if self.special == Some(SpecialView::PortForwards) {
+                    return Action::StopForward;
+                }
+                return self.request_delete();
+            }
             KeyCode::Char('k') if ctrl => return self.request_delete(),
             _ => {}
         }
@@ -524,6 +548,22 @@ impl App {
                     self.status =
                         "scale works on deployments/statefulsets/replicasets; shell works on pods"
                             .into();
+                }
+            }
+            KeyCode::Char('f') => {
+                if matches!(self.def.gvr.resource.as_str(), "pods" | "services")
+                    && self.selected_obj().is_some()
+                {
+                    if self.readonly {
+                        self.status = "read-only mode: port-forward disabled".into();
+                    } else {
+                        let port = self.default_forward_port();
+                        self.mode = Mode::PortForward {
+                            input: format!("{port}:{port}"),
+                        };
+                    }
+                } else {
+                    self.status = "port-forward works on pods and services".into();
                 }
             }
             KeyCode::Char('r') => return Action::Load,
@@ -858,6 +898,59 @@ impl App {
         }
     }
 
+    fn default_forward_port(&self) -> u16 {
+        let Some(obj) = self.selected_obj() else {
+            return 8080;
+        };
+        // Service port, else first container port, else 8080.
+        if let Some(port) = obj.pointer("/spec/ports/0/port").and_then(Value::as_u64) {
+            return port as u16;
+        }
+        if let Some(port) = obj
+            .pointer("/spec/containers/0/ports/0/containerPort")
+            .and_then(Value::as_u64)
+        {
+            return port as u16;
+        }
+        8080
+    }
+
+    fn on_key_port_forward(&mut self, key: KeyEvent) -> Action {
+        let Mode::PortForward { input } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Enter => {
+                let input = input.clone();
+                self.mode = Mode::Table;
+                let parsed = match input.split_once(':') {
+                    Some((local, remote)) => {
+                        match (local.trim().parse::<u16>(), remote.trim().parse::<u16>()) {
+                            (Ok(l), Ok(r)) => Some((l, r)),
+                            _ => None,
+                        }
+                    }
+                    None => input.trim().parse::<u16>().ok().map(|port| (port, port)),
+                };
+                match parsed {
+                    Some((local, remote)) => {
+                        return Action::PortForward { local, remote };
+                    }
+                    None => {
+                        self.status = "port-forward: enter local:remote, e.g. 8080:80".into();
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => input.push(c),
+            _ => {}
+        }
+        Action::None
+    }
+
     fn on_key_command(&mut self, key: KeyEvent) -> Action {
         let Mode::Command { input } = &mut self.mode else {
             return Action::None;
@@ -1089,6 +1182,7 @@ pub fn help_lines() -> Vec<String> {
         "  s              shell (pods) / scale (workloads)   a  attach",
         "  s              scale (deployments/statefulsets/replicasets)",
         "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
+        "  f              port-forward pod/service (local:remote), :pf lists",
         "  0              all namespaces",
         "  r              refresh now",
         "  S              cycle sort column    R  reverse sort",
@@ -1099,7 +1193,7 @@ pub fn help_lines() -> Vec<String> {
         "(apps/v1/deployments), CRDs by name, plus aliases, contexts, help,",
         "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
         "",
-        "Not yet implemented (PARITY.md): port-forward, node shell,",
+        "Not yet implemented (PARITY.md): node shell, helm, xray, pulse,",
         "helm, xray, pulse, benchmarks, image scans, plugins, skins,",
         "hotkeys, custom views/jumps, node shell, drain/cordon, restart.",
     ]

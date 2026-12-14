@@ -709,13 +709,13 @@ pub fn columns_for(def: &ResourceDef, all_namespaces: bool) -> Vec<&'static str>
     }
     cols.push("NAME");
     let extra: &[&str] = match def.gvr.resource.as_str() {
-        "pods" => &["READY", "STATUS", "RESTARTS", "AGE"],
+        "pods" => &["READY", "STATUS", "RESTARTS", "CPU", "MEM", "AGE"],
         "deployments" | "statefulsets" => &["READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
         "daemonsets" => &["DESIRED", "CURRENT", "READY", "AGE"],
         "replicasets" => &["DESIRED", "CURRENT", "READY", "AGE"],
         "services" => &["TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE"],
         "namespaces" => &["STATUS", "AGE"],
-        "nodes" => &["STATUS", "ROLES", "AGE", "VERSION"],
+        "nodes" => &["STATUS", "ROLES", "CPU", "MEM", "AGE", "VERSION"],
         "jobs" => &["COMPLETIONS", "DURATION", "AGE"],
         "cronjobs" => &["SCHEDULE", "SUSPEND", "ACTIVE", "LAST SCHEDULE", "AGE"],
         "persistentvolumeclaims" => &[
@@ -796,6 +796,8 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push(format!("{ready}/{total}"));
             row.push(pod_status(obj));
             row.push(restarts.to_string());
+            row.push("n/a".into()); // CPU, filled from metrics in ui
+            row.push("n/a".into()); // MEM
             row.push(age);
         }
         "deployments" | "statefulsets" => {
@@ -861,6 +863,8 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
         "nodes" => {
             row.push(node_status(obj));
             row.push(node_roles(obj));
+            row.push("n/a".into()); // CPU
+            row.push("n/a".into()); // MEM
             row.push(age);
             row.push(s(obj.pointer("/status/nodeInfo/kubeletVersion")));
         }
@@ -1291,7 +1295,16 @@ mod tests {
         let row = row_for(&def, &pod, true, now);
         assert_eq!(
             row,
-            vec!["prod", "web-abc", "1/2", "CrashLoopBackOff", "3", "2h"]
+            vec![
+                "prod",
+                "web-abc",
+                "1/2",
+                "CrashLoopBackOff",
+                "3",
+                "n/a",
+                "n/a",
+                "2h"
+            ]
         );
         assert_eq!(row_health(&def, &pod), 2);
     }
