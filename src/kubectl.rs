@@ -5297,6 +5297,17 @@ pub async fn run(args: Vec<String>) -> i32 {
     unsafe {
         libc_signal_pipe();
     }
+    let mut args = args;
+    if args.first().map(|s| s.as_str()) == Some("alpha") {
+        args.remove(0);
+        match args.first().map(|s| s.as_str()) {
+            Some("events") | Some("debug") => {}
+            _ => {
+                eprintln!("error: alpha subcommands: events, debug");
+                return 1;
+            }
+        }
+    }
     let Some(command) = args.first().cloned() else {
         print_help();
         return 0;

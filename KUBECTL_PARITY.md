@@ -60,7 +60,7 @@ PARITY.md: nothing silently dropped.
 - [x] go-template functions (upper/lower/trim/len/default),
       kustomize components
 - [x] auth can-i --list, apply --prune, get --watch-only
-- [ ] alpha commands, kustomize remote bases
+- [x] alpha events/debug, kustomize remote bases (git clone)
 
 ## Review rounds (Dec 15, 2026)
 
