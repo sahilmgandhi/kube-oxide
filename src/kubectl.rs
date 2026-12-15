@@ -3528,6 +3528,17 @@ fn kustomize_build_inner(
         .ok_or_else(|| anyhow::anyhow!("error: no kustomization file in {}", dir.display()))?;
     let kust: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(kust_path)?)?;
     let mut docs = Vec::new();
+    // components: directories with kind: Component kustomizations;
+    // their resources/patches merge into this build.
+    if let Some(components) = kust.get("components").and_then(|v| v.as_array()) {
+        for component in components {
+            if let Some(rel) = component.as_str() {
+                let path = dir.join(rel);
+                check_contained(&path)?;
+                docs.extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
+            }
+        }
+    }
     if let Some(resources) = kust.get("resources").and_then(|v| v.as_array()) {
         for resource in resources {
             let Some(rel) = resource.as_str() else {
@@ -4081,6 +4092,39 @@ pub fn go_template(template: &str, value: &Value) -> String {
             out.push_str(&rendered);
         } else if expr.starts_with('"') {
             out.push_str(expr.trim_matches('"').replace("\\n", "\n").as_str());
+        } else if let Some((func, arg)) = expr.split_once(' ') {
+            let arg = arg.trim();
+            let rendered = match func {
+                "upper" => lookup(arg, value).to_uppercase(),
+                "lower" => lookup(arg, value).to_lowercase(),
+                "trim" => lookup(arg, value).trim().to_string(),
+                "len" => {
+                    let path = arg.trim_start_matches('.');
+                    let mut current = value.clone();
+                    for part in path.split('.').filter(|s| !s.is_empty()) {
+                        current = current.get(part).cloned().unwrap_or(Value::Null);
+                    }
+                    match current {
+                        Value::Array(arr) => arr.len().to_string(),
+                        Value::String(s) => s.len().to_string(),
+                        Value::Object(map) => map.len().to_string(),
+                        _ => "0".into(),
+                    }
+                }
+                "default" => {
+                    let mut parts = arg.splitn(2, ' ');
+                    let fallback = parts.next().unwrap_or("").trim_matches('"');
+                    let field = parts.next().unwrap_or("");
+                    let found = lookup(field, value);
+                    if found.is_empty() || found == "<no value>" {
+                        fallback.to_string()
+                    } else {
+                        found
+                    }
+                }
+                _ => lookup(expr, value),
+            };
+            out.push_str(&rendered);
         } else {
             out.push_str(&lookup(expr, value));
         }
@@ -4628,6 +4672,170 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
                     if let Some(v) = info.get(key).and_then(|v| v.as_str()) {
                         lines.push(format!("  {key}:  {v}"));
                     }
+                }
+            }
+            lines
+        }
+        "statefulsets" | "daemonsets" | "replicasets" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("CreationTimestamp".into(), s("/metadata/creationTimestamp")),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                    (
+                        "Selector".into(),
+                        labels_kv(obj, "/spec/selector/matchLabels"),
+                    ),
+                    (
+                        "Replicas".into(),
+                        format!(
+                            "{} desired | {} ready",
+                            i("/spec/replicas"),
+                            i("/status/readyReplicas")
+                        ),
+                    ),
+                ],
+                24,
+            );
+            lines.push("Pod Template:".into());
+            lines.push(format!(
+                "  Labels:       {}",
+                labels_kv(obj, "/spec/template/metadata/labels")
+            ));
+            lines.push("  Containers:".into());
+            let containers = obj
+                .pointer("/spec/template/spec/containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            lines.extend(container_lines(&containers, &[]));
+            lines
+        }
+        "jobs" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                (
+                    "Selector".into(),
+                    labels_kv(obj, "/spec/selector/matchLabels"),
+                ),
+                ("Parallelism".into(), i("/spec/parallelism").to_string()),
+                ("Completions".into(), i("/spec/completions").to_string()),
+                (
+                    "Pods Statuses".into(),
+                    format!(
+                        "{} Active / {} Succeeded / {} Failed",
+                        i("/status/active"),
+                        i("/status/succeeded"),
+                        i("/status/failed")
+                    ),
+                ),
+            ],
+            24,
+        ),
+        "cronjobs" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("Schedule".into(), s("/spec/schedule")),
+                (
+                    "Suspend".into(),
+                    obj.pointer("/spec/suspend")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        .to_string(),
+                ),
+                ("Last Schedule Time".into(), s("/status/lastScheduleTime")),
+                (
+                    "Last Successful Time".into(),
+                    s("/status/lastSuccessfulTime"),
+                ),
+            ],
+            24,
+        ),
+        "ingresses" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Ingress Class".into(), s("/spec/ingressClassName")),
+                ],
+                24,
+            );
+            lines.push("Rules:".into());
+            if let Some(rules) = obj.pointer("/spec/rules").and_then(|v| v.as_array()) {
+                for rule in rules {
+                    lines.push(format!(
+                        "  Host: {}",
+                        rule.get("host").and_then(|v| v.as_str()).unwrap_or("*")
+                    ));
+                    if let Some(paths) = rule.pointer("/http/paths").and_then(|v| v.as_array()) {
+                        for path in paths {
+                            lines.push(format!(
+                                "    {} -> {}:{}",
+                                path.get("path").and_then(|v| v.as_str()).unwrap_or("/"),
+                                path.pointer("/backend/service/name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                                path.pointer("/backend/service/port/number")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0)
+                            ));
+                        }
+                    }
+                }
+            }
+            lines
+        }
+        "persistentvolumeclaims" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("StorageClass".into(), s("/spec/storageClassName")),
+                ("Status".into(), s("/status/phase")),
+                ("Volume".into(), s("/spec/volumeName")),
+                (
+                    "Capacity".into(),
+                    obj.pointer("/status/capacity/storage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into(),
+                ),
+            ],
+            24,
+        ),
+        "configmaps" | "secrets" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                ],
+                24,
+            );
+            if def.gvr.resource == "secrets" {
+                lines.push(format!("Type:  {}", s("/type")));
+            }
+            lines.push("Data".into());
+            lines.push("====".into());
+            if let Some(data) = obj.get("data").and_then(|v| v.as_object()) {
+                for (key, value) in data {
+                    let rendered = if def.gvr.resource == "secrets" {
+                        format!(
+                            "{} bytes",
+                            value.as_str().map(|s| s.len() * 3 / 4).unwrap_or(0)
+                        )
+                    } else {
+                        value.as_str().unwrap_or("").to_string()
+                    };
+                    lines.push(format!("{key}:"));
+                    lines.push("----".into());
+                    lines.push(rendered);
+                    lines.push(String::new());
                 }
             }
             lines

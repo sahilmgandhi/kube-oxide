@@ -53,7 +53,20 @@ PARITY.md: nothing silently dropped.
 - [x] kustomize patches (strategic merge + JSON6902),
       configMapGenerator/secretGenerator (hash suffix),
       commonAnnotations
-- [x] describe printers for deployments/services/pods/nodes
-- [ ] describe printers for remaining kinds
-- [ ] alpha commands, kustomize components/remote bases,
-      go-template functions, exec targets beyond selector resolution
+- [x] describe printers for deployments/services/pods/nodes/
+      statefulsets/daemonsets/jobs/cronjobs/ingresses/pvcs/
+      configmaps/secrets
+- [x] go-template functions (upper/lower/trim/len/default),
+      kustomize components
+- [ ] alpha commands, kustomize remote bases, describe printers
+      for remaining kinds
+
+## Review rounds (Dec 15, 2026)
+
+Security, adversarial, and simplification reviews run on the
+kubectl surface; criticals fixed: delete-all guard, config
+parse-fail clobber + atomic 0600 writes, SSA force-conflicts
+opt-in, certificate validation, argv `--` preservation, logs -f,
+proxy Host check, kustomize load restrictor + cycle guard, edit
+temp 0700/0600, cp tar member validation, table terminal-injection
+cleaning, URL segment encoding, drain wait/error propagation.
