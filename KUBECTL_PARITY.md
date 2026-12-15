@@ -39,6 +39,10 @@ PARITY.md: nothing silently dropped.
       config set-cluster/set-credentials, get -o go-template
       (fields/range/printf), kustomize (resources, namePrefix/
       Suffix, commonLabels, namespace, images)
+- [x] create token, wait --for=jsonpath, logs -l, explain
+      --recursive full depth, config unset, rollout status
+      --watch/--timeout, kustomize replacements + generated-name
+      reference rewriting
 - [x] global flags: -n/-A/--context/--kubeconfig/--cluster/--user/
       --as/--as-group/--token/--server/--insecure-skip-tls-verify
 
@@ -49,14 +53,7 @@ PARITY.md: nothing silently dropped.
 - [x] kustomize patches (strategic merge + JSON6902),
       configMapGenerator/secretGenerator (hash suffix),
       commonAnnotations
-- [ ] kustomize: replacements, components, remote bases,
-      name reference rewriting for generated configs
-- [ ] explain --recursive full depth; go-template functions
 - [x] describe printers for deployments/services/pods/nodes
 - [ ] describe printers for remaining kinds
-- [ ] config unset
-- [ ] create token
-- [ ] rollout status --watch/timeout; wait --for=jsonpath
-- [ ] logs -l selector multi-pod; exec resource targets beyond
-      deploy/svc/job selector resolution
-- [ ] alpha commands
+- [ ] alpha commands, kustomize components/remote bases,
+      go-template functions, exec targets beyond selector resolution

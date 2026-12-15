@@ -1299,6 +1299,36 @@ async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
             "deployment" | "deploy" | "job" | "cronjob" | "cj" | "service" | "svc" => {
                 return cmd_create_workload(opts, kind).await;
             }
+            "token" => {
+                let client = connect(opts).await?;
+                let sa = opts
+                    .rest
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "default".into());
+                let ns = opts.namespace.as_deref().unwrap_or("default");
+                let duration = flag_value(&opts.rest, "--duration")
+                    .and_then(|v| crate::client::parse_duration_secs(&v))
+                    .unwrap_or(3600.0) as i64;
+                let body = json!({
+                    "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+                    "spec": {"expirationSeconds": duration}
+                });
+                let resp = client
+                    .raw_request(
+                        "POST",
+                        &format!("/api/v1/namespaces/{ns}/serviceaccounts/{sa}/token"),
+                        Some(body),
+                    )
+                    .await?;
+                println!(
+                    "{}",
+                    resp.pointer("/status/token")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                );
+                return Ok(());
+            }
             _ => {}
         }
     }
@@ -1568,6 +1598,9 @@ async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             }
         }
     }
+    if targets.is_empty() {
+        bail!("error: You must specify the type of resource to delete.");
+    }
     for (def, ns, name) in targets {
         if opts.dry_run.is_some() {
             println!("{}/{name} deleted (dry run)", def.kind.to_lowercase());
@@ -1763,26 +1796,47 @@ async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     for name in &names {
         match sub.as_str() {
             "status" => {
-                let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
-                let desired = obj
-                    .pointer("/spec/replicas")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(1);
-                let ready = obj
-                    .pointer("/status/readyReplicas")
-                    .and_then(|v| v.as_i64())
+                let watch = opts.rest.iter().any(|a| a == "-w" || a == "--watch");
+                let timeout_secs: u64 = flag_value(&opts.rest, "--timeout")
+                    .and_then(|v| v.trim_end_matches('s').parse().ok())
                     .unwrap_or(0);
-                let updated = obj
-                    .pointer("/status/updatedReplicas")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                if ready == desired && updated == desired {
-                    println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
+                let deadline = if timeout_secs > 0 {
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
                 } else {
-                    println!(
-                        "Waiting for {}/{name} rollout to finish: {updated} out of {desired} new replicas have been updated...",
-                        def.kind.to_lowercase()
-                    );
+                    None
+                };
+                loop {
+                    let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+                    let desired = obj
+                        .pointer("/spec/replicas")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1);
+                    let ready = obj
+                        .pointer("/status/readyReplicas")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let updated = obj
+                        .pointer("/status/updatedReplicas")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if ready == desired && updated == desired {
+                        println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
+                        break;
+                    } else {
+                        println!(
+                            "Waiting for {}/{name} rollout to finish: {updated} out of {desired} new replicas have been updated...",
+                            def.kind.to_lowercase()
+                        );
+                        if !watch {
+                            break;
+                        }
+                        if let Some(deadline) = deadline
+                            && std::time::Instant::now() > deadline
+                        {
+                            bail!("error: timed out waiting for rollout");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
                 }
             }
             "history" => {
@@ -2157,6 +2211,14 @@ async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                         })
                     })
                     .unwrap_or(false)
+            } else if let Some(expr) = condition.strip_prefix("jsonpath=") {
+                // --for=jsonpath='{.status.phase}'=Running
+                match expr.rsplit_once('=') {
+                    Some((path, want)) => {
+                        jsonpath(path, &obj).first().map(|v| v.as_str()) == Some(want)
+                    }
+                    None => !jsonpath(expr, &obj).is_empty(),
+                }
             } else if condition == "delete" {
                 false // get succeeded, so not deleted yet
             } else {
@@ -2336,6 +2398,32 @@ async fn resolve_pod(
 async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let positional = positionals(&opts.rest);
+    if let Some(selector) = &opts.selector {
+        // kubectl logs -l app=web [--all-containers] [--prefix]
+        let ns = opts.namespace.as_deref().unwrap_or("default");
+        let pods = client.list(&Gvr::new("", "v1", "pods"), Some(ns)).await?;
+        let tail: u32 = flag_value(&opts.rest, "--tail")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u32::MAX);
+        for pod in pods {
+            let labels = pod
+                .pointer("/metadata/labels")
+                .cloned()
+                .unwrap_or(json!({}));
+            if !selector_matches(selector, &labels) {
+                continue;
+            }
+            let name = obj_name(&pod).to_string();
+            let text = client
+                .pod_logs(ns, &name, None, tail, false, None)
+                .await
+                .unwrap_or_default();
+            for line in text.lines() {
+                println!("[pod/{name}] {line}");
+            }
+        }
+        return Ok(());
+    }
     let target = positional
         .first()
         .cloned()
@@ -3110,6 +3198,21 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
             println!("User \"{name}\" set.");
         }
+        "unset" => {
+            let key = opts.rest.get(1).cloned().unwrap_or_default();
+            // current-context, contexts.NAME, clusters.NAME, users.NAME
+            if key == "current-context" {
+                if let Some(map) = config.as_object_mut() {
+                    map.remove("current-context");
+                }
+            } else if let Some((section, name)) = key.split_once('.') {
+                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                    arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
+                }
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Property \"{key}\" unset.");
+        }
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
     Ok(())
@@ -3277,6 +3380,7 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
             rewrite_images(doc, images);
         }
     }
+    let mut generated_names: Vec<(String, String)> = Vec::new();
     // configMapGenerator / secretGenerator
     for (field, kind) in [
         ("configMapGenerator", "ConfigMap"),
@@ -3354,7 +3458,102 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
                 } else {
                     obj["data"] = Value::Object(data);
                 }
+                generated_names.push((name.to_string(), final_name.clone()));
                 docs.push(obj);
+            }
+        }
+    }
+    // Rewrite references to generated configs (envFrom, volumes).
+    if !generated_names.is_empty() {
+        fn rewrite_refs(value: &mut Value, mapping: &[(String, String)]) {
+            match value {
+                Value::Object(map) => {
+                    for key in ["name", "configMap", "secretName"] {
+                        if let Some(Value::String(current)) = map.get_mut(key) {
+                            for (old, new) in mapping {
+                                if current == old {
+                                    *current = new.clone();
+                                }
+                            }
+                        }
+                    }
+                    for v in map.values_mut() {
+                        rewrite_refs(v, mapping);
+                    }
+                }
+                Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_refs(v, mapping)),
+                _ => {}
+            }
+        }
+        for doc in &mut docs {
+            // Don't rewrite the generated objects' own names twice:
+            // they already carry the final name.
+            let is_generated = generated_names
+                .iter()
+                .any(|(_, new)| obj_name(doc) == new.as_str());
+            if !is_generated {
+                rewrite_refs(doc, &generated_names);
+            }
+        }
+    }
+    // replacements: source field -> target fields
+    if let Some(replacements) = kust.get("replacements").and_then(|v| v.as_array()) {
+        for replacement in replacements {
+            let source = replacement.get("source");
+            let source_value = source.and_then(|src| {
+                let kind = src.get("kind").and_then(|v| v.as_str());
+                let name = src.get("name").and_then(|v| v.as_str());
+                let field = src
+                    .get("fieldPath")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("metadata.name");
+                if let Some(value) = src.get("value") {
+                    return Some(value.clone());
+                }
+                docs.iter()
+                    .find(|doc| {
+                        kind.map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
+                            .unwrap_or(true)
+                            && name.map(|n| obj_name(doc).contains(n)).unwrap_or(true)
+                    })
+                    .and_then(|doc| {
+                        let pointer = format!("/{}", field.replace('.', "/"));
+                        doc.pointer(&pointer).cloned()
+                    })
+            });
+            if let (Some(value), Some(targets)) = (
+                source_value,
+                replacement.get("targets").and_then(|v| v.as_array()),
+            ) {
+                for target in targets {
+                    let select = target.get("select");
+                    let kind = select.and_then(|s| s.get("kind")).and_then(|v| v.as_str());
+                    let field_paths: Vec<String> = target
+                        .get("fieldPaths")
+                        .and_then(|v| v.as_array())
+                        .map(|paths| {
+                            paths
+                                .iter()
+                                .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["metadata.name".into()]);
+                    for doc in &mut docs {
+                        if kind
+                            .map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
+                            .unwrap_or(true)
+                        {
+                            for field in &field_paths {
+                                let segments: Vec<&str> = field.split('.').collect();
+                                let mut current: &mut Value = doc;
+                                for segment in &segments[..segments.len() - 1] {
+                                    current = &mut current[segment.to_string()];
+                                }
+                                current[segments[segments.len() - 1].to_string()] = value.clone();
+                            }
+                        }
+                    }
+                }
             }
         }
     }
