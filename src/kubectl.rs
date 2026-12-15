@@ -85,7 +85,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 opts.watch = true;
                 opts.watch_only = true;
             }
-            "-f" if command == "logs" => opts.rest.push("--follow".into()),
+            "-f" if command == "logs" || command == "stern" => opts.rest.push("--follow".into()),
             "-f" | "--filename" => opts.filename.push(take(&opts)?),
             "--dry-run" => {
                 let value = inline_val.clone().unwrap_or_else(|| "client".into());
@@ -5415,7 +5415,16 @@ unsafe fn libc_signal_pipe() {}
 async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     // stern: tail logs from all pods matching a query/selector.
     let client = connect(opts).await?;
-    let query = opts.rest.first().cloned().unwrap_or_default();
+    let query = positionals(&opts.rest).first().cloned().unwrap_or_default();
+    if query.is_empty()
+        && opts
+            .selector
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        bail!("error: stern requires a pod query or -l selector");
+    }
     let ns = if opts.all_namespaces {
         None
     } else {
@@ -5456,7 +5465,11 @@ async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             .await
             .unwrap_or_default();
         for line in text.lines() {
-            println!("{color}{name}\x1b[0m {}", crate::ui::clean_text(line));
+            println!(
+                "{color}{}\x1b[0m {}",
+                crate::ui::clean_text(name),
+                crate::ui::clean_text(line)
+            );
         }
         let _ = follow;
     }
@@ -5475,7 +5488,11 @@ async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
                     use futures::io::AsyncBufReadExt;
                     let mut lines = stream.lines();
                     while let Some(Ok(line)) = lines.next().await {
-                        println!("{color}{name}\x1b[0m {}", crate::ui::clean_text(&line));
+                        println!(
+                            "{color}{}\x1b[0m {}",
+                            crate::ui::clean_text(&name),
+                            crate::ui::clean_text(&line)
+                        );
                     }
                 }
             }));
@@ -5709,14 +5726,22 @@ async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
             // Resolve --current to actual context name.
             let current = {
                 let path = kubeconfig_path(opts);
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let value: Value = serde_yaml_ng::from_str(&text).unwrap_or(json!({}));
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow::anyhow!("error: reading kubeconfig: {e}"))?;
+                let value: Value = serde_yaml_ng::from_str(&text)?;
                 value
                     .get("current-context")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("error: no current-context set"))?
                     .to_string()
             };
+            // Verify namespace exists before writing.
+            let client = connect(opts).await?;
+            client
+                .get(&Gvr::new("", "v1", "namespaces"), None, ns)
+                .await
+                .map_err(|_| anyhow::anyhow!("error: namespace \"{ns}\" not found"))?;
             config_opts.rest[1] = current;
             return cmd_config(&config_opts).await;
         }
@@ -5730,6 +5755,22 @@ async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
     if let Some(ctx) = opts.rest.first() {
         if ctx == "-" {
             bail!("error: previous-context switching not supported");
+        }
+        let path = kubeconfig_path(opts);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("error: reading kubeconfig: {e}"))?;
+        let value: Value = serde_yaml_ng::from_str(&text)?;
+        let exists = value
+            .get("contexts")
+            .and_then(|v| v.as_array())
+            .map(|contexts| {
+                contexts
+                    .iter()
+                    .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(ctx.as_str()))
+            })
+            .unwrap_or(false);
+        if !exists {
+            bail!("error: no context exists with the name: \"{ctx}\"");
         }
         config_opts.rest = vec!["use-context".into(), ctx.clone()];
         return cmd_config(&config_opts).await;
@@ -5833,7 +5874,14 @@ async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
 async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     // kubeconform-style: validate manifests against cluster OpenAPI.
     let client = connect(opts).await?;
-    let manifests = load_manifests(opts)?;
+    let mut conform_opts = opts.clone();
+    for positional in positionals(&opts.rest) {
+        conform_opts.filename.push(positional);
+    }
+    let manifests = load_manifests(&conform_opts)?;
+    if manifests.is_empty() {
+        bail!("error: no manifests to validate (use -f or pass files)");
+    }
     let openapi = client
         .raw_request("GET", "/openapi/v2", None)
         .await
@@ -5902,10 +5950,15 @@ async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                         let target = merged[section].as_array_mut().unwrap();
                         for entry in entries {
                             let name = entry.get("name").and_then(|v| v.as_str());
-                            if !target
+                            if target
                                 .iter()
                                 .any(|e| e.get("name").and_then(|v| v.as_str()) == name)
                             {
+                                eprintln!(
+                                    "warning: duplicate {section} entry \"{}\" from {file} skipped (first wins)",
+                                    name.unwrap_or("")
+                                );
+                            } else {
                                 target.push(entry.clone());
                             }
                         }
