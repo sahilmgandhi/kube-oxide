@@ -706,7 +706,7 @@ async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
         if i > 0 {
             println!("\n\n");
         }
-        for line in crate::app::describe_lines(&def, obj) {
+        for line in describe_kubectl(&def, obj) {
             println!("{line}");
         }
         // Events for this object.
@@ -1457,18 +1457,42 @@ async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
             );
             continue;
         }
-        // Client-side apply approximation: last-applied annotation +
-        // merge patch of the manifest (create when missing).
+        // Client-side apply: three-way merge against the
+        // last-applied-configuration annotation, like kubectl.
+        let manifest_json = serde_json::to_string(&obj)?;
         obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
-            Value::String(serde_json::to_string(&obj)?);
+            Value::String(manifest_json);
         match existing {
             None => {
                 let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
                 result_line(&def, &created, "created", opts);
             }
-            Some(_) => {
+            Some(current) => {
+                let original: Value = current
+                    .pointer(
+                        "/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration",
+                    )
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(json!({}));
+                let mut patch = three_way_patch(&original, &obj, &current);
+                // Never patch server-owned fields.
+                if let Some(meta) = patch.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    for key in [
+                        "uid",
+                        "resourceVersion",
+                        "creationTimestamp",
+                        "generation",
+                        "managedFields",
+                    ] {
+                        meta.remove(key);
+                    }
+                }
+                if let Some(map) = patch.as_object_mut() {
+                    map.remove("status");
+                }
                 let patched = client
-                    .merge_patch(&def.gvr, ns.as_deref(), &name, obj)
+                    .merge_patch(&def.gvr, ns.as_deref(), &name, patch)
                     .await?;
                 result_line(&def, &patched, "configured", opts);
             }
@@ -3253,7 +3277,264 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
             rewrite_images(doc, images);
         }
     }
+    // configMapGenerator / secretGenerator
+    for (field, kind) in [
+        ("configMapGenerator", "ConfigMap"),
+        ("secretGenerator", "Secret"),
+    ] {
+        if let Some(generators) = kust.get(field).and_then(|v| v.as_array()) {
+            for generator in generators {
+                let name = generator.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let mut data = serde_json::Map::new();
+                if let Some(literals) = generator.get("literals").and_then(|v| v.as_array()) {
+                    for lit in literals {
+                        if let Some((k, v)) = lit.as_str().and_then(|s| s.split_once('=')) {
+                            data.insert(k.into(), Value::String(v.into()));
+                        }
+                    }
+                }
+                if let Some(files) = generator.get("files").and_then(|v| v.as_array()) {
+                    for file in files {
+                        if let Some(file) = file.as_str() {
+                            let (key, path) = match file.split_once('=') {
+                                Some((k, p)) => (k.to_string(), p.to_string()),
+                                None => (file.to_string(), file.to_string()),
+                            };
+                            let content =
+                                std::fs::read_to_string(dir.join(&path)).unwrap_or_default();
+                            data.insert(key, Value::String(content));
+                        }
+                    }
+                }
+                if let Some(envs) = generator.get("envs").and_then(|v| v.as_array()) {
+                    for env_file in envs {
+                        if let Some(env_file) = env_file.as_str()
+                            && let Ok(content) = std::fs::read_to_string(dir.join(env_file))
+                        {
+                            for line in content.lines() {
+                                if let Some((k, v)) = line.split_once('=') {
+                                    data.insert(k.trim().into(), Value::String(v.trim().into()));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Content hash suffix like kustomize (unless disabled).
+                let disable_hash = generator
+                    .pointer("/options/disableNameSuffixHash")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let final_name = if disable_hash {
+                    name.to_string()
+                } else {
+                    let hash_input = serde_json::to_string(&data).unwrap_or_default();
+                    let mut hash: u64 = 0xcbf29ce484222325;
+                    for byte in hash_input.bytes() {
+                        hash ^= byte as u64;
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                    format!("{name}-{:x}", hash & 0xffffffffff)
+                };
+                let mut obj = json!({
+                    "apiVersion": "v1", "kind": kind,
+                    "metadata": {"name": final_name},
+                });
+                if kind == "Secret" {
+                    let encoded: serde_json::Map<String, Value> = data
+                        .into_iter()
+                        .map(|(k, v)| {
+                            (
+                                k,
+                                Value::String(base64_encode(v.as_str().unwrap_or("").as_bytes())),
+                            )
+                        })
+                        .collect();
+                    obj["type"] = json!("Opaque");
+                    obj["data"] = Value::Object(encoded);
+                } else {
+                    obj["data"] = Value::Object(data);
+                }
+                docs.push(obj);
+            }
+        }
+    }
+    // commonAnnotations
+    if let Some(annotations) = kust.get("commonAnnotations").and_then(|v| v.as_object()) {
+        for doc in &mut docs {
+            for (k, v) in annotations {
+                doc["metadata"]["annotations"][k] = v.clone();
+            }
+        }
+    }
+    // patches: strategic merge (patch file or inline) and JSON6902
+    let mut patch_specs: Vec<Value> = Vec::new();
+    if let Some(patches) = kust.get("patches").and_then(|v| v.as_array()) {
+        patch_specs.extend(patches.iter().cloned());
+    }
+    if let Some(patches) = kust.get("patchesStrategicMerge").and_then(|v| v.as_array()) {
+        for patch in patches {
+            patch_specs.push(json!({"path": patch}));
+        }
+    }
+    for spec in &patch_specs {
+        let patch_text = if let Some(path) = spec.get("path").and_then(|v| v.as_str()) {
+            std::fs::read_to_string(dir.join(path)).unwrap_or_default()
+        } else {
+            spec.get("patch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let target = spec.get("target");
+        let matches = |doc: &Value| -> bool {
+            let Some(target) = target else {
+                // No target: patch doc itself names kind/name.
+                return true;
+            };
+            let kind_ok = target
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
+                .unwrap_or(true);
+            let name_ok = target
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| {
+                    obj_name(doc) == n || obj_name(doc).ends_with(n) || obj_name(doc).contains(n)
+                })
+                .unwrap_or(true);
+            kind_ok && name_ok
+        };
+        // JSON6902 patch is a list of ops.
+        if let Ok(ops) = serde_yaml_ng::from_str::<Value>(&patch_text)
+            && ops.is_array()
+        {
+            for doc in &mut docs {
+                if matches(doc) {
+                    apply_json6902(doc, &ops);
+                }
+            }
+            continue;
+        }
+        if let Ok(patch_doc) = serde_yaml_ng::from_str::<Value>(&patch_text) {
+            for doc in &mut docs {
+                let patch_kind = patch_doc.get("kind").and_then(|v| v.as_str());
+                let patch_name = patch_doc.pointer("/metadata/name").and_then(|v| v.as_str());
+                let identity_ok = target.is_some()
+                    || (doc.get("kind").and_then(|v| v.as_str()) == patch_kind
+                        && patch_name
+                            .map(|n| obj_name(doc).contains(n))
+                            .unwrap_or(true));
+                if matches(doc) && identity_ok {
+                    strategic_merge(doc, &patch_doc);
+                }
+            }
+        }
+    }
     Ok(docs)
+}
+
+/// Strategic-merge style deep merge: objects merge, named lists
+/// merge by name, $patch: delete removes.
+pub fn strategic_merge(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (key, patch_val) in patch_map {
+                if key == "$patch" {
+                    continue;
+                }
+                if patch_val.get("$patch").and_then(|v| v.as_str()) == Some("delete") {
+                    base_map.remove(key);
+                    continue;
+                }
+                match base_map.get_mut(key) {
+                    Some(existing) => strategic_merge(existing, patch_val),
+                    None => {
+                        base_map.insert(key.clone(), patch_val.clone());
+                    }
+                }
+            }
+        }
+        (Value::Array(base_arr), Value::Array(patch_arr)) => {
+            let named = patch_arr
+                .iter()
+                .all(|v| v.get("name").and_then(|n| n.as_str()).is_some());
+            if named && !patch_arr.is_empty() {
+                for patch_item in patch_arr {
+                    let name = patch_item
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("");
+                    if patch_item.get("$patch").and_then(|v| v.as_str()) == Some("delete") {
+                        base_arr.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name));
+                        continue;
+                    }
+                    match base_arr
+                        .iter_mut()
+                        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                    {
+                        Some(existing) => strategic_merge(existing, patch_item),
+                        None => base_arr.push(patch_item.clone()),
+                    }
+                }
+            } else {
+                *base_arr = patch_arr.clone();
+            }
+        }
+        (base, patch) => *base = patch.clone(),
+    }
+}
+
+/// JSON6902 ops: add/replace/remove on JSON pointers.
+pub fn apply_json6902(doc: &mut Value, ops: &Value) {
+    let Some(ops) = ops.as_array() else { return };
+    for op in ops {
+        let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        let path = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let value = op.get("value").cloned().unwrap_or(Value::Null);
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let (last, parents) = segments.split_last().unwrap();
+        let mut current: &mut Value = doc;
+        for segment in parents {
+            current = match current {
+                Value::Object(map) => map.entry(segment.to_string()).or_insert_with(|| json!({})),
+                Value::Array(arr) => {
+                    let idx: usize = segment.parse().unwrap_or(0);
+                    if idx >= arr.len() {
+                        arr.resize(idx + 1, Value::Null);
+                    }
+                    &mut arr[idx]
+                }
+                _ => break,
+            };
+        }
+        match current {
+            Value::Object(map) => {
+                if kind == "remove" {
+                    map.remove(*last);
+                } else {
+                    map.insert(last.to_string(), value);
+                }
+            }
+            Value::Array(arr) => {
+                if *last == "-" {
+                    arr.push(value);
+                } else if let Ok(idx) = last.parse::<usize>() {
+                    if kind == "remove" && idx < arr.len() {
+                        arr.remove(idx);
+                    } else if kind == "add" && idx <= arr.len() {
+                        arr.insert(idx, value);
+                    } else if idx < arr.len() {
+                        arr[idx] = value;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
@@ -3417,6 +3698,497 @@ async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result<()> {
     Ok(())
 }
 
+/// Client-side apply three-way merge patch, kubectl style:
+/// original = last-applied annotation, modified = new manifest,
+/// current = live object. Fields removed from the manifest since
+/// last apply are deleted; everything else in modified wins.
+pub fn three_way_patch(original: &Value, modified: &Value, current: &Value) -> Value {
+    match (original, modified, current) {
+        (Value::Object(orig), Value::Object(modi), Value::Object(curr)) => {
+            let mut patch = serde_json::Map::new();
+            for (key, modi_val) in modi {
+                let orig_val = orig.get(key).cloned().unwrap_or(Value::Null);
+                let curr_val = curr.get(key).cloned().unwrap_or(Value::Null);
+                if *modi_val != curr_val {
+                    patch.insert(key.clone(), three_way_patch(&orig_val, modi_val, &curr_val));
+                }
+            }
+            for key in orig.keys() {
+                if !modi.contains_key(key) && curr.contains_key(key) {
+                    patch.insert(key.clone(), Value::Null);
+                }
+            }
+            Value::Object(patch)
+        }
+        (Value::Array(orig), Value::Array(modi), Value::Array(curr)) => {
+            // Lists of named maps (containers, env, ports) merge by name;
+            // other lists replace wholesale when changed.
+            let named = |arr: &[Value]| {
+                arr.iter()
+                    .all(|v| v.get("name").and_then(|n| n.as_str()).is_some())
+            };
+            if named(modi) && named(curr) && !modi.is_empty() {
+                let mut result: Vec<Value> = Vec::new();
+                for modi_item in modi {
+                    let name = modi_item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let orig_item = orig
+                        .iter()
+                        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let curr_item = curr
+                        .iter()
+                        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    // Start from current, apply three-way changes.
+                    let mut merged = curr_item.clone();
+                    if let (Value::Object(merged_map), Value::Object(patch_map)) = (
+                        &mut merged,
+                        three_way_patch(&orig_item, modi_item, &curr_item),
+                    ) {
+                        for (k, v) in patch_map {
+                            if v.is_null() {
+                                merged_map.remove(&k);
+                            } else {
+                                merged_map.insert(k, v);
+                            }
+                        }
+                    } else if merged.is_null() {
+                        merged = modi_item.clone();
+                    }
+                    result.push(merged);
+                }
+                // Items only in current and not in original stay
+                // (added by someone else); items in original but
+                // removed from modified are dropped.
+                for curr_item in curr {
+                    let name = curr_item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let in_modi = modi
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name));
+                    let in_orig = orig
+                        .iter()
+                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name));
+                    if !in_modi && !in_orig {
+                        result.push(curr_item.clone());
+                    }
+                }
+                Value::Array(result)
+            } else {
+                modified.clone()
+            }
+        }
+        _ => modified.clone(),
+    }
+}
+
+fn kv_lines(pairs: &[(String, String)], width: usize) -> Vec<String> {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{:<width$}{v}", format!("{k}:"), width = width))
+        .collect()
+}
+
+fn labels_kv(obj: &Value, ptr: &str) -> String {
+    match obj.pointer(ptr).and_then(|v| v.as_object()) {
+        Some(map) if !map.is_empty() => map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => "<none>".into(),
+    }
+}
+
+fn annotations_kv(obj: &Value) -> String {
+    match obj
+        .pointer("/metadata/annotations")
+        .and_then(|v| v.as_object())
+    {
+        Some(map) if !map.is_empty() => {
+            let rendered: Vec<String> = map
+                .iter()
+                .filter(|(k, _)| *k != "kubectl.kubernetes.io/last-applied-configuration")
+                .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or("")))
+                .collect();
+            if rendered.is_empty() {
+                "<none>".into()
+            } else {
+                rendered.join("\n                        ")
+            }
+        }
+        _ => "<none>".into(),
+    }
+}
+
+fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for container in containers {
+        let name = container.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        lines.push(format!("   {name}:"));
+        let status = statuses
+            .iter()
+            .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
+        if let Some(status) = status {
+            if let Some(id) = status.get("containerID").and_then(|v| v.as_str()) {
+                lines.push(format!("    Container ID:  {id}"));
+            }
+        }
+        lines.push(format!(
+            "    Image:         {}",
+            container
+                .get("image")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        ));
+        if let Some(ports) = container.get("ports").and_then(|v| v.as_array()) {
+            for port in ports {
+                lines.push(format!(
+                    "    Port:          {}/{}",
+                    port.get("containerPort")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    port.get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("TCP")
+                ));
+            }
+        }
+        for (label, field) in [("Limits", "limits"), ("Requests", "requests")] {
+            if let Some(resources) = container
+                .pointer(&format!("/resources/{field}"))
+                .and_then(|v| v.as_object())
+                && !resources.is_empty()
+            {
+                lines.push(format!("    {label}:"));
+                for (k, v) in resources {
+                    lines.push(format!("      {k}:  {}", v.as_str().unwrap_or("")));
+                }
+            }
+        }
+        match container.get("env").and_then(|v| v.as_array()) {
+            Some(env) if !env.is_empty() => {
+                lines.push("    Environment:".into());
+                for e in env {
+                    lines.push(format!(
+                        "      {}:  {}",
+                        e.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        e.get("value").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+            }
+            _ => lines.push("    Environment:   <none>".into()),
+        }
+        match container.get("volumeMounts").and_then(|v| v.as_array()) {
+            Some(mounts) if !mounts.is_empty() => {
+                lines.push("    Mounts:".into());
+                for m in mounts {
+                    lines.push(format!(
+                        "      {} from {} ({})",
+                        m.get("mountPath").and_then(|v| v.as_str()).unwrap_or(""),
+                        m.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        if m.get("readOnly").and_then(|v| v.as_bool()) == Some(true) {
+                            "ro"
+                        } else {
+                            "rw"
+                        }
+                    ));
+                }
+            }
+            _ => lines.push("    Mounts:        <none>".into()),
+        }
+        if let Some(status) = status {
+            let state = status
+                .pointer("/state/running")
+                .map(|_| "Running")
+                .or_else(|| {
+                    status
+                        .pointer("/state/waiting/reason")
+                        .and_then(|v| v.as_str())
+                        .map(|_| "Waiting")
+                })
+                .or_else(|| {
+                    status
+                        .pointer("/state/terminated/reason")
+                        .and_then(|v| v.as_str())
+                        .map(|_| "Terminated")
+                })
+                .unwrap_or("Unknown");
+            lines.push(format!("    State:         {state}"));
+            lines.push(format!(
+                "    Ready:         {}",
+                status
+                    .get("ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            ));
+            lines.push(format!(
+                "    Restart Count: {}",
+                status
+                    .get("restartCount")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+            ));
+        }
+    }
+    lines
+}
+
+/// kubectl-style describe for the common kinds; falls back to the
+/// shared describe for everything else.
+pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+    let s = |ptr: &str| {
+        obj.pointer(ptr)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    match def.gvr.resource.as_str() {
+        "deployments" => {
+            let desired = i("/spec/replicas");
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("CreationTimestamp".into(), s("/metadata/creationTimestamp")),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                    (
+                        "Selector".into(),
+                        labels_kv(obj, "/spec/selector/matchLabels"),
+                    ),
+                    (
+                        "Replicas".into(),
+                        format!(
+                            "{desired} desired | {} updated | {} total | {} available | {} unavailable",
+                            i("/status/updatedReplicas"),
+                            i("/status/replicas"),
+                            i("/status/availableReplicas"),
+                            i("/status/unavailableReplicas")
+                        ),
+                    ),
+                    (
+                        "StrategyType".into(),
+                        obj.pointer("/spec/strategy/type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("RollingUpdate")
+                            .into(),
+                    ),
+                    (
+                        "MinReadySeconds".into(),
+                        i("/spec/minReadySeconds").to_string(),
+                    ),
+                ],
+                24,
+            );
+            lines.push("Pod Template:".into());
+            lines.push(format!(
+                "  Labels:       {}",
+                labels_kv(obj, "/spec/template/metadata/labels")
+            ));
+            lines.push("  Containers:".into());
+            let containers = obj
+                .pointer("/spec/template/spec/containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            lines.extend(container_lines(&containers, &[]));
+            if let Some(conditions) = obj.pointer("/status/conditions").and_then(|v| v.as_array()) {
+                lines.push("Conditions:".into());
+                lines.push("  Type           Status  Reason".into());
+                for cond in conditions {
+                    lines.push(format!(
+                        "  {:<15}{:<8}{}",
+                        cond.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                        cond.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                        cond.get("reason").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+            }
+            lines
+        }
+        "services" => {
+            let mut pairs = vec![
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ("Annotations".into(), annotations_kv(obj)),
+                ("Selector".into(), labels_kv(obj, "/spec/selector")),
+                (
+                    "Type".into(),
+                    obj.pointer("/spec/type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ClusterIP")
+                        .into(),
+                ),
+                ("IP".into(), s("/spec/clusterIP")),
+            ];
+            if let Some(ports) = obj.pointer("/spec/ports").and_then(|v| v.as_array()) {
+                for port in ports {
+                    pairs.push((
+                        "Port".into(),
+                        format!(
+                            "{}  {}/{}",
+                            port.get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unset>"),
+                            port.get("port").and_then(|v| v.as_i64()).unwrap_or(0),
+                            port.get("protocol")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("TCP")
+                        ),
+                    ));
+                    pairs.push((
+                        "TargetPort".into(),
+                        format!(
+                            "{}/{}",
+                            port.get("targetPort")
+                                .map(|v| v.to_string().trim_matches('"').to_string())
+                                .unwrap_or_default(),
+                            port.get("protocol")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("TCP")
+                        ),
+                    ));
+                    if let Some(node_port) = port.get("nodePort").and_then(|v| v.as_i64()) {
+                        pairs.push(("NodePort".into(), node_port.to_string()));
+                    }
+                }
+            }
+            pairs.push((
+                "Session Affinity".into(),
+                obj.pointer("/spec/sessionAffinity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("None")
+                    .into(),
+            ));
+            kv_lines(&pairs, 24)
+        }
+        "pods" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("Priority".into(), i("/spec/priority").to_string()),
+                    ("Node".into(), s("/spec/nodeName")),
+                    ("Start Time".into(), s("/status/startTime")),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                    ("Status".into(), s("/status/phase")),
+                    ("IP".into(), s("/status/podIP")),
+                ],
+                16,
+            );
+            lines.push("Containers:".into());
+            let containers = obj
+                .pointer("/spec/containers")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let statuses = obj
+                .pointer("/status/containerStatuses")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            lines.extend(container_lines(&containers, &statuses));
+            if let Some(conditions) = obj.pointer("/status/conditions").and_then(|v| v.as_array()) {
+                lines.push("Conditions:".into());
+                lines.push("  Type              Status".into());
+                for cond in conditions {
+                    lines.push(format!(
+                        "  {:<18}{}",
+                        cond.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                        cond.get("status").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+            }
+            lines
+        }
+        "nodes" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                ],
+                16,
+            );
+            if let Some(taints) = obj.pointer("/spec/taints").and_then(|v| v.as_array()) {
+                let rendered: Vec<String> = taints
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{}={}:{}",
+                            t.get("key").and_then(|v| v.as_str()).unwrap_or(""),
+                            t.get("value").and_then(|v| v.as_str()).unwrap_or(""),
+                            t.get("effect").and_then(|v| v.as_str()).unwrap_or("")
+                        )
+                    })
+                    .collect();
+                lines.push(format!("Taints:         {}", rendered.join(",")));
+            }
+            lines.push(format!(
+                "Unschedulable:  {}",
+                obj.pointer("/spec/unschedulable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            ));
+            if let Some(conditions) = obj.pointer("/status/conditions").and_then(|v| v.as_array()) {
+                lines.push("Conditions:".into());
+                lines.push("  Type             Status  Reason".into());
+                for cond in conditions {
+                    lines.push(format!(
+                        "  {:<17}{:<8}{}",
+                        cond.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                        cond.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                        cond.get("reason").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+            }
+            if let Some(capacity) = obj.pointer("/status/capacity").and_then(|v| v.as_object()) {
+                lines.push("Capacity:".into());
+                for (k, v) in capacity {
+                    lines.push(format!("  {k}:  {}", v.as_str().unwrap_or("")));
+                }
+            }
+            if let Some(info) = obj.pointer("/status/nodeInfo").and_then(|v| v.as_object()) {
+                lines.push("System Info:".into());
+                for key in [
+                    "machineID",
+                    "systemUUID",
+                    "bootID",
+                    "kernelVersion",
+                    "osImage",
+                    "operatingSystem",
+                    "architecture",
+                    "containerRuntimeVersion",
+                    "kubeletVersion",
+                    "kubeProxyVersion",
+                ] {
+                    if let Some(v) = info.get(key).and_then(|v| v.as_str()) {
+                        lines.push(format!("  {key}:  {v}"));
+                    }
+                }
+            }
+            lines
+        }
+        _ => crate::app::describe_lines(def, obj),
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_signal_pipe() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    // SIGPIPE = 13, SIG_DFL = 0
+    unsafe { signal(13, 0) };
+}
+#[cfg(not(unix))]
+unsafe fn libc_signal_pipe() {}
+
 const HELP: &str = "\
 kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).
 
@@ -3437,6 +4209,10 @@ More commands are tracked in KUBECTL_PARITY.md.
 ";
 
 pub async fn run(args: Vec<String>) -> i32 {
+    // Die quietly on broken pipe like kubectl (head, grep -q, ...).
+    unsafe {
+        libc_signal_pipe();
+    }
     let Some(command) = args.first().cloned() else {
         print!("{HELP}");
         return 0;

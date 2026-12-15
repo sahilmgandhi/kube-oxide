@@ -44,12 +44,16 @@ PARITY.md: nothing silently dropped.
 
 ## Partial / to do
 
-- [ ] client-side apply three-way merge (currently merge patch;
-      field deletions in manifest don't propagate)
-- [ ] kustomize: patches, configMapGenerator/secretGenerator,
-      replacements, components, remote bases
+- [x] client-side apply three-way merge (deletions propagate,
+      other actors' fields preserved; named lists merge by name)
+- [x] kustomize patches (strategic merge + JSON6902),
+      configMapGenerator/secretGenerator (hash suffix),
+      commonAnnotations
+- [ ] kustomize: replacements, components, remote bases,
+      name reference rewriting for generated configs
 - [ ] explain --recursive full depth; go-template functions
-- [ ] describe format closer to kubectl's per-kind printers
+- [x] describe printers for deployments/services/pods/nodes
+- [ ] describe printers for remaining kinds
 - [ ] config unset
 - [ ] create token
 - [ ] rollout status --watch/timeout; wait --for=jsonpath

@@ -9,7 +9,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     echo "== $target"
     cargo build --release --target "$target"
     tar -czf "dist/kube-oxide_${VERSION}_${target}.tar.gz" \
-      -C "target/$target/release" kube-oxide ko
+      -C "target/$target/release" kube-oxide ko kubectl-oxide
   else
     echo "skip $target (rustup target add $target)"
   fi
