@@ -705,8 +705,15 @@ pub fn format_age(secs: i64) -> String {
         format!("{}m{}s", secs / 60, secs % 60)
     } else if secs < 3600 {
         format!("{}m", secs / 60)
-    } else if secs < 86_400 {
-        format!("{}h", secs / 3600)
+    } else if secs < 172_800 {
+        // kubectl HumanDuration: 3h20m, 25h
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins > 0 && hours < 24 {
+            format!("{hours}h{mins}m")
+        } else {
+            format!("{hours}h")
+        }
     } else if secs < 31_536_000 {
         format!("{}d", secs / 86_400)
     } else {

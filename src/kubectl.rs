@@ -870,9 +870,14 @@ async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
     let mut rows: Vec<Vec<String>> = discovered
         .iter()
         .map(|(gvr, namespaced, kind)| {
+            let shortnames = registry()
+                .iter()
+                .find(|def| def.gvr.resource == gvr.resource && def.gvr.group == gvr.group)
+                .map(|def| def.aliases.join(","))
+                .unwrap_or_default();
             vec![
                 gvr.resource.clone(),
-                String::new(),
+                shortnames,
                 if gvr.group.is_empty() {
                     gvr.version.clone()
                 } else {
@@ -901,7 +906,20 @@ async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
             })
             .collect();
     }
-    rows.sort();
+    // kubectl order: core group first, then groups, name within.
+    rows.sort_by(|a, b| {
+        let group_of = |row: &Vec<String>| {
+            if row[2].contains('/') {
+                row[2].clone()
+            } else {
+                String::new()
+            }
+        };
+        group_of(a)
+            .cmp(&group_of(b))
+            .then_with(|| a[0].cmp(&b[0]))
+            .then_with(|| a[2].cmp(&b[2]))
+    });
     rows.dedup();
     print_table(
         &[
