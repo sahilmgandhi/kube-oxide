@@ -73,3 +73,11 @@ opt-in, certificate validation, argv `--` preservation, logs -f,
 proxy Host check, kustomize load restrictor + cycle guard, edit
 temp 0700/0600, cp tar member validation, table terminal-injection
 cleaning, URL segment encoding, drain wait/error propagation.
+
+Tools review round: conform matches full group/version/kind
+(schema field validation still not done), popeye WARN-first +
+non-zero exit on warnings + registry-port image pinning,
+capacity uses allocatable + init-container/overhead accounting
+and skips terminal pods, tree strips secret payloads and
+cannot loop on owner cycles, stern/popeye use the context
+namespace, --color=false and NO_COLOR honored.
