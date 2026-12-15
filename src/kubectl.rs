@@ -99,6 +99,15 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 opts.after_dashdash.extend_from_slice(&args[i + 1..]);
                 break;
             }
+            _ if flag.starts_with("-o") && flag.len() > 2 => {
+                opts.output = Some(flag[2..].to_string())
+            }
+            _ if flag.starts_with("-n") && flag.len() > 2 && command != "exec" => {
+                opts.namespace = Some(flag[2..].to_string())
+            }
+            _ if flag.starts_with("-l") && flag.len() > 2 => {
+                opts.selector = Some(flag[2..].to_string())
+            }
             _ if flag.starts_with('-')
                 && !flag.starts_with("--")
                 && flag.len() > 2
@@ -1630,7 +1639,16 @@ async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         if names.is_empty() {
             // kubectl requires --all or a selector; never delete a
             // whole collection on a bare `delete <type>`.
-            let has_selector = opts.selector.is_some() || opts.field_selector.is_some();
+            let has_selector = opts
+                .selector
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || opts
+                    .field_selector
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
             if !has_selector && !opts.has("--all") {
                 bail!(
                     "error: resource(s) were provided, but no name, label selector, or --all flag specified"
@@ -2799,7 +2817,7 @@ async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         let _ = attached.join().await;
         // Validate members: reject absolute paths, .., and links.
         let listing = std::process::Command::new("tar")
-            .args(["tf", "-"])
+            .args(["tvf", "-"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2809,8 +2827,14 @@ async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
                 child.wait_with_output()
             })?;
         for member in String::from_utf8_lossy(&listing.stdout).lines() {
-            if member.starts_with('/') || member.split('/').any(|part| part == "..") {
-                bail!("error: refusing to extract unsafe tar member {member}");
+            // tar tvf: first char is type; only regular files/dirs.
+            let kind = member.chars().next().unwrap_or('-');
+            if kind != '-' && kind != 'd' {
+                bail!("error: refusing to extract non-regular tar member: {member}");
+            }
+            let name = member.split_whitespace().last().unwrap_or("");
+            if name.starts_with('/') || name.split('/').any(|part| part == "..") {
+                bail!("error: refusing to extract unsafe tar member {name}");
             }
         }
         std::fs::create_dir_all(dst)?;
@@ -2939,13 +2963,25 @@ async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
             // DNS-rebinding guard: only localhost Host headers, like
             // kubectl's default --accept-hosts.
-            let host_ok = request.lines().any(|line| {
-                let lower = line.to_lowercase();
-                lower.strip_prefix("host:").map(|host| {
-                    let host = host.trim().split(':').next().unwrap_or("");
-                    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
-                }) == Some(true)
-            });
+            let header_block = request.split("\r\n\r\n").next().unwrap_or("");
+            let hosts: Vec<String> = header_block
+                .lines()
+                .filter_map(|line| {
+                    let lower = line.to_lowercase();
+                    lower
+                        .strip_prefix("host:")
+                        .map(|host| host.trim().to_string())
+                })
+                .collect();
+            let host_ok = hosts.len() == 1 && {
+                let host = hosts[0].trim();
+                let host = if let Some(rest) = host.strip_prefix('[') {
+                    rest.split(']').next().unwrap_or("")
+                } else {
+                    host.split(':').next().unwrap_or("")
+                };
+                matches!(host, "127.0.0.1" | "localhost" | "::1")
+            };
             if !host_ok {
                 let payload = "{\"error\": \"forbidden host\"}";
                 let response = format!(
@@ -3139,7 +3175,7 @@ async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
         let condition = json!({
             "type": if sub == "approve" { "Approved" } else { "Denied" },
             "status": "True",
-            "reason": "KubectlApprove",
+            "reason": if sub == "approve" { "KubectlApprove" } else { "KubectlDeny" },
             "message": format!("This CSR was {} by kubectl-oxide", sub),
             "lastUpdateTime": chrono_now(),
         });
@@ -3170,21 +3206,35 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     let mut config: Value = match std::fs::read_to_string(&path) {
         Ok(text) => serde_yaml_ng::from_str(&text)
             .map_err(|e| anyhow::anyhow!("error: parsing kubeconfig {path}: {e}"))?,
-        Err(_) => json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => bail!("error: reading kubeconfig {path}: {e}"),
     };
     if !config.is_object() {
         bail!("error: kubeconfig {path} is not a mapping; refusing to modify it");
     }
     let save_config = |config: &Value| -> Result<()> {
         // Atomic write: temp file in same dir, 0600, rename.
-        let tmp = format!("{path}.tmp-{}", std::process::id());
-        std::fs::write(&tmp, serde_yaml_ng::to_string(config)?)?;
-        #[cfg(unix)]
+        let tmp = format!(
+            "{path}.tmp-{}-{}",
+            std::process::id(),
+            now_unix() % 1_000_000
+        );
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(serde_yaml_ng::to_string(config)?.as_bytes())?;
+            file.sync_all()?;
         }
-        std::fs::rename(&tmp, &path)?;
+        // Resolve symlinked kubeconfig so dotfiles setups keep working.
+        let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone().into());
+        std::fs::rename(&tmp, &target)?;
         Ok(())
     };
     match sub.as_str() {
@@ -3795,6 +3845,9 @@ fn kustomize_build_inner(
                             .unwrap_or(true)
                         {
                             for field in &field_paths {
+                                if field.trim().is_empty() {
+                                    continue;
+                                }
                                 let segments: Vec<&str> = field.split('.').collect();
                                 let mut current: &mut Value = doc;
                                 for segment in &segments[..segments.len() - 1] {
@@ -4931,15 +4984,20 @@ pub async fn run(args: Vec<String>) -> i32 {
         "create" => cmd_create(&opts).await,
         other => {
             // kubectl plugin discovery: kubectl-<name> on PATH.
-            let plugin = format!("kubectl-{other}");
-            match std::process::Command::new(&plugin)
-                .args(&args[1..])
-                .status()
-            {
-                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-                Err(_) => Err(anyhow::anyhow!(
-                    "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
-                )),
+            if other.contains('/') || other.starts_with('-') || other.contains("..") {
+                Err(anyhow::anyhow!("error: unknown command \"{other}\""))
+            } else {
+                let plugin = format!("kubectl-{other}");
+                match std::process::Command::new(&plugin)
+                    .args(&args[1..])
+                    .env_remove("KUBE_OXIDE_TOKEN")
+                    .status()
+                {
+                    Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
+                    )),
+                }
             }
         }
     };

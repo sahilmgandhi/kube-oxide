@@ -1530,6 +1530,9 @@ mod tests {
 /// Percent-encode one URL path segment (names/namespaces/GVR parts
 /// must never inject extra segments or query strings).
 pub fn encode_segment(segment: &str) -> String {
+    if segment == "." || segment == ".." {
+        return segment.replace('.', "%2E");
+    }
     let mut out = String::new();
     for byte in segment.bytes() {
         match byte {
