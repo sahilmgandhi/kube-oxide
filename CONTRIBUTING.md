@@ -1,7 +1,7 @@
 # Contributing
 
 Thanks for looking. This is a Rust port of k9s, and
-[PARITY.md](PARITY.md) is the map: it tracks what's done, what's
+[PARITY.md and KUBECTL_PARITY.md](PARITY.md) is the map: it tracks what's done, what's
 partial, and what isn't there yet. Start there.
 
 ## Building
