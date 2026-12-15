@@ -83,7 +83,11 @@ impl KubeClient {
         let explicit = cli.kubeconfig.is_some()
             || cli.context.is_some()
             || cli.cluster.is_some()
-            || cli.user.is_some();
+            || cli.user.is_some()
+            || std::env::var_os("KUBECONFIG").is_some()
+            || std::env::var_os("HOME")
+                .map(|home| std::path::Path::new(&home).join(".kube/config").exists())
+                .unwrap_or(false);
         let mut config = match Config::from_kubeconfig(&options).await {
             Ok(cfg) => cfg,
             Err(kubeconfig_err) if explicit => {
