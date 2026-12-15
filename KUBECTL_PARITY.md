@@ -55,11 +55,12 @@ PARITY.md: nothing silently dropped.
       commonAnnotations
 - [x] describe printers for deployments/services/pods/nodes/
       statefulsets/daemonsets/jobs/cronjobs/ingresses/pvcs/
-      configmaps/secrets
+      configmaps/secrets/namespaces/serviceaccounts/roles/
+      bindings/hpas/networkpolicies/storageclasses
 - [x] go-template functions (upper/lower/trim/len/default),
       kustomize components
-- [ ] alpha commands, kustomize remote bases, describe printers
-      for remaining kinds
+- [x] auth can-i --list
+- [ ] alpha commands, kustomize remote bases
 
 ## Review rounds (Dec 15, 2026)
 

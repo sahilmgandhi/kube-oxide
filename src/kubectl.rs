@@ -1009,6 +1009,64 @@ async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
 async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     match opts.rest.first().map(|s| s.as_str()) {
+        Some("can-i") if opts.has("--list") => {
+            let ns = opts.namespace.clone().unwrap_or_else(|| "default".into());
+            let body = json!({
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": "SelfSubjectRulesReview",
+                "spec": {"namespace": ns}
+            });
+            let resp = client
+                .raw_request(
+                    "POST",
+                    "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+                    Some(body),
+                )
+                .await?;
+            let join = |rule: &Value, key: &str| {
+                rule.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            };
+            let mut rows = vec![vec![
+                "Resources".into(),
+                "Non-Resource URLs".into(),
+                "Resource Names".into(),
+                "Verbs".into(),
+            ]];
+            for (key, is_resource) in [("resourceRules", true), ("nonResourceRules", false)] {
+                if let Some(rules) = resp
+                    .pointer(&format!("/status/{key}"))
+                    .and_then(|v| v.as_array())
+                {
+                    for rule in rules {
+                        rows.push(vec![
+                            if is_resource {
+                                join(rule, "resources")
+                            } else {
+                                String::new()
+                            },
+                            if is_resource {
+                                String::new()
+                            } else {
+                                join(rule, "nonResourceURLs")
+                            },
+                            join(rule, "resourceNames"),
+                            join(rule, "verbs"),
+                        ]);
+                    }
+                }
+            }
+            let (header, body) = rows.split_first().unwrap();
+            print_table(header, body, false);
+            Ok(())
+        }
         Some("can-i") => {
             // kubectl auth can-i VERB RESOURCE [NAME]
             let verb = opts.rest.get(1).cloned().unwrap_or_default();
@@ -4893,6 +4951,175 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
             }
             lines
         }
+        "namespaces" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                    ("Status".into(), s("/status/phase")),
+                ],
+                24,
+            );
+            lines.push("No resource quota.".into());
+            lines.push("No LimitRange resource.".into());
+            lines
+        }
+        "serviceaccounts" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ("Annotations".into(), annotations_kv(obj)),
+                (
+                    "Image pull secrets".into(),
+                    obj.pointer("/imagePullSecrets")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "<none>".into()),
+                ),
+            ],
+            24,
+        ),
+        "roles" | "clusterroles" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                    ("Annotations".into(), annotations_kv(obj)),
+                ],
+                24,
+            );
+            lines.push("PolicyRule:".into());
+            lines.push("  Resources  Non-Resource URLs  Resource Names  Verbs".into());
+            lines.push("  ---------  -----------------  --------------  -----".into());
+            if let Some(rules) = obj.get("rules").and_then(|v| v.as_array()) {
+                let join = |rule: &Value, key: &str| {
+                    rule.get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
+                };
+                for rule in rules {
+                    lines.push(format!(
+                        "  {}  {}  {}  {}",
+                        join(rule, "resources"),
+                        join(rule, "nonResourceURLs"),
+                        join(rule, "resourceNames"),
+                        join(rule, "verbs")
+                    ));
+                }
+            }
+            lines
+        }
+        "rolebindings" | "clusterrolebindings" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ("Annotations".into(), annotations_kv(obj)),
+                (
+                    "Role".into(),
+                    format!("{}/{}", s("/roleRef/kind"), s("/roleRef/name")),
+                ),
+                (
+                    "Subjects".into(),
+                    obj.get("subjects")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|sub| {
+                                    format!(
+                                        "{} {}/{}",
+                                        sub.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                                        sub.get("namespace").and_then(|v| v.as_str()).unwrap_or(""),
+                                        sub.get("name").and_then(|v| v.as_str()).unwrap_or("")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default(),
+                ),
+            ],
+            24,
+        ),
+        "horizontalpodautoscalers" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ("Annotations".into(), annotations_kv(obj)),
+                (
+                    "Reference".into(),
+                    format!(
+                        "{}/{}",
+                        s("/spec/scaleTargetRef/kind"),
+                        s("/spec/scaleTargetRef/name")
+                    ),
+                ),
+                ("Min replicas".into(), i("/spec/minReplicas").to_string()),
+                ("Max replicas".into(), i("/spec/maxReplicas").to_string()),
+                (
+                    "Deployment pods".into(),
+                    format!(
+                        "{} current / {} desired",
+                        i("/status/currentReplicas"),
+                        i("/status/desiredReplicas")
+                    ),
+                ),
+            ],
+            24,
+        ),
+        "networkpolicies" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                (
+                    "PodSelector".into(),
+                    labels_kv(obj, "/spec/podSelector/matchLabels"),
+                ),
+                (
+                    "Policy Types".into(),
+                    obj.pointer("/spec/policyTypes")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default(),
+                ),
+            ],
+            24,
+        ),
+        "storageclasses" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Provisioner".into(), s("/provisioner")),
+                ("ReclaimPolicy".into(), s("/reclaimPolicy")),
+                ("VolumeBindingMode".into(), s("/volumeBindingMode")),
+                (
+                    "AllowVolumeExpansion".into(),
+                    obj.get("allowVolumeExpansion")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        .to_string(),
+                ),
+            ],
+            24,
+        ),
         _ => crate::app::describe_lines(def, obj),
     }
 }
