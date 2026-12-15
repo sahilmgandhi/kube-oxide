@@ -545,6 +545,15 @@ fn print_objects(
             let value = list_value(def, objects);
             println!("{}", json!(jsonpath(expr, &value)));
         }
+        other if other.starts_with("go-template=") => {
+            let template = &other["go-template=".len()..];
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(def, objects)
+            };
+            print!("{}", go_template(template, &value));
+        }
         other if other.starts_with("custom-columns=") => {
             let spec = &other["custom-columns=".len()..];
             let mut headers = Vec::new();
@@ -1286,6 +1295,9 @@ async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
             }
             "configmap" | "cm" | "secret" | "serviceaccount" | "sa" => {
                 return cmd_create_generator(opts, kind).await;
+            }
+            "deployment" | "deploy" | "job" | "cronjob" | "cj" | "service" | "svc" => {
+                return cmd_create_workload(opts, kind).await;
             }
             _ => {}
         }
@@ -2790,7 +2802,7 @@ async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
     }
     let (nodes, taints): (Vec<String>, Vec<String>) = positional
         .into_iter()
-        .partition(|a| !a.contains('=') && !a.contains(':'));
+        .partition(|a| !a.contains('=') && !a.contains(':') && !a.ends_with('-'));
     for node in &nodes {
         let mut obj = client.get(&def.gvr, None, node).await?;
         let mut current: Vec<Value> = obj
@@ -3011,6 +3023,69 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
             println!("Context \"{old}\" renamed to \"{new}\".");
         }
+        "set-cluster" => {
+            let name = opts.rest.get(1).cloned().unwrap_or_default();
+            let clusters = config
+                .as_object_mut()
+                .unwrap()
+                .entry("clusters")
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = clusters.as_array_mut() {
+                let existing = arr
+                    .iter_mut()
+                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+                let entry = match existing {
+                    Some(e) => e,
+                    None => {
+                        arr.push(json!({"name": name, "cluster": {}}));
+                        arr.last_mut().unwrap()
+                    }
+                };
+                if let Some(server) = flag_value(&opts.rest, "--server") {
+                    entry["cluster"]["server"] = Value::String(server);
+                }
+                if opts
+                    .rest
+                    .iter()
+                    .any(|a| a == "--insecure-skip-tls-verify=true")
+                {
+                    entry["cluster"]["insecure-skip-tls-verify"] = json!(true);
+                }
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Cluster \"{name}\" set.");
+        }
+        "set-credentials" => {
+            let name = opts.rest.get(1).cloned().unwrap_or_default();
+            let users = config
+                .as_object_mut()
+                .unwrap()
+                .entry("users")
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = users.as_array_mut() {
+                let existing = arr
+                    .iter_mut()
+                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+                let entry = match existing {
+                    Some(e) => e,
+                    None => {
+                        arr.push(json!({"name": name, "user": {}}));
+                        arr.last_mut().unwrap()
+                    }
+                };
+                if let Some(token) = flag_value(&opts.rest, "--token") {
+                    entry["user"]["token"] = Value::String(token);
+                }
+                if let Some(username) = flag_value(&opts.rest, "--username") {
+                    entry["user"]["username"] = Value::String(username);
+                }
+                if let Some(password) = flag_value(&opts.rest, "--password") {
+                    entry["user"]["password"] = Value::String(password);
+                }
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("User \"{name}\" set.");
+        }
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
     Ok(())
@@ -3193,6 +3268,155 @@ async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// Minimal go-template: {{.field.path}}, {{range .items}}...{{end}},
+/// {{printf "%s-%d" .metadata.name .spec.replicas}}, {{"\n"}}
+pub fn go_template(template: &str, value: &Value) -> String {
+    fn lookup(path: &str, value: &Value) -> String {
+        let path = path.trim().trim_start_matches('.');
+        if path.is_empty() {
+            return value.to_string();
+        }
+        let mut current = value.clone();
+        for part in path.split('.') {
+            current = current.get(part).cloned().unwrap_or(Value::Null);
+        }
+        match current {
+            Value::String(s) => s,
+            Value::Null => "<no value>".into(),
+            other => other.to_string(),
+        }
+    }
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find("}}") else {
+            break;
+        };
+        let expr = rest[start + 2..start + end].trim();
+        rest = &rest[start + end + 2..];
+        if let Some(range_path) = expr.strip_prefix("range ") {
+            // Find matching {{end}} (no nesting support beyond one level
+            // of inner templates without range).
+            if let Some(end_pos) = rest.find("{{end}}") {
+                let body = &rest[..end_pos];
+                let items = {
+                    let path = range_path.trim().trim_start_matches('.');
+                    let mut current = value.clone();
+                    for part in path.split('.').filter(|s| !s.is_empty()) {
+                        current = current.get(part).cloned().unwrap_or(Value::Null);
+                    }
+                    current.as_array().cloned().unwrap_or_default()
+                };
+                for item in &items {
+                    out.push_str(&go_template(body, item));
+                }
+                rest = &rest[end_pos + "{{end}}".len()..];
+            }
+        } else if let Some(printf) = expr.strip_prefix("printf ") {
+            // printf "%s %d" .a .b
+            let mut parts = printf.splitn(2, ' ');
+            let format = parts.next().unwrap_or("").trim_matches('"');
+            let args: Vec<String> = parts
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .map(|a| lookup(a, value))
+                .collect();
+            let mut rendered = String::new();
+            let mut arg_iter = args.iter();
+            let mut chars = format.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '%' {
+                    match chars.next() {
+                        Some('s') | Some('d') | Some('v') => {
+                            rendered.push_str(arg_iter.next().map(|s| s.as_str()).unwrap_or(""))
+                        }
+                        Some('%') => rendered.push('%'),
+                        Some('n') => rendered.push('\n'),
+                        _ => {}
+                    }
+                } else if c == '\\' && chars.peek() == Some(&'n') {
+                    chars.next();
+                    rendered.push('\n');
+                } else {
+                    rendered.push(c);
+                }
+            }
+            out.push_str(&rendered);
+        } else if expr.starts_with('"') {
+            out.push_str(expr.trim_matches('"').replace("\\n", "\n").as_str());
+        } else {
+            out.push_str(&lookup(expr, value));
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result<()> {
+    let client = connect(opts).await?;
+    let name = opts.rest.get(1).cloned().unwrap_or_default();
+    let image = flag_value(&opts.rest, "--image").unwrap_or_else(|| "nginx".into());
+    let replicas: i64 = flag_value(&opts.rest, "--replicas")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let port: i64 = flag_value(&opts.rest, "--port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80);
+    let schedule = flag_value(&opts.rest, "--schedule").unwrap_or_else(|| "*/1 * * * *".into());
+    let container = json!({"name": name, "image": image});
+    let (resource, obj) = match kind {
+        "deployment" | "deploy" => (
+            "deployments",
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": name, "labels": {"app": name}},
+                "spec": {"replicas": replicas,
+                         "selector": {"matchLabels": {"app": name}},
+                         "template": {"metadata": {"labels": {"app": name}},
+                                      "spec": {"containers": [container]}}}
+            }),
+        ),
+        "job" => (
+            "jobs",
+            json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": name},
+                "spec": {"template": {"spec": {"containers": [container], "restartPolicy": "Never"}}}
+            }),
+        ),
+        "cronjob" | "cj" => (
+            "cronjobs",
+            json!({
+                "apiVersion": "batch/v1", "kind": "CronJob",
+                "metadata": {"name": name},
+                "spec": {"schedule": schedule,
+                         "jobTemplate": {"spec": {"template": {"spec": {
+                             "containers": [container], "restartPolicy": "OnFailure"}}}}}
+            }),
+        ),
+        _ => (
+            "services",
+            json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": name, "labels": {"app": name}},
+                "spec": {"selector": {"app": name},
+                         "ports": [{"port": port, "targetPort": port}]}
+            }),
+        ),
+    };
+    let def = resolve_def(&client, resource).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    if opts.dry_run.is_some() {
+        result_line(&def, &obj, "created (dry run)", opts);
+        return Ok(());
+    }
+    let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+    result_line(&def, &created, "created", opts);
+    Ok(())
+}
+
 const HELP: &str = "\
 kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).
 
@@ -3270,9 +3494,19 @@ pub async fn run(args: Vec<String>) -> i32 {
         "replace" => cmd_replace(&opts).await,
         "apply" => cmd_apply(&opts).await,
         "create" => cmd_create(&opts).await,
-        other => Err(anyhow::anyhow!(
-            "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
-        )),
+        other => {
+            // kubectl plugin discovery: kubectl-<name> on PATH.
+            let plugin = format!("kubectl-{other}");
+            match std::process::Command::new(&plugin)
+                .args(&args[1..])
+                .status()
+            {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(_) => Err(anyhow::anyhow!(
+                    "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
+                )),
+            }
+        }
     };
     match result {
         Ok(()) => 0,

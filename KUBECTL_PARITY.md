@@ -34,7 +34,10 @@ PARITY.md: nothing silently dropped.
 - [x] cordon/uncordon/drain/taint, certificate approve/deny
 - [x] config view (redacted)/current-context/get-contexts/
       use-context/set-context/delete-context/rename-context
-- [x] completion bash/zsh/fish, kustomize (resources, namePrefix/
+- [x] completion bash/zsh/fish, plugin discovery (kubectl-* on PATH),
+      create deployment/job/cronjob/service generators,
+      config set-cluster/set-credentials, get -o go-template
+      (fields/range/printf), kustomize (resources, namePrefix/
       Suffix, commonLabels, namespace, images)
 - [x] global flags: -n/-A/--context/--kubeconfig/--cluster/--user/
       --as/--as-group/--token/--server/--insecure-skip-tls-verify
@@ -45,11 +48,11 @@ PARITY.md: nothing silently dropped.
       field deletions in manifest don't propagate)
 - [ ] kustomize: patches, configMapGenerator/secretGenerator,
       replacements, components, remote bases
-- [ ] get -o go-template; explain --recursive full depth
+- [ ] explain --recursive full depth; go-template functions
 - [ ] describe format closer to kubectl's per-kind printers
-- [ ] config set-cluster/set-credentials, unset
-- [ ] create job/cronjob/deployment/service generators, create token
+- [ ] config unset
+- [ ] create token
 - [ ] rollout status --watch/timeout; wait --for=jsonpath
 - [ ] logs -l selector multi-pod; exec resource targets beyond
       deploy/svc/job selector resolution
-- [ ] alpha commands, plugin discovery (kubectl-* on PATH)
+- [ ] alpha commands
