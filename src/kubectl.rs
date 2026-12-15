@@ -1163,6 +1163,2036 @@ async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+// ---- write commands ----
+
+fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
+    let mut docs = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    for file in &opts.filename {
+        if file == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            sources.push(buf);
+        } else {
+            let path = std::path::Path::new(file);
+            if path.is_dir() {
+                let mut entries: Vec<_> = std::fs::read_dir(path)?
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .map(|e| e == "yaml" || e == "yml" || e == "json")
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                entries.sort();
+                for entry in entries {
+                    sources.push(std::fs::read_to_string(entry)?);
+                }
+            } else {
+                sources.push(std::fs::read_to_string(path)?);
+            }
+        }
+    }
+    for source in sources {
+        for doc in serde_yaml_ng::Deserializer::from_str(&source) {
+            let value = Value::deserialize(doc)?;
+            if value.is_null() {
+                continue;
+            }
+            if value.get("kind").and_then(|v| v.as_str()) == Some("List") {
+                if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
+                    docs.extend(items.iter().cloned());
+                }
+            } else {
+                docs.push(value);
+            }
+        }
+    }
+    Ok(docs)
+}
+
+use serde::Deserialize;
+
+async fn def_for_object(client: &KubeClient, obj: &Value) -> Result<ResourceDef> {
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("error: object has no kind"))?;
+    let api_version = obj
+        .get("apiVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("v1");
+    let (group, version) = match api_version.split_once('/') {
+        Some((g, v)) => (g.to_string(), v.to_string()),
+        None => (String::new(), api_version.to_string()),
+    };
+    for def in registry() {
+        if def.kind == kind && def.gvr.group == group && def.gvr.version == version {
+            return Ok(def);
+        }
+    }
+    let discovered = client.discover().await.unwrap_or_default();
+    for (gvr, namespaced, k) in discovered {
+        if k == kind && gvr.group == group && gvr.version == version {
+            return Ok(ResourceDef {
+                kind: k,
+                namespaced,
+                aliases: &[],
+                gvr,
+            });
+        }
+    }
+    bail!("error: no matches for kind \"{kind}\" in version \"{api_version}\"")
+}
+
+fn object_ns(opts: &GlobalOpts, def: &ResourceDef, obj: &Value) -> Option<String> {
+    if !def.namespaced {
+        return None;
+    }
+    obj.pointer("/metadata/namespace")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| opts.namespace.clone())
+        .or_else(|| Some("default".into()))
+}
+
+fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
+    match opts.output.as_deref() {
+        Some("name") => println!("{}/{}", def.kind.to_lowercase(), obj_name(obj)),
+        Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
+        Some("yaml") => print!("{}", serde_yaml_ng::to_string(obj).unwrap_or_default()),
+        _ => println!("{}/{} {verb}", def.kind.to_lowercase(), obj_name(obj)),
+    }
+}
+
+async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
+    // create -f, plus generators: namespace/configmap/secret/serviceaccount
+    if let Some(kind) = opts.rest.first() {
+        match kind.as_str() {
+            "namespace" | "ns" => {
+                let client = connect(opts).await?;
+                let name = opts.rest.get(1).cloned().unwrap_or_default();
+                let obj = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}});
+                let def = resolve_def(&client, "namespaces").await?;
+                if opts.dry_run.is_some() {
+                    result_line(&def, &obj, "created (dry run)", opts);
+                    return Ok(());
+                }
+                let created = client.create(&def.gvr, None, obj).await?;
+                result_line(&def, &created, "created", opts);
+                return Ok(());
+            }
+            "configmap" | "cm" | "secret" | "serviceaccount" | "sa" => {
+                return cmd_create_generator(opts, kind).await;
+            }
+            _ => {}
+        }
+    }
+    let client = connect(opts).await?;
+    for mut obj in load_manifests(opts)? {
+        let def = def_for_object(&client, &obj).await?;
+        let ns = object_ns(opts, &def, &obj);
+        if let Some(ns) = &ns {
+            obj["metadata"]["namespace"] = Value::String(ns.clone());
+        }
+        if opts.dry_run.is_some() {
+            result_line(&def, &obj, "created (dry run)", opts);
+            continue;
+        }
+        let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+        result_line(&def, &created, "created", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Result<()> {
+    let client = connect(opts).await?;
+    let name = opts.rest.get(1).cloned().unwrap_or_default();
+    let mut data = serde_json::Map::new();
+    let mut i = 2;
+    while i < opts.rest.len() {
+        let arg = &opts.rest[i];
+        if let Some(lit) = arg.strip_prefix("--from-literal=") {
+            if let Some((k, v)) = lit.split_once('=') {
+                data.insert(k.into(), Value::String(v.into()));
+            }
+        } else if arg == "--from-literal" {
+            i += 1;
+            if let Some((k, v)) = opts.rest.get(i).and_then(|s| s.split_once('=')) {
+                data.insert(k.into(), Value::String(v.into()));
+            }
+        } else if let Some(file) = arg.strip_prefix("--from-file=") {
+            let (key, path) = match file.split_once('=') {
+                Some((k, p)) => (k.to_string(), p.to_string()),
+                None => (
+                    std::path::Path::new(file)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    file.to_string(),
+                ),
+            };
+            data.insert(key, Value::String(std::fs::read_to_string(path)?));
+        }
+        i += 1;
+    }
+    let (resource, obj) = match kind {
+        "configmap" | "cm" => (
+            "configmaps",
+            json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
+        ),
+        "secret" => {
+            let encoded: serde_json::Map<String, Value> = data
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        Value::String(base64_encode(v.as_str().unwrap_or("").as_bytes())),
+                    )
+                })
+                .collect();
+            (
+                "secrets",
+                json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":name},"type":"Opaque","data":encoded}),
+            )
+        }
+        _ => (
+            "serviceaccounts",
+            json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name}}),
+        ),
+    };
+    let def = resolve_def(&client, resource).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    if opts.dry_run.is_some() {
+        result_line(&def, &obj, "created (dry run)", opts);
+        return Ok(());
+    }
+    let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+    result_line(&def, &created, "created", opts);
+    Ok(())
+}
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(CHARS[(b[0] >> 2) as usize] as char);
+        out.push(CHARS[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARS[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let server_side = opts.rest.iter().any(|a| a == "--server-side");
+    let manifests = if let Some(dir) =
+        flag_value(&opts.rest, "-k").or_else(|| flag_value(&opts.rest, "--kustomize"))
+    {
+        kustomize_build(std::path::Path::new(&dir))?
+    } else {
+        load_manifests(opts)?
+    };
+    for mut obj in manifests {
+        let def = def_for_object(&client, &obj).await?;
+        let ns = object_ns(opts, &def, &obj);
+        if let Some(ns) = &ns {
+            obj["metadata"]["namespace"] = Value::String(ns.clone());
+        }
+        let name = obj_name(&obj).to_string();
+        if opts.dry_run.is_some() {
+            result_line(&def, &obj, "configured (dry run)", opts);
+            continue;
+        }
+        let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
+        if server_side {
+            let path = format!(
+                "{}?fieldManager=kubectl-oxide&force=true",
+                def.gvr.object_path(ns.as_deref(), &name)
+            );
+            let applied = client
+                .patch_typed(
+                    &path,
+                    "application/apply-patch+yaml",
+                    serde_yaml_ng::to_string(&obj)?.into_bytes(),
+                )
+                .await?;
+            result_line(
+                &def,
+                &applied,
+                if existing.is_some() {
+                    "configured"
+                } else {
+                    "created"
+                },
+                opts,
+            );
+            continue;
+        }
+        // Client-side apply approximation: last-applied annotation +
+        // merge patch of the manifest (create when missing).
+        obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
+            Value::String(serde_json::to_string(&obj)?);
+        match existing {
+            None => {
+                let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+                result_line(&def, &created, "created", opts);
+            }
+            Some(_) => {
+                let patched = client
+                    .merge_patch(&def.gvr, ns.as_deref(), &name, obj)
+                    .await?;
+                result_line(&def, &patched, "configured", opts);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let force = opts.rest.iter().any(|a| a == "--force");
+    for mut obj in load_manifests(opts)? {
+        let def = def_for_object(&client, &obj).await?;
+        let ns = object_ns(opts, &def, &obj);
+        if let Some(ns) = &ns {
+            obj["metadata"]["namespace"] = Value::String(ns.clone());
+        }
+        let name = obj_name(&obj).to_string();
+        if opts.dry_run.is_some() {
+            result_line(&def, &obj, "replaced (dry run)", opts);
+            continue;
+        }
+        if force {
+            let _ = client.delete(&def.gvr, ns.as_deref(), &name).await;
+            let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+            result_line(&def, &created, "replaced", opts);
+            continue;
+        }
+        if let Ok(existing) = client.get(&def.gvr, ns.as_deref(), &name).await
+            && let Some(rv) = existing.pointer("/metadata/resourceVersion")
+        {
+            obj["metadata"]["resourceVersion"] = rv.clone();
+        }
+        let replaced = client.replace(&def.gvr, ns.as_deref(), &name, obj).await?;
+        result_line(&def, &replaced, "replaced", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let ignore_not_found = opts.rest.iter().any(|a| a == "--ignore-not-found");
+    let grace = flag_value(&opts.rest, "--grace-period");
+    let force = opts.rest.iter().any(|a| a == "--force");
+    let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
+    if !opts.filename.is_empty() {
+        for obj in load_manifests(opts)? {
+            let def = def_for_object(&client, &obj).await?;
+            let ns = object_ns(opts, &def, &obj);
+            targets.push((def, ns, obj_name(&obj).to_string()));
+        }
+    } else if !opts.rest.is_empty() {
+        let positional = positionals(&opts.rest);
+        if positional.is_empty() {
+            bail!("error: You must specify the type of resource to delete.");
+        }
+        let (ty, names) = parse_type_names(&positional);
+        let def = resolve_def(&client, &ty).await?;
+        let ns = scope_ns(opts, &def).map(|s| s.to_string());
+        if names.is_empty() {
+            // delete by selector (or --all)
+            let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
+            for obj in objects {
+                targets.push((
+                    def.clone(),
+                    Some(obj_namespace(&obj).to_string()),
+                    obj_name(&obj).to_string(),
+                ));
+            }
+        } else {
+            for name in names {
+                targets.push((def.clone(), ns.clone(), name));
+            }
+        }
+    }
+    for (def, ns, name) in targets {
+        if opts.dry_run.is_some() {
+            println!("{}/{name} deleted (dry run)", def.kind.to_lowercase());
+            continue;
+        }
+        let result = if force || grace.as_deref() == Some("0") {
+            client.kill(&def.gvr, ns.as_deref(), &name).await
+        } else {
+            client.delete(&def.gvr, ns.as_deref(), &name).await
+        };
+        match result {
+            Ok(()) => println!("{}/{name} deleted", def.kind.to_lowercase()),
+            Err(e) => {
+                if ignore_not_found && format!("{e}").contains("not found") {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Positionals from rest, skipping flags and their values.
+pub fn positionals(rest: &[String]) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-p",
+        "--patch",
+        "--type",
+        "--replicas",
+        "--port",
+        "--target-port",
+        "--name",
+        "--image",
+        "--restart",
+        "--min",
+        "--max",
+        "--cpu-percent",
+        "--for",
+        "--timeout",
+        "--to-revision",
+        "--grace-period",
+        "--limits",
+        "--requests",
+        "--from-literal",
+        "--from-file",
+        "-c",
+        "--container",
+        "--tail",
+        "--since",
+        "--selector",
+        "-l",
+        "--field-selector",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--" {
+            out.extend_from_slice(&rest[i + 1..]);
+            break;
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+pub fn flag_value(rest: &[String], flag: &str) -> Option<String> {
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let patch_text = flag_value(&opts.rest, "-p")
+        .or_else(|| flag_value(&opts.rest, "--patch"))
+        .ok_or_else(|| anyhow::anyhow!("error: must specify --patch"))?;
+    let patch_type = flag_value(&opts.rest, "--type").unwrap_or_else(|| "strategic".into());
+    let content_type = match patch_type.as_str() {
+        "merge" => "application/merge-patch+json",
+        "json" => "application/json-patch+json",
+        _ => "application/strategic-merge-patch+json",
+    };
+    for name in names {
+        if opts.dry_run.is_some() {
+            println!("{}/{name} patched (dry run)", def.kind.to_lowercase());
+            continue;
+        }
+        let patched = client
+            .patch_typed(
+                &def.gvr.object_path(ns.as_deref(), &name),
+                content_type,
+                patch_text.clone().into_bytes(),
+            )
+            .await?;
+        result_line(&def, &patched, "patched", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let replicas: i64 = flag_value(&opts.rest, "--replicas")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("error: --replicas is required"))?;
+    for name in names {
+        let patched = client
+            .merge_patch(
+                &def.gvr,
+                ns.as_deref(),
+                &name,
+                json!({"spec": {"replicas": replicas}}),
+            )
+            .await?;
+        result_line(&def, &patched, "scaled", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, rest) = parse_type_names(&positional);
+    // rest = names..., then k=v / k- pairs (contain = or end with -)
+    let (names, pairs): (Vec<String>, Vec<String>) = rest
+        .into_iter()
+        .partition(|a| !a.contains('=') && !a.ends_with('-'));
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let field = if annotate { "annotations" } else { "labels" };
+    let mut patch_map = serde_json::Map::new();
+    for pair in &pairs {
+        if let Some((k, v)) = pair.split_once('=') {
+            patch_map.insert(k.into(), Value::String(v.into()));
+        } else if let Some(k) = pair.strip_suffix('-') {
+            patch_map.insert(k.into(), Value::Null);
+        }
+    }
+    for name in names {
+        let patched = client
+            .merge_patch(
+                &def.gvr,
+                ns.as_deref(),
+                &name,
+                json!({"metadata": {field: patch_map}}),
+            )
+            .await?;
+        result_line(
+            &def,
+            &patched,
+            if annotate { "annotated" } else { "labeled" },
+            opts,
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let positional = positionals(&opts.rest[1..]);
+    if positional.is_empty() {
+        bail!("error: You must specify the type of resource to rollout.");
+    }
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    for name in &names {
+        match sub.as_str() {
+            "status" => {
+                let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+                let desired = obj
+                    .pointer("/spec/replicas")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1);
+                let ready = obj
+                    .pointer("/status/readyReplicas")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let updated = obj
+                    .pointer("/status/updatedReplicas")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if ready == desired && updated == desired {
+                    println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
+                } else {
+                    println!(
+                        "Waiting for {}/{name} rollout to finish: {updated} out of {desired} new replicas have been updated...",
+                        def.kind.to_lowercase()
+                    );
+                }
+            }
+            "history" => {
+                let rs_gvr = Gvr::new("apps", "v1", "replicasets");
+                let sets = client
+                    .list(&rs_gvr, ns.as_deref())
+                    .await
+                    .unwrap_or_default();
+                println!("REVISION  CHANGE-CAUSE");
+                let mut revisions: Vec<(i64, String)> = sets
+                    .iter()
+                    .filter(|rs| {
+                        rs.pointer("/metadata/ownerReferences")
+                            .and_then(|v| v.as_array())
+                            .map(|owners| {
+                                owners.iter().any(|o| {
+                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                                })
+                            })
+                            .unwrap_or(false)
+                    })
+                    .map(|rs| {
+                        (
+                            rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0),
+                            rs.pointer("/metadata/annotations/kubernetes.io~1change-cause")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                        )
+                    })
+                    .collect();
+                revisions.sort();
+                for (rev, cause) in revisions {
+                    println!("{rev}         {cause}");
+                }
+            }
+            "restart" => {
+                let now = chrono_now();
+                let patched = client
+                    .merge_patch(
+                        &def.gvr,
+                        ns.as_deref(),
+                        name,
+                        json!({"spec": {"template": {"metadata": {"annotations": {
+                            "kubectl.kubernetes.io/restartedAt": now
+                        }}}}}),
+                    )
+                    .await?;
+                result_line(&def, &patched, "restarted", opts);
+            }
+            "pause" | "resume" => {
+                let patched = client
+                    .merge_patch(
+                        &def.gvr,
+                        ns.as_deref(),
+                        name,
+                        json!({"spec": {"paused": sub == "pause"}}),
+                    )
+                    .await?;
+                result_line(
+                    &def,
+                    &patched,
+                    if sub == "pause" { "paused" } else { "resumed" },
+                    opts,
+                );
+            }
+            "undo" => {
+                // Roll back to previous ReplicaSet template.
+                let rs_gvr = Gvr::new("apps", "v1", "replicasets");
+                let sets = client
+                    .list(&rs_gvr, ns.as_deref())
+                    .await
+                    .unwrap_or_default();
+                let mut owned: Vec<&Value> = sets
+                    .iter()
+                    .filter(|rs| {
+                        rs.pointer("/metadata/ownerReferences")
+                            .and_then(|v| v.as_array())
+                            .map(|owners| {
+                                owners.iter().any(|o| {
+                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                                })
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                owned.sort_by_key(|rs| {
+                    rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                });
+                let target_rev =
+                    flag_value(&opts.rest, "--to-revision").and_then(|v| v.parse::<i64>().ok());
+                let target = match target_rev {
+                    Some(rev) => owned.iter().find(|rs| {
+                        rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<i64>().ok())
+                            == Some(rev)
+                    }),
+                    None => owned.iter().rev().nth(1),
+                }
+                .ok_or_else(|| anyhow::anyhow!("error: no rollout history found"))?;
+                let template = target
+                    .pointer("/spec/template")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                let patched = client
+                    .merge_patch(
+                        &def.gvr,
+                        ns.as_deref(),
+                        name,
+                        json!({"spec": {"template": template}}),
+                    )
+                    .await?;
+                result_line(&def, &patched, "rolled back", opts);
+            }
+            other => bail!("error: unknown rollout subcommand \"{other}\""),
+        }
+    }
+    Ok(())
+}
+
+pub fn chrono_now() -> String {
+    // RFC3339 UTC from unix time without a chrono dependency.
+    let secs = now_unix();
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let positional = positionals(&opts.rest[1..]);
+    if positional.is_empty() {
+        bail!("error: You must specify the type of resource to set.");
+    }
+    let (ty, rest) = parse_type_names(&positional);
+    let (names, pairs): (Vec<String>, Vec<String>) =
+        rest.into_iter().partition(|a| !a.contains('='));
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    for name in &names {
+        let mut obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+        // Pod spec location: spec.template.spec for workloads, spec for pods.
+        let pod_spec_ptr = if def.gvr.resource == "pods" {
+            "/spec"
+        } else {
+            "/spec/template/spec"
+        };
+        match sub.as_str() {
+            "image" => {
+                for pair in &pairs {
+                    let (container, image) = pair.split_once('=').unwrap();
+                    if let Some(containers) = obj
+                        .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        for c in containers.iter_mut() {
+                            if container == "*"
+                                || c.get("name").and_then(|v| v.as_str()) == Some(container)
+                            {
+                                c["image"] = Value::String(image.into());
+                            }
+                        }
+                    }
+                }
+            }
+            "env" => {
+                for pair in &pairs {
+                    let (key, value) = pair.split_once('=').unwrap();
+                    if let Some(containers) = obj
+                        .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        for c in containers.iter_mut() {
+                            let env = c
+                                .as_object_mut()
+                                .unwrap()
+                                .entry("env")
+                                .or_insert_with(|| json!([]));
+                            if let Some(arr) = env.as_array_mut() {
+                                arr.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(key));
+                                arr.push(json!({"name": key, "value": value}));
+                            }
+                        }
+                    }
+                }
+            }
+            "resources" => {
+                // --limits=cpu=500m,memory=512Mi --requests=...
+                for flag in ["--limits", "--requests"] {
+                    if let Some(spec) = flag_value(&opts.rest, flag) {
+                        let field = flag.trim_start_matches('-');
+                        if let Some(containers) = obj
+                            .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+                            .and_then(|v| v.as_array_mut())
+                        {
+                            for c in containers.iter_mut() {
+                                for pair in spec.split(',') {
+                                    if let Some((k, v)) = pair.split_once('=') {
+                                        c["resources"][field][k] = Value::String(v.into());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            other => bail!("error: unknown set subcommand \"{other}\" (image|env|resources)"),
+        }
+        let patch = if def.gvr.resource == "pods" {
+            json!({"spec": obj.get("spec").cloned().unwrap_or(json!({}))})
+        } else {
+            json!({"spec": {"template": {"spec": obj
+                .pointer("/spec/template/spec")
+                .cloned()
+                .unwrap_or(json!({}))}}})
+        };
+        let replaced = client
+            .merge_patch(&def.gvr, ns.as_deref(), name, patch)
+            .await?;
+        result_line(&def, &replaced, &format!("{sub} updated"), opts);
+    }
+    Ok(())
+}
+
+async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let port: i64 = flag_value(&opts.rest, "--port")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("error: --port is required"))?;
+    let target_port = flag_value(&opts.rest, "--target-port")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(port);
+    let svc_type = flag_value(&opts.rest, "--type").unwrap_or_else(|| "ClusterIP".into());
+    for name in &names {
+        let source = client.get(&def.gvr, ns.as_deref(), name).await?;
+        let selector = source
+            .pointer("/spec/template/metadata/labels")
+            .or_else(|| source.pointer("/metadata/labels"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let svc_name = flag_value(&opts.rest, "--name").unwrap_or_else(|| name.clone());
+        let svc = json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": svc_name, "labels": {"run": name}},
+            "spec": {"type": svc_type, "selector": selector,
+                     "ports": [{"port": port, "targetPort": target_port}]}
+        });
+        let svc_def = resolve_def(&client, "services").await?;
+        let created = client.create(&svc_def.gvr, ns.as_deref(), svc).await?;
+        result_line(&svc_def, &created, "exposed", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let name = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let image = flag_value(&opts.rest, "--image")
+        .ok_or_else(|| anyhow::anyhow!("error: --image is required"))?;
+    let restart = flag_value(&opts.rest, "--restart").unwrap_or_else(|| "Always".into());
+    let command: Vec<String> = positional[1..].to_vec();
+    let mut container = json!({"name": name, "image": image});
+    if !command.is_empty() {
+        container["command"] = json!(command);
+    }
+    if let Some(port) = flag_value(&opts.rest, "--port").and_then(|v| v.parse::<i64>().ok()) {
+        container["ports"] = json!([{"containerPort": port}]);
+    }
+    let pod = json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "labels": {"run": name}},
+        "spec": {"restartPolicy": restart, "containers": [container]}
+    });
+    let def = resolve_def(&client, "pods").await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    if opts.dry_run.is_some() {
+        result_line(&def, &pod, "created (dry run)", opts);
+        return Ok(());
+    }
+    let created = client.create(&def.gvr, ns.as_deref(), pod).await?;
+    result_line(&def, &created, "created", opts);
+    Ok(())
+}
+
+async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let min: i64 = flag_value(&opts.rest, "--min")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let max: i64 = flag_value(&opts.rest, "--max")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("error: --max is required"))?;
+    let cpu: i64 = flag_value(&opts.rest, "--cpu-percent")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80);
+    for name in &names {
+        let hpa = json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": name},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": format!("{}/{}", def.gvr.group, def.gvr.version).trim_start_matches('/').to_string(),
+                                   "kind": def.kind, "name": name},
+                "minReplicas": min, "maxReplicas": max,
+                "metrics": [{"type": "Resource", "resource": {"name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": cpu}}}]
+            }
+        });
+        let hpa_def = resolve_def(&client, "hpa").await?;
+        let created = client.create(&hpa_def.gvr, ns.as_deref(), hpa).await?;
+        result_line(&hpa_def, &created, "autoscaled", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let condition = flag_value(&opts.rest, "--for").unwrap_or_else(|| "condition=Ready".into());
+    let timeout_secs: u64 = flag_value(&opts.rest, "--timeout")
+        .and_then(|v| v.trim_end_matches('s').parse().ok())
+        .unwrap_or(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let mut all_met = true;
+        for name in &names {
+            let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+            let met = if let Some(cond) = condition.strip_prefix("condition=") {
+                let (cond, want) = match cond.split_once('=') {
+                    Some((c, w)) => (c, w),
+                    None => (cond, "True"),
+                };
+                obj.pointer("/status/conditions")
+                    .and_then(|v| v.as_array())
+                    .map(|conds| {
+                        conds.iter().any(|c| {
+                            c.get("type").and_then(|v| v.as_str()) == Some(cond)
+                                && c.get("status").and_then(|v| v.as_str()) == Some(want)
+                        })
+                    })
+                    .unwrap_or(false)
+            } else if condition == "delete" {
+                false // get succeeded, so not deleted yet
+            } else {
+                false
+            };
+            if !met {
+                all_met = false;
+            }
+        }
+        if all_met {
+            for name in &names {
+                println!("{}/{name} condition met", def.kind.to_lowercase());
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            bail!(
+                "error: timed out waiting for the condition on {}/{:?}",
+                def.kind.to_lowercase(),
+                names
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let mut exit = 0;
+    for obj in load_manifests(opts)? {
+        let def = def_for_object(&client, &obj).await?;
+        let ns = object_ns(opts, &def, &obj);
+        let name = obj_name(&obj).to_string();
+        let live = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
+        let live_yaml = live
+            .as_ref()
+            .map(|v| {
+                let mut clean = v.clone();
+                if let Some(meta) = clean.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    for key in [
+                        "managedFields",
+                        "uid",
+                        "creationTimestamp",
+                        "generation",
+                        "resourceVersion",
+                        "selfLink",
+                    ] {
+                        meta.remove(key);
+                    }
+                    if let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut()) {
+                        ann.remove("kubectl.kubernetes.io/last-applied-configuration");
+                        ann.remove("deployment.kubernetes.io/revision");
+                    }
+                }
+                if let Some(map) = clean.as_object_mut() {
+                    map.remove("status");
+                }
+                serde_yaml_ng::to_string(&clean).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let mut desired = obj.clone();
+        if let Some(live) = &live {
+            desired["metadata"]["resourceVersion"] = live
+                .pointer("/metadata/resourceVersion")
+                .cloned()
+                .unwrap_or(json!(""));
+        }
+        let desired_yaml = serde_yaml_ng::to_string(&desired)?;
+        if live_yaml == desired_yaml {
+            continue;
+        }
+        exit = 1;
+        println!(
+            "diff -u -N {}/{name} {}/{name}",
+            def.kind.to_lowercase(),
+            def.kind.to_lowercase()
+        );
+        // Simple line diff.
+        let live_lines: Vec<&str> = live_yaml.lines().collect();
+        let desired_lines: Vec<&str> = desired_yaml.lines().collect();
+        for line in &live_lines {
+            if !desired_lines.contains(line) {
+                println!("-{line}");
+            }
+        }
+        for line in &desired_lines {
+            if !live_lines.contains(line) {
+                println!("+{line}");
+            }
+        }
+    }
+    std::process::exit(exit);
+}
+
+async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let editor = std::env::var("KUBE_EDITOR")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    for name in &names {
+        let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+        let mut clean = obj.clone();
+        if let Some(meta) = clean.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+            meta.remove("managedFields");
+        }
+        let dir = std::env::temp_dir().join(format!("kubectl-oxide-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("edit.yaml");
+        std::fs::write(&file, serde_yaml_ng::to_string(&clean)?)?;
+        let status = std::process::Command::new(&editor).arg(&file).status()?;
+        if !status.success() {
+            bail!("error: editor exited with {status}");
+        }
+        let edited: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(&file)?)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if edited == clean {
+            println!("Edit cancelled, no changes made.");
+            continue;
+        }
+        let replaced = client
+            .replace(&def.gvr, ns.as_deref(), name, edited)
+            .await?;
+        result_line(&def, &replaced, "edited", opts);
+    }
+    Ok(())
+}
+
+// ---- debug commands ----
+
+async fn resolve_pod(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    target: &str,
+) -> Result<(String, String)> {
+    // pod name, or deploy/name, svc/name, job/name -> a pod behind it.
+    let ns = opts.namespace.as_deref().unwrap_or("default").to_string();
+    if let Some((ty, name)) = target.split_once('/') {
+        let def = resolve_def(client, ty).await?;
+        if def.gvr.resource == "pods" {
+            return Ok((ns, name.to_string()));
+        }
+        let obj = client.get(&def.gvr, Some(&ns), name).await?;
+        let selector = obj
+            .pointer("/spec/selector/matchLabels")
+            .or_else(|| obj.pointer("/spec/selector"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let sel = selector
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let pods = client
+            .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
+            .await
+            .unwrap_or_default();
+        let pod = pods
+            .iter()
+            .find(|p| {
+                let labels = p.pointer("/metadata/labels").cloned().unwrap_or(json!({}));
+                selector_matches(&sel, &labels)
+            })
+            .ok_or_else(|| anyhow::anyhow!("error: no pods found for {target}"))?;
+        return Ok((ns, obj_name(pod).to_string()));
+    }
+    Ok((ns, target.to_string()))
+}
+
+async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let tail: u32 = flag_value(&opts.rest, "--tail")
+        .and_then(|v| {
+            if v == "-1" {
+                Some(u32::MAX)
+            } else {
+                v.parse().ok()
+            }
+        })
+        .unwrap_or(u32::MAX);
+    let previous = opts.rest.iter().any(|a| a == "-p" || a == "--previous");
+    let follow = opts.rest.iter().any(|a| a == "-f" || a == "--follow");
+    let timestamps = opts.rest.iter().any(|a| a == "--timestamps");
+    let since = flag_value(&opts.rest, "--since")
+        .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
+    let all_containers = opts.rest.iter().any(|a| a == "--all-containers");
+    let prefix = opts.rest.iter().any(|a| a == "--prefix") || all_containers;
+    if all_containers {
+        let pod_obj = client
+            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .await?;
+        let containers: Vec<String> = pod_obj
+            .pointer("/spec/containers")
+            .and_then(|v| v.as_array())
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| {
+                        c.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for c in containers {
+            let text = client
+                .pod_logs(&ns, &pod, Some(&c), tail, previous, since)
+                .await?;
+            for line in text.lines() {
+                if prefix {
+                    println!("[pod/{pod}/{c}] {line}");
+                } else {
+                    println!("{line}");
+                }
+            }
+        }
+        return Ok(());
+    }
+    if follow {
+        use futures::StreamExt;
+        use futures::io::AsyncBufReadExt;
+        let stream = client
+            .pod_logs_stream(&ns, &pod, container.as_deref(), tail, timestamps, since)
+            .await?;
+        let mut lines = stream.lines();
+        while let Some(Ok(line)) = lines.next().await {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    let text = client
+        .pod_logs(&ns, &pod, container.as_deref(), tail, previous, since)
+        .await?;
+    print!("{text}");
+    if !text.ends_with('\n') && !text.is_empty() {
+        println!();
+    }
+    Ok(())
+}
+
+async fn run_attached(mut attached: kube::api::AttachedProcess, tty: bool) -> Result<i32> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stdin = attached.stdin();
+    let mut stdout = attached.stdout();
+    let mut stderr = attached.stderr();
+    let status = attached.take_status();
+    let stdin_task = tokio::spawn(async move {
+        let mut input = tokio::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match input.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(s) = stdin.as_mut() {
+                        let _ = s.write_all(&buf[..n]).await;
+                        let _ = s.flush().await;
+                    }
+                }
+            }
+        }
+        drop(stdin);
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut out) = stdout.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stdout();
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut err) = stderr.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stderr();
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let _ = tty;
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    stdin_task.abort();
+    if let Some(status) = status
+        && let Some(status) = status.await
+        && status.status.as_deref() == Some("Failure")
+    {
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let tty = opts
+        .rest
+        .iter()
+        .any(|a| a == "-t" || a == "--tty" || a == "-it" || a == "-ti");
+    // parse_args already stripped the `--` separator into rest.
+    let command: Vec<String> = positional[1..].to_vec();
+    if command.is_empty() {
+        bail!("error: You must specify a command to execute. Use \"--\" to separate.");
+    }
+    let attached = client
+        .exec_command(&ns, &pod, container.as_deref(), &command, tty)
+        .await?;
+    let code = run_attached(attached, tty).await?;
+    std::process::exit(code);
+}
+
+async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let attached = client.attach(&ns, &pod, container.as_deref()).await?;
+    let code = run_attached(attached, true).await?;
+    std::process::exit(code);
+}
+
+async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a resource to forward to."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let mut forwards: Vec<(u16, u16)> = Vec::new();
+    for spec in &positional[1..] {
+        match spec.split_once(':') {
+            Some((local, remote)) => forwards.push((local.parse()?, remote.parse()?)),
+            None => {
+                let port: u16 = spec.parse()?;
+                forwards.push((port, port));
+            }
+        }
+    }
+    if forwards.is_empty() {
+        bail!("error: You must specify at least one port to forward.");
+    }
+    let mut tasks = Vec::new();
+    for (local, remote) in forwards {
+        let client = client.clone();
+        let ns = ns.clone();
+        let pod = pod.clone();
+        tasks.push(tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", local)).await?;
+            println!("Forwarding from 127.0.0.1:{local} -> {remote}");
+            loop {
+                let (mut socket, _) = listener.accept().await?;
+                let client = client.clone();
+                let ns = ns.clone();
+                let pod = pod.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                        && let Some(mut stream) = forwarder.take_stream(remote)
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    Ok(())
+}
+
+async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    if positional.len() < 2 {
+        bail!("error: You must specify source and destination.");
+    }
+    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let (src, dst) = (&positional[0], &positional[1]);
+    // pod:path forms, optionally ns/pod:path
+    let parse_remote = |s: &str| -> Option<(String, String, String)> {
+        let (left, path) = s.split_once(':')?;
+        match left.split_once('/') {
+            Some((ns, pod)) => Some((ns.into(), pod.into(), path.into())),
+            None => Some((
+                opts.namespace.as_deref().unwrap_or("default").into(),
+                left.into(),
+                path.into(),
+            )),
+        }
+    };
+    if let Some((ns, pod, remote_path)) = parse_remote(src) {
+        // Download: tar cf - path, extract locally via tar.
+        let command = vec!["tar".into(), "cf".into(), "-".into(), remote_path.clone()];
+        let mut attached = client
+            .exec_command(&ns, &pod, container.as_deref(), &command, false)
+            .await?;
+        use tokio::io::AsyncReadExt;
+        let mut data = Vec::new();
+        if let Some(mut out) = attached.stdout() {
+            out.read_to_end(&mut data).await?;
+        }
+        let _ = attached.join().await;
+        let mut child = std::process::Command::new("tar")
+            .args(["xf", "-", "-C", dst])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(&data)?;
+        child.wait()?;
+        println!("copied {remote_path} to {dst}");
+    } else if let Some((ns, pod, remote_path)) = parse_remote(dst) {
+        // Upload: tar cf - src | tar xf - -C remote dir
+        let output = std::process::Command::new("tar")
+            .args(["cf", "-", src])
+            .output()?;
+        let command = vec![
+            "tar".into(),
+            "xf".into(),
+            "-".into(),
+            "-C".into(),
+            remote_path.clone(),
+        ];
+        let mut attached = client
+            .exec_command(&ns, &pod, container.as_deref(), &command, false)
+            .await?;
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut stdin) = attached.stdin() {
+            stdin.write_all(&output.stdout).await?;
+            stdin.flush().await?;
+            drop(stdin);
+        }
+        let _ = attached.join().await;
+        println!("copied {src} to {remote_path}");
+    } else {
+        bail!("error: one of source/destination must be pod:path");
+    }
+    Ok(())
+}
+
+async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod or node."))?;
+    let image = flag_value(&opts.rest, "--image").unwrap_or_else(|| "busybox:1.37".into());
+    let command: Vec<String> = positional[1..].to_vec();
+    let command = if command.is_empty() {
+        vec!["sh".into()]
+    } else {
+        command
+    };
+    if let Some(node) = target.strip_prefix("node/") {
+        // Node debug pod like kubectl debug node/X.
+        let name = format!("node-debugger-{}-{}", node, now_unix() % 100000);
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {
+                "hostNetwork": true, "hostPID": true, "hostIPC": true,
+                "nodeName": node, "restartPolicy": "Never",
+                "tolerations": [{"operator": "Exists"}],
+                "containers": [{"name": "debugger", "image": image,
+                    "command": command, "stdin": true, "tty": true,
+                    "securityContext": {"privileged": true},
+                    "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}],
+                "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
+            }
+        });
+        let def = resolve_def(&client, "pods").await?;
+        client.create(&def.gvr, Some("default"), pod).await?;
+        println!("Creating debugging pod {name} with container debugger on node {node}.");
+        println!("If you don't see a command prompt, try pressing enter.");
+        return Ok(());
+    }
+    // Ephemeral container on a pod.
+    let (ns, pod_name) = resolve_pod(&client, opts, &target).await?;
+    let patch = json!({"spec": {"ephemeralContainers": [{
+        "name": format!("debugger-{}", now_unix() % 100000),
+        "image": image, "command": command, "stdin": true, "tty": true
+    }]}});
+    let path = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/ephemeralcontainers");
+    client
+        .patch_typed(
+            &path,
+            "application/strategic-merge-patch+json",
+            serde_json::to_vec(&patch)?,
+        )
+        .await?;
+    println!(
+        "Targeting container \"debugger\". If you don't see a command prompt, try pressing enter."
+    );
+    Ok(())
+}
+
+async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let port: u16 = flag_value(&opts.rest, "--port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8001);
+    let address = flag_value(&opts.rest, "--address").unwrap_or_else(|| "127.0.0.1".into());
+    let listener = tokio::net::TcpListener::bind((address.as_str(), port)).await?;
+    println!("Starting to serve on {address}:{port}");
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let client = client.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let mut parts = request.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let body = request
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            let body_json = if body.is_empty() {
+                None
+            } else {
+                serde_json::from_str(&body).ok()
+            };
+            match client.raw_request(&method, &path, body_json).await {
+                Ok(value) => {
+                    let payload = serde_json::to_string(&value).unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+                Err(e) => {
+                    let payload = format!("{{\"error\": \"{e}\"}}");
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+    }
+}
+
+// ---- cluster / config commands ----
+
+async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
+    let client = connect(opts).await?;
+    let def = resolve_def(&client, "nodes").await?;
+    for name in positionals(&opts.rest) {
+        let patched = client
+            .merge_patch(
+                &def.gvr,
+                None,
+                &name,
+                json!({"spec": {"unschedulable": cordon}}),
+            )
+            .await?;
+        result_line(
+            &def,
+            &patched,
+            if cordon { "cordoned" } else { "uncordoned" },
+            opts,
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let node_def = resolve_def(&client, "nodes").await?;
+    for node in positionals(&opts.rest) {
+        client
+            .merge_patch(
+                &node_def.gvr,
+                None,
+                &node,
+                json!({"spec": {"unschedulable": true}}),
+            )
+            .await?;
+        println!("node/{node} cordoned");
+        let pods = client
+            .list_field_selector(
+                &Gvr::new("", "v1", "pods"),
+                None,
+                &format!("spec.nodeName={node}"),
+            )
+            .await
+            .unwrap_or_default();
+        for pod in pods {
+            let ns = obj_namespace(&pod).to_string();
+            let name = obj_name(&pod).to_string();
+            let owner_kind = pod
+                .pointer("/metadata/ownerReferences/0/kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if owner_kind == "DaemonSet" && !opts.rest.iter().any(|a| a == "--ignore-daemonsets") {
+                bail!(
+                    "error: DaemonSet-managed Pods (use --ignore-daemonsets to ignore): {ns}/{name}"
+                );
+            }
+            if owner_kind == "DaemonSet" {
+                continue;
+            }
+            match client.evict_pod(&ns, &name).await {
+                Ok(()) => println!("evicting pod {ns}/{name}"),
+                Err(e) => eprintln!("error evicting {ns}/{name}: {e}"),
+            }
+        }
+        println!("node/{node} drained");
+    }
+    Ok(())
+}
+
+async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let def = resolve_def(&client, "nodes").await?;
+    let mut positional = positionals(&opts.rest);
+    if positional.first().map(|s| s.as_str()) == Some("nodes")
+        || positional.first().map(|s| s.as_str()) == Some("node")
+    {
+        positional.remove(0);
+    }
+    let (nodes, taints): (Vec<String>, Vec<String>) = positional
+        .into_iter()
+        .partition(|a| !a.contains('=') && !a.contains(':'));
+    for node in &nodes {
+        let mut obj = client.get(&def.gvr, None, node).await?;
+        let mut current: Vec<Value> = obj
+            .pointer("/spec/taints")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for taint in &taints {
+            if let Some(stripped) = taint.strip_suffix('-') {
+                // key- or key=value:effect- removal forms
+                let key = stripped.split(['=', ':']).next().unwrap_or("");
+                current.retain(|t| t.get("key").and_then(|v| v.as_str()) != Some(key));
+            } else if let Some((kv, effect)) = taint.split_once(':') {
+                let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+                current.retain(|t| {
+                    !(t.get("key").and_then(|v| v.as_str()) == Some(key)
+                        && t.get("effect").and_then(|v| v.as_str()) == Some(effect))
+                });
+                current.push(json!({"key": key, "value": value, "effect": effect}));
+            }
+        }
+        obj["spec"]["taints"] = json!(current);
+        let replaced = client.replace(&def.gvr, None, node, obj).await?;
+        result_line(&def, &replaced, "tainted", opts);
+    }
+    Ok(())
+}
+
+async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let def = resolve_def(&client, "certificatesigningrequests").await?;
+    for name in positionals(&opts.rest[1..]) {
+        let mut csr = client.get(&def.gvr, None, &name).await?;
+        let condition = json!({
+            "type": if sub == "approve" { "Approved" } else { "Denied" },
+            "status": "True",
+            "reason": "KubectlApprove",
+            "message": format!("This CSR was {} by kubectl-oxide", sub),
+            "lastUpdateTime": chrono_now(),
+        });
+        csr["status"]["conditions"] = json!([condition]);
+        let path =
+            format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval");
+        let updated = client.raw_request("PUT", &path, Some(csr)).await?;
+        result_line(&def, &updated, &format!("{sub}d"), opts);
+    }
+    Ok(())
+}
+
+fn kubeconfig_path(opts: &GlobalOpts) -> String {
+    if let Some(path) = &opts.kubeconfig {
+        return path.clone();
+    }
+    if let Ok(env) = std::env::var("KUBECONFIG")
+        && !env.is_empty()
+    {
+        return env.split(':').next().unwrap_or("").to_string();
+    }
+    format!("{}/.kube/config", std::env::var("HOME").unwrap_or_default())
+}
+
+async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let path = kubeconfig_path(opts);
+    let mut config: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_yaml_ng::from_str(&text).ok())
+        .unwrap_or(json!({}));
+    match sub.as_str() {
+        "view" => {
+            let mut view = config.clone();
+            if !opts.rest.iter().any(|a| a == "--raw") {
+                // Redact secrets like kubectl config view.
+                fn redact(value: &mut Value) {
+                    match value {
+                        Value::Object(map) => {
+                            for (k, v) in map.iter_mut() {
+                                if [
+                                    "token",
+                                    "password",
+                                    "client-key-data",
+                                    "client-certificate-data",
+                                ]
+                                .contains(&k.as_str())
+                                {
+                                    *v = Value::String("REDACTED".into());
+                                } else {
+                                    redact(v);
+                                }
+                            }
+                        }
+                        Value::Array(arr) => arr.iter_mut().for_each(redact),
+                        _ => {}
+                    }
+                }
+                redact(&mut view);
+            }
+            print!("{}", serde_yaml_ng::to_string(&view)?);
+        }
+        "current-context" => {
+            println!(
+                "{}",
+                config
+                    .get("current-context")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+        }
+        "get-contexts" => {
+            let current = config
+                .get("current-context")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rows: Vec<Vec<String>> = config
+                .get("contexts")
+                .and_then(|v| v.as_array())
+                .map(|ctxs| {
+                    ctxs.iter()
+                        .map(|c| {
+                            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            vec![
+                                if name == current {
+                                    "*".into()
+                                } else {
+                                    "".into()
+                                },
+                                name.into(),
+                                c.pointer("/context/cluster")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                                c.pointer("/context/user")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                                c.pointer("/context/namespace")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                            ]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            print_table(
+                &[
+                    "CURRENT".into(),
+                    "NAME".into(),
+                    "CLUSTER".into(),
+                    "AUTHINFO".into(),
+                    "NAMESPACE".into(),
+                ],
+                &rows,
+                opts.no_headers,
+            );
+        }
+        "use-context" => {
+            let name = opts.rest.get(1).cloned().unwrap_or_default();
+            config["current-context"] = Value::String(name.clone());
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Switched to context \"{name}\".");
+        }
+        "set-context" => {
+            let name = opts.rest.get(1).cloned().unwrap_or_default();
+            let contexts = config
+                .as_object_mut()
+                .unwrap()
+                .entry("contexts")
+                .or_insert_with(|| json!([]));
+            if let Some(arr) = contexts.as_array_mut() {
+                let existing = arr
+                    .iter_mut()
+                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+                let entry = match existing {
+                    Some(e) => e,
+                    None => {
+                        arr.push(json!({"name": name, "context": {}}));
+                        arr.last_mut().unwrap()
+                    }
+                };
+                if let Some(cluster) = flag_value(&opts.rest, "--cluster") {
+                    entry["context"]["cluster"] = Value::String(cluster);
+                }
+                if let Some(user) = flag_value(&opts.rest, "--user") {
+                    entry["context"]["user"] = Value::String(user);
+                }
+                if let Some(ns) = flag_value(&opts.rest, "--namespace") {
+                    entry["context"]["namespace"] = Value::String(ns);
+                }
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Context \"{name}\" created.");
+        }
+        "delete-context" => {
+            let name = opts.rest.get(1).cloned().unwrap_or_default();
+            if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
+                arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Deleted context {name} from {path}");
+        }
+        "rename-context" => {
+            let (old, new) = (
+                opts.rest.get(1).cloned().unwrap_or_default(),
+                opts.rest.get(2).cloned().unwrap_or_default(),
+            );
+            if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
+                for c in arr.iter_mut() {
+                    if c.get("name").and_then(|v| v.as_str()) == Some(old.as_str()) {
+                        c["name"] = Value::String(new.clone());
+                    }
+                }
+            }
+            if config.get("current-context").and_then(|v| v.as_str()) == Some(old.as_str()) {
+                config["current-context"] = Value::String(new.clone());
+            }
+            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            println!("Context \"{old}\" renamed to \"{new}\".");
+        }
+        other => bail!("error: unknown config subcommand \"{other}\""),
+    }
+    Ok(())
+}
+
+const KUBECTL_COMMANDS: &[&str] = &[
+    "get",
+    "describe",
+    "create",
+    "apply",
+    "delete",
+    "edit",
+    "patch",
+    "replace",
+    "scale",
+    "rollout",
+    "set",
+    "expose",
+    "run",
+    "autoscale",
+    "wait",
+    "diff",
+    "label",
+    "annotate",
+    "logs",
+    "exec",
+    "attach",
+    "port-forward",
+    "cp",
+    "debug",
+    "proxy",
+    "top",
+    "events",
+    "explain",
+    "api-resources",
+    "api-versions",
+    "cluster-info",
+    "version",
+    "auth",
+    "cordon",
+    "uncordon",
+    "drain",
+    "taint",
+    "certificate",
+    "config",
+    "completion",
+    "kustomize",
+];
+
+fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
+    let shell = opts.rest.first().map(|s| s.as_str()).unwrap_or("bash");
+    let commands = KUBECTL_COMMANDS.join(" ");
+    match shell {
+        "bash" => println!(
+            "_kubectl_oxide() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{commands}\" -- \"$cur\") )\n}}\ncomplete -F _kubectl_oxide kubectl-oxide ko"
+        ),
+        "zsh" => println!(
+            "#compdef kubectl-oxide\n_kubectl_oxide() {{\n  local -a commands\n  commands=({commands})\n  _describe 'command' commands\n}}\n_kubectl_oxide \"$@\""
+        ),
+        "fish" => {
+            for cmd in KUBECTL_COMMANDS {
+                println!("complete -c kubectl-oxide -n '__fish_use_subcommand' -a {cmd}");
+            }
+        }
+        other => bail!("error: unknown shell \"{other}\" (bash|zsh|fish)"),
+    }
+    Ok(())
+}
+
+/// Minimal kustomize: resources, namePrefix/Suffix, commonLabels,
+/// namespace, images. Full kustomize is tracked in KUBECTL_PARITY.md.
+fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
+    let kust_path = ["kustomization.yaml", "kustomization.yml", "Kustomization"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow::anyhow!("error: no kustomization file in {}", dir.display()))?;
+    let kust: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(kust_path)?)?;
+    let mut docs = Vec::new();
+    if let Some(resources) = kust.get("resources").and_then(|v| v.as_array()) {
+        for resource in resources {
+            let Some(rel) = resource.as_str() else {
+                continue;
+            };
+            let path = dir.join(rel);
+            if path.is_dir() {
+                docs.extend(kustomize_build(&path)?);
+            } else {
+                let text = std::fs::read_to_string(&path)?;
+                for doc in serde_yaml_ng::Deserializer::from_str(&text) {
+                    let value = Value::deserialize(doc)?;
+                    if !value.is_null() {
+                        docs.push(value);
+                    }
+                }
+            }
+        }
+    }
+    let prefix = kust
+        .get("namePrefix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let suffix = kust
+        .get("nameSuffix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let namespace = kust.get("namespace").and_then(|v| v.as_str());
+    let common_labels = kust.get("commonLabels").and_then(|v| v.as_object());
+    let images = kust.get("images").and_then(|v| v.as_array());
+    for doc in &mut docs {
+        if let Some(name) = doc
+            .pointer("/metadata/name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+        {
+            doc["metadata"]["name"] = Value::String(format!("{prefix}{name}{suffix}"));
+        }
+        if let Some(ns) = namespace {
+            doc["metadata"]["namespace"] = Value::String(ns.into());
+        }
+        if let Some(labels) = common_labels {
+            for (k, v) in labels {
+                doc["metadata"]["labels"][k] = v.clone();
+                if doc.pointer("/spec/template/metadata").is_some() {
+                    doc["spec"]["template"]["metadata"]["labels"][k] = v.clone();
+                }
+                if doc.pointer("/spec/selector/matchLabels").is_some() {
+                    doc["spec"]["selector"]["matchLabels"][k] = v.clone();
+                }
+            }
+        }
+        if let Some(images) = images {
+            fn rewrite_images(value: &mut Value, images: &[Value]) {
+                match value {
+                    Value::Object(map) => {
+                        if let Some(image) = map
+                            .get("image")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            for img in images {
+                                let name = img.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if image == name || image.starts_with(&format!("{name}:")) {
+                                    let new_name =
+                                        img.get("newName").and_then(|v| v.as_str()).unwrap_or(name);
+                                    let new_tag = img.get("newTag").and_then(|v| v.as_str());
+                                    map.insert(
+                                        "image".into(),
+                                        Value::String(match new_tag {
+                                            Some(tag) => format!("{new_name}:{tag}"),
+                                            None => new_name.into(),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                        for v in map.values_mut() {
+                            rewrite_images(v, images);
+                        }
+                    }
+                    Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_images(v, images)),
+                    _ => {}
+                }
+            }
+            rewrite_images(doc, images);
+        }
+    }
+    Ok(docs)
+}
+
+async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
+    let dir = opts.rest.first().cloned().unwrap_or_else(|| ".".into());
+    let docs = kustomize_build(std::path::Path::new(&dir))?;
+    for (i, doc) in docs.iter().enumerate() {
+        if i > 0 {
+            println!("---");
+        }
+        print!("{}", serde_yaml_ng::to_string(doc)?);
+    }
+    Ok(())
+}
+
 const HELP: &str = "\
 kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).
 
@@ -1209,6 +3239,37 @@ pub async fn run(args: Vec<String>) -> i32 {
         "top" => cmd_top(&opts).await,
         "auth" => cmd_auth(&opts).await,
         "explain" => cmd_explain(&opts).await,
+        "cordon" => cmd_cordon(&opts, true).await,
+        "uncordon" => cmd_cordon(&opts, false).await,
+        "completion" => cmd_completion(&opts),
+        "kustomize" => cmd_kustomize(&opts).await,
+        "config" => cmd_config(&opts).await,
+        "certificate" => cmd_certificate(&opts).await,
+        "taint" => cmd_taint(&opts).await,
+        "drain" => cmd_drain(&opts).await,
+        "proxy" => cmd_proxy(&opts).await,
+        "debug" => cmd_debug(&opts).await,
+        "cp" => cmd_cp(&opts).await,
+        "port-forward" => cmd_port_forward(&opts).await,
+        "attach" => cmd_attach(&opts).await,
+        "exec" => cmd_exec(&opts).await,
+        "logs" => cmd_logs(&opts).await,
+        "label" => cmd_label_annotate(&opts, false).await,
+        "annotate" => cmd_label_annotate(&opts, true).await,
+        "edit" => cmd_edit(&opts).await,
+        "diff" => cmd_diff(&opts).await,
+        "wait" => cmd_wait(&opts).await,
+        "autoscale" => cmd_autoscale(&opts).await,
+        "run" => cmd_run(&opts).await,
+        "expose" => cmd_expose(&opts).await,
+        "set" => cmd_set(&opts).await,
+        "rollout" => cmd_rollout(&opts).await,
+        "scale" => cmd_scale(&opts).await,
+        "patch" => cmd_patch(&opts).await,
+        "delete" => cmd_delete(&opts).await,
+        "replace" => cmd_replace(&opts).await,
+        "apply" => cmd_apply(&opts).await,
+        "create" => cmd_create(&opts).await,
         other => Err(anyhow::anyhow!(
             "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
         )),

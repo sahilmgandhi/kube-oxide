@@ -182,6 +182,22 @@ impl KubeClient {
         self.request_json(method, path, body).await
     }
 
+    /// PATCH with an explicit content type (merge/strategic/json/SSA).
+    pub async fn patch_typed(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Value> {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri(path)
+            .header("content-type", content_type)
+            .body(body)?;
+        let value: Value = self.client.request(req).await?;
+        Ok(value)
+    }
+
     async fn request_json(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let mut builder = Request::builder().method(method).uri(path);
         let req = match body {
@@ -466,6 +482,33 @@ impl KubeClient {
                 ],
                 &params,
             )
+            .await
+            .map_err(|e| anyhow!("exec {namespace}/{pod}: {e}"))?;
+        Ok(attached)
+    }
+
+    /// Exec an arbitrary command in a pod container.
+    pub async fn exec_command(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        command: &[String],
+        tty: bool,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: !tty, // tty merges stderr into stdout
+            tty,
+            ..AttachParams::default()
+        };
+        let attached = pods
+            .exec(pod, command.to_vec(), &params)
             .await
             .map_err(|e| anyhow!("exec {namespace}/{pod}: {e}"))?;
         Ok(attached)

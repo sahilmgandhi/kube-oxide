@@ -18,20 +18,38 @@ PARITY.md: nothing silently dropped.
 - [x] top pods/nodes (metrics API; clear error when absent)
 - [x] events
 - [x] auth can-i (SelfSubjectAccessReview), auth whoami
+- [x] create -f / namespace / configmap / secret / serviceaccount
+      generators (--from-literal, --from-file), --dry-run
+- [x] apply -f (client-side merge + last-applied annotation),
+      apply --server-side, apply -k
+- [x] replace -f (--force), delete -f / type name / selector,
+      --ignore-not-found, --force/--grace-period=0
+- [x] patch (strategic/merge/json), scale, label, annotate
+- [x] rollout status/history/restart/pause/resume/undo
+- [x] set image/env/resources, expose, run, autoscale, wait, diff,
+      edit ($KUBE_EDITOR/$EDITOR)
+- [x] logs (-f/-p/--tail/--since/--all-containers/--prefix,
+      deploy/name targets), exec, attach, port-forward, cp, debug
+      (node + ephemeral container), proxy
+- [x] cordon/uncordon/drain/taint, certificate approve/deny
+- [x] config view (redacted)/current-context/get-contexts/
+      use-context/set-context/delete-context/rename-context
+- [x] completion bash/zsh/fish, kustomize (resources, namePrefix/
+      Suffix, commonLabels, namespace, images)
 - [x] global flags: -n/-A/--context/--kubeconfig/--cluster/--user/
       --as/--as-group/--token/--server/--insecure-skip-tls-verify
 
-## To do
+## Partial / to do
 
-- [ ] create/apply/replace/delete -f (incl. server-side apply,
-      --dry-run, -k kustomize)
-- [ ] patch, edit, scale, label, annotate, set image/env/resources
-- [ ] rollout status/history/undo/restart/pause/resume
-- [ ] expose, run, autoscale, wait, diff
-- [ ] logs, exec, attach, port-forward, cp, debug, proxy
-- [ ] cordon/uncordon/drain/taint, certificate approve/deny
-- [ ] config view/use-context/get-contexts/current-context/
-      set-context/delete-context
-- [ ] completion (kubectl-style), kustomize build
-- [ ] get -o go-template, --template; explain --recursive full depth
+- [ ] client-side apply three-way merge (currently merge patch;
+      field deletions in manifest don't propagate)
+- [ ] kustomize: patches, configMapGenerator/secretGenerator,
+      replacements, components, remote bases
+- [ ] get -o go-template; explain --recursive full depth
 - [ ] describe format closer to kubectl's per-kind printers
+- [ ] config set-cluster/set-credentials, unset
+- [ ] create job/cronjob/deployment/service generators, create token
+- [ ] rollout status --watch/timeout; wait --for=jsonpath
+- [ ] logs -l selector multi-pod; exec resource targets beyond
+      deploy/svc/job selector resolution
+- [ ] alpha commands, plugin discovery (kubectl-* on PATH)
