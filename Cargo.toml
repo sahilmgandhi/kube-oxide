@@ -3,8 +3,13 @@ name = "kube-oxide"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "A kubectl alternative written in Rust — a port of k9s"
+description = "A Rust port of k9s: fast terminal UI for Kubernetes with k9s keybindings, config, and an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
+homepage = "https://github.com/sahilmgandhi/kube-oxide"
+readme = "README.md"
+keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["dist/", "docs/images/*.png", "scripts/__pycache__/", "PARITY.md", "AGENTS.md", "packaging/"]
 
 [[bin]]
 name = "kube-oxide"

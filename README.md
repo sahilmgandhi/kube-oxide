@@ -1,8 +1,13 @@
 # kube-oxide
 
+[![crates.io](https://img.shields.io/crates/v/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
+[![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A Rust port of [k9s](https://github.com/derailed/k9s), the terminal UI
 for Kubernetes. Same keybindings, same config files, much smaller and
-faster binary.
+faster binary. If you use k9s or kubectl all day and want a lighter
+Kubernetes TUI, this is that.
 
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? The answer so far is most of it.
@@ -15,21 +20,29 @@ you and isn't working here, that file will say so.
 The binary is `kube-oxide`, and it also builds as `ko` if you want
 the short form. Same program either way.
 
-## Try it
-
-You need a Rust toolchain. No cluster handy? Demo mode runs against
-built-in fake data:
+## Install
 
 ```sh
-cargo run --release -- --demo -A
+cargo install kube-oxide
+```
+
+That gives you `kube-oxide` and the short form `ko`. Or build from
+source with `cargo build --release`.
+
+## Try it
+
+No cluster handy? Demo mode runs against built-in fake data:
+
+```sh
+kube-oxide --demo -A
 ```
 
 Against a real cluster it uses your kubeconfig, same as kubectl:
 
 ```sh
-cargo run --release -- -A                  # all namespaces
-cargo run --release -- -n kube-system -c po
-cargo run --release -- --context my-ctx --readonly
+kube-oxide -A                              # all namespaces
+kube-oxide -n kube-system -c po
+kube-oxide --context my-ctx --readonly
 ```
 
 `--readonly` is worth knowing about. It turns off everything that
@@ -203,6 +216,30 @@ mock apiserver. For a closer-to-real setup there are two scripts:
 `scripts/kind-test.sh` does the same against kind if you have
 Docker. See [AGENTS.md](AGENTS.md) for how work is organized here
 and [PARITY.md](PARITY.md) for the checklist.
+
+## How is this different from k9s?
+
+Same idea, same keys, same `~/.config/k9s` files. The differences:
+a 9 MB binary instead of 139 MB, startup in milliseconds, and a
+scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
+server, read-only by default). What's missing or partial is tracked
+honestly in [PARITY.md](PARITY.md).
+
+## FAQ
+
+**Does it work with my existing k9s config?** Yes. Aliases, plugins,
+hotkeys, custom views, skins, and keybindings are read from your k9s
+config directories. `kube-oxide/` directories take precedence if you
+want separate settings.
+
+**Is it safe to point at production?** Start with `--readonly`. It
+blocks every mutation, shell, and plugin. Without it, deletes and
+other destructive actions ask first.
+
+**Does it phone home?** No telemetry, no update checks. It only
+talks to your cluster.
+
+**Why "oxide"?** Rust. The short binary is `ko`.
 
 ## License
 
