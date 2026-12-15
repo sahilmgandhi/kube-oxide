@@ -1016,7 +1016,7 @@ async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
 async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     match opts.rest.first().map(|s| s.as_str()) {
-        Some("can-i") if opts.has("--list") => {
+        Some("can-i") if opts.has("--list") && positionals(&opts.rest).len() <= 1 => {
             let ns = opts.namespace.clone().unwrap_or_else(|| "default".into());
             let body = json!({
                 "apiVersion": "authorization.k8s.io/v1",
@@ -1561,8 +1561,14 @@ async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let server_side = opts.has("--server-side");
     let prune = opts.has("--prune");
-    if prune && opts.selector.is_none() {
-        bail!("error: --prune requires -l/--selector");
+    if prune
+        && opts
+            .selector
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        bail!("error: --prune requires a non-empty -l/--selector");
     }
     let manifests = if let Some(dir) = opts.flag("-k").or_else(|| opts.flag("--kustomize")) {
         kustomize_build(std::path::Path::new(&dir))?
@@ -1678,7 +1684,32 @@ async fn prune_applied(client: &KubeClient, opts: &GlobalOpts, manifests: &[Valu
             }
         }
     }
+    const PRUNE_ALLOWLIST: &[&str] = &[
+        "configmaps",
+        "services",
+        "deployments",
+        "daemonsets",
+        "statefulsets",
+        "replicasets",
+        "jobs",
+        "cronjobs",
+        "ingresses",
+        "persistentvolumeclaims",
+        "serviceaccounts",
+        "roles",
+        "rolebindings",
+        "horizontalpodautoscalers",
+        "poddisruptionbudgets",
+        "networkpolicies",
+    ];
     for def in kinds {
+        if !PRUNE_ALLOWLIST.contains(&def.gvr.resource.as_str()) {
+            eprintln!(
+                "warning: skipping prune for {} (not in allowlist)",
+                def.gvr.resource
+            );
+            continue;
+        }
         let ns = scope_ns(opts, &def).map(|s| s.to_string());
         let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
         for obj in objects {
@@ -1696,9 +1727,12 @@ async fn prune_applied(client: &KubeClient, opts: &GlobalOpts, manifests: &[Valu
                         name = obj_name(&obj)
                     );
                 } else {
-                    client
-                        .delete(&def.gvr, Some(obj_namespace(&obj)), obj_name(&obj))
-                        .await?;
+                    let delete_ns = if def.namespaced {
+                        Some(obj_namespace(&obj))
+                    } else {
+                        None
+                    };
+                    client.delete(&def.gvr, delete_ns, obj_name(&obj)).await?;
                     println!("{}/{} pruned", def.kind.to_lowercase(), obj_name(&obj));
                 }
             }
@@ -3617,6 +3651,7 @@ const KUBECTL_COMMANDS: &[&str] = &[
     "attach",
     "port-forward",
     "cp",
+    "alpha",
     "debug",
     "proxy",
     "top",
