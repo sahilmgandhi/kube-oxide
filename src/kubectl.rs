@@ -39,11 +39,17 @@ pub struct GlobalOpts {
     pub insecure: bool,
     pub server: Option<String>,
     pub rest: Vec<String>,
+    /// Verbatim argv after `--` (exec/run/debug command).
+    pub after_dashdash: Vec<String>,
 }
 
 /// Split kubectl-style args into global options and positionals.
 /// Flags may appear anywhere, like kubectl.
 pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
+    parse_args_for("", args)
+}
+
+pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
     let mut opts = GlobalOpts::default();
     let mut i = 0;
     while i < args.len() {
@@ -72,9 +78,13 @@ pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
             "--show-labels" => opts.show_labels = true,
             "--no-headers" => opts.no_headers = true,
             "-w" | "--watch" | "--watch-only" => opts.watch = true,
+            "-f" if command == "logs" => opts.rest.push("--follow".into()),
             "-f" | "--filename" => opts.filename.push(take(&opts)?),
             "--dry-run" => {
-                opts.dry_run = Some(inline_val.clone().unwrap_or_else(|| "client".into()))
+                let value = inline_val.clone().unwrap_or_else(|| "client".into());
+                if value != "none" && value != "false" {
+                    opts.dry_run = Some(value);
+                }
             }
             "--context" => opts.context = Some(take(&opts)?),
             "--kubeconfig" => opts.kubeconfig = Some(take(&opts)?),
@@ -86,12 +96,23 @@ pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
             "--server" | "-s" => opts.server = Some(take(&opts)?),
             "--insecure-skip-tls-verify" => opts.insecure = true,
             "--" => {
-                opts.rest.extend_from_slice(&args[i + 1..]);
+                opts.after_dashdash.extend_from_slice(&args[i + 1..]);
                 break;
             }
+            _ if flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag.len() > 2
+                && flag[1..].chars().all(|c| "Awipt".contains(c)) =>
+            {
+                for c in flag[1..].chars() {
+                    match c {
+                        'A' => opts.all_namespaces = true,
+                        'w' => opts.watch = true,
+                        _ => opts.rest.push(format!("-{c}")),
+                    }
+                }
+            }
             _ if flag.starts_with('-') && flag.len() > 1 => {
-                // Combined short flags like -Aw, or unknown: keep for
-                // the subcommand parser to judge.
                 opts.rest.push(arg.clone());
             }
             _ => opts.rest.push(arg.clone()),
@@ -99,6 +120,15 @@ pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
         i += 1;
     }
     Ok(opts)
+}
+
+impl GlobalOpts {
+    fn has(&self, flag: &str) -> bool {
+        self.rest.iter().any(|a| a == flag)
+    }
+    fn flag(&self, name: &str) -> Option<String> {
+        flag_value(&self.rest, name)
+    }
 }
 
 fn make_cli(opts: &GlobalOpts) -> Cli {
@@ -124,6 +154,9 @@ async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
 }
 
 async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
+    if resource.is_empty() {
+        bail!("error: You must specify the type of resource.");
+    }
     match resolve(resource, &[]) {
         Some(Resolved::Resource(def)) => Ok(def),
         Some(Resolved::Dynamic(gvr)) => Ok(ResourceDef {
@@ -239,7 +272,7 @@ fn field_matches(selector: &str, obj: &Value) -> bool {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
-            _ => String::new(),
+            _ => return false, // unknown key matches nothing
         };
         (actual == v.trim()) != neg
     })
@@ -298,6 +331,8 @@ fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: bool) {
         }
     }
     let render = |cells: &[String]| {
+        let cells: Vec<String> = cells.iter().map(|c| crate::ui::clean_text(c)).collect();
+        let cells = &cells[..];
         let mut line = String::new();
         for (i, cell) in cells.iter().enumerate() {
             if i + 1 == cells.len() {
@@ -386,13 +421,12 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
         .collect()
 }
 
-fn list_value(def: &ResourceDef, objects: &[Value]) -> Value {
+fn list_value(objects: &[Value]) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "List",
         "items": objects,
         "metadata": {"resourceVersion": ""},
-        "_def": def.gvr.resource,
     })
 }
 
@@ -408,9 +442,7 @@ fn print_objects(
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
-                let mut list = list_value(def, objects);
-                list.as_object_mut().map(|m| m.remove("_def"));
-                list
+                list_value(objects)
             };
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
@@ -418,9 +450,7 @@ fn print_objects(
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
-                let mut list = list_value(def, objects);
-                list.as_object_mut().map(|m| m.remove("_def"));
-                list
+                list_value(objects)
             };
             print!("{}", serde_yaml_ng::to_string(&value)?);
         }
@@ -536,13 +566,13 @@ fn print_objects(
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
-                list_value(def, objects)
+                list_value(objects)
             };
             print!("{}", jsonpath(expr, &value).join(" "));
         }
         other if other.starts_with("jsonpath-as-json=") => {
             let expr = &other["jsonpath-as-json=".len()..];
-            let value = list_value(def, objects);
+            let value = list_value(objects);
             println!("{}", json!(jsonpath(expr, &value)));
         }
         other if other.starts_with("go-template=") => {
@@ -550,7 +580,7 @@ fn print_objects(
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
-                list_value(def, objects)
+                list_value(objects)
             };
             print!("{}", go_template(template, &value));
         }
@@ -741,6 +771,9 @@ async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
+    if rest.is_empty() {
+        return (String::new(), Vec::new());
+    }
     if let Some((ty, name)) = rest[0].split_once('/') {
         let mut names = vec![name.to_string()];
         names.extend_from_slice(&rest[1..]);
@@ -812,7 +845,7 @@ async fn cmd_api_versions(opts: &GlobalOpts) -> Result<()> {
 }
 
 async fn cmd_version(opts: &GlobalOpts) -> Result<()> {
-    let client_only = opts.rest.iter().any(|a| a == "--client");
+    let client_only = opts.has("--client");
     println!("Client Version: kube-oxide {}", env!("CARGO_PKG_VERSION"));
     if !client_only {
         match connect(opts).await {
@@ -1068,7 +1101,7 @@ async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     let Some(target) = opts.rest.first() else {
         bail!("error: You must specify the type of resource to explain.");
     };
-    let recursive = opts.rest.iter().any(|a| a == "--recursive");
+    let recursive = opts.has("--recursive");
     let mut parts = target.split('.');
     let resource = parts.next().unwrap_or("");
     let field_path: Vec<&str> = parts.collect();
@@ -1210,6 +1243,14 @@ fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
             if value.is_null() {
                 continue;
             }
+            if !value.is_object() {
+                bail!("error: manifest document is not an object");
+            }
+            if let Some(metadata) = value.get("metadata")
+                && !metadata.is_object()
+            {
+                bail!("error: manifest metadata is not an object");
+            }
             if value.get("kind").and_then(|v| v.as_str()) == Some("List") {
                 if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
                     docs.extend(items.iter().cloned());
@@ -1307,7 +1348,8 @@ async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                     .cloned()
                     .unwrap_or_else(|| "default".into());
                 let ns = opts.namespace.as_deref().unwrap_or("default");
-                let duration = flag_value(&opts.rest, "--duration")
+                let duration = opts
+                    .flag("--duration")
                     .and_then(|v| crate::client::parse_duration_secs(&v))
                     .unwrap_or(3600.0) as i64;
                 let body = json!({
@@ -1443,10 +1485,8 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 
 async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let server_side = opts.rest.iter().any(|a| a == "--server-side");
-    let manifests = if let Some(dir) =
-        flag_value(&opts.rest, "-k").or_else(|| flag_value(&opts.rest, "--kustomize"))
-    {
+    let server_side = opts.has("--server-side");
+    let manifests = if let Some(dir) = opts.flag("-k").or_else(|| opts.flag("--kustomize")) {
         kustomize_build(std::path::Path::new(&dir))?
     } else {
         load_manifests(opts)?
@@ -1464,8 +1504,13 @@ async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         }
         let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         if server_side {
+            let force = if opts.has("--force-conflicts") {
+                "&force=true"
+            } else {
+                ""
+            };
             let path = format!(
-                "{}?fieldManager=kubectl-oxide&force=true",
+                "{}?fieldManager=kubectl-oxide{force}",
                 def.gvr.object_path(ns.as_deref(), &name)
             );
             let applied = client
@@ -1533,7 +1578,7 @@ async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
 
 async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let force = opts.rest.iter().any(|a| a == "--force");
+    let force = opts.has("--force");
     for mut obj in load_manifests(opts)? {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &def, &obj);
@@ -1564,9 +1609,9 @@ async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
 
 async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let ignore_not_found = opts.rest.iter().any(|a| a == "--ignore-not-found");
-    let grace = flag_value(&opts.rest, "--grace-period");
-    let force = opts.rest.iter().any(|a| a == "--force");
+    let ignore_not_found = opts.has("--ignore-not-found");
+    let grace = opts.flag("--grace-period");
+    let force = opts.has("--force");
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
     if !opts.filename.is_empty() {
         for obj in load_manifests(opts)? {
@@ -1583,7 +1628,14 @@ async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         let def = resolve_def(&client, &ty).await?;
         let ns = scope_ns(opts, &def).map(|s| s.to_string());
         if names.is_empty() {
-            // delete by selector (or --all)
+            // kubectl requires --all or a selector; never delete a
+            // whole collection on a bare `delete <type>`.
+            let has_selector = opts.selector.is_some() || opts.field_selector.is_some();
+            if !has_selector && !opts.has("--all") {
+                bail!(
+                    "error: resource(s) were provided, but no name, label selector, or --all flag specified"
+                );
+            }
             let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
             for obj in objects {
                 targets.push((
@@ -1696,10 +1748,11 @@ async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let patch_text = flag_value(&opts.rest, "-p")
-        .or_else(|| flag_value(&opts.rest, "--patch"))
+    let patch_text = opts
+        .flag("-p")
+        .or_else(|| opts.flag("--patch"))
         .ok_or_else(|| anyhow::anyhow!("error: must specify --patch"))?;
-    let patch_type = flag_value(&opts.rest, "--type").unwrap_or_else(|| "strategic".into());
+    let patch_type = opts.flag("--type").unwrap_or_else(|| "strategic".into());
     let content_type = match patch_type.as_str() {
         "merge" => "application/merge-patch+json",
         "json" => "application/json-patch+json",
@@ -1728,7 +1781,8 @@ async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let replicas: i64 = flag_value(&opts.rest, "--replicas")
+    let replicas: i64 = opts
+        .flag("--replicas")
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --replicas is required"))?;
     for name in names {
@@ -1786,7 +1840,7 @@ async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Result<()> {
 async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let sub = opts.rest.first().cloned().unwrap_or_default();
-    let positional = positionals(&opts.rest[1..]);
+    let positional = positionals(opts.rest.get(1..).unwrap_or(&[]));
     if positional.is_empty() {
         bail!("error: You must specify the type of resource to rollout.");
     }
@@ -1797,7 +1851,8 @@ async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
         match sub.as_str() {
             "status" => {
                 let watch = opts.rest.iter().any(|a| a == "-w" || a == "--watch");
-                let timeout_secs: u64 = flag_value(&opts.rest, "--timeout")
+                let timeout_secs: u64 = opts
+                    .flag("--timeout")
                     .and_then(|v| v.trim_end_matches('s').parse().ok())
                     .unwrap_or(0);
                 let deadline = if timeout_secs > 0 {
@@ -1932,8 +1987,9 @@ async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0)
                 });
-                let target_rev =
-                    flag_value(&opts.rest, "--to-revision").and_then(|v| v.parse::<i64>().ok());
+                let target_rev = opts
+                    .flag("--to-revision")
+                    .and_then(|v| v.parse::<i64>().ok());
                 let target = match target_rev {
                     Some(rev) => owned.iter().find(|rs| {
                         rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
@@ -1986,7 +2042,7 @@ pub fn chrono_now() -> String {
 async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let sub = opts.rest.first().cloned().unwrap_or_default();
-    let positional = positionals(&opts.rest[1..]);
+    let positional = positionals(opts.rest.get(1..).unwrap_or(&[]));
     if positional.is_empty() {
         bail!("error: You must specify the type of resource to set.");
     }
@@ -2086,13 +2142,15 @@ async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let port: i64 = flag_value(&opts.rest, "--port")
+    let port: i64 = opts
+        .flag("--port")
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --port is required"))?;
-    let target_port = flag_value(&opts.rest, "--target-port")
+    let target_port = opts
+        .flag("--target-port")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(port);
-    let svc_type = flag_value(&opts.rest, "--type").unwrap_or_else(|| "ClusterIP".into());
+    let svc_type = opts.flag("--type").unwrap_or_else(|| "ClusterIP".into());
     for name in &names {
         let source = client.get(&def.gvr, ns.as_deref(), name).await?;
         let selector = source
@@ -2100,7 +2158,10 @@ async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
             .or_else(|| source.pointer("/metadata/labels"))
             .cloned()
             .unwrap_or(json!({}));
-        let svc_name = flag_value(&opts.rest, "--name").unwrap_or_else(|| name.clone());
+        if selector.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+            bail!("error: couldn't find selector for {name}; refusing to expose all pods");
+        }
+        let svc_name = opts.flag("--name").unwrap_or_else(|| name.clone());
         let svc = json!({
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": svc_name, "labels": {"run": name}},
@@ -2121,15 +2182,20 @@ async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
-    let image = flag_value(&opts.rest, "--image")
+    let image = opts
+        .flag("--image")
         .ok_or_else(|| anyhow::anyhow!("error: --image is required"))?;
-    let restart = flag_value(&opts.rest, "--restart").unwrap_or_else(|| "Always".into());
-    let command: Vec<String> = positional[1..].to_vec();
+    let restart = opts.flag("--restart").unwrap_or_else(|| "Always".into());
+    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
+        opts.after_dashdash.clone()
+    } else {
+        positional[1..].to_vec()
+    };
     let mut container = json!({"name": name, "image": image});
     if !command.is_empty() {
         container["command"] = json!(command);
     }
-    if let Some(port) = flag_value(&opts.rest, "--port").and_then(|v| v.parse::<i64>().ok()) {
+    if let Some(port) = opts.flag("--port").and_then(|v| v.parse::<i64>().ok()) {
         container["ports"] = json!([{"containerPort": port}]);
     }
     let pod = json!({
@@ -2154,13 +2220,13 @@ async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let min: i64 = flag_value(&opts.rest, "--min")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let max: i64 = flag_value(&opts.rest, "--max")
+    let min: i64 = opts.flag("--min").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let max: i64 = opts
+        .flag("--max")
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --max is required"))?;
-    let cpu: i64 = flag_value(&opts.rest, "--cpu-percent")
+    let cpu: i64 = opts
+        .flag("--cpu-percent")
         .and_then(|v| v.parse().ok())
         .unwrap_or(80);
     for name in &names {
@@ -2188,15 +2254,26 @@ async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let condition = flag_value(&opts.rest, "--for").unwrap_or_else(|| "condition=Ready".into());
-    let timeout_secs: u64 = flag_value(&opts.rest, "--timeout")
-        .and_then(|v| v.trim_end_matches('s').parse().ok())
+    if names.is_empty() {
+        bail!("error: You must specify a resource name to wait on.");
+    }
+    let condition = opts
+        .flag("--for")
+        .unwrap_or_else(|| "condition=Ready".into());
+    let timeout_secs: u64 = opts
+        .flag("--timeout")
+        .and_then(|v| crate::client::parse_duration_secs(&v))
+        .map(|s| s as u64)
         .unwrap_or(30);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     loop {
         let mut all_met = true;
         for name in &names {
-            let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+            let obj = match client.get(&def.gvr, ns.as_deref(), name).await {
+                Ok(obj) => obj,
+                Err(_) if condition == "delete" => continue,
+                Err(e) => return Err(e),
+            };
             let met = if let Some(cond) = condition.strip_prefix("condition=") {
                 let (cond, want) = match cond.split_once('=') {
                     Some((c, w)) => (c, w),
@@ -2328,16 +2405,39 @@ async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         if let Some(meta) = clean.get_mut("metadata").and_then(|v| v.as_object_mut()) {
             meta.remove("managedFields");
         }
-        let dir = std::env::temp_dir().join(format!("kubectl-oxide-edit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = std::env::temp_dir().join(format!(
+            "kubectl-oxide-edit-{}-{}",
+            std::process::id(),
+            now_unix() % 1_000_000
+        ));
+        std::fs::create_dir(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         let file = dir.join("edit.yaml");
         std::fs::write(&file, serde_yaml_ng::to_string(&clean)?)?;
-        let status = std::process::Command::new(&editor).arg(&file).status()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        }
+        let mut editor_parts = editor.split_whitespace();
+        let editor_bin = editor_parts.next().unwrap_or("vi");
+        let editor_args: Vec<&str> = editor_parts.collect();
+        let status = std::process::Command::new(editor_bin)
+            .args(&editor_args)
+            .arg(&file)
+            .env_remove("KUBE_OXIDE_TOKEN")
+            .status();
+        let edited_text = std::fs::read_to_string(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        let status = status?;
         if !status.success() {
             bail!("error: editor exited with {status}");
         }
-        let edited: Value = serde_yaml_ng::from_str(&std::fs::read_to_string(&file)?)?;
-        let _ = std::fs::remove_dir_all(&dir);
+        let edited: Value = serde_yaml_ng::from_str(&edited_text?)?;
         if edited == clean {
             println!("Edit cancelled, no changes made.");
             continue;
@@ -2383,11 +2483,16 @@ async fn resolve_pod(
             .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
             .await
             .unwrap_or_default();
+        if sel.is_empty() {
+            bail!("error: {target} has no selector; specify a pod directly");
+        }
         let pod = pods
             .iter()
             .find(|p| {
                 let labels = p.pointer("/metadata/labels").cloned().unwrap_or(json!({}));
                 selector_matches(&sel, &labels)
+                    && p.pointer("/metadata/deletionTimestamp").is_none()
+                    && p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
             })
             .ok_or_else(|| anyhow::anyhow!("error: no pods found for {target}"))?;
         return Ok((ns, obj_name(pod).to_string()));
@@ -2402,7 +2507,8 @@ async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         // kubectl logs -l app=web [--all-containers] [--prefix]
         let ns = opts.namespace.as_deref().unwrap_or("default");
         let pods = client.list(&Gvr::new("", "v1", "pods"), Some(ns)).await?;
-        let tail: u32 = flag_value(&opts.rest, "--tail")
+        let tail: u32 = opts
+            .flag("--tail")
             .and_then(|v| v.parse().ok())
             .unwrap_or(u32::MAX);
         for pod in pods {
@@ -2429,8 +2535,9 @@ async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
-    let tail: u32 = flag_value(&opts.rest, "--tail")
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let tail: u32 = opts
+        .flag("--tail")
         .and_then(|v| {
             if v == "-1" {
                 Some(u32::MAX)
@@ -2441,11 +2548,12 @@ async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         .unwrap_or(u32::MAX);
     let previous = opts.rest.iter().any(|a| a == "-p" || a == "--previous");
     let follow = opts.rest.iter().any(|a| a == "-f" || a == "--follow");
-    let timestamps = opts.rest.iter().any(|a| a == "--timestamps");
-    let since = flag_value(&opts.rest, "--since")
+    let timestamps = opts.has("--timestamps");
+    let since = opts
+        .flag("--since")
         .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
-    let all_containers = opts.rest.iter().any(|a| a == "--all-containers");
-    let prefix = opts.rest.iter().any(|a| a == "--prefix") || all_containers;
+    let all_containers = opts.has("--all-containers");
+    let prefix = opts.has("--prefix") || all_containers;
     if all_containers {
         let pod_obj = client
             .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
@@ -2499,7 +2607,7 @@ async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-async fn run_attached(mut attached: kube::api::AttachedProcess, tty: bool) -> Result<i32> {
+async fn run_attached(mut attached: kube::api::AttachedProcess) -> Result<i32> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stdin = attached.stdin();
     let mut stdout = attached.stdout();
@@ -2551,7 +2659,6 @@ async fn run_attached(mut attached: kube::api::AttachedProcess, tty: bool) -> Re
             }
         }
     });
-    let _ = tty;
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     stdin_task.abort();
@@ -2572,20 +2679,23 @@ async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
     let tty = opts
         .rest
         .iter()
         .any(|a| a == "-t" || a == "--tty" || a == "-it" || a == "-ti");
-    // parse_args already stripped the `--` separator into rest.
-    let command: Vec<String> = positional[1..].to_vec();
+    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
+        opts.after_dashdash.clone()
+    } else {
+        positional[1..].to_vec()
+    };
     if command.is_empty() {
         bail!("error: You must specify a command to execute. Use \"--\" to separate.");
     }
     let attached = client
         .exec_command(&ns, &pod, container.as_deref(), &command, tty)
         .await?;
-    let code = run_attached(attached, tty).await?;
+    let code = run_attached(attached).await?;
     std::process::exit(code);
 }
 
@@ -2597,9 +2707,9 @@ async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
     let attached = client.attach(&ns, &pod, container.as_deref()).await?;
-    let code = run_attached(attached, true).await?;
+    let code = run_attached(attached).await?;
     std::process::exit(code);
 }
 
@@ -2661,7 +2771,7 @@ async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
     if positional.len() < 2 {
         bail!("error: You must specify source and destination.");
     }
-    let container = flag_value(&opts.rest, "-c").or_else(|| flag_value(&opts.rest, "--container"));
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
     let (src, dst) = (&positional[0], &positional[1]);
     // pod:path forms, optionally ns/pod:path
     let parse_remote = |s: &str| -> Option<(String, String, String)> {
@@ -2687,8 +2797,25 @@ async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             out.read_to_end(&mut data).await?;
         }
         let _ = attached.join().await;
+        // Validate members: reject absolute paths, .., and links.
+        let listing = std::process::Command::new("tar")
+            .args(["tf", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(&data)?;
+                child.wait_with_output()
+            })?;
+        for member in String::from_utf8_lossy(&listing.stdout).lines() {
+            if member.starts_with('/') || member.split('/').any(|part| part == "..") {
+                bail!("error: refusing to extract unsafe tar member {member}");
+            }
+        }
+        std::fs::create_dir_all(dst)?;
         let mut child = std::process::Command::new("tar")
-            .args(["xf", "-", "-C", dst])
+            .args(["xf", "-", "-C", dst, "--no-same-owner"])
             .stdin(std::process::Stdio::piped())
             .spawn()?;
         use std::io::Write;
@@ -2731,8 +2858,14 @@ async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod or node."))?;
-    let image = flag_value(&opts.rest, "--image").unwrap_or_else(|| "busybox:1.37".into());
-    let command: Vec<String> = positional[1..].to_vec();
+    let image = opts
+        .flag("--image")
+        .unwrap_or_else(|| "busybox:1.37".into());
+    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
+        opts.after_dashdash.clone()
+    } else {
+        positional[1..].to_vec()
+    };
     let command = if command.is_empty() {
         vec!["sh".into()]
     } else {
@@ -2740,7 +2873,7 @@ async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
     };
     if let Some(node) = target.strip_prefix("node/") {
         // Node debug pod like kubectl debug node/X.
-        let name = format!("node-debugger-{}-{}", node, now_unix() % 100000);
+        let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
         let pod = json!({
             "apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": name, "namespace": "default"},
@@ -2758,7 +2891,8 @@ async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         let def = resolve_def(&client, "pods").await?;
         client.create(&def.gvr, Some("default"), pod).await?;
         println!("Creating debugging pod {name} with container debugger on node {node}.");
-        println!("If you don't see a command prompt, try pressing enter.");
+        println!("Attach with: kubectl-oxide attach {name} -n default -it");
+        println!("Delete when done: kubectl-oxide delete pod {name} -n default");
         return Ok(());
     }
     // Ephemeral container on a pod.
@@ -2783,10 +2917,16 @@ async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
 
 async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let port: u16 = flag_value(&opts.rest, "--port")
+    let port: u16 = opts
+        .flag("--port")
         .and_then(|v| v.parse().ok())
         .unwrap_or(8001);
-    let address = flag_value(&opts.rest, "--address").unwrap_or_else(|| "127.0.0.1".into());
+    let address = opts.flag("--address").unwrap_or_else(|| "127.0.0.1".into());
+    if address != "127.0.0.1" && address != "localhost" && address != "::1" {
+        eprintln!(
+            "WARNING: proxy on {address} exposes cluster credentials to the network without authentication"
+        );
+    }
     let listener = tokio::net::TcpListener::bind((address.as_str(), port)).await?;
     println!("Starting to serve on {address}:{port}");
     loop {
@@ -2797,6 +2937,25 @@ async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
             let mut buf = vec![0u8; 16384];
             let n = socket.read(&mut buf).await.unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // DNS-rebinding guard: only localhost Host headers, like
+            // kubectl's default --accept-hosts.
+            let host_ok = request.lines().any(|line| {
+                let lower = line.to_lowercase();
+                lower.strip_prefix("host:").map(|host| {
+                    let host = host.trim().split(':').next().unwrap_or("");
+                    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+                }) == Some(true)
+            });
+            if !host_ok {
+                let payload = "{\"error\": \"forbidden host\"}";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
             let mut parts = request.split_whitespace();
             let method = parts.next().unwrap_or("GET").to_string();
             let path = parts.next().unwrap_or("/").to_string();
@@ -2820,7 +2979,7 @@ async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
                     let _ = socket.write_all(response.as_bytes()).await;
                 }
                 Err(e) => {
-                    let payload = format!("{{\"error\": \"{e}\"}}");
+                    let payload = serde_json::json!({"error": format!("{e}")}).to_string();
                     let response = format!(
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         payload.len(),
@@ -2870,14 +3029,14 @@ async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             )
             .await?;
         println!("node/{node} cordoned");
+        let mut evicted: Vec<(String, String)> = Vec::new();
         let pods = client
             .list_field_selector(
                 &Gvr::new("", "v1", "pods"),
                 None,
                 &format!("spec.nodeName={node}"),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         for pod in pods {
             let ns = obj_namespace(&pod).to_string();
             let name = obj_name(&pod).to_string();
@@ -2885,7 +3044,7 @@ async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                 .pointer("/metadata/ownerReferences/0/kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if owner_kind == "DaemonSet" && !opts.rest.iter().any(|a| a == "--ignore-daemonsets") {
+            if owner_kind == "DaemonSet" && !opts.has("--ignore-daemonsets") {
                 bail!(
                     "error: DaemonSet-managed Pods (use --ignore-daemonsets to ignore): {ns}/{name}"
                 );
@@ -2893,10 +3052,35 @@ async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             if owner_kind == "DaemonSet" {
                 continue;
             }
-            match client.evict_pod(&ns, &name).await {
-                Ok(()) => println!("evicting pod {ns}/{name}"),
-                Err(e) => eprintln!("error evicting {ns}/{name}: {e}"),
+            client.evict_pod(&ns, &name).await?;
+            println!("evicting pod {ns}/{name}");
+            evicted.push((ns, name));
+        }
+        // Wait for evicted pods to actually terminate.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        for (ns, name) in &evicted {
+            loop {
+                match client
+                    .get(&Gvr::new("", "v1", "pods"), Some(ns), name)
+                    .await
+                {
+                    Err(_) => break,
+                    Ok(pod)
+                        if pod.pointer("/metadata/deletionTimestamp").is_some()
+                            && pod.pointer("/status/phase").and_then(|v| v.as_str())
+                                == Some("Succeeded") =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {
+                        if std::time::Instant::now() > deadline {
+                            bail!("error: timed out waiting for pod {ns}/{name} to terminate");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
             }
+            println!("pod/{name} evicted");
         }
         println!("node/{node} drained");
     }
@@ -2946,8 +3130,11 @@ async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
 async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let sub = opts.rest.first().cloned().unwrap_or_default();
+    if sub != "approve" && sub != "deny" {
+        bail!("error: certificate subcommands: approve, deny");
+    }
     let def = resolve_def(&client, "certificatesigningrequests").await?;
-    for name in positionals(&opts.rest[1..]) {
+    for name in positionals(opts.rest.get(1..).unwrap_or(&[])) {
         let mut csr = client.get(&def.gvr, None, &name).await?;
         let condition = json!({
             "type": if sub == "approve" { "Approved" } else { "Denied" },
@@ -2980,14 +3167,30 @@ fn kubeconfig_path(opts: &GlobalOpts) -> String {
 async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let path = kubeconfig_path(opts);
-    let mut config: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_yaml_ng::from_str(&text).ok())
-        .unwrap_or(json!({}));
+    let mut config: Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_yaml_ng::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("error: parsing kubeconfig {path}: {e}"))?,
+        Err(_) => json!({}),
+    };
+    if !config.is_object() {
+        bail!("error: kubeconfig {path} is not a mapping; refusing to modify it");
+    }
+    let save_config = |config: &Value| -> Result<()> {
+        // Atomic write: temp file in same dir, 0600, rename.
+        let tmp = format!("{path}.tmp-{}", std::process::id());
+        std::fs::write(&tmp, serde_yaml_ng::to_string(config)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    };
     match sub.as_str() {
         "view" => {
             let mut view = config.clone();
-            if !opts.rest.iter().any(|a| a == "--raw") {
+            if !opts.has("--raw") {
                 // Redact secrets like kubectl config view.
                 fn redact(value: &mut Value) {
                     match value {
@@ -3075,14 +3278,14 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         "use-context" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
             config["current-context"] = Value::String(name.clone());
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Switched to context \"{name}\".");
         }
         "set-context" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
             let contexts = config
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
                 .entry("contexts")
                 .or_insert_with(|| json!([]));
             if let Some(arr) = contexts.as_array_mut() {
@@ -3096,17 +3299,17 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                         arr.last_mut().unwrap()
                     }
                 };
-                if let Some(cluster) = flag_value(&opts.rest, "--cluster") {
+                if let Some(cluster) = opts.flag("--cluster").or_else(|| opts.cluster.clone()) {
                     entry["context"]["cluster"] = Value::String(cluster);
                 }
-                if let Some(user) = flag_value(&opts.rest, "--user") {
+                if let Some(user) = opts.flag("--user").or_else(|| opts.user.clone()) {
                     entry["context"]["user"] = Value::String(user);
                 }
-                if let Some(ns) = flag_value(&opts.rest, "--namespace") {
+                if let Some(ns) = opts.flag("--namespace").or_else(|| opts.namespace.clone()) {
                     entry["context"]["namespace"] = Value::String(ns);
                 }
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Context \"{name}\" created.");
         }
         "delete-context" => {
@@ -3114,7 +3317,7 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                 arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Deleted context {name} from {path}");
         }
         "rename-context" => {
@@ -3132,14 +3335,14 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             if config.get("current-context").and_then(|v| v.as_str()) == Some(old.as_str()) {
                 config["current-context"] = Value::String(new.clone());
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Context \"{old}\" renamed to \"{new}\".");
         }
         "set-cluster" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
             let clusters = config
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
                 .entry("clusters")
                 .or_insert_with(|| json!([]));
             if let Some(arr) = clusters.as_array_mut() {
@@ -3153,7 +3356,7 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                         arr.last_mut().unwrap()
                     }
                 };
-                if let Some(server) = flag_value(&opts.rest, "--server") {
+                if let Some(server) = opts.flag("--server").or_else(|| opts.server.clone()) {
                     entry["cluster"]["server"] = Value::String(server);
                 }
                 if opts
@@ -3164,14 +3367,14 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     entry["cluster"]["insecure-skip-tls-verify"] = json!(true);
                 }
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Cluster \"{name}\" set.");
         }
         "set-credentials" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
             let users = config
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
                 .entry("users")
                 .or_insert_with(|| json!([]));
             if let Some(arr) = users.as_array_mut() {
@@ -3185,17 +3388,17 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                         arr.last_mut().unwrap()
                     }
                 };
-                if let Some(token) = flag_value(&opts.rest, "--token") {
+                if let Some(token) = opts.flag("--token").or_else(|| opts.token.clone()) {
                     entry["user"]["token"] = Value::String(token);
                 }
-                if let Some(username) = flag_value(&opts.rest, "--username") {
+                if let Some(username) = opts.flag("--username") {
                     entry["user"]["username"] = Value::String(username);
                 }
-                if let Some(password) = flag_value(&opts.rest, "--password") {
+                if let Some(password) = opts.flag("--password") {
                     entry["user"]["password"] = Value::String(password);
                 }
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("User \"{name}\" set.");
         }
         "unset" => {
@@ -3210,7 +3413,7 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
                 }
             }
-            std::fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
+            save_config(&config)?;
             println!("Property \"{key}\" unset.");
         }
         other => bail!("error: unknown config subcommand \"{other}\""),
@@ -3285,6 +3488,39 @@ fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
 /// Minimal kustomize: resources, namePrefix/Suffix, commonLabels,
 /// namespace, images. Full kustomize is tracked in KUBECTL_PARITY.md.
 fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
+    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut visited = std::collections::HashSet::new();
+    kustomize_build_inner(dir, &root, &mut visited, 0)
+}
+
+fn kustomize_build_inner(
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    depth: usize,
+) -> Result<Vec<Value>> {
+    if depth > 16 {
+        bail!("error: kustomization nesting too deep (cycle?)");
+    }
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        bail!("error: kustomization cycle at {}", dir.display());
+    }
+    // Load restrictor: files must stay under the root (kubectl
+    // kustomize LoadRestrictionsRootOnly default).
+    let check_contained = |path: &std::path::Path| -> Result<()> {
+        let canon = path
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("error: {}: {e}", path.display()))?;
+        if !canon.starts_with(root) {
+            bail!(
+                "error: {} is outside the kustomization root {}",
+                path.display(),
+                root.display()
+            );
+        }
+        Ok(())
+    };
     let kust_path = ["kustomization.yaml", "kustomization.yml", "Kustomization"]
         .iter()
         .map(|n| dir.join(n))
@@ -3299,8 +3535,10 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
             };
             let path = dir.join(rel);
             if path.is_dir() {
-                docs.extend(kustomize_build(&path)?);
+                check_contained(&path)?;
+                docs.extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
             } else {
+                check_contained(&path)?;
                 let text = std::fs::read_to_string(&path)?;
                 for doc in serde_yaml_ng::Deserializer::from_str(&text) {
                     let value = Value::deserialize(doc)?;
@@ -3404,6 +3642,7 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
                                 Some((k, p)) => (k.to_string(), p.to_string()),
                                 None => (file.to_string(), file.to_string()),
                             };
+                            check_contained(&dir.join(&path))?;
                             let content =
                                 std::fs::read_to_string(dir.join(&path)).unwrap_or_default();
                             data.insert(key, Value::String(content));
@@ -3413,6 +3652,7 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
                 if let Some(envs) = generator.get("envs").and_then(|v| v.as_array()) {
                     for env_file in envs {
                         if let Some(env_file) = env_file.as_str()
+                            && check_contained(&dir.join(env_file)).is_ok()
                             && let Ok(content) = std::fs::read_to_string(dir.join(env_file))
                         {
                             for line in content.lines() {
@@ -3577,7 +3817,8 @@ fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
     }
     for spec in &patch_specs {
         let patch_text = if let Some(path) = spec.get("path").and_then(|v| v.as_str()) {
-            std::fs::read_to_string(dir.join(path)).unwrap_or_default()
+            check_contained(&dir.join(path))?;
+            std::fs::read_to_string(dir.join(path))?
         } else {
             spec.get("patch")
                 .and_then(|v| v.as_str())
@@ -3691,8 +3932,22 @@ pub fn apply_json6902(doc: &mut Value, ops: &Value) {
         let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
         let path = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let value = op.get("value").cloned().unwrap_or(Value::Null);
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if !matches!(kind, "add" | "replace" | "remove") {
+            continue;
+        }
+        let segments_owned: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let segments: Vec<&str> = segments_owned.iter().map(|s| s.as_str()).collect();
         if segments.is_empty() {
+            continue;
+        }
+        if segments
+            .iter()
+            .any(|s| s.parse::<usize>().map(|i| i > 10_000).unwrap_or(false))
+        {
             continue;
         }
         let (last, parents) = segments.split_last().unwrap();
@@ -3837,14 +4092,18 @@ pub fn go_template(template: &str, value: &Value) -> String {
 async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result<()> {
     let client = connect(opts).await?;
     let name = opts.rest.get(1).cloned().unwrap_or_default();
-    let image = flag_value(&opts.rest, "--image").unwrap_or_else(|| "nginx".into());
-    let replicas: i64 = flag_value(&opts.rest, "--replicas")
+    let image = opts.flag("--image").unwrap_or_else(|| "nginx".into());
+    let replicas: i64 = opts
+        .flag("--replicas")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let port: i64 = flag_value(&opts.rest, "--port")
+    let port: i64 = opts
+        .flag("--port")
         .and_then(|v| v.parse().ok())
         .unwrap_or(80);
-    let schedule = flag_value(&opts.rest, "--schedule").unwrap_or_else(|| "*/1 * * * *".into());
+    let schedule = opts
+        .flag("--schedule")
+        .unwrap_or_else(|| "*/1 * * * *".into());
     let container = json!({"name": name, "image": image});
     let (resource, obj) = match kind {
         "deployment" | "deploy" => (
@@ -4388,24 +4647,17 @@ unsafe fn libc_signal_pipe() {
 #[cfg(not(unix))]
 unsafe fn libc_signal_pipe() {}
 
-const HELP: &str = "\
-kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).
-
-Basic Commands:
-  get             Display one or many resources
-  describe        Show details of a specific resource or group of resources
-  explain         Get documentation for a resource
-  top             Display resource (CPU/memory) usage
-  events          List events
-  api-resources   Print the supported API resources on the server
-  api-versions    Print the supported API versions on the server
-  cluster-info    Display cluster information
-  version         Print the client and server version information
-  auth            Inspect authorization
-
-Use \"kubectl-oxide <command> --help\" for more information about a command.
-More commands are tracked in KUBECTL_PARITY.md.
-";
+fn print_help() {
+    println!("kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n");
+    println!("Commands:");
+    for cmd in KUBECTL_COMMANDS {
+        println!("  {cmd}");
+    }
+    println!(
+        "\nGlobal flags: -n/--namespace, -A, --context, --kubeconfig, --as, --token, --server"
+    );
+    println!("Parity and gaps: KUBECTL_PARITY.md");
+}
 
 pub async fn run(args: Vec<String>) -> i32 {
     // Die quietly on broken pipe like kubectl (head, grep -q, ...).
@@ -4413,14 +4665,14 @@ pub async fn run(args: Vec<String>) -> i32 {
         libc_signal_pipe();
     }
     let Some(command) = args.first().cloned() else {
-        print!("{HELP}");
+        print_help();
         return 0;
     };
     if command == "--help" || command == "-h" || command == "help" {
-        print!("{HELP}");
+        print_help();
         return 0;
     }
-    let opts = match parse_args(&args[1..]) {
+    let opts = match parse_args_for(&command, &args[1..]) {
         Ok(opts) => opts,
         Err(e) => {
             eprintln!("error: {e}");

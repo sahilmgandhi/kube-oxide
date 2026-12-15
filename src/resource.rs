@@ -39,22 +39,35 @@ impl Gvr {
     /// API path prefix for list/get/delete, e.g. `/apis/apps/v1` or `/api/v1`.
     pub fn api_prefix(&self) -> String {
         if self.group.is_empty() {
-            format!("/api/{}", self.version)
+            format!("/api/{}", encode_segment(&self.version))
         } else {
-            format!("/apis/{}/{}", self.group, self.version)
+            format!(
+                "/apis/{}/{}",
+                encode_segment(&self.group),
+                encode_segment(&self.version)
+            )
         }
     }
 
     /// Full collection path, optionally namespaced.
     pub fn collection_path(&self, namespace: Option<&str>) -> String {
         match namespace {
-            Some(ns) => format!("{}/namespaces/{}/{}", self.api_prefix(), ns, self.resource),
-            None => format!("{}/{}", self.api_prefix(), self.resource),
+            Some(ns) => format!(
+                "{}/namespaces/{}/{}",
+                self.api_prefix(),
+                encode_segment(ns),
+                encode_segment(&self.resource)
+            ),
+            None => format!("{}/{}", self.api_prefix(), encode_segment(&self.resource)),
         }
     }
 
     pub fn object_path(&self, namespace: Option<&str>, name: &str) -> String {
-        format!("{}/{}", self.collection_path(namespace), name)
+        format!(
+            "{}/{}",
+            self.collection_path(namespace),
+            encode_segment(name)
+        )
     }
 }
 
@@ -1512,4 +1525,19 @@ mod tests {
         assert!(!matches_filter(&obj, "name:prod"));
         assert!(!matches_filter(&obj, "fz:xyz"));
     }
+}
+
+/// Percent-encode one URL path segment (names/namespaces/GVR parts
+/// must never inject extra segments or query strings).
+pub fn encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
