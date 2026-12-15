@@ -80,8 +80,20 @@ impl KubeClient {
             cluster: cli.cluster.clone(),
             user: cli.user.clone(),
         };
+        let explicit = cli.kubeconfig.is_some()
+            || cli.context.is_some()
+            || cli.cluster.is_some()
+            || cli.user.is_some();
         let mut config = match Config::from_kubeconfig(&options).await {
             Ok(cfg) => cfg,
+            Err(kubeconfig_err) if explicit => {
+                // Never silently fall back to in-cluster credentials
+                // when the user named a config/context/cluster/user.
+                return Err(anyhow!(
+                    "loading kubeconfig: {kubeconfig_err}\n\
+                     Hint: check --kubeconfig/--context, or try --demo"
+                ));
+            }
             Err(kubeconfig_err) => Config::incluster().map_err(|_| {
                 anyhow!(
                     "no kubeconfig found and not running in-cluster: {kubeconfig_err}\n\

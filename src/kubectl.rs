@@ -271,7 +271,7 @@ fn field_matches(selector: &str, obj: &Value) -> bool {
         } else if let Some((k, v)) = part.split_once('=') {
             (k, v, false)
         } else {
-            return true;
+            return false; // malformed part matches nothing
         };
         let actual = match k.trim() {
             "metadata.name" => obj_name(obj).to_string(),
@@ -363,6 +363,19 @@ fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: bool) {
     for row in rows {
         render(row);
     }
+}
+
+fn join_strs(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
 }
 
 fn labels_string(obj: &Value) -> String {
@@ -753,7 +766,7 @@ async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
             println!("\n\n");
         }
         for line in describe_kubectl(&def, obj) {
-            println!("{line}");
+            println!("{}", crate::ui::clean_text(&line));
         }
         // Events for this object.
         let events_gvr = Gvr::new("", "v1", "events");
@@ -778,7 +791,9 @@ async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
                         .pointer("/source/component")
                         .and_then(|v| v.as_str())
                         .unwrap_or(""),
-                    event.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                    crate::ui::clean_text(
+                        event.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                    ),
                 );
             }
         }
@@ -1030,17 +1045,6 @@ async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
                     Some(body),
                 )
                 .await?;
-            let join = |rule: &Value, key: &str| {
-                rule.get(key)
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default()
-            };
             let mut rows = vec![vec![
                 "Resources".into(),
                 "Non-Resource URLs".into(),
@@ -1055,17 +1059,17 @@ async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
                     for rule in rules {
                         rows.push(vec![
                             if is_resource {
-                                join(rule, "resources")
+                                join_strs(rule, "resources")
                             } else {
                                 String::new()
                             },
                             if is_resource {
                                 String::new()
                             } else {
-                                join(rule, "nonResourceURLs")
+                                join_strs(rule, "nonResourceURLs")
                             },
-                            join(rule, "resourceNames"),
-                            join(rule, "verbs"),
+                            join_strs(rule, "resourceNames"),
+                            join_strs(rule, "verbs"),
                         ]);
                     }
                 }
@@ -3138,6 +3142,23 @@ async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
                 };
                 matches!(host, "127.0.0.1" | "localhost" | "::1")
             };
+            let csrf = header_block.lines().any(|line| {
+                let lower = line.to_lowercase();
+                lower.starts_with("origin:")
+                    || (lower.starts_with("sec-fetch-site:")
+                        && !lower.contains("same-origin")
+                        && !lower.contains("none"))
+            });
+            if csrf {
+                let payload = "{\"error\": \"forbidden origin\"}";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
             if !host_ok {
                 let payload = "{\"error\": \"forbidden host\"}";
                 let response = format!(
@@ -3407,6 +3428,10 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                                     "password",
                                     "client-key-data",
                                     "client-certificate-data",
+                                    "id-token",
+                                    "access-token",
+                                    "refresh-token",
+                                    "client-secret",
                                 ]
                                 .contains(&k.as_str())
                                 {
@@ -5113,10 +5138,10 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
                 for rule in rules {
                     lines.push(format!(
                         "  {}  {}  {}  {}",
-                        join(rule, "resources"),
-                        join(rule, "nonResourceURLs"),
-                        join(rule, "resourceNames"),
-                        join(rule, "verbs")
+                        join_strs(rule, "resources"),
+                        join_strs(rule, "nonResourceURLs"),
+                        join_strs(rule, "resourceNames"),
+                        join_strs(rule, "verbs")
                     ));
                 }
             }
