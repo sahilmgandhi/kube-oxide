@@ -228,9 +228,29 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
     if !cur.trim().is_empty() {
         parts.push(cur);
     }
+    // Validate keys: malformed selector parts match nothing
+    // (kubectl rejects them; matching everything would mass-delete).
+    let valid_key = |k: &str| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+            && k.chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false)
+    };
+    if parts.is_empty() {
+        return selector.trim().is_empty();
+    }
     parts.iter().all(|part| {
         let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
         if let Some((k, rest)) = part.split_once(" in ") {
+            if !valid_key(k.trim()) {
+                return false;
+            }
             let vals: Vec<&str> = rest
                 .trim()
                 .trim_start_matches('(')
@@ -241,6 +261,9 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
             return get(k.trim()).map(|v| vals.contains(&v)).unwrap_or(false);
         }
         if let Some((k, rest)) = part.split_once(" notin ") {
+            if !valid_key(k.trim()) {
+                return false;
+            }
             let vals: Vec<&str> = rest
                 .trim()
                 .trim_start_matches('(')
@@ -251,15 +274,15 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
             return get(k.trim()).map(|v| !vals.contains(&v)).unwrap_or(true);
         }
         if let Some((k, v)) = part.split_once("!=") {
-            return get(k.trim()) != Some(v.trim());
+            return valid_key(k.trim()) && get(k.trim()) != Some(v.trim());
         }
         if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
-            return get(k.trim()) == Some(v.trim());
+            return valid_key(k.trim()) && get(k.trim()) == Some(v.trim());
         }
         if let Some(k) = part.strip_prefix('!') {
-            return get(k.trim()).is_none();
+            return valid_key(k.trim()) && get(k.trim()).is_none();
         }
-        get(part).is_some()
+        valid_key(part) && get(part).is_some()
     })
 }
 
@@ -3172,6 +3195,16 @@ async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
             let mut parts = request.split_whitespace();
             let method = parts.next().unwrap_or("GET").to_string();
             let path = parts.next().unwrap_or("/").to_string();
+            if !path.starts_with('/') || path.starts_with("//") {
+                let payload = "{\"error\": \"bad path\"}";
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
             let body = request
                 .split_once("\r\n\r\n")
                 .map(|(_, b)| b.to_string())
@@ -3423,7 +3456,9 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     match value {
                         Value::Object(map) => {
                             for (k, v) in map.iter_mut() {
-                                if [
+                                if k == "exec" || k == "auth-provider" {
+                                    *v = Value::String("REDACTED".into());
+                                } else if [
                                     "token",
                                     "password",
                                     "client-key-data",
