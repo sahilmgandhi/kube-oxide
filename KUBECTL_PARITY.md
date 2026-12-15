@@ -61,6 +61,8 @@ PARITY.md: nothing silently dropped.
       kustomize components
 - [x] auth can-i --list, apply --prune, get --watch-only
 - [x] alpha events/debug, kustomize remote bases (git clone)
+- [x] extra tools: stern, tree, capacity, ctx/ns, popeye,
+      conform, kubecm merge, --color output
 
 ## Review rounds (Dec 15, 2026)
 

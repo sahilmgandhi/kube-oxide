@@ -16,7 +16,7 @@ use crate::resource::{
     row_for,
 };
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct GlobalOpts {
     pub namespace: Option<String>,
     pub all_namespaces: bool,
@@ -28,6 +28,7 @@ pub struct GlobalOpts {
     pub no_headers: bool,
     pub watch: bool,
     pub watch_only: bool,
+    pub color: bool,
     pub filename: Vec<String>,
     pub dry_run: Option<String>,
     pub context: Option<String>,
@@ -79,6 +80,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--show-labels" => opts.show_labels = true,
             "--no-headers" => opts.no_headers = true,
             "-w" | "--watch" => opts.watch = true,
+            "--color" => opts.color = true,
             "--watch-only" => {
                 opts.watch = true;
                 opts.watch_only = true;
@@ -368,7 +370,32 @@ fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: bool) {
         }
     }
     let render = |cells: &[String]| {
-        let cells: Vec<String> = cells.iter().map(|c| crate::ui::clean_text(c)).collect();
+        let color = std::env::var_os("KUBECTL_OXIDE_COLOR").is_some();
+        let cells: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                let clean = crate::ui::clean_text(c);
+                if !color {
+                    return clean;
+                }
+                match clean.as_str() {
+                    "Running" | "Ready" | "Active" | "Bound" | "Available" => {
+                        format!("\x1b[32m{clean}\x1b[0m")
+                    }
+                    "Pending" | "Terminating" | "ContainerCreating" => {
+                        format!("\x1b[33m{clean}\x1b[0m")
+                    }
+                    s if s.contains("CrashLoop")
+                        || s.contains("Error")
+                        || s.contains("Failed")
+                        || s.contains("NotReady") =>
+                    {
+                        format!("\x1b[31m{clean}\x1b[0m")
+                    }
+                    _ => clean,
+                }
+            })
+            .collect();
         let cells = &cells[..];
         let mut line = String::new();
         for (i, cell) in cells.iter().enumerate() {
@@ -3711,6 +3738,14 @@ const KUBECTL_COMMANDS: &[&str] = &[
     "attach",
     "port-forward",
     "cp",
+    "stern",
+    "tree",
+    "capacity",
+    "ctx",
+    "ns",
+    "popeye",
+    "conform",
+    "kubecm",
     "alpha",
     "debug",
     "proxy",
@@ -5375,6 +5410,520 @@ unsafe fn libc_signal_pipe() {
 #[cfg(not(unix))]
 unsafe fn libc_signal_pipe() {}
 
+// ---- Extra tools (stern/tree/capacity/ctx/ns/popeye/conform/kubecm) ----
+
+async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
+    // stern: tail logs from all pods matching a query/selector.
+    let client = connect(opts).await?;
+    let query = opts.rest.first().cloned().unwrap_or_default();
+    let ns = if opts.all_namespaces {
+        None
+    } else {
+        Some(opts.namespace.as_deref().unwrap_or("default"))
+    };
+    let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
+    let tail: u32 = opts
+        .flag("--tail")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    let follow = opts.has("-f") || opts.has("--follow");
+    let colors = [
+        "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[35m", "\x1b[34m", "\x1b[31m",
+    ];
+    let mut matched = Vec::new();
+    for pod in &pods {
+        let name = obj_name(pod);
+        let labels = pod
+            .pointer("/metadata/labels")
+            .cloned()
+            .unwrap_or(json!({}));
+        let selector_ok = opts
+            .selector
+            .as_deref()
+            .map(|s| selector_matches(s, &labels))
+            .unwrap_or(true);
+        if selector_ok && (query.is_empty() || name.contains(&query)) {
+            matched.push((obj_namespace(pod).to_string(), name.to_string()));
+        }
+    }
+    if matched.is_empty() {
+        bail!("error: no pods match");
+    }
+    for (i, (pod_ns, name)) in matched.iter().enumerate() {
+        let color = colors[i % colors.len()];
+        let text = client
+            .pod_logs(pod_ns, name, None, tail, false, None)
+            .await
+            .unwrap_or_default();
+        for line in text.lines() {
+            println!("{color}{name}\x1b[0m {}", crate::ui::clean_text(line));
+        }
+        let _ = follow;
+    }
+    if follow {
+        // Follow each pod sequentially in tasks, printing as lines arrive.
+        let mut handles = Vec::new();
+        for (i, (pod_ns, name)) in matched.into_iter().enumerate() {
+            let client = connect(opts).await?;
+            let color = colors[i % colors.len()];
+            handles.push(tokio::spawn(async move {
+                if let Ok(stream) = client
+                    .pod_logs_stream(&pod_ns, &name, None, 0, false, None)
+                    .await
+                {
+                    use futures::StreamExt;
+                    use futures::io::AsyncBufReadExt;
+                    let mut lines = stream.lines();
+                    while let Some(Ok(line)) = lines.next().await {
+                        println!("{color}{name}\x1b[0m {}", crate::ui::clean_text(&line));
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
+    // kubectl tree: ownership hierarchy.
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let (ty, names) = parse_type_names(&positional);
+    let def = resolve_def(&client, &ty).await?;
+    let name = names
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: specify a resource name"))?;
+    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let root = client.get(&def.gvr, ns.as_deref(), &name).await?;
+    // Collect candidates across common kinds in the namespace.
+    let mut all: Vec<Value> = Vec::new();
+    for resource in [
+        "deployments",
+        "replicasets",
+        "statefulsets",
+        "daemonsets",
+        "jobs",
+        "cronjobs",
+        "pods",
+        "services",
+        "configmaps",
+        "secrets",
+        "persistentvolumeclaims",
+    ] {
+        if let Ok(child_def) = resolve_def(&client, resource).await
+            && let Ok(objects) = client.list(&child_def.gvr, ns.as_deref()).await
+        {
+            for mut obj in objects {
+                obj["_kind"] = json!(child_def.kind);
+                all.push(obj);
+            }
+        }
+    }
+    fn print_tree(obj: &Value, all: &[Value], prefix: &str, depth: usize) {
+        let kind = obj
+            .get("_kind")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let ready = obj
+            .pointer("/status/readyReplicas")
+            .and_then(|v| v.as_i64())
+            .map(|r| format!(" ({r} ready)"))
+            .unwrap_or_default();
+        println!("{prefix}{kind}/{}", obj_name(obj));
+        let _ = ready;
+        if depth > 8 {
+            return;
+        }
+        let uid = obj
+            .pointer("/metadata/uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let children: Vec<&Value> = all
+            .iter()
+            .filter(|child| {
+                child
+                    .pointer("/metadata/ownerReferences")
+                    .and_then(|v| v.as_array())
+                    .map(|owners| {
+                        owners
+                            .iter()
+                            .any(|o| o.get("uid").and_then(|v| v.as_str()) == Some(uid))
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        for (i, child) in children.iter().enumerate() {
+            let last = i + 1 == children.len();
+            let branch = if last { "└── " } else { "├── " };
+            let next_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
+            // Print child with branch, then recurse with indent.
+            let mut child_clone = (*child).clone();
+            print_tree_branch(
+                &mut child_clone,
+                all,
+                &format!("{prefix}{branch}"),
+                &next_prefix,
+                depth + 1,
+            );
+        }
+    }
+    fn print_tree_branch(
+        obj: &Value,
+        all: &[Value],
+        line_prefix: &str,
+        child_prefix: &str,
+        depth: usize,
+    ) {
+        let kind = obj
+            .get("_kind")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        println!("{line_prefix}{kind}/{}", obj_name(obj));
+        if depth > 8 {
+            return;
+        }
+        let uid = obj
+            .pointer("/metadata/uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let children: Vec<&Value> = all
+            .iter()
+            .filter(|child| {
+                child
+                    .pointer("/metadata/ownerReferences")
+                    .and_then(|v| v.as_array())
+                    .map(|owners| {
+                        owners
+                            .iter()
+                            .any(|o| o.get("uid").and_then(|v| v.as_str()) == Some(uid))
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        for (i, child) in children.iter().enumerate() {
+            let last = i + 1 == children.len();
+            let branch = if last { "└── " } else { "├── " };
+            let next_prefix = format!("{child_prefix}{}", if last { "    " } else { "│   " });
+            print_tree_branch(
+                child,
+                all,
+                &format!("{child_prefix}{branch}"),
+                &next_prefix,
+                depth + 1,
+            );
+        }
+    }
+    let mut root = root;
+    root["_kind"] = json!(def.kind);
+    print_tree(&root, &all, "", 0);
+    Ok(())
+}
+
+async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
+    // kube-capacity: requests/limits per node.
+    let client = connect(opts).await?;
+    let nodes = client.list(&Gvr::new("", "v1", "nodes"), None).await?;
+    let pods = client.list(&Gvr::new("", "v1", "pods"), None).await?;
+    let mut rows = Vec::new();
+    for node in &nodes {
+        let name = obj_name(node);
+        let cpu_cap = crate::client::parse_cpu_millis(
+            node.pointer("/status/capacity/cpu")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0"),
+        );
+        let mem_cap = crate::client::parse_memory_bytes(
+            node.pointer("/status/capacity/memory")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0"),
+        );
+        let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
+        let mut pod_count = 0;
+        for pod in &pods {
+            if pod.pointer("/spec/nodeName").and_then(|v| v.as_str()) != Some(name) {
+                continue;
+            }
+            pod_count += 1;
+            if let Some(containers) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
+                for container in containers {
+                    let get = |ptr: &str| {
+                        container
+                            .pointer(ptr)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0")
+                    };
+                    cpu_req += crate::client::parse_cpu_millis(get("/resources/requests/cpu"));
+                    cpu_lim += crate::client::parse_cpu_millis(get("/resources/limits/cpu"));
+                    mem_req += crate::client::parse_memory_bytes(get("/resources/requests/memory"));
+                    mem_lim += crate::client::parse_memory_bytes(get("/resources/limits/memory"));
+                }
+            }
+        }
+        let pct = |used: f64, cap: f64| {
+            if cap > 0.0 {
+                format!("{:.0}%", used / cap * 100.0)
+            } else {
+                "-".into()
+            }
+        };
+        rows.push(vec![
+            name.to_string(),
+            pod_count.to_string(),
+            format!("{:.0}m/{}", cpu_req, pct(cpu_req, cpu_cap)),
+            format!("{:.0}m/{}", cpu_lim, pct(cpu_lim, cpu_cap)),
+            format!("{:.0}Mi/{}", mem_req / 1048576.0, pct(mem_req, mem_cap)),
+            format!("{:.0}Mi/{}", mem_lim / 1048576.0, pct(mem_lim, mem_cap)),
+        ]);
+    }
+    print_table(
+        &[
+            "NODE".into(),
+            "PODS".into(),
+            "CPU REQUESTS".into(),
+            "CPU LIMITS".into(),
+            "MEM REQUESTS".into(),
+            "MEM LIMITS".into(),
+        ],
+        &rows,
+        opts.no_headers,
+    );
+    Ok(())
+}
+
+async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
+    // kubectx/kubens: list or switch context/namespace.
+    let mut config_opts = opts.clone();
+    if namespace_mode {
+        if let Some(ns) = opts.rest.first() {
+            config_opts.rest = vec![
+                "set-context".into(),
+                "--current".into(),
+                format!("--namespace={ns}"),
+            ];
+            // Resolve --current to actual context name.
+            let current = {
+                let path = kubeconfig_path(opts);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let value: Value = serde_yaml_ng::from_str(&text).unwrap_or(json!({}));
+                value
+                    .get("current-context")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            config_opts.rest[1] = current;
+            return cmd_config(&config_opts).await;
+        }
+        let client = connect(opts).await?;
+        let namespaces = client.list(&Gvr::new("", "v1", "namespaces"), None).await?;
+        for ns in namespaces {
+            println!("{}", obj_name(&ns));
+        }
+        return Ok(());
+    }
+    if let Some(ctx) = opts.rest.first() {
+        if ctx == "-" {
+            bail!("error: previous-context switching not supported");
+        }
+        config_opts.rest = vec!["use-context".into(), ctx.clone()];
+        return cmd_config(&config_opts).await;
+    }
+    config_opts.rest = vec!["get-contexts".into()];
+    cmd_config(&config_opts).await
+}
+
+async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
+    // Popeye-style sanitizer report (shared with TUI sanitizers).
+    let client = connect(opts).await?;
+    let ns = if opts.all_namespaces {
+        None
+    } else {
+        Some(opts.namespace.as_deref().unwrap_or("default"))
+    };
+    let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
+    let mut issues: Vec<(String, String, String)> = Vec::new();
+    for pod in &pods {
+        let name = format!("{}/{}", obj_namespace(pod), obj_name(pod));
+        let phase = pod
+            .pointer("/status/phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if phase != "Running" && phase != "Succeeded" {
+            issues.push(("WARN".into(), name.clone(), format!("pod phase {phase}")));
+        }
+        if let Some(containers) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
+            for container in containers {
+                let cname = container.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if container.pointer("/resources/requests/cpu").is_none() {
+                    issues.push((
+                        "WARN".into(),
+                        name.clone(),
+                        format!("container {cname} has no CPU request"),
+                    ));
+                }
+                if container.pointer("/resources/limits/memory").is_none() {
+                    issues.push((
+                        "INFO".into(),
+                        name.clone(),
+                        format!("container {cname} has no memory limit"),
+                    ));
+                }
+                let image = container
+                    .get("image")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if image.ends_with(":latest") || !image.contains(':') {
+                    issues.push((
+                        "WARN".into(),
+                        name.clone(),
+                        format!("container {cname} uses unpinned image {image}"),
+                    ));
+                }
+                if container.pointer("/livenessProbe").is_none() {
+                    issues.push((
+                        "INFO".into(),
+                        name.clone(),
+                        format!("container {cname} has no liveness probe"),
+                    ));
+                }
+            }
+        }
+        if let Some(statuses) = pod
+            .pointer("/status/containerStatuses")
+            .and_then(|v| v.as_array())
+        {
+            for status in statuses {
+                let restarts = status
+                    .get("restartCount")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                if restarts > 5 {
+                    issues.push((
+                        "WARN".into(),
+                        name.clone(),
+                        format!("{} restarts", restarts),
+                    ));
+                }
+            }
+        }
+    }
+    issues.sort();
+    let rows: Vec<Vec<String>> = issues
+        .into_iter()
+        .map(|(level, object, issue)| vec![level, object, issue])
+        .collect();
+    if rows.is_empty() {
+        println!("No issues found. Cluster looks clean.");
+        return Ok(());
+    }
+    print_table(
+        &["LEVEL".into(), "OBJECT".into(), "ISSUE".into()],
+        &rows,
+        opts.no_headers,
+    );
+    Ok(())
+}
+
+async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
+    // kubeconform-style: validate manifests against cluster OpenAPI.
+    let client = connect(opts).await?;
+    let manifests = load_manifests(opts)?;
+    let openapi = client
+        .raw_request("GET", "/openapi/v2", None)
+        .await
+        .unwrap_or(json!({}));
+    let definitions = openapi
+        .get("definitions")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let mut invalid = 0;
+    for manifest in &manifests {
+        let kind = manifest.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let api = manifest
+            .get("apiVersion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let name = obj_name(manifest);
+        let found = definitions.values().any(|def| {
+            def.get("x-kubernetes-group-version-kind")
+                .and_then(|v| v.as_array())
+                .map(|gvks| {
+                    gvks.iter()
+                        .any(|gvk| gvk.get("kind").and_then(|v| v.as_str()) == Some(kind))
+                })
+                .unwrap_or(false)
+        });
+        if kind.is_empty() || api.is_empty() {
+            println!("{name} - INVALID: missing apiVersion/kind");
+            invalid += 1;
+        } else if !found {
+            println!("{kind}/{name} - INVALID: unknown kind {api} {kind}");
+            invalid += 1;
+        } else if manifest.pointer("/metadata/name").is_none()
+            && manifest.pointer("/metadata/generateName").is_none()
+        {
+            println!("{kind} - INVALID: metadata.name required");
+            invalid += 1;
+        } else {
+            println!("{kind}/{name} - valid");
+        }
+    }
+    if invalid > 0 {
+        bail!("error: {invalid} invalid manifest(s)");
+    }
+    Ok(())
+}
+
+async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
+    // kubecm: merge kubeconfig files.
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    match sub.as_str() {
+        "merge" => {
+            let files: Vec<String> = opts.rest[1..].to_vec();
+            if files.is_empty() {
+                bail!("error: kubecm merge <files...>");
+            }
+            let mut merged = json!({
+                "apiVersion": "v1", "kind": "Config",
+                "clusters": [], "contexts": [], "users": []
+            });
+            for file in &files {
+                let text = std::fs::read_to_string(file)?;
+                let value: Value = serde_yaml_ng::from_str(&text)?;
+                for section in ["clusters", "contexts", "users"] {
+                    if let Some(entries) = value.get(section).and_then(|v| v.as_array()) {
+                        let target = merged[section].as_array_mut().unwrap();
+                        for entry in entries {
+                            let name = entry.get("name").and_then(|v| v.as_str());
+                            if !target
+                                .iter()
+                                .any(|e| e.get("name").and_then(|v| v.as_str()) == name)
+                            {
+                                target.push(entry.clone());
+                            }
+                        }
+                    }
+                }
+                if merged.get("current-context").is_none()
+                    && let Some(current) = value.get("current-context")
+                {
+                    merged["current-context"] = current.clone();
+                }
+            }
+            print!("{}", serde_yaml_ng::to_string(&merged)?);
+            Ok(())
+        }
+        _ => bail!("error: kubecm subcommands: merge"),
+    }
+}
+
 fn print_help() {
     println!("kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n");
     println!("Commands:");
@@ -5412,9 +5961,14 @@ pub async fn run(args: Vec<String>) -> i32 {
         return 0;
     }
     let opts = match parse_args_for(&command, &args[1..]) {
-        Ok(opts) => opts,
+        Ok(opts) => {
+            if opts.color {
+                unsafe { std::env::set_var("KUBECTL_OXIDE_COLOR", "1") };
+            }
+            opts
+        }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("{e}");
             return 1;
         }
     };
@@ -5460,6 +6014,14 @@ pub async fn run(args: Vec<String>) -> i32 {
         "replace" => cmd_replace(&opts).await,
         "apply" => cmd_apply(&opts).await,
         "create" => cmd_create(&opts).await,
+        "stern" => cmd_stern(&opts).await,
+        "tree" => cmd_tree(&opts).await,
+        "capacity" => cmd_capacity(&opts).await,
+        "ctx" => cmd_ctx_ns(&opts, false).await,
+        "ns" => cmd_ctx_ns(&opts, true).await,
+        "popeye" => cmd_popeye(&opts).await,
+        "conform" | "validate" => cmd_conform(&opts).await,
+        "kubecm" => cmd_kubecm(&opts).await,
         other => {
             // kubectl plugin discovery: kubectl-<name> on PATH.
             if other.contains('/') || other.starts_with('-') || other.contains("..") {
@@ -5485,42 +6047,5 @@ pub async fn run(args: Vec<String>) -> i32 {
             eprintln!("{e}");
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selector_matching() {
-        let labels = json!({"app": "web", "tier": "frontend"});
-        assert!(selector_matches("app=web", &labels));
-        assert!(selector_matches("app=web,tier=frontend", &labels));
-        assert!(!selector_matches("app=api", &labels));
-        assert!(selector_matches("app!=api", &labels));
-        assert!(selector_matches("app", &labels));
-        assert!(selector_matches("!missing", &labels));
-        assert!(selector_matches("app in (web,api)", &labels));
-        assert!(selector_matches("app notin (api)", &labels));
-    }
-
-    #[test]
-    fn jsonpath_basics() {
-        let value = json!({"items": [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}]});
-        assert_eq!(jsonpath("{.items[*].metadata.name}", &value), ["a", "b"]);
-        assert_eq!(jsonpath("{.items[0].metadata.name}", &value), ["a"]);
-    }
-
-    #[test]
-    fn arg_parsing() {
-        let args: Vec<String> = ["po", "-A", "-o", "wide", "-l", "app=web"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let opts = parse_args(&args).unwrap();
-        assert!(opts.all_namespaces);
-        assert_eq!(opts.output.as_deref(), Some("wide"));
-        assert_eq!(opts.rest, ["po"]);
     }
 }

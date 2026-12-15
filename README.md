@@ -133,6 +133,12 @@ Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.
 The `get` number includes the apiserver round trip for both.
 
+Extra tools in the same binary: `stern` (multi-pod log tail),
+`tree` (ownership hierarchy), `capacity` (requests/limits per
+node), `ctx`/`ns` (context/namespace switching), `popeye`
+(cluster lint), `conform` (manifest validation), `kubecm merge`,
+and `--color` output.
+
 Safety follows kubectl's defaults: `delete <type>` with no name
 or selector refuses instead of deleting everything, server-side
 apply only forces conflicts with `--force-conflicts`, kustomize
