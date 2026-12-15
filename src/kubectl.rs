@@ -27,6 +27,7 @@ pub struct GlobalOpts {
     pub show_labels: bool,
     pub no_headers: bool,
     pub watch: bool,
+    pub watch_only: bool,
     pub filename: Vec<String>,
     pub dry_run: Option<String>,
     pub context: Option<String>,
@@ -77,7 +78,11 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--sort-by" => opts.sort_by = Some(take(&opts)?),
             "--show-labels" => opts.show_labels = true,
             "--no-headers" => opts.no_headers = true,
-            "-w" | "--watch" | "--watch-only" => opts.watch = true,
+            "-w" | "--watch" => opts.watch = true,
+            "--watch-only" => {
+                opts.watch = true;
+                opts.watch_only = true;
+            }
             "-f" if command == "logs" => opts.rest.push("--follow".into()),
             "-f" | "--filename" => opts.filename.push(take(&opts)?),
             "--dry-run" => {
@@ -693,7 +698,9 @@ async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
             }
         }
         first_type = false;
-        print_objects(opts, &def, &objects, names.len() == 1)?;
+        if !opts.watch_only {
+            print_objects(opts, &def, &objects, names.len() == 1)?;
+        }
         if opts.watch {
             watch_objects(&client, opts, &def).await?;
         }
@@ -1553,12 +1560,16 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let server_side = opts.has("--server-side");
+    let prune = opts.has("--prune");
+    if prune && opts.selector.is_none() {
+        bail!("error: --prune requires -l/--selector");
+    }
     let manifests = if let Some(dir) = opts.flag("-k").or_else(|| opts.flag("--kustomize")) {
         kustomize_build(std::path::Path::new(&dir))?
     } else {
         load_manifests(opts)?
     };
-    for mut obj in manifests {
+    for mut obj in manifests.clone() {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &def, &obj);
         if let Some(ns) = &ns {
@@ -1637,6 +1648,59 @@ async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                     .merge_patch(&def.gvr, ns.as_deref(), &name, patch)
                     .await?;
                 result_line(&def, &patched, "configured", opts);
+            }
+        }
+    }
+    if prune {
+        prune_applied(&client, opts, &manifests).await?;
+    }
+    Ok(())
+}
+
+async fn prune_applied(client: &KubeClient, opts: &GlobalOpts, manifests: &[Value]) -> Result<()> {
+    // Delete objects matching the selector whose kind/name/namespace
+    // is not in the applied set, per resource type present.
+    let mut kinds: Vec<ResourceDef> = Vec::new();
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for manifest in manifests {
+        if let Ok(def) = def_for_object(client, manifest).await {
+            keep.insert(format!(
+                "{}/{}/{}",
+                def.gvr.resource,
+                object_ns(opts, &def, manifest).unwrap_or_default(),
+                obj_name(manifest)
+            ));
+            if !kinds
+                .iter()
+                .any(|k: &ResourceDef| k.gvr.resource == def.gvr.resource)
+            {
+                kinds.push(def);
+            }
+        }
+    }
+    for def in kinds {
+        let ns = scope_ns(opts, &def).map(|s| s.to_string());
+        let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
+        for obj in objects {
+            let key = format!(
+                "{}/{}/{}",
+                def.gvr.resource,
+                obj_namespace(&obj),
+                obj_name(&obj)
+            );
+            if !keep.contains(&key) {
+                if opts.dry_run.is_some() {
+                    println!(
+                        "{}/{name} pruned (dry run)",
+                        def.kind.to_lowercase(),
+                        name = obj_name(&obj)
+                    );
+                } else {
+                    client
+                        .delete(&def.gvr, Some(obj_namespace(&obj)), obj_name(&obj))
+                        .await?;
+                    println!("{}/{} pruned", def.kind.to_lowercase(), obj_name(&obj));
+                }
             }
         }
     }
@@ -5117,6 +5181,87 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
                         .unwrap_or(false)
                         .to_string(),
                 ),
+            ],
+            24,
+        ),
+        "persistentvolumes" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ("Annotations".into(), annotations_kv(obj)),
+                (
+                    "Finalizers".into(),
+                    obj.pointer("/metadata/finalizers")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default(),
+                ),
+                ("StorageClass".into(), s("/spec/storageClassName")),
+                ("Status".into(), s("/status/phase")),
+                (
+                    "Claim".into(),
+                    format!(
+                        "{}/{}",
+                        s("/spec/claimRef/namespace"),
+                        s("/spec/claimRef/name")
+                    ),
+                ),
+                (
+                    "Reclaim Policy".into(),
+                    s("/spec/persistentVolumeReclaimPolicy"),
+                ),
+                (
+                    "Capacity".into(),
+                    obj.pointer("/spec/capacity/storage")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into(),
+                ),
+            ],
+            24,
+        ),
+        "endpoints" | "endpointslices" => {
+            let mut lines = kv_lines(
+                &[
+                    ("Name".into(), obj_name(obj).into()),
+                    ("Namespace".into(), obj_namespace(obj).into()),
+                    ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+                ],
+                24,
+            );
+            if let Some(subsets) = obj.get("subsets").and_then(|v| v.as_array()) {
+                for subset in subsets {
+                    let addrs: Vec<String> = subset
+                        .get("addresses")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|a| {
+                                    a.get("ip").and_then(|v| v.as_str()).map(|s| s.to_string())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    lines.push(format!("Addresses: {}", addrs.join(", ")));
+                }
+            }
+            lines
+        }
+        "leases" => kv_lines(
+            &[
+                ("Name".into(), obj_name(obj).into()),
+                ("Namespace".into(), obj_namespace(obj).into()),
+                ("Holder".into(), s("/spec/holderIdentity")),
+                (
+                    "LeaseDurationSeconds".into(),
+                    i("/spec/leaseDurationSeconds").to_string(),
+                ),
+                ("RenewTime".into(), s("/spec/renewTime")),
             ],
             24,
         ),

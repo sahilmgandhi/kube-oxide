@@ -59,7 +59,7 @@ PARITY.md: nothing silently dropped.
       bindings/hpas/networkpolicies/storageclasses
 - [x] go-template functions (upper/lower/trim/len/default),
       kustomize components
-- [x] auth can-i --list
+- [x] auth can-i --list, apply --prune, get --watch-only
 - [ ] alpha commands, kustomize remote bases
 
 ## Review rounds (Dec 15, 2026)
