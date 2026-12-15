@@ -5,7 +5,7 @@ class KubeOxide < Formula
   desc "Rust port of k9s: Kubernetes cluster TUI"
   homepage "https://github.com/sahilmgandhi/kube-oxide"
   url "https://github.com/sahilmgandhi/kube-oxide/releases/download/v0.1.0/kube-oxide_0.1.0_x86_64-unknown-linux-gnu.tar.gz"
-  sha256 "78786b41c342049a597ba22e5490e65a4309bfbcd5d914b7a6456d1190186209"
+  sha256 "7f3be53dbe68fa41fd9a160c27737e4fca07f85a44a325a2a0e802f7271e3018"
   license "Apache-2.0"
   depends_on "rust" => :build
   def install
