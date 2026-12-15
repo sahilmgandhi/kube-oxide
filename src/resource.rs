@@ -686,8 +686,10 @@ pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
 /// k9s-style compact age: `5s`, `3m`, `2h`, `4d`, `2y`.
 pub fn format_age(secs: i64) -> String {
     let secs = secs.max(0);
-    if secs < 60 {
+    if secs < 120 {
         format!("{secs}s")
+    } else if secs < 600 {
+        format!("{}m{}s", secs / 60, secs % 60)
     } else if secs < 3600 {
         format!("{}m", secs / 60)
     } else if secs < 86_400 {
@@ -790,7 +792,11 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             let statuses = obj
                 .pointer("/status/containerStatuses")
                 .and_then(Value::as_array);
-            let total = statuses.map(|a| a.len()).unwrap_or(0);
+            let total = obj
+                .pointer("/spec/containers")
+                .and_then(Value::as_array)
+                .map(|c| c.len())
+                .unwrap_or_else(|| statuses.map(|a| a.len()).unwrap_or(0));
             let ready = statuses
                 .map(|a| {
                     a.iter()

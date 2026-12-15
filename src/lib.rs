@@ -11,5 +11,6 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod demo;
+pub mod kubectl;
 pub mod resource;
 pub mod ui;

@@ -24,6 +24,9 @@ use ratatui::backend::CrosstermBackend;
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.subcommand {
+        Some(Sub::Kubectl { ref args }) => {
+            std::process::exit(kube_oxide::kubectl::run(args.clone()).await);
+        }
         Some(Sub::Version) => {
             println!(
                 "kube-oxide {} (k9s port; upstream parity target: k9s master)",

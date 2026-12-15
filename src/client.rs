@@ -164,6 +164,24 @@ impl KubeClient {
         })
     }
 
+    /// Raw API request for kubectl-style subresources/reviews.
+    pub async fn raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let method = match method {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            _ => Method::GET,
+        };
+        self.request_json(method, path, body).await
+    }
+
     async fn request_json(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let mut builder = Request::builder().method(method).uri(path);
         let req = match body {
@@ -570,6 +588,28 @@ impl KubeClient {
 
     /// API discovery: every (gvr, namespaced, kind) the apiserver serves.
     /// Used to resolve CRDs and anything outside the built-in registry.
+    /// All served group-versions (kubectl api-versions), including
+    /// non-preferred versions and groups with no listable resources.
+    pub async fn api_versions(&self) -> Result<Vec<String>> {
+        let mut out = vec!["v1".to_string()];
+        let groups = self.request_json(Method::GET, "/apis", None).await?;
+        if let Some(groups) = groups.get("groups").and_then(Value::as_array) {
+            for group in groups {
+                let name = group.get("name").and_then(Value::as_str).unwrap_or("");
+                if let Some(versions) = group.get("versions").and_then(Value::as_array) {
+                    for version in versions {
+                        if let Some(v) = version.get("version").and_then(Value::as_str) {
+                            out.push(format!("{name}/{v}"));
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     pub async fn discover(&self) -> Result<Vec<(Gvr, bool, String)>> {
         let mut out = Vec::new();
         // Core group.

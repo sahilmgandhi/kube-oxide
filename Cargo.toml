@@ -20,6 +20,10 @@ path = "src/main.rs"
 name = "ko"
 path = "src/main.rs"
 
+[[bin]]
+name = "kubectl-oxide"
+path = "src/bin/kubectl-oxide.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

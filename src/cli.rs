@@ -137,6 +137,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Sub {
+    /// kubectl port: pass kubectl commands through (get, describe, ...)
+    Kubectl {
+        /// kubectl arguments, passed through verbatim
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print version information
     Version,
     /// Print runtime info (config, log and data locations)
