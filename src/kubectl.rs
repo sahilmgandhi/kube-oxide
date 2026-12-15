@@ -6049,3 +6049,60 @@ pub async fn run(args: Vec<String>) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selector_forms() {
+        let labels = json!({"app": "web", "tier": "frontend"});
+        assert!(selector_matches("app=web", &labels));
+        assert!(selector_matches("app!=api", &labels));
+        assert!(selector_matches("app in (web,api)", &labels));
+        assert!(selector_matches("app notin (api)", &labels));
+        assert!(selector_matches("app", &labels));
+        assert!(selector_matches("!missing", &labels));
+        assert!(!selector_matches("!!!", &labels));
+        assert!(!selector_matches("!=", &labels));
+        assert!(!selector_matches("app=api", &labels));
+    }
+
+    #[test]
+    fn field_selector_forms() {
+        let obj = json!({"metadata": {"name": "web", "namespace": "default"},
+                         "status": {"phase": "Running"}});
+        assert!(field_matches("metadata.name=web", &obj));
+        assert!(field_matches("status.phase!=Pending", &obj));
+        assert!(!field_matches("bogus!=x", &obj));
+        assert!(!field_matches("garbage", &obj));
+    }
+
+    #[test]
+    fn jsonpath_forms() {
+        let obj = json!({"metadata": {"name": "web"},
+                         "items": [{"metadata": {"name": "a"}},
+                                   {"metadata": {"name": "b"}}]});
+        assert_eq!(jsonpath("{.metadata.name}", &obj), vec!["web"]);
+        assert_eq!(jsonpath("{.items[*].metadata.name}", &obj), vec!["a", "b"]);
+        assert_eq!(jsonpath("{.items[0].metadata.name}", &obj), vec!["a"]);
+    }
+
+    #[test]
+    fn arg_parsing() {
+        let args: Vec<String> = ["get", "po", "-A", "-n", "prod", "-ojson"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts = parse_args_for("get", &args[1..]).unwrap();
+        assert!(opts.all_namespaces);
+        assert_eq!(opts.namespace.as_deref(), Some("prod"));
+        assert_eq!(opts.output.as_deref(), Some("json"));
+        let args: Vec<String> = ["exec", "pod", "--", "grep", "-n", "x"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts = parse_args_for("exec", &args[1..]).unwrap();
+        assert_eq!(opts.after_dashdash, vec!["grep", "-n", "x"]);
+    }
+}
