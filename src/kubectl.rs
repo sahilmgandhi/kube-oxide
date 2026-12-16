@@ -5995,6 +5995,99 @@ async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+fn validate_schema(
+    value: &Value,
+    schema: &Value,
+    definitions: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Vec<String> {
+    validate_schema_depth(value, schema, definitions, path, 0)
+}
+
+fn validate_schema_depth(
+    value: &Value,
+    schema: &Value,
+    definitions: &serde_json::Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if depth > 100 {
+        return errors;
+    }
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array()) {
+        if !allowed.contains(value) {
+            errors.push(format!("{path}: value not in enum"));
+        }
+    }
+    if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
+        let key = reference.trim_start_matches("#/definitions/");
+        if let Some(def) = definitions.get(key) {
+            return validate_schema_depth(value, def, definitions, path, depth + 1);
+        }
+        return errors;
+    }
+    if let Some(expected) = schema.get("type").and_then(|v| v.as_str()) {
+        let ok = match expected {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            _ => true,
+        };
+        if !ok {
+            errors.push(format!(
+                "{}: expected {expected}",
+                if path.is_empty() { "/" } else { path }
+            ));
+            return errors;
+        }
+    }
+    if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
+        for field in required.iter().filter_map(|v| v.as_str()) {
+            if value.get(field).is_none() {
+                errors.push(format!("{path}/{field}: required field missing"));
+            }
+        }
+    }
+    if let (Some(properties), Some(object)) = (
+        schema.get("properties").and_then(|v| v.as_object()),
+        value.as_object(),
+    ) {
+        for (key, child) in object {
+            if !properties.contains_key(key)
+                && schema.get("additionalProperties").is_none()
+                && !path.is_empty()
+            {
+                errors.push(format!("{path}/{key}: unknown field"));
+            }
+            if let Some(child_schema) = properties.get(key) {
+                errors.extend(validate_schema_depth(
+                    child,
+                    child_schema,
+                    definitions,
+                    &format!("{path}/{key}"),
+                    depth + 1,
+                ));
+            }
+        }
+    }
+    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
+        for (i, item) in array.iter().enumerate() {
+            errors.extend(validate_schema_depth(
+                item,
+                items,
+                definitions,
+                &format!("{path}[{i}]"),
+                depth + 1,
+            ));
+        }
+    }
+    errors
+}
+
 async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     // kubeconform-style: validate manifests against cluster OpenAPI.
     let client = connect(opts).await?;
@@ -6028,7 +6121,7 @@ async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
             Some((g, v)) => (g, v),
             None => ("", api),
         };
-        let found = definitions.values().any(|def| {
+        let definition = definitions.values().find(|def| {
             def.get("x-kubernetes-group-version-kind")
                 .and_then(|v| v.as_array())
                 .map(|gvks| {
@@ -6040,10 +6133,22 @@ async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                 })
                 .unwrap_or(false)
         });
+        let found = definition.is_some();
+        let schema_errors = definition
+            .map(|def| validate_schema(manifest, def, &definitions, ""))
+            .unwrap_or_default();
         if kind.is_empty() || api.is_empty() {
             println!(
                 "{} - INVALID: missing apiVersion/kind",
                 crate::ui::clean_text(name)
+            );
+            invalid += 1;
+        } else if !schema_errors.is_empty() {
+            println!(
+                "{}/{} - INVALID: {}",
+                crate::ui::clean_text(kind),
+                crate::ui::clean_text(name),
+                schema_errors.join("; ")
             );
             invalid += 1;
         } else if !found {
@@ -7214,25 +7319,60 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             }
             let store = root.join(format!("store/{name}"));
             std::fs::create_dir_all(&store)?;
-            let file = std::fs::File::open(&archive)?;
-            let gz = flate2::read::GzDecoder::new(file);
-            let mut tar = tar::Archive::new(gz);
-            let mut extracted: u64 = 0;
-            for entry in tar.entries()? {
-                let mut entry = entry?;
-                let path = entry.path()?.to_path_buf();
-                if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
-                    bail!("error: unsafe path in plugin archive");
+            if uri.ends_with(".zip") {
+                let file = std::fs::File::open(&archive)?;
+                let mut zip = zip::ZipArchive::new(file)
+                    .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
+                let mut extracted: u64 = 0;
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i)?;
+                    let Some(path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                        bail!("error: unsafe path in plugin archive");
+                    };
+                    if entry.is_symlink() {
+                        bail!("error: links not allowed in plugin archive");
+                    }
+                    extracted = extracted.saturating_add(entry.size());
+                    if extracted > 512 * 1024 * 1024 {
+                        bail!("error: plugin archive too large");
+                    }
+                    let dest = store.join(&path);
+                    if entry.is_dir() {
+                        std::fs::create_dir_all(&dest)?;
+                    } else {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let mut out = std::fs::File::create(&dest)?;
+                        let remaining = 512 * 1024 * 1024 - extracted.min(512 * 1024 * 1024);
+                        let mut limited = std::io::Read::take(&mut entry, remaining + 1);
+                        let copied = std::io::copy(&mut limited, &mut out)?;
+                        if copied > remaining {
+                            bail!("error: plugin archive too large");
+                        }
+                    }
                 }
-                let kind = entry.header().entry_type();
-                if kind.is_symlink() || kind.is_hard_link() {
-                    bail!("error: links not allowed in plugin archive");
+            } else {
+                let file = std::fs::File::open(&archive)?;
+                let gz = flate2::read::GzDecoder::new(file);
+                let mut tar = tar::Archive::new(gz);
+                let mut extracted: u64 = 0;
+                for entry in tar.entries()? {
+                    let mut entry = entry?;
+                    let path = entry.path()?.to_path_buf();
+                    if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
+                        bail!("error: unsafe path in plugin archive");
+                    }
+                    let kind = entry.header().entry_type();
+                    if kind.is_symlink() || kind.is_hard_link() {
+                        bail!("error: links not allowed in plugin archive");
+                    }
+                    extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
+                    if extracted > 512 * 1024 * 1024 {
+                        bail!("error: plugin archive too large");
+                    }
+                    entry.unpack_in(&store)?;
                 }
-                extracted += entry.header().size().unwrap_or(0);
-                if extracted > 512 * 1024 * 1024 {
-                    bail!("error: plugin archive too large");
-                }
-                entry.unpack_in(&store)?;
             }
             let bin_dir = root.join("bin");
             std::fs::create_dir_all(&bin_dir)?;

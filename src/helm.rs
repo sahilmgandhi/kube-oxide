@@ -867,6 +867,54 @@ pub fn render_chart(
     });
     let renderer = Renderer::new(chart);
     let mut out = Vec::new();
+    // subcharts under charts/ (depth-capped against symlink cycles)
+    thread_local! {
+        static SUBCHART_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let depth = SUBCHART_DEPTH.with(|d| {
+        let v = d.get() + 1;
+        d.set(v);
+        v
+    });
+    if depth > 10 {
+        SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
+        bail!("error: subchart nesting too deep (cycle?)");
+    }
+    let subchart_result = (|| -> Result<Vec<(String, String)>> {
+        let mut sub_out = Vec::new();
+        let charts_dir = chart.dir.join("charts");
+        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                if subdir.join("Chart.yaml").exists() {
+                    let subchart = load_chart(&subdir)?;
+                    let sub_values = merge_values(
+                        &subchart.values,
+                        values.get(&subchart.name).unwrap_or(&json!({})),
+                    );
+                    let rendered = render_chart(
+                        &subchart,
+                        release_name,
+                        namespace,
+                        &sub_values,
+                        revision,
+                        is_upgrade,
+                    )?;
+                    for (path, content) in rendered {
+                        sub_out.push((format!("charts/{}/{path}", subchart.name), content));
+                    }
+                }
+            }
+        }
+        Ok(sub_out)
+    })();
+    SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
+    out.extend(subchart_result?);
     for (path, content) in &chart.templates {
         if path.ends_with("_helpers.tpl")
             || path.contains("/_")
