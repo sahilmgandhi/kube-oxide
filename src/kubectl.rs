@@ -7210,6 +7210,74 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
     let root = krew_root();
     let index_dir = root.join("index/default");
     match sub.as_str() {
+        "index" => {
+            let action = args.first().cloned().unwrap_or_default();
+            match action.as_str() {
+                "list" => {
+                    let mut rows = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(root.join("index")) {
+                        let mut names: Vec<String> = entries
+                            .flatten()
+                            .filter(|e| e.path().is_dir())
+                            .map(|e| e.file_name().to_string_lossy().to_string())
+                            .collect();
+                        names.sort();
+                        for name in names {
+                            let url = std::fs::read_to_string(
+                                root.join("index").join(&name).join(".git/config"),
+                            )
+                            .ok()
+                            .and_then(|config| {
+                                config
+                                    .lines()
+                                    .find(|l| l.trim_start().starts_with("url ="))
+                                    .map(|l| l.split('=').nth(1).unwrap_or("").trim().to_string())
+                            })
+                            .unwrap_or_default();
+                            rows.push(vec![name, url]);
+                        }
+                    }
+                    print_table(&["INDEX".into(), "URL".into()], &rows, false);
+                    Ok(())
+                }
+                "add" => {
+                    let name = args.get(1).cloned().unwrap_or_default();
+                    let url = args.get(2).cloned().unwrap_or_default();
+                    if !valid_name(&name) || name == "default" || !url.starts_with("https://") {
+                        bail!("error: usage: krew index add <name> <https-url>");
+                    }
+                    let dir = root.join("index").join(&name);
+                    if dir.exists() {
+                        bail!("error: index {name} already exists");
+                    }
+                    std::fs::create_dir_all(root.join("index"))?;
+                    let status = tokio::process::Command::new("git")
+                        .args(["clone", "--depth", "1", "--", &url, &dir.to_string_lossy()])
+                        .env_remove("KUBE_OXIDE_TOKEN")
+                        .status()
+                        .await?;
+                    if !status.success() {
+                        bail!("error: cloning index {name} failed");
+                    }
+                    println!("Added index {name}.");
+                    Ok(())
+                }
+                "remove" => {
+                    let name = args.get(1).cloned().unwrap_or_default();
+                    if !valid_name(&name) || name == "default" {
+                        bail!("error: cannot remove index {name}");
+                    }
+                    let dir = root.join("index").join(&name);
+                    if !dir.exists() {
+                        bail!("error: index {name} not found");
+                    }
+                    std::fs::remove_dir_all(&dir)?;
+                    println!("Removed index {name}.");
+                    Ok(())
+                }
+                _ => bail!("error: usage: krew index add|list|remove"),
+            }
+        }
         "update" => {
             std::fs::create_dir_all(root.join("index"))?;
             if index_dir.join(".git").exists() {
@@ -7559,7 +7627,7 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "error: krew subcommands: update, search, info, list, install, uninstall, upgrade, version"
+            "error: krew subcommands: index, update, search, info, list, install, uninstall, upgrade, version"
         ),
     }
 }

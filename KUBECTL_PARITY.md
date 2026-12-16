@@ -72,6 +72,8 @@ PARITY.md: nothing silently dropped.
 - [x] helm repo/chart install from index, subcharts, sprig subset
       (verified rendering ingress-nginx chart + conform)
 - [x] conform schema validation: required/type/enum/unknown fields
+- [x] krew index add/list/remove (custom indexes)
+- [x] real charts render: ingress-nginx, prometheus, grafana, cert-manager
 
 ## Review rounds (Dec 15, 2026)
 

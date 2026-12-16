@@ -186,6 +186,27 @@ enum Node {
     },
 }
 
+fn find_action_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut in_raw = false;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'`' if !in_string => in_raw = !in_raw,
+            b'"' if !in_raw => {
+                if i == 0 || bytes[i - 1] != b'\\' {
+                    in_string = !in_string;
+                }
+            }
+            b'}' if !in_string && !in_raw && bytes[i + 1] == b'}' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
     // (is_action, content, trim_left, trim_right)
     let mut out = Vec::new();
@@ -197,7 +218,7 @@ fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
         let after = &rest[start + 2..];
         let trim_left = after.starts_with('-');
         let after = after.trim_start_matches('-');
-        let Some(end) = after.find("}}") else {
+        let Some(end) = find_action_end(after) else {
             out.push((false, rest[start..].to_string(), false, false));
             return out;
         };
@@ -308,13 +329,37 @@ fn get_var(name: &str) -> Option<Value> {
 
 pub struct Renderer {
     pub defines: BTreeMap<String, Vec<Node>>,
+    pub files: BTreeMap<String, String>,
 }
 
 impl Renderer {
     pub fn new(chart: &Chart) -> Self {
         let mut defines = BTreeMap::new();
         Self::collect_defines(chart, &mut defines, 0);
-        Self { defines }
+        let mut files = BTreeMap::new();
+        Self::collect_files(chart, &mut files, 0);
+        Self { defines, files }
+    }
+
+    fn collect_files(chart: &Chart, files: &mut BTreeMap<String, String>, depth: usize) {
+        if depth > 10 {
+            return;
+        }
+        for (path, content) in &chart.templates {
+            files.insert(format!("{}/{}", chart.name, path), content.clone());
+            files.insert(path.clone(), content.clone());
+        }
+        let charts_dir = chart.dir.join("charts");
+        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
+            for entry in entries.flatten() {
+                let subdir = entry.path();
+                if subdir.is_dir() && subdir.join("Chart.yaml").exists() {
+                    if let Ok(subchart) = load_chart(&subdir) {
+                        Self::collect_files(&subchart, files, depth + 1);
+                    }
+                }
+            }
+        }
     }
 
     fn collect_defines(chart: &Chart, defines: &mut BTreeMap<String, Vec<Node>>, depth: usize) {
@@ -525,7 +570,7 @@ impl Renderer {
                     .join(" "),
             )),
             "trunc" => {
-                let n = arg(0).as_i64().unwrap_or(0);
+                let n = arg(0).as_i64().unwrap_or(0).clamp(-10000, 10000);
                 let s = value_to_string(&last);
                 let chars: Vec<char> = s.chars().collect();
                 let taken: String = if n >= 0 {
@@ -612,7 +657,7 @@ impl Renderer {
                 }
                 Ok(Value::Object(map))
             }
-            "list" => Ok(Value::Array(args.clone())),
+            "list" | "tuple" => Ok(Value::Array(args.clone())),
             "gt" => Ok(Value::Bool(
                 arg(0).as_f64().unwrap_or(0.0) > last.as_f64().unwrap_or(0.0),
             )),
@@ -671,7 +716,14 @@ impl Renderer {
                 }
                 .into(),
             )),
-            "hasKey" => Ok(Value::Bool(last.get(value_to_string(&arg(0))).is_some())),
+            "hasKey" => {
+                let (dict, key) = if piped.is_some() {
+                    (last.clone(), arg(0))
+                } else {
+                    (arg(0), arg(1))
+                };
+                Ok(Value::Bool(dict.get(value_to_string(&key)).is_some()))
+            }
             "keys" => Ok(Value::Array(
                 last.as_object()
                     .map(|o| o.keys().map(|k| Value::String(k.clone())).collect())
@@ -682,10 +734,17 @@ impl Renderer {
                     .map(|o| o.values().cloned().collect())
                     .unwrap_or_default(),
             )),
-            "get" => Ok(last
-                .get(value_to_string(&arg(0)))
-                .cloned()
-                .unwrap_or(Value::String(String::new()))),
+            "get" => {
+                let (dict, key) = if piped.is_some() {
+                    (last.clone(), arg(0))
+                } else {
+                    (arg(0), arg(1))
+                };
+                Ok(dict
+                    .get(value_to_string(&key))
+                    .cloned()
+                    .unwrap_or(Value::String(String::new())))
+            }
             "set" => {
                 let mut out = arg(0);
                 if let Some(obj) = out.as_object_mut() {
@@ -712,9 +771,53 @@ impl Renderer {
             }
             "randAlphaNum" | "randAlpha" | "randNumeric" => {
                 let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
-                Ok(Value::String("a".repeat(n)))
+                let charset: &[u8] = if head == "randNumeric" {
+                    b"0123456789"
+                } else if head == "randAlpha" {
+                    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                } else {
+                    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+                };
+                let mut bytes = vec![0u8; n];
+                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+                    use std::io::Read;
+                    let _ = file.read_exact(&mut bytes);
+                }
+                Ok(Value::String(
+                    bytes
+                        .iter()
+                        .map(|b| charset[*b as usize % charset.len()] as char)
+                        .collect(),
+                ))
             }
-            "uuidv4" => Ok(Value::String("00000000-0000-4000-8000-000000000000".into())),
+            "uuidv4" => {
+                let mut bytes = [0u8; 16];
+                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+                    use std::io::Read;
+                    let _ = file.read_exact(&mut bytes);
+                }
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                Ok(Value::String(format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    bytes[0],
+                    bytes[1],
+                    bytes[2],
+                    bytes[3],
+                    bytes[4],
+                    bytes[5],
+                    bytes[6],
+                    bytes[7],
+                    bytes[8],
+                    bytes[9],
+                    bytes[10],
+                    bytes[11],
+                    bytes[12],
+                    bytes[13],
+                    bytes[14],
+                    bytes[15]
+                )))
+            }
             "now" => Ok(Value::String("2026-01-01T00:00:00Z".into())),
             "lookup" => Ok(json!({})),
             "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
@@ -801,12 +904,15 @@ impl Renderer {
                 out.push(arg(1));
                 Ok(Value::Array(out))
             }
-            "regexMatch" => Ok(Value::Bool(
+            "regexMatch" | "mustRegexMatch" => Ok(Value::Bool(
                 regex::Regex::new(&value_to_string(&arg(0)))
                     .map(|r| r.is_match(&value_to_string(&last)))
                     .unwrap_or(false),
             )),
-            "regexReplaceAll" => Ok(Value::String(
+            "regexReplaceAll"
+            | "mustRegexReplaceAll"
+            | "regexReplaceAllLiteral"
+            | "mustRegexReplaceAllLiteral" => Ok(Value::String(
                 regex::Regex::new(&value_to_string(&arg(0)))
                     .map(|r| {
                         r.replace_all(&value_to_string(&last), value_to_string(&arg(1)).as_str())
@@ -844,14 +950,15 @@ impl Renderer {
             }
             "dig" => {
                 let mut cur = last.clone();
-                for key in &args[..args.len().saturating_sub(1)] {
+                let key_count = args.len().saturating_sub(2);
+                for key in &args[..key_count] {
                     cur = cur
                         .get(value_to_string(key))
                         .cloned()
                         .unwrap_or(Value::Null);
                 }
                 Ok(if cur.is_null() {
-                    args.last().cloned().unwrap_or(Value::Null)
+                    args.get(key_count).cloned().unwrap_or(Value::Null)
                 } else {
                     cur
                 })
@@ -877,7 +984,7 @@ impl Renderer {
                 let max = arg(0).as_u64().unwrap_or(0) as usize;
                 let s = value_to_string(&last);
                 Ok(Value::String(if s.len() > max && max > 3 {
-                    format!("{}...", &s[..max - 3])
+                    format!("{}...", s.chars().take(max - 3).collect::<String>())
                 } else {
                     s
                 }))
@@ -918,11 +1025,6 @@ impl Renderer {
                             .collect()
                     })
                     .unwrap_or_default(),
-            )),
-            "mustRegexMatch" => Ok(Value::Bool(
-                regex::Regex::new(&value_to_string(&arg(0)))
-                    .map(|r| r.is_match(&value_to_string(&last)))
-                    .unwrap_or(false),
             )),
             "snakecase" => Ok(Value::String(
                 value_to_string(&last)
@@ -1041,6 +1143,34 @@ impl Renderer {
             "derivePassword" | "buildCustomCert" | "getHostByName" => {
                 bail!("error: function not supported")
             }
+            "until" => Ok(Value::Array(
+                (0..arg(0).as_i64().unwrap_or(0).clamp(0, 10000))
+                    .map(|i| json!(i))
+                    .collect(),
+            )),
+            "untilStep" => {
+                let start = arg(0).as_i64().unwrap_or(0);
+                let stop = arg(1).as_i64().unwrap_or(0);
+                let step = arg(2).as_i64().unwrap_or(1).max(1);
+                let mut out = Vec::new();
+                let mut i = start;
+                while i < stop && out.len() < 10000 {
+                    out.push(json!(i));
+                    i += step;
+                }
+                Ok(Value::Array(out))
+            }
+            "seq" => Ok(Value::String(
+                (1..=arg(0).as_i64().unwrap_or(0).clamp(0, 1000))
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )),
+            "trimAll" => Ok(Value::String(
+                value_to_string(&last)
+                    .trim_matches(|c| value_to_string(&arg(0)).contains(c))
+                    .to_string(),
+            )),
             "len" => Ok(json!(match &last {
                 Value::Array(a) => a.len(),
                 Value::Object(o) => o.len(),
@@ -1055,7 +1185,20 @@ impl Renderer {
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                match self.defines.get(&name) {
+                let file_body;
+                let body_ref = match self.defines.get(&name) {
+                    Some(body) => Some(body),
+                    None => match self.files.get(&name) {
+                        Some(content) => {
+                            let tokens = tokenize(content);
+                            let mut pos = 0;
+                            file_body = parse_nodes(&tokens, &mut pos).0;
+                            Some(&file_body)
+                        }
+                        None => None,
+                    },
+                };
+                match body_ref {
                     Some(body) => {
                         thread_local! {
                             static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1115,14 +1258,16 @@ impl Renderer {
 fn split_pipeline(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_string = false;
+    let mut in_raw = false;
     let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in expr.char_indices() {
         match c {
-            '"' => in_string = !in_string,
-            '(' if !in_string => depth += 1,
-            ')' if !in_string => depth -= 1,
-            '|' if !in_string && depth == 0 => {
+            '`' if !in_string => in_raw = !in_raw,
+            '"' if !in_raw => in_string = !in_string,
+            '(' if !in_string && !in_raw => depth += 1,
+            ')' if !in_string && !in_raw => depth -= 1,
+            '|' if !in_string && !in_raw && depth == 0 => {
                 out.push(&expr[start..i]);
                 start = i + 1;
             }
@@ -1137,22 +1282,27 @@ fn split_args(expr: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_string = false;
+    let mut in_raw = false;
     let mut depth = 0i32;
     for c in expr.chars() {
         match c {
-            '"' => {
+            '`' if !in_string => {
+                in_raw = !in_raw;
+                cur.push(c);
+            }
+            '"' if !in_raw => {
                 in_string = !in_string;
                 cur.push(c);
             }
-            '(' if !in_string => {
+            '(' if !in_string && !in_raw => {
                 depth += 1;
                 cur.push(c);
             }
-            ')' if !in_string => {
+            ')' if !in_string && !in_raw => {
                 depth -= 1;
                 cur.push(c);
             }
-            ' ' | '\t' if !in_string && depth == 0 => {
+            ' ' | '\t' | '\n' | '\r' if !in_string && !in_raw && depth == 0 => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                 }
@@ -1406,6 +1556,35 @@ pub fn render_chart(
             for subdir in subdirs {
                 if subdir.join("Chart.yaml").exists() {
                     let subchart = load_chart(&subdir)?;
+                    // dependencies condition: redis-ha.enabled etc.
+                    let chart_yaml: Value = std::fs::read_to_string(chart.dir.join("Chart.yaml"))
+                        .ok()
+                        .and_then(|text| serde_yaml_ng::from_str(&text).ok())
+                        .unwrap_or(json!({}));
+                    let mut skip = false;
+                    if let Some(deps) = chart_yaml.get("dependencies").and_then(|v| v.as_array()) {
+                        for dep in deps {
+                            if dep.get("name").and_then(|v| v.as_str())
+                                == Some(subchart.name.as_str())
+                            {
+                                if let Some(condition) =
+                                    dep.get("condition").and_then(|v| v.as_str())
+                                {
+                                    let mut cur = values.clone();
+                                    for part in condition.split(',').next().unwrap_or("").split('.')
+                                    {
+                                        cur = cur.get(part).cloned().unwrap_or(Value::Null);
+                                    }
+                                    if cur == Value::Bool(false) {
+                                        skip = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if skip {
+                        continue;
+                    }
                     let sub_values = merge_values(
                         &subchart.values,
                         values.get(&subchart.name).unwrap_or(&json!({})),
