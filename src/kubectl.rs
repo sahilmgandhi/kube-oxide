@@ -7310,7 +7310,7 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
         }
         "search" => {
             let keyword = args.first().cloned().unwrap_or_default().to_lowercase();
-            let plugins = krew_plugins(&index_dir)?;
+            let plugins = krew_all_plugins(&root);
             let installed = krew_installed(&root);
             let mut rows = Vec::new();
             for (name, manifest) in plugins {
@@ -7340,7 +7340,7 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
         }
         "info" => {
             let name = args.first().cloned().unwrap_or_default();
-            let plugins = krew_plugins(&index_dir)?;
+            let plugins = krew_all_plugins(&root);
             let Some(manifest) = plugins.get(&name) else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
@@ -7398,7 +7398,7 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             if !valid_name(&name) {
                 bail!("error: invalid plugin name");
             }
-            let plugins = krew_plugins(&index_dir)?;
+            let plugins = krew_all_plugins(&root);
             let Some(manifest) = plugins.get(&name) else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
@@ -7630,6 +7630,28 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             "error: krew subcommands: index, update, search, info, list, install, uninstall, upgrade, version"
         ),
     }
+}
+
+fn krew_all_plugins(root: &std::path::Path) -> std::collections::BTreeMap<String, Value> {
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(root.join("index")) {
+        let mut dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        // default index first so it wins name collisions
+        dirs.sort_by_key(|p| p.file_name().map(|n| n != "default").unwrap_or(true));
+        for dir in dirs {
+            if let Ok(plugins) = krew_plugins(&dir) {
+                for (name, manifest) in plugins {
+                    out.entry(name).or_insert(manifest);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn krew_plugins(index_dir: &std::path::Path) -> Result<std::collections::BTreeMap<String, Value>> {

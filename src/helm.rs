@@ -863,10 +863,11 @@ impl Renderer {
             }
             "float64" => Ok(json!(last.as_f64().unwrap_or(0.0))),
             "toString" => Ok(Value::String(value_to_string(&last))),
-            "ternary" => Ok(if truthy(&arg(2)) { arg(0) } else { arg(1) }),
+            "ternary" => Ok(if truthy(&last) { arg(0) } else { arg(1) }),
             "empty" => Ok(Value::Bool(!truthy(&last))),
             "coalesce" => Ok(args
                 .iter()
+                .chain(piped.iter())
                 .find(|a| truthy(a))
                 .cloned()
                 .unwrap_or(Value::Null)),
@@ -900,8 +901,13 @@ impl Renderer {
                 .and_then(|a| a.last().cloned())
                 .unwrap_or(Value::Null)),
             "append" | "mustAppend" => {
-                let mut out = arg(0).as_array().cloned().unwrap_or_default();
-                out.push(arg(1));
+                let (list, item) = if piped.is_some() {
+                    (last.clone(), arg(0))
+                } else {
+                    (arg(0), arg(1))
+                };
+                let mut out = list.as_array().cloned().unwrap_or_default();
+                out.push(item);
                 Ok(Value::Array(out))
             }
             "regexMatch" | "mustRegexMatch" => Ok(Value::Bool(
