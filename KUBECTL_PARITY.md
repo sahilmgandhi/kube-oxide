@@ -63,6 +63,11 @@ PARITY.md: nothing silently dropped.
 - [x] alpha events/debug, kustomize remote bases (git clone)
 - [x] extra tools: stern, tree, capacity, ctx/ns, popeye,
       conform, kubecm merge, --color output
+- [x] helm: template/lint/show/install/upgrade/uninstall/list/
+      history/status/get/rollback/repo/search/package
+      (Go-template subset, Helm-compatible release Secrets)
+- [x] krew: update/search/info/list/install/uninstall/upgrade
+      (index clone, sha256 verification, receipts)
 
 ## Review rounds (Dec 15, 2026)
 

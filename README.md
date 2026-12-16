@@ -137,7 +137,11 @@ Extra tools in the same binary: `stern` (multi-pod log tail),
 `tree` (ownership hierarchy), `capacity` (requests/limits per
 node), `ctx`/`ns` (context/namespace switching), `popeye`
 (cluster lint), `conform` (manifest validation), `kubecm merge`,
-and `--color` output.
+and `--color` output. `helm` (template/install/upgrade/
+uninstall/list/history/rollback/status/get/repo/search/lint/
+package, releases stored as Helm-compatible Secrets) and `krew`
+(update/search/info/list/install/uninstall/upgrade with checksum
+verification) are in there too.
 
 Safety follows kubectl's defaults: `delete <type>` with no name
 or selector refuses instead of deleting everything, server-side

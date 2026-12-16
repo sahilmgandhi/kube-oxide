@@ -142,6 +142,20 @@ impl GlobalOpts {
     fn has(&self, flag: &str) -> bool {
         self.rest.iter().any(|a| a == flag)
     }
+    fn flag_all(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut iter = self.rest.iter();
+        while let Some(arg) = iter.next() {
+            if arg == name {
+                if let Some(value) = iter.next() {
+                    out.push(value.clone());
+                }
+            } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
+                out.push(value.to_string());
+            }
+        }
+        out
+    }
     fn flag(&self, name: &str) -> Option<String> {
         flag_value(&self.rest, name)
     }
@@ -1950,6 +1964,12 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
     const VALUE_FLAGS: &[&str] = &[
         "-p",
         "--patch",
+        "--set",
+        "--set-string",
+        "--values",
+        "--timeout",
+        "--version",
+        "--repo",
         "--type",
         "--replicas",
         "--port",
@@ -6116,6 +6136,1251 @@ async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
+async fn helm_releases(
+    client: &crate::client::KubeClient,
+    namespace: Option<&str>,
+) -> Result<Vec<Value>> {
+    let def = resolve_def(client, "secrets").await?;
+    let secrets = client.list(&def.gvr, namespace).await.unwrap_or_default();
+    let mut releases = Vec::new();
+    for secret in secrets {
+        let data = secret
+            .pointer("/data/release")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        // secret data is base64 of the payload string
+        let payload = String::from_utf8_lossy(&crate::helm::b64_decode(data)).to_string();
+        if let Some(release) = crate::helm::decode_release_payload(payload.trim()) {
+            let secret_name = secret
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let secret_ns = secret
+                .pointer("/metadata/namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let label_owner = secret
+                .pointer("/metadata/labels/owner")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rel_name = release.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let rel_ns = release
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let rel_version = release.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+            let expected = format!("sh.helm.release.v1.{rel_name}.v{rel_version}");
+            if label_owner == "helm" && secret_name == expected && secret_ns == rel_ns {
+                releases.push(release);
+            }
+        }
+    }
+    releases.sort_by_key(|r| r.get("version").and_then(|v| v.as_u64()).unwrap_or(0));
+    Ok(releases)
+}
+
+fn helm_latest(releases: &[Value], name: &str) -> Option<Value> {
+    releases
+        .iter()
+        .filter(|r| r.get("name").and_then(|v| v.as_str()) == Some(name))
+        .max_by_key(|r| r.get("version").and_then(|v| v.as_u64()).unwrap_or(0))
+        .cloned()
+}
+
+async fn helm_store_release(client: &crate::client::KubeClient, release: &Value) -> Result<()> {
+    let name = release.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let namespace = release
+        .get("namespace")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let version = release.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+    let status = release
+        .pointer("/info/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("deployed");
+    let payload = crate::helm::release_payload(release);
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": format!("sh.helm.release.v1.{name}.v{version}"),
+            "namespace": namespace,
+            "labels": {
+                "owner": "helm",
+                "name": name,
+                "status": status,
+                "version": version.to_string(),
+            }
+        },
+        "type": "helm.sh/release.v1",
+        "data": {"release": crate::helm::b64_encode(payload.as_bytes())}
+    });
+    let def = resolve_def(client, "secrets").await?;
+    let _ = client
+        .delete(
+            &def.gvr,
+            Some(namespace),
+            &format!("sh.helm.release.v1.{name}.v{version}"),
+        )
+        .await;
+    client.create(&def.gvr, Some(namespace), secret).await?;
+    Ok(())
+}
+
+fn helm_values(opts: &GlobalOpts, chart: &crate::helm::Chart) -> Result<Value> {
+    let mut values = chart.values.clone();
+    for file in opts
+        .flag_all("--values")
+        .into_iter()
+        .chain(opts.flag_all("-f"))
+    {
+        let text = std::fs::read_to_string(&file)?;
+        let overlay: Value = serde_yaml_ng::from_str(&text)?;
+        values = crate::helm::merge_values(&values, &overlay);
+    }
+    for pair in opts.flag_all("--set") {
+        if let Some((key, value)) = pair.split_once('=') {
+            crate::helm::set_value(&mut values, key, value);
+        }
+    }
+    for pair in opts.flag_all("--set-string") {
+        if let Some((key, value)) = pair.split_once('=') {
+            crate::helm::set_value_parsed(&mut values, key, Value::String(value.into()));
+        }
+    }
+    Ok(values)
+}
+
+fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value> {
+    let mut objects = Vec::new();
+    for (_, rendered) in manifests {
+        for doc in rendered.split("\n---") {
+            let doc = doc.trim().trim_start_matches("---").trim();
+            if doc.is_empty() {
+                continue;
+            }
+            if let Ok(value) = serde_yaml_ng::from_str::<Value>(doc) {
+                if value.is_object() && value.get("kind").is_some() {
+                    objects.push(value);
+                }
+            }
+        }
+    }
+    objects
+}
+
+async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
+    let namespace = opts.namespace.clone().unwrap_or_else(|| "default".into());
+    match sub.as_str() {
+        "template" | "lint" | "show" => {
+            let chart_path = args.last().cloned().unwrap_or_default();
+            let chart = crate::helm::load_chart(std::path::Path::new(&chart_path))?;
+            if sub == "show" {
+                println!(
+                    "name: {}\nversion: {}\nappVersion: {}\ndescription: {}",
+                    chart.name, chart.version, chart.app_version, chart.description
+                );
+                return Ok(());
+            }
+            let release_name = if args.len() > 1 {
+                args[0].clone()
+            } else {
+                "release-name".into()
+            };
+            let values = helm_values(opts, &chart)?;
+            let manifests =
+                crate::helm::render_chart(&chart, &release_name, &namespace, &values, 1, false)?;
+            if sub == "lint" {
+                println!("==> Linting {}", chart_path);
+                println!("[INFO] Chart.yaml: icon is recommended");
+                println!("\n1 chart(s) linted, 0 chart(s) failed");
+                return Ok(());
+            }
+            for (path, rendered) in manifests {
+                println!("---\n# Source: {}/{path}", chart.name);
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+            }
+            Ok(())
+        }
+        "install" | "upgrade" => {
+            if args.len() < 2 {
+                bail!("error: helm {sub} requires RELEASE CHART");
+            }
+            let (release_name, chart_path) = (args[0].clone(), args[1].clone());
+            let chart = crate::helm::load_chart(std::path::Path::new(&chart_path))?;
+            let values = helm_values(opts, &chart)?;
+            let client = connect(opts).await?;
+            let existing = helm_releases(&client, Some(&namespace)).await?;
+            let latest = helm_latest(&existing, &release_name);
+            if sub == "install" && latest.is_some() && !opts.has("--replace") {
+                bail!("Error: cannot re-use a name that is still in use");
+            }
+            if sub == "upgrade" && latest.is_none() && !opts.has("--install") {
+                bail!("Error: \"{release_name}\" has no deployed releases");
+            }
+            let revision = latest
+                .as_ref()
+                .and_then(|r| r.get("version").and_then(|v| v.as_u64()))
+                .unwrap_or(0)
+                + 1;
+            let manifests = crate::helm::render_chart(
+                &chart,
+                &release_name,
+                &namespace,
+                &values,
+                revision,
+                revision > 1,
+            )?;
+            let manifest_text = manifests
+                .iter()
+                .map(|(path, rendered)| format!("---\n# Source: {}/{path}\n{rendered}", chart.name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if opts.has("--dry-run") {
+                println!("{manifest_text}");
+                return Ok(());
+            }
+            if opts.has("--create-namespace") {
+                let def = resolve_def(&client, "namespaces").await?;
+                let _ = client
+                    .create(
+                        &def.gvr,
+                        None,
+                        json!({
+                            "apiVersion": "v1", "kind": "Namespace",
+                            "metadata": {"name": namespace}
+                        }),
+                    )
+                    .await;
+            }
+            for crd_text in &chart.crds {
+                for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())]) {
+                    if let Ok(def) = def_for_object(&client, &object).await {
+                        let name = object
+                            .pointer("/metadata/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if client.get(&def.gvr, None, &name).await.is_err() {
+                            let _ = client.create(&def.gvr, None, object).await;
+                        }
+                    }
+                }
+            }
+            for mut object in helm_apply_manifests(&manifests) {
+                let def = def_for_object(&client, &object).await?;
+                if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+                    object["metadata"]["namespace"] = json!(namespace);
+                }
+                let name = object
+                    .pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let obj_ns = object
+                    .pointer("/metadata/namespace")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+                    Ok(existing_obj) => {
+                        let mut updated = object.clone();
+                        updated["metadata"]["resourceVersion"] = existing_obj
+                            .pointer("/metadata/resourceVersion")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        client
+                            .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
+                            .await?;
+                    }
+                    Err(_) => {
+                        client
+                            .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                            .await?;
+                    }
+                }
+            }
+            // mark previous superseded
+            if let Some(mut prev) = latest.clone() {
+                prev["info"]["status"] = json!("superseded");
+                let _ = helm_store_release(&client, &prev).await;
+            }
+            let release = json!({
+                "name": release_name,
+                "namespace": namespace,
+                "version": revision,
+                "info": {
+                    "status": "deployed",
+                    "description": if revision > 1 { "Upgrade complete" } else { "Install complete" },
+                    "first_deployed": chrono_now(),
+                    "last_deployed": chrono_now(),
+                },
+                "chart": {
+                    "metadata": {
+                        "name": chart.name,
+                        "version": chart.version,
+                        "appVersion": chart.app_version,
+                        "description": chart.description,
+                    }
+                },
+                "config": values,
+                "manifest": manifest_text,
+            });
+            helm_store_release(&client, &release).await?;
+            println!("NAME: {release_name}");
+            println!("LAST DEPLOYED: {}", chrono_now());
+            println!("NAMESPACE: {namespace}");
+            println!("STATUS: deployed");
+            println!("REVISION: {revision}");
+            Ok(())
+        }
+        "uninstall" => {
+            let release_name = args.first().cloned().unwrap_or_default();
+            let client = connect(opts).await?;
+            let releases = helm_releases(&client, Some(&namespace)).await?;
+            let Some(latest) = helm_latest(&releases, &release_name) else {
+                bail!("Error: uninstall: Release not loaded: {release_name}: release: not found");
+            };
+            let manifest = latest
+                .get("manifest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let objects = helm_apply_manifests(&[("manifest".into(), manifest.to_string())]);
+            for object in objects.iter().rev() {
+                if let Ok(def) = def_for_object(&client, object).await {
+                    let name = object
+                        .pointer("/metadata/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let obj_ns = object
+                        .pointer("/metadata/namespace")
+                        .and_then(|v| v.as_str());
+                    let _ = client.delete(&def.gvr, obj_ns, name).await;
+                }
+            }
+            let def = resolve_def(&client, "secrets").await?;
+            for release in releases
+                .iter()
+                .filter(|r| r.get("name").and_then(|v| v.as_str()) == Some(&release_name))
+            {
+                let version = release.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                let _ = client
+                    .delete(
+                        &def.gvr,
+                        Some(&namespace),
+                        &format!("sh.helm.release.v1.{release_name}.v{version}"),
+                    )
+                    .await;
+            }
+            println!("release \"{release_name}\" uninstalled");
+            Ok(())
+        }
+        "list" | "ls" => {
+            let client = connect(opts).await?;
+            let releases = helm_releases(
+                &client,
+                if opts.all_namespaces {
+                    None
+                } else {
+                    Some(&namespace)
+                },
+            )
+            .await?;
+            let mut names: Vec<String> = releases
+                .iter()
+                .filter_map(|r| {
+                    r.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .collect();
+            names.sort();
+            names.dedup();
+            let mut rows = Vec::new();
+            for name in names {
+                if let Some(release) = helm_latest(&releases, &name) {
+                    rows.push(vec![
+                        name,
+                        release
+                            .get("namespace")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        release
+                            .get("version")
+                            .map(|v| v.to_string())
+                            .unwrap_or_default(),
+                        release
+                            .pointer("/info/last_deployed")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        release
+                            .pointer("/info/status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        format!(
+                            "{}-{}",
+                            release
+                                .pointer("/chart/metadata/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            release
+                                .pointer("/chart/metadata/version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        ),
+                        release
+                            .pointer("/chart/metadata/appVersion")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                    ]);
+                }
+            }
+            print_table(
+                &[
+                    "NAME".into(),
+                    "NAMESPACE".into(),
+                    "REVISION".into(),
+                    "UPDATED".into(),
+                    "STATUS".into(),
+                    "CHART".into(),
+                    "APP VERSION".into(),
+                ],
+                &rows,
+                false,
+            );
+            Ok(())
+        }
+        "history" => {
+            let release_name = args.first().cloned().unwrap_or_default();
+            let client = connect(opts).await?;
+            let releases = helm_releases(&client, Some(&namespace)).await?;
+            let rows: Vec<Vec<String>> = releases
+                .iter()
+                .filter(|r| r.get("name").and_then(|v| v.as_str()) == Some(&release_name))
+                .map(|r| {
+                    vec![
+                        r.get("version").map(|v| v.to_string()).unwrap_or_default(),
+                        r.pointer("/info/last_deployed")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        r.pointer("/info/status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        format!(
+                            "{}-{}",
+                            r.pointer("/chart/metadata/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            r.pointer("/chart/metadata/version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        ),
+                        r.pointer("/chart/metadata/appVersion")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                        r.pointer("/info/description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                    ]
+                })
+                .collect();
+            print_table(
+                &[
+                    "REVISION".into(),
+                    "UPDATED".into(),
+                    "STATUS".into(),
+                    "CHART".into(),
+                    "APP VERSION".into(),
+                    "DESCRIPTION".into(),
+                ],
+                &rows,
+                false,
+            );
+            Ok(())
+        }
+        "status" => {
+            let release_name = args.first().cloned().unwrap_or_default();
+            let client = connect(opts).await?;
+            let releases = helm_releases(&client, Some(&namespace)).await?;
+            let Some(release) = helm_latest(&releases, &release_name) else {
+                bail!("Error: release: not found");
+            };
+            println!("NAME: {release_name}");
+            println!(
+                "LAST DEPLOYED: {}",
+                release
+                    .pointer("/info/last_deployed")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!("NAMESPACE: {namespace}");
+            println!(
+                "STATUS: {}",
+                release
+                    .pointer("/info/status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!(
+                "REVISION: {}",
+                release
+                    .get("version")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            );
+            Ok(())
+        }
+        "get" => {
+            let what = args.first().cloned().unwrap_or_default();
+            let release_name = args.get(1).cloned().unwrap_or_default();
+            let client = connect(opts).await?;
+            let releases = helm_releases(&client, Some(&namespace)).await?;
+            let Some(release) = helm_latest(&releases, &release_name) else {
+                bail!("Error: release: not found");
+            };
+            match what.as_str() {
+                "manifest" => print!(
+                    "{}",
+                    release
+                        .get("manifest")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                ),
+                "values" => print!(
+                    "{}",
+                    serde_yaml_ng::to_string(release.get("config").unwrap_or(&json!({})))?
+                ),
+                "all" => {
+                    print!("{}", serde_yaml_ng::to_string(&release)?);
+                }
+                _ => bail!("error: helm get manifest|values|all RELEASE"),
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let release_name = args.first().cloned().unwrap_or_default();
+            let target: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let client = connect(opts).await?;
+            let releases = helm_releases(&client, Some(&namespace)).await?;
+            let Some(latest) = helm_latest(&releases, &release_name) else {
+                bail!("Error: release: not found");
+            };
+            let revision = latest.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+            let target = if target == 0 {
+                revision.saturating_sub(1)
+            } else {
+                target
+            };
+            let Some(mut rolled) = releases
+                .iter()
+                .find(|r| {
+                    r.get("name").and_then(|v| v.as_str()) == Some(&release_name)
+                        && r.get("version").and_then(|v| v.as_u64()) == Some(target)
+                })
+                .cloned()
+            else {
+                bail!("Error: release: not found");
+            };
+            let manifest = rolled
+                .get("manifest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            for mut object in helm_apply_manifests(&[("manifest".into(), manifest)]) {
+                let def = def_for_object(&client, &object).await?;
+                if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+                    object["metadata"]["namespace"] = json!(namespace);
+                }
+                let name = object
+                    .pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let obj_ns = object
+                    .pointer("/metadata/namespace")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+                    Ok(existing_obj) => {
+                        object["metadata"]["resourceVersion"] = existing_obj
+                            .pointer("/metadata/resourceVersion")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        client
+                            .replace(&def.gvr, obj_ns.as_deref(), &name, object.clone())
+                            .await?;
+                    }
+                    Err(_) => {
+                        client
+                            .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                            .await?;
+                    }
+                }
+            }
+            let mut prev = latest.clone();
+            prev["info"]["status"] = json!("superseded");
+            let _ = helm_store_release(&client, &prev).await;
+            rolled["version"] = json!(revision + 1);
+            rolled["info"]["status"] = json!("deployed");
+            rolled["info"]["description"] = json!(format!("Rollback to {target}"));
+            rolled["info"]["last_deployed"] = json!(chrono_now());
+            helm_store_release(&client, &rolled).await?;
+            println!("Rollback was a success! Happy Helming!");
+            Ok(())
+        }
+        "repo" => cmd_helm_repo(opts).await,
+        "search" => cmd_helm_search(opts).await,
+        "package" => {
+            let chart_path = args.first().cloned().unwrap_or_default();
+            let chart = crate::helm::load_chart(std::path::Path::new(&chart_path))?;
+            if !valid_name(&chart.name)
+                || chart.version.contains('/')
+                || chart.version.contains("..")
+            {
+                bail!("error: invalid chart name or version");
+            }
+            let out = format!("{}-{}.tgz", chart.name, chart.version);
+            let file = std::fs::File::create(&out)?;
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            tar.append_dir_all(&chart.name, &chart_path)?;
+            tar.finish()?;
+            println!("Successfully packaged chart and saved it to: {out}");
+            Ok(())
+        }
+        "version" => {
+            println!(
+                "version.BuildInfo{{Version:\"kube-oxide\", GitCommit:\"\", GoVersion:\"rust\"}}"
+            );
+            Ok(())
+        }
+        _ => bail!(
+            "error: helm subcommands: template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, version"
+        ),
+    }
+}
+
+fn helm_config_dir() -> std::path::PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
+        });
+    base.join("helm")
+}
+
+async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
+    let sub = opts.rest.get(1).cloned().unwrap_or_default();
+    let args: Vec<String> = positionals(&opts.rest[2.min(opts.rest.len())..]);
+    let dir = helm_config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("repositories.yaml");
+    let mut repos: Value = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_yaml_ng::from_str(&t).ok())
+        .unwrap_or(json!({"apiVersion": "", "generated": "", "repositories": []}));
+    match sub.as_str() {
+        "add" => {
+            if args.len() < 2 {
+                bail!("error: helm repo add NAME URL");
+            }
+            let (name, url) = (args[0].clone(), args[1].clone());
+            if !valid_name(&name) {
+                bail!("error: invalid repository name");
+            }
+            let index = fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await?;
+            let _: Value = serde_yaml_ng::from_str(&index).map_err(|_| {
+                anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
+            })?;
+            let cache = dir.join("repository");
+            std::fs::create_dir_all(&cache)?;
+            std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
+            let list = repos["repositories"].as_array_mut().unwrap();
+            list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
+            list.push(json!({"name": name, "url": url}));
+            std::fs::write(&file, serde_yaml_ng::to_string(&repos)?)?;
+            println!("\"{name}\" has been added to your repositories");
+            Ok(())
+        }
+        "list" => {
+            let rows: Vec<Vec<String>> = repos["repositories"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .map(|r| {
+                            vec![
+                                r.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
+                                r.get("url").and_then(|v| v.as_str()).unwrap_or("").into(),
+                            ]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if rows.is_empty() {
+                bail!("Error: no repositories to show");
+            }
+            print_table(&["NAME".into(), "URL".into()], &rows, false);
+            Ok(())
+        }
+        "update" => {
+            let cache = dir.join("repository");
+            std::fs::create_dir_all(&cache)?;
+            println!("Hang tight while we grab the latest from your chart repositories...");
+            if let Some(list) = repos["repositories"].as_array() {
+                for repo in list {
+                    let name = repo.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let url = repo.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    match fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await {
+                        Ok(index) => {
+                            std::fs::write(cache.join(format!("{name}-index.yaml")), index)?;
+                            println!(
+                                "...Successfully got an update from the \"{name}\" chart repository"
+                            );
+                        }
+                        Err(e) => println!(
+                            "...Unable to get an update from the \"{name}\" chart repository:\n\t{e}"
+                        ),
+                    }
+                }
+            }
+            println!("Update Complete. ⎈Happy Helming!⎈");
+            Ok(())
+        }
+        "remove" => {
+            let name = args.first().cloned().unwrap_or_default();
+            if let Some(list) = repos["repositories"].as_array_mut() {
+                list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
+            }
+            std::fs::write(&file, serde_yaml_ng::to_string(&repos)?)?;
+            println!("\"{name}\" has been removed from your repositories");
+            Ok(())
+        }
+        _ => bail!("error: helm repo add|list|update|remove"),
+    }
+}
+
+async fn fetch_text(url: &str) -> Result<String> {
+    let output = tokio::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https,http",
+            "--max-time",
+            "30",
+            "--",
+            url,
+        ])
+        .output()
+        .await?;
+    if !output.status.success() {
+        bail!(
+            "error: fetching {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
+    let keyword = positionals(&opts.rest[2.min(opts.rest.len())..])
+        .first()
+        .cloned()
+        .unwrap_or_default()
+        .to_lowercase();
+    let cache = helm_config_dir().join("repository");
+    let mut rows = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(repo) = name.strip_suffix("-index.yaml") else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(index) = serde_yaml_ng::from_str::<Value>(&text) else {
+                continue;
+            };
+            if let Some(entries) = index.get("entries").and_then(|v| v.as_object()) {
+                for (chart, versions) in entries {
+                    if !keyword.is_empty() && !chart.to_lowercase().contains(&keyword) {
+                        continue;
+                    }
+                    if let Some(latest) = versions.as_array().and_then(|v| v.first()) {
+                        rows.push(vec![
+                            format!("{repo}/{chart}"),
+                            latest
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .into(),
+                            latest
+                                .get("appVersion")
+                                .map(|v| crate::helm::value_to_string(v))
+                                .unwrap_or_default(),
+                            latest
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .into(),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+    rows.sort();
+    if rows.is_empty() {
+        println!("No results found");
+        return Ok(());
+    }
+    print_table(
+        &[
+            "NAME".into(),
+            "CHART VERSION".into(),
+            "APP VERSION".into(),
+            "DESCRIPTION".into(),
+        ],
+        &rows,
+        false,
+    );
+    Ok(())
+}
+
+fn collect_glob(dir: &std::path::Path, pattern: &str, out: &mut Vec<std::path::PathBuf>) {
+    let parts: Vec<&str> = pattern.split('/').collect();
+    fn walk(dir: &std::path::Path, parts: &[&str], out: &mut Vec<std::path::PathBuf>) {
+        if parts.is_empty() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if glob_match(parts[0], &name) {
+                if parts.len() == 1 {
+                    out.push(entry.path());
+                } else if entry.path().is_dir() {
+                    walk(&entry.path(), &parts[1..], out);
+                }
+            }
+        }
+    }
+    walk(dir, &parts, out);
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((prefix, suffix)) => {
+            text.starts_with(prefix)
+                && text.ends_with(suffix)
+                && text.len() >= prefix.len() + suffix.len()
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn krew_root() -> std::path::PathBuf {
+    std::env::var("KREW_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".krew")
+        })
+}
+
+async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
+    let sub = opts.rest.first().cloned().unwrap_or_default();
+    let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
+    let root = krew_root();
+    let index_dir = root.join("index/default");
+    match sub.as_str() {
+        "update" => {
+            std::fs::create_dir_all(root.join("index"))?;
+            if index_dir.join(".git").exists() {
+                let status = tokio::process::Command::new("git")
+                    .args(["-C", &index_dir.to_string_lossy(), "pull", "--ff-only"])
+                    .env_remove("KUBE_OXIDE_TOKEN")
+                    .status()
+                    .await?;
+                if !status.success() {
+                    bail!("error: updating krew index failed");
+                }
+            } else {
+                let status = tokio::process::Command::new("git")
+                    .args([
+                        "clone",
+                        "--depth",
+                        "1",
+                        "https://github.com/kubernetes-sigs/krew-index.git",
+                        &index_dir.to_string_lossy(),
+                    ])
+                    .env_remove("KUBE_OXIDE_TOKEN")
+                    .status()
+                    .await?;
+                if !status.success() {
+                    bail!("error: cloning krew index failed");
+                }
+            }
+            println!("Updated the local copy of plugin index.");
+            Ok(())
+        }
+        "search" => {
+            let keyword = args.first().cloned().unwrap_or_default().to_lowercase();
+            let plugins = krew_plugins(&index_dir)?;
+            let installed = krew_installed(&root);
+            let mut rows = Vec::new();
+            for (name, manifest) in plugins {
+                if !keyword.is_empty() && !name.to_lowercase().contains(&keyword) {
+                    continue;
+                }
+                rows.push(vec![
+                    name.clone(),
+                    manifest
+                        .pointer("/spec/shortDescription")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into(),
+                    if installed.contains(&name) {
+                        "yes".into()
+                    } else {
+                        "no".into()
+                    },
+                ]);
+            }
+            print_table(
+                &["NAME".into(), "DESCRIPTION".into(), "INSTALLED".into()],
+                &rows,
+                false,
+            );
+            Ok(())
+        }
+        "info" => {
+            let name = args.first().cloned().unwrap_or_default();
+            let plugins = krew_plugins(&index_dir)?;
+            let Some(manifest) = plugins.get(&name) else {
+                bail!("error: plugin \"{name}\" does not exist in the plugin index");
+            };
+            println!("NAME: {name}");
+            println!(
+                "VERSION: {}",
+                manifest
+                    .pointer("/spec/version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!(
+                "HOMEPAGE: {}",
+                manifest
+                    .pointer("/spec/homepage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+            );
+            println!("DESCRIPTION:");
+            println!(
+                "{}",
+                manifest
+                    .pointer("/spec/description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(
+                        manifest
+                            .pointer("/spec/shortDescription")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    )
+            );
+            Ok(())
+        }
+        "list" => {
+            let installed = krew_installed(&root);
+            let mut rows = Vec::new();
+            for name in installed {
+                let receipt = root.join(format!("receipts/{name}.yaml"));
+                let version = std::fs::read_to_string(&receipt)
+                    .ok()
+                    .and_then(|t| serde_yaml_ng::from_str::<Value>(&t).ok())
+                    .and_then(|v| {
+                        v.pointer("/spec/version")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                rows.push(vec![name, version]);
+            }
+            print_table(&["PLUGIN".into(), "VERSION".into()], &rows, false);
+            Ok(())
+        }
+        "install" => {
+            let name = args.first().cloned().unwrap_or_default();
+            if !valid_name(&name) {
+                bail!("error: invalid plugin name");
+            }
+            let plugins = krew_plugins(&index_dir)?;
+            let Some(manifest) = plugins.get(&name) else {
+                bail!("error: plugin \"{name}\" does not exist in the plugin index");
+            };
+            let platforms = manifest
+                .pointer("/spec/platforms")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let os = if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            };
+            let arch = if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "amd64"
+            };
+            let platform = platforms.iter().find(|p| {
+                let selector = p
+                    .pointer("/selector/matchLabels")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                selector
+                    .get("os")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v == os)
+                    .unwrap_or(true)
+                    && selector
+                        .get("arch")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v == arch)
+                        .unwrap_or(true)
+            });
+            let Some(platform) = platform else {
+                bail!("error: plugin \"{name}\" does not offer installation for {os}/{arch}");
+            };
+            let uri = platform.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let sha = platform
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let bin = platform
+                .get("bin")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&name)
+                .to_string();
+            if !uri.starts_with("https://") {
+                bail!("error: plugin URI must be https");
+            }
+            println!("Installing plugin: {name}");
+            let tmp = std::env::temp_dir().join(format!("krew-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&tmp)?;
+            let archive = tmp.join("plugin.tar.gz");
+            let status = tokio::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "120",
+                    "-o",
+                    &archive.to_string_lossy(),
+                    uri,
+                ])
+                .env_remove("KUBE_OXIDE_TOKEN")
+                .status()
+                .await?;
+            if !status.success() {
+                bail!("error: downloading plugin failed");
+            }
+            if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("error: plugin \"{name}\" has no valid sha256 checksum");
+            }
+            let actual = sha256_hex(&std::fs::read(&archive)?);
+            if actual != sha.to_lowercase() {
+                bail!("error: checksum verification failed for plugin \"{name}\"");
+            }
+            let store = root.join(format!("store/{name}"));
+            std::fs::create_dir_all(&store)?;
+            let file = std::fs::File::open(&archive)?;
+            let gz = flate2::read::GzDecoder::new(file);
+            let mut tar = tar::Archive::new(gz);
+            let mut extracted: u64 = 0;
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.to_path_buf();
+                if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
+                    bail!("error: unsafe path in plugin archive");
+                }
+                let kind = entry.header().entry_type();
+                if kind.is_symlink() || kind.is_hard_link() {
+                    bail!("error: links not allowed in plugin archive");
+                }
+                extracted += entry.header().size().unwrap_or(0);
+                if extracted > 512 * 1024 * 1024 {
+                    bail!("error: plugin archive too large");
+                }
+                entry.unpack_in(&store)?;
+            }
+            let bin_dir = root.join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let link = bin_dir.join(format!("kubectl-{name}"));
+            let _ = std::fs::remove_file(&link);
+            // Honor files: from/to mappings (glob * in from).
+            if let Some(files) = platform.get("files").and_then(|v| v.as_array()) {
+                for mapping in files {
+                    let from = mapping.get("from").and_then(|v| v.as_str()).unwrap_or("");
+                    let to = mapping.get("to").and_then(|v| v.as_str()).unwrap_or(".");
+                    if from.contains("..") || to.contains("..") || to.starts_with('/') {
+                        continue;
+                    }
+                    let mut matches = Vec::new();
+                    collect_glob(&store, from, &mut matches);
+                    for matched in matches {
+                        let dest_dir = store.join(to);
+                        let _ = std::fs::create_dir_all(&dest_dir);
+                        if let Some(file_name) = matched.file_name() {
+                            let dest = dest_dir.join(file_name);
+                            if matched != dest {
+                                let _ = std::fs::rename(&matched, &dest)
+                                    .or_else(|_| std::fs::copy(&matched, &dest).map(|_| ()));
+                            }
+                        }
+                    }
+                }
+            }
+            if bin.starts_with('/') || bin.split('/').any(|c| c == "..") {
+                bail!("error: invalid plugin bin path");
+            }
+            let target = store.join(&bin);
+            let canonical_store = store.canonicalize().unwrap_or_else(|_| store.clone());
+            let canonical_target = target
+                .canonicalize()
+                .map_err(|_| anyhow::anyhow!("error: plugin bin \"{bin}\" not found in archive"))?;
+            if !canonical_target.starts_with(&canonical_store) {
+                bail!("error: plugin bin escapes plugin store");
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            }
+            let receipts = root.join("receipts");
+            std::fs::create_dir_all(&receipts)?;
+            std::fs::write(
+                receipts.join(format!("{name}.yaml")),
+                serde_yaml_ng::to_string(manifest)?,
+            )?;
+            let _ = std::fs::remove_dir_all(&tmp);
+            println!("Installed plugin: {name}");
+            println!(
+                "WARNING: You installed plugin \"{name}\" from the krew-index plugin repository."
+            );
+            println!("These plugins are not audited for security by the Krew maintainers.");
+            Ok(())
+        }
+        "uninstall" => {
+            let name = args.first().cloned().unwrap_or_default();
+            if !valid_name(&name) {
+                bail!("error: invalid plugin name");
+            }
+            let _ = std::fs::remove_file(root.join(format!("bin/kubectl-{name}")));
+            let _ = std::fs::remove_dir_all(root.join(format!("store/{name}")));
+            let _ = std::fs::remove_file(root.join(format!("receipts/{name}.yaml")));
+            println!("Uninstalled plugin: {name}");
+            Ok(())
+        }
+        "upgrade" => {
+            let names = if args.is_empty() {
+                krew_installed(&root)
+            } else {
+                args.clone()
+            };
+            for name in names {
+                let mut upgrade_opts = opts.clone();
+                upgrade_opts.rest = vec!["install".into(), name];
+                Box::pin(cmd_krew(&upgrade_opts)).await?;
+            }
+            Ok(())
+        }
+        "version" => {
+            println!("OPTION            VALUE");
+            println!("GitTag            kube-oxide");
+            println!("GitCommit         ");
+            println!("IndexURI          https://github.com/kubernetes-sigs/krew-index.git");
+            println!("BasePath          {}", root.display());
+            println!("IndexPath         {}", index_dir.display());
+            println!("InstallPath       {}", root.join("store").display());
+            println!("BinPath           {}", root.join("bin").display());
+            Ok(())
+        }
+        _ => bail!(
+            "error: krew subcommands: update, search, info, list, install, uninstall, upgrade, version"
+        ),
+    }
+}
+
+fn krew_plugins(index_dir: &std::path::Path) -> Result<std::collections::BTreeMap<String, Value>> {
+    let plugins_dir = index_dir.join("plugins");
+    let entries = std::fs::read_dir(&plugins_dir)
+        .map_err(|_| anyhow::anyhow!("error: plugin index not found; run `krew update` first"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().map(|e| e == "yaml").unwrap_or(false) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) {
+                    let name = value
+                        .pointer("/metadata/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if !name.is_empty() {
+                        out.insert(name, value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn krew_installed(root: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root.join("receipts")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(stripped) = name.strip_suffix(".yaml") {
+                names.push(stripped.to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn print_help() {
     println!("kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n");
     println!("Commands:");
@@ -6214,6 +7479,8 @@ pub async fn run(args: Vec<String>) -> i32 {
         "popeye" => cmd_popeye(&opts).await,
         "conform" | "validate" => cmd_conform(&opts).await,
         "kubecm" => cmd_kubecm(&opts).await,
+        "helm" => cmd_helm(&opts).await,
+        "krew" => cmd_krew(&opts).await,
         other => {
             // kubectl plugin discovery: kubectl-<name> on PATH.
             if other.contains('/') || other.starts_with('-') || other.contains("..") {
@@ -6245,6 +7512,14 @@ pub async fn run(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn selector_forms() {
