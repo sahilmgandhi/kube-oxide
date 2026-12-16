@@ -1139,6 +1139,10 @@ impl App {
                     self.special,
                     Some(SpecialView::Helm) | Some(SpecialView::HelmHistory)
                 ) {
+                    if self.readonly {
+                        self.status = "read-only mode: helm rollback disabled".into();
+                        return Action::None;
+                    }
                     return Action::HelmRollback;
                 }
                 if self.def.gvr.resource == "deployments" {

@@ -212,3 +212,5 @@ tmux/screen; pane title tracks context/view/namespace; skin colors
 quantized to xterm-256 when no truecolor (COLORTERM/Ghostty/cmux/Rex
 detected). cmux/Rex are libghostty-based and speak OSC 52 + truecolor
 natively; not testable from this VM.
+
+- k9s #4478: helm rollback blocked in read-only mode.

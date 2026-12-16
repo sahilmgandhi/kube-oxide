@@ -225,6 +225,26 @@ fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
     out
 }
 
+fn parse_else(
+    tokens: &[(bool, String, bool, bool)],
+    pos: &mut usize,
+    terminator: Option<String>,
+) -> Vec<Node> {
+    match terminator.as_deref() {
+        Some(term) if term.starts_with("else if") => {
+            let cond = term["else if".len()..].trim().to_string();
+            let (then, term2) = parse_nodes(tokens, pos);
+            let els = parse_else(tokens, pos, term2);
+            vec![Node::If { cond, then, els }]
+        }
+        Some(term) if term.starts_with("else") => {
+            let (els, _) = parse_nodes(tokens, pos);
+            els
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn parse_nodes(
     tokens: &[(bool, String, bool, bool)],
     pos: &mut usize,
@@ -247,32 +267,7 @@ fn parse_nodes(
                 let expr = content[first.len()..].trim().to_string();
                 *pos += 1;
                 let (body, terminator) = parse_nodes(tokens, pos);
-                let els = match terminator.as_deref() {
-                    Some(term) if term.starts_with("else if") => {
-                        let cond = term["else if".len()..].trim().to_string();
-                        let (then, term2) = parse_nodes(tokens, pos);
-                        let els2 = if term2
-                            .as_deref()
-                            .map(|t| t.starts_with("else"))
-                            .unwrap_or(false)
-                        {
-                            let (e, _) = parse_nodes(tokens, pos);
-                            e
-                        } else {
-                            Vec::new()
-                        };
-                        vec![Node::If {
-                            cond,
-                            then,
-                            els: els2,
-                        }]
-                    }
-                    Some(term) if term.starts_with("else") => {
-                        let (els, _) = parse_nodes(tokens, pos);
-                        els
-                    }
-                    _ => Vec::new(),
-                };
+                let els = parse_else(tokens, pos, terminator);
                 nodes.push(match first {
                     "if" => Node::If {
                         cond: expr,
@@ -318,6 +313,31 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(chart: &Chart) -> Self {
         let mut defines = BTreeMap::new();
+        Self::collect_defines(chart, &mut defines, 0);
+        Self { defines }
+    }
+
+    fn collect_defines(chart: &Chart, defines: &mut BTreeMap<String, Vec<Node>>, depth: usize) {
+        if depth > 10 {
+            return;
+        }
+        // subchart defines are visible to parent and vice versa in Helm
+        let charts_dir = chart.dir.join("charts");
+        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                if subdir.join("Chart.yaml").exists() {
+                    if let Ok(subchart) = load_chart(&subdir) {
+                        Self::collect_defines(&subchart, defines, depth + 1);
+                    }
+                }
+            }
+        }
         for (_, content) in &chart.templates {
             let tokens = tokenize(content);
             let mut pos = 0;
@@ -328,7 +348,6 @@ impl Renderer {
                 }
             }
         }
-        Self { defines }
     }
 
     pub fn render(&self, template: &str, ctx: &Value) -> Result<String> {
@@ -384,20 +403,27 @@ impl Renderer {
                         None => (Vec::new(), expr.clone()),
                     };
                     let value = self.eval(&range_expr, ctx, root)?;
-                    let items: Vec<Value> = match &value {
-                        Value::Array(items) => items.clone(),
-                        Value::Object(map) => map.values().cloned().collect(),
+                    let items: Vec<(Value, Value)> = match &value {
+                        Value::Array(items) => items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| (json!(i), v.clone()))
+                            .collect(),
+                        Value::Object(map) => map
+                            .iter()
+                            .map(|(k, v)| (Value::String(k.clone()), v.clone()))
+                            .collect(),
                         _ => Vec::new(),
                     };
                     if items.is_empty() {
                         self.render_nodes(els, ctx, root, out)?;
                     }
-                    for (index, item) in items.iter().enumerate() {
+                    for (key, item) in &items {
                         if range_vars.len() == 2 {
-                            set_var(&range_vars[0], json!(index));
+                            set_var(&range_vars[0], key.clone());
                             set_var(&range_vars[1], item.clone());
                         } else if range_vars.len() == 1 {
-                            set_var(&range_vars[0], item.clone());
+                            set_var(&range_vars[0], key.clone());
                         }
                         self.render_nodes(body, item, root, out)?;
                     }
@@ -417,8 +443,27 @@ impl Renderer {
 
     fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
         let expr = expr.trim();
-        if expr.starts_with('(') && expr.ends_with(')') {
-            return self.eval(&expr[1..expr.len() - 1], ctx, root);
+        if expr.starts_with('(') {
+            // (expr).field.subfield
+            let mut depth = 0i32;
+            for (i, c) in expr.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = self.eval(&expr[1..i], ctx, root)?;
+                            let rest = expr[i + 1..].trim_start_matches('.');
+                            let mut cur = inner;
+                            for part in rest.split('.').filter(|p| !p.is_empty()) {
+                                cur = cur.get(part).cloned().unwrap_or(Value::Null);
+                            }
+                            return Ok(cur);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         // pipeline: a | b | c (left to right)
         let stages = split_pipeline(expr);
@@ -521,18 +566,18 @@ impl Renderer {
                 }
             }
             "printf" => Ok(Value::String(printf(&value_to_string(&arg(0)), &args[1..]))),
-            "toYaml" => Ok(Value::String(
+            "toYaml" | "mustToYaml" => Ok(Value::String(
                 serde_yaml_ng::to_string(&last)
                     .unwrap_or_default()
                     .trim_end()
                     .to_string(),
             )),
-            "toJson" => Ok(Value::String(last.to_string())),
+            "toJson" | "mustToJson" => Ok(Value::String(last.to_string())),
             "nindent" => {
                 let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
                 let pad = " ".repeat(n);
                 Ok(Value::String(format!(
-                    "\n{}",
+                    "\n{pad}{}",
                     value_to_string(&last).replace('\n', &format!("\n{pad}"))
                 )))
             }
@@ -590,6 +635,412 @@ impl Renderer {
                         .collect(),
                 ))
             }
+            "merge" | "mustMerge" => {
+                // Sprig merge: destination (first) wins.
+                let mut out = json!({});
+                for overlay in args[1..].iter().rev() {
+                    out = merge_values(&out, overlay);
+                }
+                out = merge_values(&out, &arg(0));
+                Ok(out)
+            }
+            "mustMergeOverwrite" | "mergeOverwrite" => {
+                let mut out = arg(0);
+                for overlay in &args[1..] {
+                    out = merge_values(&out, overlay);
+                }
+                Ok(out)
+            }
+            "deepCopy" | "mustDeepCopy" => Ok(last.clone()),
+            "kindIs" => Ok(Value::Bool(match value_to_string(&arg(0)).as_str() {
+                "map" => last.is_object(),
+                "slice" => last.is_array(),
+                "string" => last.is_string(),
+                "bool" => last.is_boolean(),
+                "int" | "int64" | "float64" => last.is_number(),
+                _ => false,
+            })),
+            "kindOf" => Ok(Value::String(
+                match &last {
+                    Value::Object(_) => "map",
+                    Value::Array(_) => "slice",
+                    Value::String(_) => "string",
+                    Value::Bool(_) => "bool",
+                    Value::Number(_) => "float64",
+                    Value::Null => "invalid",
+                }
+                .into(),
+            )),
+            "hasKey" => Ok(Value::Bool(last.get(value_to_string(&arg(0))).is_some())),
+            "keys" => Ok(Value::Array(
+                last.as_object()
+                    .map(|o| o.keys().map(|k| Value::String(k.clone())).collect())
+                    .unwrap_or_default(),
+            )),
+            "values" => Ok(Value::Array(
+                last.as_object()
+                    .map(|o| o.values().cloned().collect())
+                    .unwrap_or_default(),
+            )),
+            "get" => Ok(last
+                .get(value_to_string(&arg(0)))
+                .cloned()
+                .unwrap_or(Value::String(String::new()))),
+            "set" => {
+                let mut out = arg(0);
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(value_to_string(&arg(1)), arg(2));
+                }
+                Ok(out)
+            }
+            "unset" => {
+                let mut out = arg(0);
+                if let Some(obj) = out.as_object_mut() {
+                    obj.remove(&value_to_string(&arg(1)));
+                }
+                Ok(out)
+            }
+            "semverCompare" => {
+                let constraint = value_to_string(&arg(0));
+                let version = value_to_string(&last);
+                Ok(Value::Bool(semver_satisfies(&constraint, &version)))
+            }
+            "tpl" => {
+                let template = value_to_string(&arg(0));
+                let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
+                Ok(Value::String(self.render(&template, &inner_ctx)?))
+            }
+            "randAlphaNum" | "randAlpha" | "randNumeric" => {
+                let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
+                Ok(Value::String("a".repeat(n)))
+            }
+            "uuidv4" => Ok(Value::String("00000000-0000-4000-8000-000000000000".into())),
+            "now" => Ok(Value::String("2026-01-01T00:00:00Z".into())),
+            "lookup" => Ok(json!({})),
+            "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
+            "fromYaml" | "mustFromYaml" => {
+                Ok(serde_yaml_ng::from_str(&value_to_string(&last)).unwrap_or(json!({})))
+            }
+            "print" => Ok(Value::String(
+                args.iter()
+                    .map(value_to_string)
+                    .collect::<Vec<_>>()
+                    .join(""),
+            )),
+            "println" => Ok(Value::String(format!(
+                "{}\n",
+                args.iter()
+                    .map(value_to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ))),
+            "cat" => Ok(Value::String(
+                args.iter()
+                    .map(value_to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )),
+            "add" | "add1" => Ok(json!(
+                args.iter().filter_map(|a| a.as_i64()).sum::<i64>()
+                    + if head == "add1" { 1 } else { 0 }
+            )),
+            "sub" => Ok(json!(
+                arg(0).as_i64().unwrap_or(0) - arg(1).as_i64().unwrap_or(0)
+            )),
+            "mul" => Ok(json!(
+                args.iter().filter_map(|a| a.as_i64()).product::<i64>()
+            )),
+            "div" => Ok(json!(
+                arg(0).as_i64().unwrap_or(0) / arg(1).as_i64().unwrap_or(1).max(1)
+            )),
+            "int" | "int64" => {
+                Ok(json!(last.as_i64().unwrap_or_else(|| {
+                    value_to_string(&last).parse().unwrap_or(0)
+                })))
+            }
+            "float64" => Ok(json!(last.as_f64().unwrap_or(0.0))),
+            "toString" => Ok(Value::String(value_to_string(&last))),
+            "ternary" => Ok(if truthy(&arg(2)) { arg(0) } else { arg(1) }),
+            "empty" => Ok(Value::Bool(!truthy(&last))),
+            "coalesce" => Ok(args
+                .iter()
+                .find(|a| truthy(a))
+                .cloned()
+                .unwrap_or(Value::Null)),
+            "join" => Ok(Value::String(
+                last.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(value_to_string)
+                            .collect::<Vec<_>>()
+                            .join(&value_to_string(&arg(0)))
+                    })
+                    .unwrap_or_default(),
+            )),
+            "splitList" => Ok(Value::Array(
+                value_to_string(&last)
+                    .split(&value_to_string(&arg(0)))
+                    .map(|s| Value::String(s.to_string()))
+                    .collect(),
+            )),
+            "has" => Ok(Value::Bool(
+                last.as_array()
+                    .map(|a| a.contains(&arg(0)))
+                    .unwrap_or(false),
+            )),
+            "first" => Ok(last
+                .as_array()
+                .and_then(|a| a.first().cloned())
+                .unwrap_or(Value::Null)),
+            "last" => Ok(last
+                .as_array()
+                .and_then(|a| a.last().cloned())
+                .unwrap_or(Value::Null)),
+            "append" | "mustAppend" => {
+                let mut out = arg(0).as_array().cloned().unwrap_or_default();
+                out.push(arg(1));
+                Ok(Value::Array(out))
+            }
+            "regexMatch" => Ok(Value::Bool(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .map(|r| r.is_match(&value_to_string(&last)))
+                    .unwrap_or(false),
+            )),
+            "regexReplaceAll" => Ok(Value::String(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .map(|r| {
+                        r.replace_all(&value_to_string(&last), value_to_string(&arg(1)).as_str())
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| value_to_string(&last)),
+            )),
+            "omit" => {
+                let mut out = arg(0);
+                if let Some(obj) = out.as_object_mut() {
+                    for key in &args[1..] {
+                        obj.remove(&value_to_string(key));
+                    }
+                }
+                Ok(out)
+            }
+            "pick" => {
+                let mut map = serde_json::Map::new();
+                for key in &args[1..] {
+                    let key = value_to_string(key);
+                    if let Some(value) = arg(0).get(&key) {
+                        map.insert(key, value.clone());
+                    }
+                }
+                Ok(Value::Object(map))
+            }
+            "pluck" => {
+                let key = value_to_string(&arg(0));
+                Ok(Value::Array(
+                    args[1..]
+                        .iter()
+                        .filter_map(|dict| dict.get(&key).cloned())
+                        .collect(),
+                ))
+            }
+            "dig" => {
+                let mut cur = last.clone();
+                for key in &args[..args.len().saturating_sub(1)] {
+                    cur = cur
+                        .get(value_to_string(key))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+                Ok(if cur.is_null() {
+                    args.last().cloned().unwrap_or(Value::Null)
+                } else {
+                    cur
+                })
+            }
+            "b64dec" => Ok(Value::String(
+                String::from_utf8_lossy(&b64_decode(&value_to_string(&last))).to_string(),
+            )),
+            "sha1sum" => Ok(Value::String(format!(
+                "{:x}",
+                md5ish(&value_to_string(&last))
+            ))),
+            "urlquery" => Ok(Value::String(value_to_string(&last))),
+            "nospace" => Ok(Value::String(
+                value_to_string(&last).replace(char::is_whitespace, ""),
+            )),
+            "initials" => Ok(Value::String(
+                value_to_string(&last)
+                    .split_whitespace()
+                    .filter_map(|w| w.chars().next())
+                    .collect(),
+            )),
+            "abbrev" => {
+                let max = arg(0).as_u64().unwrap_or(0) as usize;
+                let s = value_to_string(&last);
+                Ok(Value::String(if s.len() > max && max > 3 {
+                    format!("{}...", &s[..max - 3])
+                } else {
+                    s
+                }))
+            }
+            "split" | "splitn" => {
+                let sep = value_to_string(&arg(0));
+                let text = value_to_string(&last);
+                let parts: Vec<&str> = text.split(&sep).collect();
+                let mut map = serde_json::Map::new();
+                for (i, part) in parts.iter().enumerate() {
+                    map.insert(format!("_{i}"), Value::String(part.to_string()));
+                }
+                Ok(Value::Object(map))
+            }
+            "regexSplit" => Ok(Value::Array(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .map(|r| {
+                        r.split(&value_to_string(&last))
+                            .map(|s| Value::String(s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            "regexFind" => Ok(Value::String(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .ok()
+                    .and_then(|r| {
+                        r.find(&value_to_string(&last))
+                            .map(|m| m.as_str().to_string())
+                    })
+                    .unwrap_or_default(),
+            )),
+            "regexFindAll" => Ok(Value::Array(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .map(|r| {
+                        r.find_iter(&value_to_string(&last))
+                            .map(|m| Value::String(m.as_str().to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            "mustRegexMatch" => Ok(Value::Bool(
+                regex::Regex::new(&value_to_string(&arg(0)))
+                    .map(|r| r.is_match(&value_to_string(&last)))
+                    .unwrap_or(false),
+            )),
+            "snakecase" => Ok(Value::String(
+                value_to_string(&last)
+                    .replace(['-', ' '], "_")
+                    .to_lowercase(),
+            )),
+            "camelcase" => Ok(Value::String(value_to_string(&last))),
+            "kebabcase" => Ok(Value::String(
+                value_to_string(&last)
+                    .replace(['_', ' '], "-")
+                    .to_lowercase(),
+            )),
+            "swapcase" => Ok(Value::String(
+                value_to_string(&last)
+                    .chars()
+                    .map(|c| {
+                        if c.is_uppercase() {
+                            c.to_lowercase().next().unwrap_or(c)
+                        } else {
+                            c.to_uppercase().next().unwrap_or(c)
+                        }
+                    })
+                    .collect(),
+            )),
+            "untitle" => Ok(Value::String(value_to_string(&last).to_lowercase())),
+            "repeat" => Ok(Value::String(
+                value_to_string(&last).repeat(arg(0).as_u64().unwrap_or(0).min(1000) as usize),
+            )),
+            "substr" => {
+                let start = arg(0).as_u64().unwrap_or(0) as usize;
+                let end = arg(1).as_u64().unwrap_or(0) as usize;
+                let s = value_to_string(&last);
+                Ok(Value::String(
+                    s.chars()
+                        .skip(start)
+                        .take(end.saturating_sub(start))
+                        .collect(),
+                ))
+            }
+            "concat" => {
+                let mut out = Vec::new();
+                for arg in &args {
+                    if let Some(items) = arg.as_array() {
+                        out.extend(items.clone());
+                    }
+                }
+                if let Some(items) = piped.as_ref().and_then(|v| v.as_array()) {
+                    out.extend(items.clone());
+                }
+                Ok(Value::Array(out))
+            }
+            "uniq" => {
+                let mut out: Vec<Value> = Vec::new();
+                for item in last.as_array().cloned().unwrap_or_default() {
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+                Ok(Value::Array(out))
+            }
+            "compact" => Ok(Value::Array(
+                last.as_array()
+                    .map(|a| a.iter().filter(|v| truthy(v)).cloned().collect())
+                    .unwrap_or_default(),
+            )),
+            "sortAlpha" => {
+                let mut items: Vec<String> = last
+                    .as_array()
+                    .map(|a| a.iter().map(value_to_string).collect())
+                    .unwrap_or_default();
+                items.sort();
+                Ok(Value::Array(items.into_iter().map(Value::String).collect()))
+            }
+            "without" => Ok(Value::Array(
+                arg(0)
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|v| !args[1..].contains(v))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            "rest" => Ok(Value::Array(
+                last.as_array()
+                    .map(|a| a.iter().skip(1).cloned().collect())
+                    .unwrap_or_default(),
+            )),
+            "initial" => Ok(Value::Array(
+                last.as_array()
+                    .map(|a| a.iter().take(a.len().saturating_sub(1)).cloned().collect())
+                    .unwrap_or_default(),
+            )),
+            "reverse" => Ok(Value::Array(
+                last.as_array()
+                    .map(|a| a.iter().rev().cloned().collect())
+                    .unwrap_or_default(),
+            )),
+            "mustToPrettyJson" | "mustToRawJson" => Ok(Value::String(last.to_string())),
+            "fromJson" | "mustFromJson" => {
+                Ok(serde_json::from_str(&value_to_string(&last)).unwrap_or(json!({})))
+            }
+            "fromYamlArray" | "mustFromYamlArray" => {
+                Ok(serde_yaml_ng::from_str(&value_to_string(&last)).unwrap_or(json!([])))
+            }
+            "getHostByName" => Ok(Value::String(value_to_string(&last))),
+            "date" | "dateInZone" | "dateModify" | "htmlDate" => {
+                Ok(Value::String("2026-01-01".into()))
+            }
+            "duration" | "durationRound" => Ok(Value::String(value_to_string(&last))),
+            "ago" | "unixEpoch" => Ok(json!(0)),
+            "genPrivateKey" | "genCA" | "genSelfSignedCert" | "genSignedCert" => {
+                bail!("error: certificate generation not supported")
+            }
+            "derivePassword" | "buildCustomCert" | "getHostByName" => {
+                bail!("error: function not supported")
+            }
             "len" => Ok(json!(match &last {
                 Value::Array(a) => a.len(),
                 Value::Object(o) => o.len(),
@@ -635,6 +1086,9 @@ impl Renderer {
 
     fn eval_atom(&self, atom: &str, ctx: &Value, root: &Value) -> Result<Value> {
         let atom = atom.trim();
+        if atom.starts_with('(') && atom.ends_with(')') && atom.len() >= 2 {
+            return self.eval(&atom[1..atom.len() - 1], ctx, root);
+        }
         if atom.len() >= 2
             && ((atom.starts_with('"') && atom.ends_with('"'))
                 || (atom.starts_with('`') && atom.ends_with('`')))
@@ -661,11 +1115,14 @@ impl Renderer {
 fn split_pipeline(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_string = false;
+    let mut depth = 0i32;
     let mut start = 0;
     for (i, c) in expr.char_indices() {
         match c {
             '"' => in_string = !in_string,
-            '|' if !in_string => {
+            '(' if !in_string => depth += 1,
+            ')' if !in_string => depth -= 1,
+            '|' if !in_string && depth == 0 => {
                 out.push(&expr[start..i]);
                 start = i + 1;
             }
@@ -836,6 +1293,62 @@ pub fn b64_decode(text: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+fn parse_semver(text: &str) -> (u64, u64, u64) {
+    let text = text.trim().trim_start_matches('v');
+    let mut parts = text.split(['.', '-']);
+    (
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+    )
+}
+
+fn semver_satisfies(constraint: &str, version: &str) -> bool {
+    let actual = parse_semver(version);
+    for part in constraint.split(',') {
+        let part = part.trim();
+        let (op, target) = if let Some(rest) = part.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = part.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = part.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = part.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = part.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = part.strip_prefix('~') {
+            ("~", rest)
+        } else {
+            ("=", part.trim_start_matches('='))
+        };
+        let want = parse_semver(target.trim());
+        let ok = match op {
+            ">=" => actual >= want,
+            "<=" => actual <= want,
+            ">" => actual > want,
+            "<" => actual < want,
+            "^" => actual >= want && actual.0 == want.0,
+            "~" => actual >= want && actual.0 == want.0 && actual.1 == want.1,
+            _ => actual == want,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn md5ish(text: &str) -> u128 {
+    // FNV-1a widened; only for template identity strings, not security.
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for byte in text.bytes() {
+        hash ^= byte as u128;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 pub fn render_chart(

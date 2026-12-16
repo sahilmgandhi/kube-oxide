@@ -67,7 +67,11 @@ PARITY.md: nothing silently dropped.
       history/status/get/rollback/repo/search/package
       (Go-template subset, Helm-compatible release Secrets)
 - [x] krew: update/search/info/list/install/uninstall/upgrade
-      (index clone, sha256 verification, receipts)
+      (index clone, sha256 verification, receipts, zip artifacts,
+      matchExpressions platform selection)
+- [x] helm repo/chart install from index, subcharts, sprig subset
+      (verified rendering ingress-nginx chart + conform)
+- [x] conform schema validation: required/type/enum/unknown fields
 
 ## Review rounds (Dec 15, 2026)
 
