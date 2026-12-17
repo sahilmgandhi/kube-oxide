@@ -6591,6 +6591,14 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             for mut object in helm_apply_manifests(&manifests) {
+                // test hooks run via `helm test`, not on install/upgrade
+                let hook = object
+                    .pointer("/metadata/annotations/helm.sh~1hook")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if hook.split(',').any(|h| h.trim() == "test") {
+                    continue;
+                }
                 let def = def_for_object(&client, &object).await?;
                 if def.namespaced && object.pointer("/metadata/namespace").is_none() {
                     object["metadata"]["namespace"] = json!(namespace);
