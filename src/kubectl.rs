@@ -6590,7 +6590,21 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             }
-            for mut object in helm_apply_manifests(&manifests) {
+            let mut apply_objects = helm_apply_manifests(&manifests);
+            apply_objects.sort_by_key(|object| {
+                let hook = object
+                    .pointer("/metadata/annotations/helm.sh~1hook")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if hook.contains("pre-install") || hook.contains("pre-upgrade") {
+                    0
+                } else if hook.contains("post-install") || hook.contains("post-upgrade") {
+                    2
+                } else {
+                    1
+                }
+            });
+            for mut object in apply_objects {
                 // test hooks run via `helm test`, not on install/upgrade
                 let hook = object
                     .pointer("/metadata/annotations/helm.sh~1hook")
