@@ -101,13 +101,28 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
 }
 
 fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+    collect_files_depth(dir, root, out, 0);
+}
+
+fn collect_files_depth(dir: &Path, root: &Path, out: &mut Vec<(String, String)>, depth: usize) {
+    if depth > 16 || out.len() > 10000 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        // never follow symlinks out of the chart
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
-            collect_files(&path, root, out);
+            collect_files_depth(&path, root, out, depth + 1);
         } else if let Ok(content) = std::fs::read_to_string(&path) {
             let rel = path
                 .strip_prefix(root)

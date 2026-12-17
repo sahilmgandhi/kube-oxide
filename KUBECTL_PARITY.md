@@ -74,6 +74,14 @@ PARITY.md: nothing silently dropped.
 - [x] conform schema validation: required/type/enum/unknown fields
 - [x] krew index add/list/remove (custom indexes)
 - [x] real charts render: ingress-nginx, prometheus, grafana, cert-manager
+- [x] helm template mutation: set/unset/merge write back to
+      $var, ($var), and $var.field; piped value/source forms;
+      $var reassignment; malformed calls error instead of
+      silently rendering null
+- [ ] helm known gaps: dict aliasing ($e := $d, range items,
+      include-arg and .Values mutation do not propagate),
+      hooks/--wait/--atomic, ownership labels and prune on
+      upgrade, lookup against the cluster
 
 ## Review rounds (Dec 15, 2026)
 

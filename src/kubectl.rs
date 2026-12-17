@@ -6596,9 +6596,16 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     .pointer("/metadata/annotations/helm.sh~1hook")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if hook.contains("pre-install") || hook.contains("pre-upgrade") {
+                let hooks: Vec<&str> = hook.split(',').map(|h| h.trim()).collect();
+                if hooks
+                    .iter()
+                    .any(|h| *h == "pre-install" || *h == "pre-upgrade")
+                {
                     0
-                } else if hook.contains("post-install") || hook.contains("post-upgrade") {
+                } else if hooks
+                    .iter()
+                    .any(|h| *h == "post-install" || *h == "post-upgrade")
+                {
                     2
                 } else {
                     1
@@ -6610,7 +6617,17 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     .pointer("/metadata/annotations/helm.sh~1hook")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if hook.split(',').any(|h| h.trim() == "test") {
+                let hooks: Vec<&str> = hook.split(',').map(|h| h.trim()).collect();
+                let run_hook = if sub == "install" {
+                    hooks
+                        .iter()
+                        .any(|h| *h == "pre-install" || *h == "post-install")
+                } else {
+                    hooks
+                        .iter()
+                        .any(|h| *h == "pre-upgrade" || *h == "post-upgrade")
+                };
+                if !hook.is_empty() && !run_hook {
                     continue;
                 }
                 let def = def_for_object(&client, &object).await?;
