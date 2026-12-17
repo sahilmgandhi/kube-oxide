@@ -73,4 +73,4 @@ nohup "$BIN/kube-controller-manager" \
   --service-account-private-key-file="$CERTS/sa.key" \
   --root-ca-file="$CERTS/ca.crt" --leader-elect=false \
   > "$WORK/cm.log" 2>&1 &
-echo "apiserver up. KUBECONFIG=$WORK/kubeconfig cargo run -- -A"
+echo "apiserver up. KUBECONFIG=$WORK/kubeconfig cargo run --bin k9s-oxide -- -A"

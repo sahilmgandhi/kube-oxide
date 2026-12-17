@@ -10,7 +10,7 @@ for seed in range(seeds):
     rng=random.Random(seed)
     tmux("kill-session","-t","ko-fuzz")
     tmux("new-session","-d","-s","ko-fuzz","-x","120","-y","35",
-         "EDITOR=true ./target/debug/kube-oxide --demo -A --splashless; echo EXITED:$?; sleep 30")
+         "EDITOR=true ./target/debug/k9s-oxide --demo -A --splashless; echo EXITED:$?; sleep 30")
     time.sleep(1.2)
     seq=[]
     for i in range(120):

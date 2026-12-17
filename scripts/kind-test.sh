@@ -10,5 +10,5 @@ kubectl expose deployment web --port=80
 kubectl rollout status deployment/web --timeout=120s
 cargo test
 echo "Cluster up. Smoke-test the TUI against it:"
-echo "  cargo run -- -c pods -A"
+echo "  cargo run --bin k9s-oxide -- -c pods -A"
 echo "Press enter to tear down."; read -r _

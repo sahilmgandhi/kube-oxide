@@ -124,4 +124,4 @@ other destructive actions ask first.
 **Does it phone home?** No telemetry, no update checks. It only
 talks to your cluster.
 
-**Why "oxide"?** Rust. The short binary is `ko`.
+**Why "oxide"?** Rust. The short binary is `k9so`.

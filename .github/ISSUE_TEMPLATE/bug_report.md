@@ -12,7 +12,7 @@ labels: bug
 Keys pressed / command run:
 
 **Environment**
-- kube-oxide version (`kube-oxide version`):
+- kube-oxide version (`k9s-oxide version`):
 - OS / terminal (tmux/cmux/Rex/other):
 - Cluster type (kind/EKS/GKE/on-prem/demo):
 

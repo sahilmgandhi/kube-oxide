@@ -12,6 +12,6 @@ class KubeOxide < Formula
     system "cargo", "install", *std_cargo_args
   end
   test do
-    assert_match "kube-oxide", shell_output("#{bin}/kube-oxide version")
+    assert_match "kube-oxide", shell_output("#{bin}/k9s-oxide version")
   end
 end

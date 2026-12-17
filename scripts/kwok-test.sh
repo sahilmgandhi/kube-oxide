@@ -96,4 +96,4 @@ sleep 6
 # to reach the kubelet endpoint for logs/exec/port-forward.
 "$HOME/tools/kubectl" patch node kwok-node-1 --subresource=status \
   --type=merge -p '{"status":{"addresses":[{"type":"InternalIP","address":"127.0.0.1"}]}}'
-echo "KWOK e2e cluster up. KUBECONFIG=$KUBECONFIG cargo run -- -A"
+echo "KWOK e2e cluster up. KUBECONFIG=$KUBECONFIG cargo run --bin k9s-oxide -- -A"

@@ -1,10 +1,9 @@
 FROM rust:1-slim AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked && strip target/release/kube-oxide
+RUN cargo build --release --locked
 FROM debian:bookworm-slim
 RUN useradd -m kube-oxide
-COPY --from=build /src/target/release/kube-oxide /usr/local/bin/kube-oxide
-RUN ln -s kube-oxide /usr/local/bin/ko
+COPY --from=build /src/target/release/k9s-oxide /src/target/release/k9so /src/target/release/kubectl-oxide /src/target/release/ko-ctl /src/target/release/helm-oxide /src/target/release/h-o /src/target/release/krew-oxide /src/target/release/k-o /usr/local/bin/
 USER kube-oxide
-ENTRYPOINT ["kube-oxide"]
+ENTRYPOINT ["k9s-oxide"]

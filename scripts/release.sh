@@ -9,10 +9,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     echo "== $target"
     cargo build --release --target "$target"
     stage="$(mktemp -d)"
-    cp "target/$target/release/kube-oxide" "target/$target/release/kubectl-oxide" "$stage/"
-    ln -s kube-oxide "$stage/ko"
+    cp "target/$target/release/k9s-oxide" "target/$target/release/k9so" \
+       "target/$target/release/kubectl-oxide" "target/$target/release/ko-ctl" \
+       "target/$target/release/helm-oxide" "target/$target/release/h-o" \
+       "target/$target/release/krew-oxide" "target/$target/release/k-o" "$stage/"
     tar -czf "dist/kube-oxide_${VERSION}_${target}.tar.gz" \
-      -C "$stage" kube-oxide ko kubectl-oxide
+      -C "$stage" k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
     rm -rf "$stage"
   else
     echo "skip $target (rustup target add $target)"
