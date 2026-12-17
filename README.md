@@ -64,8 +64,10 @@ plugins, all of it. Good for poking around production.
 - [k9s-oxide](docs/k9s-oxide.md) — the k9s TUI port: keys,
   benchmarks, multiplexers, configuration
 - [kubectl-oxide](docs/kubectl-oxide.md) — the kubectl port
+- [helm-oxide](docs/helm-oxide.md) — the Helm port
+- [krew-oxide](docs/krew-oxide.md) — the Krew port
 - [Extra tools](docs/tools.md) — stern, tree, capacity, ctx/ns,
-  popeye, conform, kubecm, helm, krew
+  popeye, conform, kubecm
 - [Scripting and AI agents](docs/agents.md) — JSON CLI and MCP server
 - [PARITY.md](PARITY.md) / [KUBECTL_PARITY.md](KUBECTL_PARITY.md) —
   honest checklists of what's done and what isn't
