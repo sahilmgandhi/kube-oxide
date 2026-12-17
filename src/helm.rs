@@ -468,7 +468,8 @@ impl Renderer {
                     out.push_str(&value_to_string(&value));
                 }
                 Node::If { cond, then, els } => {
-                    if truthy(&self.eval(cond, ctx, root)?) {
+                    let value = self.eval_decl(cond, ctx, root)?;
+                    if truthy(&value) {
                         self.render_nodes(then, ctx, root, out)?;
                     } else {
                         self.render_nodes(els, ctx, root, out)?;
@@ -511,7 +512,7 @@ impl Renderer {
                     }
                 }
                 Node::With { expr, body, els } => {
-                    let value = self.eval(expr, ctx, root)?;
+                    let value = self.eval_decl(expr, ctx, root)?;
                     if truthy(&value) {
                         self.render_nodes(body, &value, root, out)?;
                     } else {
@@ -521,6 +522,18 @@ impl Renderer {
             }
         }
         Ok(())
+    }
+
+    fn eval_decl(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+        if let Some((var, rest)) = expr.split_once(":=") {
+            let var = var.trim();
+            if var.starts_with('$') && !var.contains(char::is_whitespace) {
+                let value = self.eval(rest.trim(), ctx, root)?;
+                set_var(var, value.clone());
+                return Ok(value);
+            }
+        }
+        self.eval(expr, ctx, root)
     }
 
     fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
