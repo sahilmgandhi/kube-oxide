@@ -18,6 +18,7 @@ pub struct Chart {
     pub values: Value,
     pub templates: Vec<(String, String)>, // path, content
     pub crds: Vec<String>,
+    pub files: Vec<(String, String)>,
     pub dir: PathBuf,
 }
 
@@ -83,6 +84,9 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     for (_, content) in crd_files {
         crds.push(content);
     }
+    let mut files = Vec::new();
+    collect_files(path, path, &mut files);
+    files.retain(|(rel, _)| !rel.starts_with("templates/") && !rel.starts_with("charts/"));
     Ok(Chart {
         name: get("name"),
         version: get("version"),
@@ -91,6 +95,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         values,
         templates,
         crds,
+        files,
         dir: path.to_path_buf(),
     })
 }
@@ -431,6 +436,19 @@ impl Renderer {
                             continue;
                         }
                     }
+                    // reassignment: $d = expr (Go templates; not ==)
+                    if let Some((var, expr)) = action.split_once('=') {
+                        let var = var.trim();
+                        if var.starts_with('$')
+                            && !var.contains('.')
+                            && !var.contains(char::is_whitespace)
+                            && !expr.starts_with('=')
+                        {
+                            let value = self.eval(expr.trim(), ctx, root)?;
+                            set_var(var, value);
+                            continue;
+                        }
+                    }
                     let value = self.eval(action, ctx, root)?;
                     out.push_str(&value_to_string(&value));
                 }
@@ -543,6 +561,12 @@ impl Renderer {
             .map(|a| self.eval_atom(a, ctx, root))
             .collect::<Result<_>>()?;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+        // pipeline value is the last argument: `2 | set $d "b"`,
+        // `$src | mergeOverwrite $dest`
+        let mut eff_args = args.clone();
+        if let Some(piped_value) = &piped {
+            eff_args.push(piped_value.clone());
+        }
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
@@ -687,21 +711,24 @@ impl Renderer {
                         .collect(),
                 ))
             }
-            "merge" | "mustMerge" => {
-                // Sprig merge: destination (first) wins.
-                let mut out = json!({});
-                for overlay in args[1..].iter().rev() {
-                    out = merge_values(&out, overlay);
+            "merge" | "mustMerge" | "mustMergeOverwrite" | "mergeOverwrite" => {
+                if eff_args.is_empty() || !eff_args.iter().all(Value::is_object) {
+                    bail!("error: {head} requires dict arguments");
                 }
-                out = merge_values(&out, &arg(0));
-                Ok(out)
-            }
-            "mustMergeOverwrite" | "mergeOverwrite" => {
-                let mut out = arg(0);
-                for overlay in &args[1..] {
-                    out = merge_values(&out, overlay);
+                if head.contains("Overwrite") {
+                    let mut out = eff_args[0].clone();
+                    for overlay in &eff_args[1..] {
+                        out = merge_values(&out, overlay);
+                    }
+                    Ok(out)
+                } else {
+                    // Sprig merge: destination (first) wins.
+                    let mut out = json!({});
+                    for overlay in eff_args[1..].iter().rev() {
+                        out = merge_values(&out, overlay);
+                    }
+                    Ok(merge_values(&out, &eff_args[0]))
                 }
-                Ok(out)
             }
             "deepCopy" | "mustDeepCopy" => Ok(last.clone()),
             "kindIs" => Ok(Value::Bool(match value_to_string(&arg(0)).as_str() {
@@ -753,16 +780,22 @@ impl Renderer {
                     .unwrap_or(Value::String(String::new())))
             }
             "set" => {
-                let mut out = arg(0);
+                if eff_args.len() != 3 || !eff_args[0].is_object() || !eff_args[1].is_string() {
+                    bail!("error: set requires a dict, a string key, and a value");
+                }
+                let mut out = eff_args[0].clone();
                 if let Some(obj) = out.as_object_mut() {
-                    obj.insert(value_to_string(&arg(1)), arg(2));
+                    obj.insert(value_to_string(&eff_args[1]), eff_args[2].clone());
                 }
                 Ok(out)
             }
             "unset" => {
-                let mut out = arg(0);
+                if eff_args.len() != 2 || !eff_args[0].is_object() || !eff_args[1].is_string() {
+                    bail!("error: unset requires a dict and a string key");
+                }
+                let mut out = eff_args[0].clone();
                 if let Some(obj) = out.as_object_mut() {
-                    obj.remove(&value_to_string(&arg(1)));
+                    obj.remove(&value_to_string(&eff_args[1]));
                 }
                 Ok(out)
             }
@@ -1231,20 +1264,53 @@ impl Renderer {
                     None => bail!("error: template \"{name}\" not defined"),
                 }
             }
+            ".Files.Get" => Ok(root
+                .get("Files")
+                .and_then(|f| f.get(&value_to_string(&arg(0))))
+                .cloned()
+                .unwrap_or(Value::String(String::new()))),
+            ".Files.Glob" => Ok(json!({})),
             _ if head.starts_with('.') || head.starts_with('$') => Ok(lookup(head, ctx, root)),
             _ if parts.len() == 1 => self.eval_atom(head, ctx, root),
             _ => bail!("error: function \"{head}\" not defined"),
         };
         // sprig set/unset/merge mutate the destination dict; write back
-        // when the destination is a variable ($d, not $d.field)
+        // when the destination is a variable, incl. ($d) and $d.sub.
+        // Aliasing ($e := $d) and .Values/$ destinations still do not
+        // propagate: values are clones, not Go reference maps.
         if matches!(
             head,
             "set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
         ) {
-            if let Some(var) = parts.get(1) {
-                if var.starts_with('$') && !var.contains('.') {
-                    if let Ok(value) = &result {
+            if let (Some(dest), Ok(value)) = (parts.get(1), &result) {
+                let dest = dest.trim_matches(|c| c == '(' || c == ')');
+                if dest.starts_with('$') && dest != "$" && !dest.starts_with("$.") {
+                    let (var, rest) = match dest.split_once('.') {
+                        Some((var, rest)) => (var, rest),
+                        None => (dest, ""),
+                    };
+                    if rest.is_empty() {
                         set_var(var, value.clone());
+                    } else if let Some(mut root_value) = get_var(var) {
+                        let mut cur = &mut root_value;
+                        let fields: Vec<&str> = rest.split('.').collect();
+                        for field in &fields[..fields.len() - 1] {
+                            if !cur.is_object() {
+                                *cur = json!({});
+                            }
+                            cur = cur
+                                .as_object_mut()
+                                .unwrap()
+                                .entry(field.to_string())
+                                .or_insert_with(|| json!({}));
+                        }
+                        if !cur.is_object() {
+                            *cur = json!({});
+                        }
+                        cur.as_object_mut()
+                            .unwrap()
+                            .insert(fields[fields.len() - 1].to_string(), value.clone());
+                        set_var(var, root_value);
                     }
                 }
             }
@@ -1567,16 +1633,6 @@ fn sha1_hex(input: &[u8]) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
-fn md5ish(text: &str) -> u128 {
-    // FNV-1a widened; only for template identity strings, not security.
-    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
-    for byte in text.bytes() {
-        hash ^= byte as u128;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
 fn now_rfc3339() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1631,6 +1687,7 @@ pub fn render_chart(
             "Description": chart.description,
         },
         "Capabilities": {"KubeVersion": {"Version": "v1.32.0"}},
+        "Files": chart.files.iter().map(|(p, c)| (p.clone(), Value::String(c.clone()))).collect::<serde_json::Map<_, _>>(),
         "Template": {"Name": "", "BasePath": format!("{}/templates", chart.name)},
     });
     let renderer = Renderer::new(chart);
@@ -1748,4 +1805,65 @@ pub fn decode_release_payload(data: &str) -> Option<Value> {
         .ok()?;
     let json_bytes = b64_decode(inner.trim());
     serde_json::from_slice(&json_bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(template: &str) -> Result<String> {
+        let renderer = Renderer {
+            defines: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        renderer.render(template, &json!({"Values": {"d": {"a": 1}}}))
+    }
+
+    #[test]
+    fn set_mutates_nested_and_parenthesized_destinations() {
+        assert_eq!(
+            render(r#"{{- $d := dict "sub" (dict) -}}{{- $_ := set $d.sub "b" 2 -}}{{$d.sub.b}}"#)
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            render(r#"{{- $d := dict -}}{{- $_ := set ($d) "b" 2 -}}{{$d.b}}"#).unwrap(),
+            "2"
+        );
+    }
+
+    #[test]
+    fn piped_value_and_source_forms_mutate() {
+        assert_eq!(
+            render(r#"{{- $d := dict -}}{{- $_ := 2 | set $d "b" -}}{{$d.b}}"#).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "a" 1 -}}{{- $s := dict "b" 2 -}}{{- $_ := $s | mergeOverwrite $d -}}{{$d.a}}-{{$d.b}}"#
+            )
+            .unwrap(),
+            "1-2"
+        );
+        assert_eq!(
+            render(r#"{{- $d := dict "b" 2 -}}{{- $_ := "b" | unset $d -}}{{$d.b}}"#).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn malformed_set_unset_merge_error_instead_of_silent_null() {
+        assert!(render(r#"{{- $d := dict -}}{{- $_ := set $d -}}"#).is_err());
+        assert!(render(r#"{{- $s := "x" -}}{{- $_ := set $s "b" 2 -}}"#).is_err());
+        assert!(render(r#"{{- $d := dict -}}{{- $_ := unset $d -}}"#).is_err());
+        assert!(render(r#"{{- $_ := mergeOverwrite "x" (dict) -}}"#).is_err());
+    }
+
+    #[test]
+    fn variable_reassignment() {
+        assert_eq!(
+            render(r#"{{- $d := dict -}}{{- $d = set $d "b" 2 -}}{{$d.b}}"#).unwrap(),
+            "2"
+        );
+    }
 }
