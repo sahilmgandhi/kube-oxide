@@ -9,16 +9,16 @@ flags (`-A`, `-n`, `--demo`, `--write`) work before or after the
 subcommand.
 
 ```sh
-kube-oxide resources                    # kinds, aliases, GVRs
-kube-oxide pulse                        # cluster health summary
-kube-oxide list po -A --filter name:web
-kube-oxide list deploy --raw            # include full objects
-kube-oxide describe pod web-abc         # describe text + events + object
-kube-oxide logs web-abc -n default --tail 100
-kube-oxide events --warnings-only
-kube-oxide sanitize                     # Popeye-style findings
-kube-oxide --write scale deploy web 3   # mutations need --write
-kube-oxide --demo list po               # no cluster needed
+k9s-oxide resources                    # kinds, aliases, GVRs
+k9s-oxide pulse                        # cluster health summary
+k9s-oxide list po -A --filter name:web
+k9s-oxide list deploy --raw            # include full objects
+k9s-oxide describe pod web-abc         # describe text + events + object
+k9s-oxide logs web-abc -n default --tail 100
+k9s-oxide events --warnings-only
+k9s-oxide sanitize                     # Popeye-style findings
+k9s-oxide --write scale deploy web 3   # mutations need --write
+k9s-oxide --demo list po               # no cluster needed
 ```
 
 Filters and resource names work like they do in the TUI: aliases
@@ -31,7 +31,7 @@ any other MCP client:
 {
   "mcpServers": {
     "kube-oxide": {
-      "command": "kube-oxide",
+      "command": "k9s-oxide",
       "args": ["mcp"]
     }
   }

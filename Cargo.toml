@@ -12,17 +12,36 @@ categories = ["command-line-utilities", "development-tools"]
 exclude = ["dist/", "docs/images/*.png", "scripts/__pycache__/", "PARITY.md", "AGENTS.md", "packaging/"]
 
 [[bin]]
-name = "kube-oxide"
+name = "k9s-oxide"
 path = "src/main.rs"
 
-# Short name, same binary: `ko` is to kube-oxide what `k` is to kubectl.
 [[bin]]
-name = "ko"
+name = "k9so"
 path = "src/main.rs"
 
 [[bin]]
 name = "kubectl-oxide"
 path = "src/bin/kubectl-oxide.rs"
+
+[[bin]]
+name = "ko-ctl"
+path = "src/bin/kubectl-oxide.rs"
+
+[[bin]]
+name = "helm-oxide"
+path = "src/bin/helm-oxide.rs"
+
+[[bin]]
+name = "h-o"
+path = "src/bin/helm-oxide.rs"
+
+[[bin]]
+name = "krew-oxide"
+path = "src/bin/krew-oxide.rs"
+
+[[bin]]
+name = "k-o"
+path = "src/bin/krew-oxide.rs"
 
 [dependencies]
 anyhow = "1"

@@ -3,7 +3,7 @@
 ## kubectl-oxide
 
 The repo also builds `kubectl-oxide`, a Rust port of kubectl
-(also reachable as `ko kubectl`). The full command surface works:
+(also reachable as `kubectl-oxide`). The full command surface works:
 get/describe/explain/top/events/auth, create/apply (client-side
 three-way and server-side)/delete/patch/scale/rollout/set/expose/
 run/autoscale/wait/diff/edit, logs/exec/attach/port-forward/cp/

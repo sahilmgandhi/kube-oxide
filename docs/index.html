@@ -37,10 +37,10 @@ footer{color:var(--muted);margin-top:48px;font-size:14px}
 <p class="tag">k9s and kubectl, in Rust. Same keybindings, same config files, much smaller and faster binaries.</p>
 
 <pre><code>cargo install kube-oxide
-kube-oxide --demo -A        # no cluster handy?
-kube-oxide -A               # all namespaces
-ko kubectl get po -A        # the kubectl port
-ko kubectl helm template rel ingress-nginx/ingress-nginx</code></pre>
+k9s-oxide --demo -A        # no cluster handy?
+k9s-oxide -A               # all namespaces
+ko-ctl get po -A        # the kubectl port
+helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
 
 <div class="grid">
 <div class="card"><h2>kube-oxide</h2><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — your existing k9s config just works.</p></div>
@@ -66,7 +66,7 @@ ko kubectl helm template rel ingress-nginx/ingress-nginx</code></pre>
 <h2>Pods view</h2>
 <img src="images/pods.svg" alt="kube-oxide pods view">
 <h2>Pulse</h2>
-<img src="images/pulse.svg" alt="kube-oxide pulse view">
+<img src="images/pulse.svg" alt="k9s-oxide pulse view">
 
 <p>What's done and what isn't is tracked honestly in
 <a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/PARITY.md">PARITY.md</a> and

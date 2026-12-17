@@ -17,8 +17,8 @@ you and isn't working here, that file will say so.
 
 ![Pods view](docs/images/pods.svg)
 
-The binary is `kube-oxide`, and it also builds as `ko` if you want
-the short form. Same program either way.
+Binaries: `k9s-oxide` (`k9so`), `kubectl-oxide` (`ko-ctl`),
+`helm-oxide` (`h-o`), and `krew-oxide` (`k-o`).
 
 ## Install
 
@@ -26,7 +26,8 @@ the short form. Same program either way.
 cargo install kube-oxide
 ```
 
-That gives you `kube-oxide` and the short form `ko`. Or build from
+That gives you `k9s-oxide`/`k9so`, `kubectl-oxide`/`ko-ctl`,
+`helm-oxide`/`h-o`, and `krew-oxide`/`k-o`. Or build from
 source with `cargo build --release`.
 
 ## Try it
@@ -34,15 +35,15 @@ source with `cargo build --release`.
 No cluster handy? Demo mode runs against built-in fake data:
 
 ```sh
-kube-oxide --demo -A
+k9s-oxide --demo -A
 ```
 
 Against a real cluster it uses your kubeconfig, same as kubectl:
 
 ```sh
-kube-oxide -A                              # all namespaces
-kube-oxide -n kube-system -c po
-kube-oxide --context my-ctx --readonly
+k9s-oxide -A                              # all namespaces
+k9s-oxide -n kube-system -c po
+k9s-oxide --context my-ctx --readonly
 ```
 
 `--readonly` is worth knowing about. It turns off everything that
