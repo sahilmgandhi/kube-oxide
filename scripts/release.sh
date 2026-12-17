@@ -22,3 +22,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
 done
 (cd dist && sha256sum *.tar.gz > SHA256SUMS 2>/dev/null || shasum -a 256 *.tar.gz > SHA256SUMS)
 ls -la dist
+
+# Publish: cargo + GitHub release in one go (run on your laptop).
+#   ./scripts/release.sh --publish
+if [ "${1:-}" = "--publish" ]; then
+  cargo publish
+  gh release create "v${VERSION}" dist/*.tar.gz dist/SHA256SUMS \
+    --title "v${VERSION}" \
+    --notes "kube-oxide v${VERSION}: k9s, kubectl, Helm, and Krew in Rust. cargo install kube-oxide"
+fi

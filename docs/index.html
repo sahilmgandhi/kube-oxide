@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0d1117">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kube-oxide — k9s, kubectl, helm, krew, in Rust</title>
-<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, 9 MB binary, millisecond startup, JSON CLI and MCP server.">
+<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, 11 MB binaries, millisecond startup, JSON CLI and MCP server.">
 <style>
 :root{color-scheme:dark only;--bg:#0d1117;--fg:#e6edf3;--muted:#8b949e;--accent:#39c5cf;--green:#3fb950;--card:#161b22;--border:#30363d}
 *{box-sizing:border-box}
@@ -54,7 +54,7 @@ helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
 <h2>Benchmarks</h2>
 <table>
 <tr><th>Metric</th><th>k9s v0.60.0</th><th>k9s-oxide</th></tr>
-<tr><td>Binary size</td><td>139.4 MB</td><td><strong>9.4 MB</strong></td></tr>
+<tr><td>Binary size</td><td>1311.4 MB</td><td><strong>11.4 MB</strong></td></tr>
 <tr><td>Startup</td><td>~89 ms</td><td><strong>~2.6 ms</strong></td></tr>
 <tr><td>First render, 10k pods</td><td>~2.9 s</td><td><strong>~0.65 s</strong></td></tr>
 </table>

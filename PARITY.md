@@ -15,7 +15,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ Watch-based live updates (list + resourceVersion watch, relist on error)
 - ✅ Polling fallback refresh (configurable, `-r/--refresh`, `r` manual)
 - ✅ Metrics columns (CPU/MEM for pods/nodes via metrics-server)
-- ✅ Benchmarks vs k9s (`scripts/benchmark.py`, results in README):
+- ✅ Benchmarks vs k9s (`scripts/benchmark.py`, results in docs/k9s-oxide.md):
   15× smaller binary, ~34× faster startup, ~4.5× faster 10k-pod
   first render, ~36% less RSS (mock apiserver, 2026-12-14)
 - ✅ Pagination/continue tokens (1000/page)
@@ -118,7 +118,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ kind integration script (`scripts/kind-test.sh`, manual; needs Docker) + KWOK e2e (`scripts/kwok-test.sh`): envtest apiserver + scheduler + KWOK fake kubelet, verified 2026-12-14 pods Running/logs/exec-shell/port-forward through real apiserver (found+fixed exec tty+stderr bug). Docker/kind/k3s/k0s/minikube-none all need containerd/iptables/setns, unavailable in this VM.
 - ✅ envtest script (`scripts/envtest.sh`) — verified 2026-12-14 vs real kube-apiserver v1.32.2 + etcd + controller-manager: list/describe/yaml/pulse/rbac/sanitize, cronjob trigger, scale/label/set-image/restart/watch all confirmed server-side. Pods Pending (no kubelet): logs/exec/port-forward untested. Docker/kind can't run in this VM (setns blocked, no CAP_SYS_ADMIN).
 - ✅ Renderer fixture tests (table-driven, 14 resource types)
-- ✅ Dockerfile + Homebrew formula; release build done 2026-12-14 (linux x86_64 tarball, sha256 in formula) — GitHub release publish is manual (connector has no create-release tool); other targets via scripts/release.sh where toolchains allow
+- ✅ Dockerfile + Homebrew formula; v0.1.0 published 2026-12-16 on crates.io and GitHub Releases; other targets via scripts/release.sh where toolchains allow
 - ✅ Service benchmark concurrent (200 req, 10 workers), plugin confirm enforced, logs since window (`1` cycles 1m/5m/15m/1h)
 - ⬜ No GitHub Actions for now (owner decision, 2026-12-14)
 

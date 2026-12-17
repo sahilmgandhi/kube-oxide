@@ -11,10 +11,10 @@ PARITY.md: nothing silently dropped.
       selectors (-l incl. in/notin), field selectors, --sort-by,
       --show-labels, --no-headers, -A, multiple types, `all`,
       type/name, --watch
-- [x] describe (shared with TUI describe + events)
+- [x] describe (dedicated per-kind printers + events)
 - [x] api-resources, api-versions (all group-versions)
 - [x] version, cluster-info
-- [x] explain (OpenAPI v2, field paths, --recursive one level)
+- [x] explain (OpenAPI v2, field paths, --recursive full depth)
 - [x] top pods/nodes (metrics API; clear error when absent)
 - [x] events
 - [x] auth can-i (SelfSubjectAccessReview), auth whoami
@@ -94,7 +94,7 @@ temp 0700/0600, cp tar member validation, table terminal-injection
 cleaning, URL segment encoding, drain wait/error propagation.
 
 Tools review round: conform matches full group/version/kind
-(schema field validation still not done), popeye WARN-first +
+(schema field validation done), popeye WARN-first +
 non-zero exit on warnings + registry-port image pinning,
 capacity uses allocatable + init-container/overhead accounting
 and skips terminal pods, tree strips secret payloads and

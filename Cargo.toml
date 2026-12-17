@@ -1,6 +1,6 @@
 [package]
 name = "kube-oxide"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, small fast binaries, plus an agent-friendly CLI/MCP surface"
