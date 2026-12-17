@@ -1271,7 +1271,9 @@ impl Renderer {
                             bail!("error: template include depth exceeded");
                         }
                         let mut out = String::new();
+                        let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
                         let result = self.render_nodes(body, &inner_ctx, root, &mut out);
+                        VARS.with(|v| *v.borrow_mut() = saved);
                         DEPTH.with(|d| d.set(d.get() - 1));
                         result?;
                         Ok(Value::String(out))
