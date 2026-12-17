@@ -16,7 +16,7 @@ medians of 7 runs, 2026-12-15):
 
 | Metric | kubectl | kubectl-oxide |
 |---|---|---|
-| Binary size | 56 MB | **8.8 MB** |
+| Binary size | 56 MB | **10.0 MB** |
 | `version --client` | ~59 ms | **~2.6 ms** |
 | `get po -A` | ~75 ms | **~13 ms** |
 
