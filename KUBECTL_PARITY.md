@@ -1,6 +1,6 @@
 # kubectl parity
 
-`kubectl-oxide` (also `ko kubectl`) is a Rust port of kubectl,
+`kubectl-oxide` (also `kubectl-oxide`) is a Rust port of kubectl,
 differential-tested against kubectl v1.32.2 on a real
 kube-apiserver (envtest + KWOK fake kubelet). Same rules as
 PARITY.md: nothing silently dropped.

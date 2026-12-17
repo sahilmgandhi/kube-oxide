@@ -542,7 +542,7 @@ impl Renderer {
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
-        match head {
+        let result = match head {
             "quote" => Ok(Value::String(format!(
                 "\"{}\"",
                 value_to_string(&last)
@@ -610,7 +610,10 @@ impl Renderer {
                     bail!("error: {}", value_to_string(&arg(0)))
                 }
             }
-            "printf" => Ok(Value::String(printf(&value_to_string(&arg(0)), &args[1..]))),
+            "printf" => Ok(Value::String(printf(
+                &value_to_string(&arg(0)),
+                if args.len() > 1 { &args[1..] } else { &[] },
+            ))),
             "toYaml" | "mustToYaml" => Ok(Value::String(
                 serde_yaml_ng::to_string(&last)
                     .unwrap_or_default()
@@ -1230,7 +1233,22 @@ impl Renderer {
             _ if head.starts_with('.') || head.starts_with('$') => Ok(lookup(head, ctx, root)),
             _ if parts.len() == 1 => self.eval_atom(head, ctx, root),
             _ => bail!("error: function \"{head}\" not defined"),
+        };
+        // sprig set/unset/merge mutate the destination dict; write back
+        // when the destination is a variable ($d, not $d.field)
+        if matches!(
+            head,
+            "set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
+        ) {
+            if let Some(var) = parts.get(1) {
+                if var.starts_with('$') && !var.contains('.') {
+                    if let Ok(value) = &result {
+                        set_var(var, value.clone());
+                    }
+                }
+            }
         }
+        result
     }
 
     fn eval_atom(&self, atom: &str, ctx: &Value, root: &Value) -> Result<Value> {

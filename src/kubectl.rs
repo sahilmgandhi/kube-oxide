@@ -6464,10 +6464,33 @@ async fn helm_load_chart_ref(chart_ref: &str) -> Result<crate::helm::Chart> {
     crate::helm::load_chart(path)
 }
 
+fn context_namespace(opts: &GlobalOpts) -> Option<String> {
+    let path = kubeconfig_path(opts);
+    let text = std::fs::read_to_string(path).ok()?;
+    let config: Value = serde_yaml_ng::from_str(&text).ok()?;
+    let current = opts.context.clone().or_else(|| {
+        config
+            .get("current-context")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    })?;
+    config
+        .get("contexts")?
+        .as_array()?
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(current.as_str()))?
+        .pointer("/context/namespace")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
 async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
-    let namespace = opts.namespace.clone().unwrap_or_else(|| "default".into());
+    let namespace = opts
+        .namespace
+        .clone()
+        .unwrap_or_else(|| context_namespace(opts).unwrap_or_else(|| "default".into()));
     match sub.as_str() {
         "template" | "lint" | "show" => {
             let chart_path = args.last().cloned().unwrap_or_default();

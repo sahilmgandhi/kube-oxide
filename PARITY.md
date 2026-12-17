@@ -179,7 +179,7 @@ are picked up (#4274).
 Non-interactive CLI (`list/get/describe/logs/events/pulse/sanitize/
 resources/scale/restart/delete`, JSON default, `-o yaml|table`,
 JSON errors + non-zero exit, global flags anywhere) and an MCP stdio
-server (`kube-oxide mcp`, read-only unless `--write`) sharing one
+server (`k9s-oxide mcp`, read-only unless `--write`) sharing one
 query layer (`src/agent.rs`).
 
 Adversarial review 2026-12-14 fixes: Secret values redacted in
