@@ -1,7 +1,5 @@
 # Scripting and AI agents
 
-## Scripting and AI agents
-
 Everything the TUI shows is also available without a terminal.
 Output is JSON by default (`-o yaml` and `-o table` work too),
 errors are JSON on stderr with a non-zero exit code, and global

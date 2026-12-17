@@ -27,15 +27,15 @@ If you know k9s, you know these. The short version:
 
 Describe (`d`) shows the object with its events:
 
-![Describe view](docs/images/describe.svg)
+![Describe view](images/describe.svg)
 
 Logs (`l`) stream with follow on:
 
-![Logs view](docs/images/logs.svg)
+![Logs view](images/logs.svg)
 
 And `:pulse` is the at-a-glance health check:
 
-![Pulse view](docs/images/pulse.svg)
+![Pulse view](images/pulse.svg)
 
 ## Benchmarks
 
@@ -108,7 +108,7 @@ Same idea, same keys, same `~/.config/k9s` files. The differences:
 a 9 MB binary instead of 139 MB, startup in milliseconds, and a
 scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
 server, read-only by default). What's missing or partial is tracked
-honestly in [PARITY.md](PARITY.md).
+honestly in [PARITY.md](../PARITY.md).
 
 ## FAQ
 

@@ -1,7 +1,8 @@
 # Security Policy
 
-kube-oxide is a Rust port of k9s, and `kubectl-oxide` is a Rust
-port of kubectl. Both talk to your Kubernetes API server with your
+kube-oxide ports k9s, kubectl, Helm, and Krew to Rust
+(`k9s-oxide`, `kubectl-oxide`, `helm-oxide`, `krew-oxide`).
+They talk to your Kubernetes API server with your
 kubeconfig credentials and can change cluster resources (delete,
 scale, edit, exec, port-forward) when you ask them to. In the TUI,
 `--readonly` turns all of that off. The CLI subcommands and the
@@ -28,3 +29,8 @@ in reports.
 ## Supported versions
 
 Only the latest release / `master` is supported.
+
+Helm and Krew downloads are HTTPS-only with checksum verification
+(chart digests, plugin sha256). Chart `.Files` access is confined
+to the chart directory. Krew plugins are executables installed
+under your Krew root; only install plugins you trust.

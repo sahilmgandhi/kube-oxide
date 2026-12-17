@@ -1,15 +1,12 @@
 # kubectl-oxide
 
-## kubectl-oxide
-
-The repo also builds `kubectl-oxide`, a Rust port of kubectl
-(also reachable as `kubectl-oxide`). The full command surface works:
+`kubectl-oxide` (`ko-ctl`) is a Rust port of kubectl. The full command surface works:
 get/describe/explain/top/events/auth, create/apply (client-side
 three-way and server-side)/delete/patch/scale/rollout/set/expose/
 run/autoscale/wait/diff/edit, logs/exec/attach/port-forward/cp/
 debug/proxy, cordon/drain/taint, config, completion, kustomize
 (patches, generators, replacements, components).
-[KUBECTL_PARITY.md](KUBECTL_PARITY.md) tracks the remaining gaps.
+[KUBECTL_PARITY.md](../KUBECTL_PARITY.md) tracks the remaining gaps.
 It is differential-tested against real kubectl on a real apiserver.
 
 ### kubectl benchmarks
@@ -27,7 +24,7 @@ Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.
 The `get` number includes the apiserver round trip for both.
 
-Extra tools in the same binary: `stern` (multi-pod log tail),
+Extra tools as subcommands: `stern` (multi-pod log tail),
 `tree` (ownership hierarchy), `capacity` (requests/limits per
 node), `ctx`/`ns` (context/namespace switching), `popeye`
 (cluster lint), `conform` (manifest validation), `kubecm merge`,
