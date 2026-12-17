@@ -4,21 +4,29 @@
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-A Rust port of [k9s](https://github.com/derailed/k9s), the terminal UI
-for Kubernetes. Same keybindings, same config files, much smaller and
-faster binary. If you use k9s or kubectl all day and want a lighter
-Kubernetes TUI, this is that.
+The Kubernetes tools you use every day, rewritten in Rust:
+[k9s](https://github.com/derailed/k9s), kubectl, Helm, and Krew,
+plus a handful of smaller tools, in one small crate. Same
+keybindings, same config files, much smaller and faster binaries.
+
+| Binary | Short | What it is |
+|---|---|---|
+| `k9s-oxide` | `k9so` | k9s terminal UI port |
+| `kubectl-oxide` | `ko-ctl` | kubectl port, plus extra tools below |
+| `helm-oxide` | `h-o` | Helm port: template, install, upgrade, repos |
+| `krew-oxide` | `k-o` | Krew plugin manager port |
+
+Extra tools ride along as `kubectl-oxide` subcommands: stern, tree,
+capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
+There's also a JSON CLI and MCP server for scripting and AI agents.
 
 This started as an experiment: how much of k9s can one generic engine
-cover, and what does that buy you? The answer so far is most of it.
-[PARITY.md](PARITY.md) tracks what's done, what's partial, and what
-isn't there yet, feature by feature. If something in k9s matters to
-you and isn't working here, that file will say so.
+cover, and what does that buy you? It kept growing. [PARITY.md](PARITY.md)
+and [KUBECTL_PARITY.md](KUBECTL_PARITY.md) track what's done, what's
+partial, and what isn't there yet, feature by feature. If something
+matters to you and isn't working here, those files will say so.
 
 ![Pods view](docs/images/pods.svg)
-
-Binaries: `k9s-oxide` (`k9so`), `kubectl-oxide` (`ko-ctl`),
-`helm-oxide` (`h-o`), and `krew-oxide` (`k-o`).
 
 ## Install
 
@@ -26,9 +34,8 @@ Binaries: `k9s-oxide` (`k9so`), `kubectl-oxide` (`ko-ctl`),
 cargo install kube-oxide
 ```
 
-That gives you `k9s-oxide`/`k9so`, `kubectl-oxide`/`ko-ctl`,
-`helm-oxide`/`h-o`, and `krew-oxide`/`k-o`. Or build from
-source with `cargo build --release`.
+That gives you all eight binaries above. Or build from source with
+`cargo build --release`.
 
 ## Try it
 
@@ -38,17 +45,19 @@ No cluster handy? Demo mode runs against built-in fake data:
 k9s-oxide --demo -A
 ```
 
-Against a real cluster it uses your kubeconfig, same as kubectl:
+Against a real cluster everything uses your kubeconfig, same as
+kubectl:
 
 ```sh
 k9s-oxide -A                              # all namespaces
-k9s-oxide -n kube-system -c po
-k9s-oxide --context my-ctx --readonly
+kubectl-oxide get pods -A
+helm-oxide template my-release ./chart
+krew-oxide search ctx
 ```
 
-`--readonly` is worth knowing about. It turns off everything that
-changes the cluster: delete, scale, edit, shell, plugins, all of it.
-Good for poking around production.
+`k9s-oxide --readonly` is worth knowing about. It turns off
+everything that changes the cluster: delete, scale, edit, shell,
+plugins, all of it. Good for poking around production.
 
 ## What's in here
 
@@ -80,10 +89,10 @@ mock apiserver. For a closer-to-real setup there are two scripts:
 
 `scripts/kind-test.sh` does the same against kind if you have
 Docker. See [AGENTS.md](AGENTS.md) for how work is organized here
-and [PARITY.md](PARITY.md) for the checklist.
+and the parity files for the checklists.
 
 ## License
 
-Apache-2.0, same as k9s. kube-oxide is a port; the design is
-Fernand Galiana's and the k9s contributors', and the credit for it
-is theirs.
+Apache-2.0. kube-oxide is a port of k9s, kubectl, Helm, and Krew;
+the designs are their authors' and contributors', and the credit
+for them is theirs.
