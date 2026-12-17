@@ -2,6 +2,7 @@
 # Build release tarballs for linux/macOS (amd64/arm64) where toolchains allow.
 set -euo pipefail
 VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
+rm -rf dist
 mkdir -p dist
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
