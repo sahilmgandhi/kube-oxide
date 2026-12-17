@@ -7328,6 +7328,19 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                     bail!("error: cloning krew index failed");
                 }
             }
+            // also pull custom indexes
+            if let Ok(entries) = std::fs::read_dir(root.join("index")) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if dir.is_dir() && dir != index_dir && dir.join(".git").exists() {
+                        let _ = tokio::process::Command::new("git")
+                            .args(["-C", &dir.to_string_lossy(), "pull", "--ff-only"])
+                            .env_remove("KUBE_OXIDE_TOKEN")
+                            .status()
+                            .await;
+                    }
+                }
+            }
             println!("Updated the local copy of plugin index.");
             Ok(())
         }
