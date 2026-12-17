@@ -30,7 +30,7 @@ any other MCP client:
 ```json
 {
   "mcpServers": {
-    "kube-oxide": {
+    "k9s-oxide": {
       "command": "k9s-oxide",
       "args": ["mcp"]
     }

@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
         }
         Some(Sub::Version) => {
             println!(
-                "kube-oxide {} (k9s port; upstream parity target: k9s master)",
+                "k9s-oxide {} (k9s port; upstream parity target: k9s master)",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -208,7 +208,7 @@ fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
 
 fn print_info(cli: &Cli) {
     let cfg = AppConfig::load();
-    println!("kube-oxide {}", env!("CARGO_PKG_VERSION"));
+    println!("k9s-oxide {}", env!("CARGO_PKG_VERSION"));
     println!(
         "Config:  {}",
         cfg.config_path
@@ -299,7 +299,7 @@ async fn run(cli: Cli) -> Result<()> {
         {
             let _ = writeln!(
                 file,
-                "kube-oxide {} starting (logLevel={})",
+                "k9s-oxide {} starting (logLevel={})",
                 env!("CARGO_PKG_VERSION"),
                 cli.log_level.as_deref().unwrap_or("info")
             );
@@ -525,7 +525,7 @@ async fn event_loop(
         // Pane/window title for multiplexers (tmux, cmux, Rex):
         // context + view + namespace, updated only on change.
         let title = format!(
-            "kube-oxide {} {} {}",
+            "k9s-oxide {} {} {}",
             app.context_name,
             app.title(),
             match &app.scope {
@@ -1480,7 +1480,7 @@ async fn shell_or_attach(
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     println!(
-        "\r\n{} {ns}/{name}{} — exit the shell to return to kube-oxide\r",
+        "\r\n{} {ns}/{name}{} — exit the shell to return to k9s-oxide\r",
         if attach { "Attaching to" } else { "Shell in" },
         container
             .as_ref()

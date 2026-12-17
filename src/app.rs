@@ -2439,7 +2439,7 @@ pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
 
 pub fn help_lines() -> Vec<String> {
     [
-        "kube-oxide key bindings (k9s-compatible subset; see PARITY.md)",
+        "k9s-oxide key bindings (k9s-compatible subset; see PARITY.md)",
         "",
         "  :              command mode (e.g. :po, :deploy, :ns, :ctx, :quit)",
         "  /              filter (substring, or label=value, or -l label=value)",

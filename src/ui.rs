@@ -315,8 +315,8 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     if !app.logoless && area.width >= 115 {
         let logo = [
             "",
-            "█▄▀ █ █ █▀▄ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀",
-            "█ █ █▄█ █▄█ █▄▄   █▄█ █ █ █ █▄█ █▄▄",
+            "█▄▀ █▀█ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀",
+            "█ █ ▄▄█ ▄▄█   █▄█ █ █ █ █▄█ █▄▄",
             "",
             "",
         ];
@@ -559,7 +559,7 @@ fn draw_text_wrap(
 fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
     let mut crumbs = vec![app.context_name.clone()];
     if app.context_name.is_empty() {
-        crumbs[0] = "kube-oxide".into();
+        crumbs[0] = "k9s-oxide".into();
     }
     crumbs.push(app.scope.label());
     crumbs.push(app.title().to_lowercase());
@@ -782,7 +782,7 @@ fn draw_splash(frame: &mut Frame) {
     };
     let text = vec![
         Line::from(Span::styled(
-            "kube-oxide",
+            "k9s-oxide",
             Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),

@@ -9,13 +9,13 @@
 <text x="14" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">Cluster: </text>
 <text x="95" y="47" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
 <text x="392" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;d&gt; describe  &lt;y&gt; yaml     &lt;e&gt; edit   &lt;l&gt; logs        </text>
-<text x="878" y="47" fill="rgb(0, 255, 255)" xml:space="preserve">█▄▀ █ █ █▀▄ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀</text>
+<text x="878" y="47" fill="rgb(0, 255, 255)" xml:space="preserve">█▄▀ █▀█ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀</text>
 <text x="14" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">Namespace: </text>
 <text x="113" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">all</text>
 <text x="140" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">  K8s Rev: </text>
 <text x="239" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">demo             </text>
 <text x="392" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;s&gt; scale     &lt;0&gt; all ns   &lt;r&gt; refresh                </text>
-<text x="878" y="65" fill="rgb(0, 255, 255)" xml:space="preserve">█ █ █▄█ █▄█ █▄▄   █▄█ █ █ █ █▄█ █▄▄</text>
+<text x="878" y="65" fill="rgb(0, 255, 255)" xml:space="preserve">█ █ ▄▄█ ▄▄█   █▄█ █ █ █ █▄█ █▄▄</text>
 <text x="14" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">Mode: </text>
 <text x="68" y="83" fill="rgb(0, 205, 0)" xml:space="preserve">demo</text>
 <text x="392" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;ctrl-d&gt; delete            &lt;esc&gt; back                 </text>

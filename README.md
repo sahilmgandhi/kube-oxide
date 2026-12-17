@@ -52,7 +52,7 @@ Good for poking around production.
 
 ## What's in here
 
-- [kube-oxide](docs/kube-oxide.md) — the k9s TUI port: keys,
+- [k9s-oxide](docs/k9s-oxide.md) — the k9s TUI port: keys,
   benchmarks, multiplexers, configuration
 - [kubectl-oxide](docs/kubectl-oxide.md) — the kubectl port
 - [Extra tools](docs/tools.md) — stern, tree, capacity, ctx/ns,

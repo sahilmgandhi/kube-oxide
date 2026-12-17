@@ -9,13 +9,13 @@
 <text x="14" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">Cluster: </text>
 <text x="95" y="47" fill="rgb(255, 255, 255)" xml:space="preserve">demo                             </text>
 <text x="392" y="47" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;d&gt; describe  &lt;y&gt; yaml     &lt;e&gt; edit   &lt;l&gt; logs        </text>
-<text x="878" y="47" fill="rgb(0, 255, 255)" xml:space="preserve">█▄▀ █ █ █▀▄ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀</text>
+<text x="878" y="47" fill="rgb(0, 255, 255)" xml:space="preserve">█▄▀ █▀█ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀</text>
 <text x="14" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">Namespace: </text>
 <text x="113" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">all</text>
 <text x="140" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">  K8s Rev: </text>
 <text x="239" y="65" fill="rgb(255, 255, 255)" xml:space="preserve">demo             </text>
 <text x="392" y="65" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;s&gt; scale     &lt;0&gt; all ns   &lt;r&gt; refresh                </text>
-<text x="878" y="65" fill="rgb(0, 255, 255)" xml:space="preserve">█ █ █▄█ █▄█ █▄▄   █▄█ █ █ █ █▄█ █▄▄</text>
+<text x="878" y="65" fill="rgb(0, 255, 255)" xml:space="preserve">█ █ ▄▄█ ▄▄█   █▄█ █ █ █ █▄█ █▄▄</text>
 <text x="14" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">Mode: </text>
 <text x="68" y="83" fill="rgb(0, 205, 0)" xml:space="preserve">demo</text>
 <text x="392" y="83" fill="rgb(128, 128, 128)" xml:space="preserve">&lt;ctrl-d&gt; delete            &lt;esc&gt; back                 </text>
@@ -44,7 +44,7 @@
 <text x="23" y="173" fill="rgb(255, 255, 255)" xml:space="preserve">  default         web-7d9c4b6f8-abc12          1/1        Running                      0          12m        48Mi       2h        </text>
 <text x="1193" y="173" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="191" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
-<text x="23" y="191" fill="rgb(255, 255, 255)" xml:space="preserve">  default         web-7d9c4b6f8-def34          1/1        Running                      1          n/a        n/a        1h        </text>
+<text x="23" y="191" fill="rgb(255, 255, 255)" xml:space="preserve">  default         web-7d9c4b6f8-def34          1/1        Running                      1          n/a        n/a        1h58m     </text>
 <text x="1193" y="191" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="209" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
 <text x="23" y="209" fill="rgb(255, 255, 255)" xml:space="preserve">  kube-system     coredns-6f6b679f8f-jkl78     1/1        Running                      0          n/a        n/a        10d       </text>
@@ -55,7 +55,7 @@
 <text x="14" y="245" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
 <text x="23" y="245" fill="rgb(255, 255, 255)" xml:space="preserve">  prod            worker-0                     0/1        </text>
 <text x="545" y="245" fill="rgb(205, 205, 0)" xml:space="preserve">ContainerCreating           </text>
-<text x="797" y="245" fill="rgb(255, 255, 255)" xml:space="preserve"> 0          n/a        n/a        3m        </text>
+<text x="797" y="245" fill="rgb(255, 255, 255)" xml:space="preserve"> 0          n/a        n/a        3m2s      </text>
 <text x="1193" y="245" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
 <text x="14" y="263" fill="rgb(220, 220, 220)" xml:space="preserve">│</text>
 <text x="1193" y="263" fill="rgb(0, 255, 255)" xml:space="preserve">│</text>
