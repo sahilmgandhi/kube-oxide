@@ -234,9 +234,9 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(42),
-            Constraint::Min(20),
-            Constraint::Length(36),
+            Constraint::Length(38),
+            Constraint::Min(42),
+            Constraint::Length(33),
         ])
         .split(area);
 
@@ -435,13 +435,22 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                 {
                     *name_cell = format!("✓ {name_cell}");
                 }
-                // Custom views: subset/reorder cells to chosen columns.
+                // Custom views: subset/reorder cells to chosen columns;
+                // JSONPath columns (`NAME:.metadata.name`) read the object.
                 let full = columns_for(&app.def, app.all_namespaces());
                 let wanted = app.columns();
-                if wanted.len() != full.len() {
+                if wanted.len() != full.len() || wanted.iter().any(|c| !full.contains(&c.as_str()))
+                {
+                    let view = app.custom_view().cloned();
                     cells = wanted
                         .iter()
                         .map(|col| {
+                            if let Some(view) = &view
+                                && let Some(i) = view.columns.iter().position(|c| c == col)
+                                && let Some(Some(expr)) = view.column_exprs.get(i)
+                            {
+                                return jsonpath_cell(obj, expr);
+                            }
                             full.iter()
                                 .position(|c| c == col)
                                 .and_then(|idx| cells.get(idx).cloned())
@@ -486,9 +495,10 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             "MESSAGE" | "ISSUE" => Constraint::Min(42),
             "PATH" | "XRAY" => Constraint::Min(30),
             "OBJECT" | "IMAGE" | "POD" => Constraint::Min(20),
-            "RESOURCE" | "LEVEL" => Constraint::Length(12),
+            "RESOURCE" => Constraint::Min(22),
+            "LEVEL" => Constraint::Length(12),
             "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
-            "STATUS" => Constraint::Length(28),
+            "STATUS" => Constraint::Min(18),
             "CPU" | "MEM" => Constraint::Length(10),
             _ => Constraint::Length(14),
         })
@@ -510,6 +520,50 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_stateful_widget(table, area, &mut state);
     app.table_offset.set(state.offset());
+}
+
+/// Minimal JSONPath for views.yaml columns: `.a.b`, `.a[0].b`,
+/// `.a['key']`.
+fn jsonpath_cell(obj: &serde_json::Value, expr: &str) -> String {
+    let mut cur = obj;
+    let mut rest = expr.trim().trim_start_matches('$');
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            let key = &r[..end];
+            if key.is_empty() {
+                return String::new();
+            }
+            match cur.get(key) {
+                Some(v) => cur = v,
+                None => return String::new(),
+            }
+            rest = &r[end..];
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let Some(end) = r.find(']') else {
+                return String::new();
+            };
+            let inner = r[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+            match inner.parse::<usize>() {
+                Ok(i) => match cur.get(i) {
+                    Some(v) => cur = v,
+                    None => return String::new(),
+                },
+                Err(_) => match cur.get(inner) {
+                    Some(v) => cur = v,
+                    None => return String::new(),
+                },
+            }
+            rest = &r[end + 1..];
+        } else {
+            return String::new();
+        }
+    }
+    match cur {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn status_col(app: &App) -> usize {
@@ -612,9 +666,17 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Text {
-            searching, search, ..
+            title,
+            searching,
+            search,
+            ..
         } => {
-            if *searching {
+            if title == "Help" && !*searching {
+                Line::from(Span::styled(
+                    "<esc/q> back <j/k> scroll </> search",
+                    Style::default().fg(dim()),
+                ))
+            } else if *searching {
                 Line::from(vec![
                     Span::styled("/", Style::default().fg(accent())),
                     Span::raw(search.clone()),

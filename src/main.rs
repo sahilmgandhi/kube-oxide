@@ -27,11 +27,15 @@ async fn main() -> Result<()> {
         Some(Sub::Kubectl { ref args }) => {
             std::process::exit(kube_oxide::kubectl::run(args.clone()).await);
         }
-        Some(Sub::Version) => {
-            println!(
-                "k9s-oxide {} (k9s port; upstream parity target: k9s master)",
-                env!("CARGO_PKG_VERSION")
-            );
+        Some(Sub::Version { short }) => {
+            if short {
+                println!("k9s-oxide {}", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!(
+                    "k9s-oxide {} (k9s port; upstream parity target: k9s master)",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
             return Ok(());
         }
         Some(Sub::Info) => {
@@ -48,12 +52,20 @@ async fn main() -> Result<()> {
                 "elvish" => clap_complete::Shell::Elvish,
                 other => anyhow::bail!("unknown shell {other} (bash|zsh|fish|powershell|elvish)"),
             };
-            clap_complete::generate(
-                shell,
-                &mut Cli::command(),
-                "kube-oxide",
-                &mut std::io::stdout(),
-            );
+            // Register under the invoked name (k9s-oxide or k9so).
+            let bin = std::env::args()
+                .next()
+                .and_then(|a| {
+                    std::path::Path::new(&a)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+                .filter(|s| s == "k9so" || s == "k9s-oxide")
+                .unwrap_or_else(|| "k9s-oxide".into());
+            let mut cmd = Cli::command();
+            let static_bin: &'static str = if bin == "k9so" { "k9so" } else { "k9s-oxide" };
+            cmd = cmd.name(static_bin).bin_name(static_bin);
+            clap_complete::generate(shell, &mut cmd, bin, &mut std::io::stdout());
             return Ok(());
         }
         Some(_) => {
@@ -167,43 +179,187 @@ fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
     match output {
         "json" => println!("{}", serde_json::to_string_pretty(value)?),
         "yaml" => print!("{}", serde_yaml_ng::to_string(value)?),
-        "table" => {
-            if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
-                for item in items {
-                    let cols = item
-                        .get("columns")
-                        .and_then(|c| c.as_object())
-                        .map(|m| {
-                            m.values()
-                                .filter_map(|v| v.as_str())
-                                .collect::<Vec<_>>()
-                                .join("  ")
-                        })
-                        .unwrap_or_default();
-                    // Cluster-controlled text: strip escapes so a
-                    // crafted object name can't inject terminal codes
-                    // into whoever reads this table.
-                    println!(
-                        "{}/{}  {}",
-                        kube_oxide::ui::clean_text(item["namespace"].as_str().unwrap_or("")),
-                        kube_oxide::ui::clean_text(item["name"].as_str().unwrap_or("")),
-                        kube_oxide::ui::clean_text(&cols)
-                    );
-                }
-            } else if let Some(lines) = value.get("lines").and_then(|v| v.as_array()) {
-                for line in lines {
-                    println!(
-                        "{}",
-                        kube_oxide::ui::clean_text(line.as_str().unwrap_or(""))
-                    );
-                }
-            } else {
-                println!("{}", serde_json::to_string_pretty(value)?);
-            }
-        }
+        "table" => print_table(value),
         other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
     }
     Ok(())
+}
+
+/// `-o table` for every agent shape (list/events/resources/findings/
+/// pulse/get/describe/logs), never raw JSON (#23). Cluster-controlled
+/// text is cleaned so crafted names can't inject terminal codes.
+fn print_table(value: &serde_json::Value) {
+    use serde_json::Value;
+    let cell = |v: Option<&Value>| -> String {
+        let s = match v {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        kube_oxide::ui::clean_text(&s)
+    };
+    let render = |headers: Vec<String>, rows: Vec<Vec<String>>| {
+        let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+        for row in &rows {
+            for (i, c) in row.iter().enumerate() {
+                if i < widths.len() {
+                    widths[i] = widths[i].max(c.chars().count());
+                }
+            }
+        }
+        let line = |row: &[String]| {
+            row.iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c:<width$}", width = widths.get(i).copied().unwrap_or(0)))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_string()
+        };
+        println!("{}", line(&headers));
+        for row in &rows {
+            println!("{}", line(row));
+        }
+    };
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(items) = arr("items") {
+        // list: column_order from agent, no duplicated name/namespace.
+        let headers: Vec<String> = value
+            .get("column_order")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["NAMESPACE".into(), "NAME".into()]);
+        let rows = items
+            .iter()
+            .map(|item| {
+                headers
+                    .iter()
+                    .map(|h| {
+                        let key = h.to_lowercase();
+                        if key == "name" || key == "namespace" {
+                            cell(item.get(&key))
+                        } else {
+                            cell(item.get("columns").and_then(|c| c.get(&key)))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(events) = arr("events") {
+        let headers = [
+            "NAMESPACE",
+            "TYPE",
+            "REASON",
+            "OBJECT",
+            "COUNT",
+            "LAST SEEN",
+            "MESSAGE",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = events
+            .iter()
+            .map(|e| {
+                vec![
+                    cell(e.get("namespace")),
+                    cell(e.get("type")),
+                    cell(e.get("reason")),
+                    match (cell(e.get("object_kind")), cell(e.get("object"))) {
+                        (k, n) if !k.is_empty() => format!("{}/{n}", k.to_lowercase()),
+                        (_, n) => n,
+                    },
+                    cell(e.get("count")),
+                    cell(e.get("last_seen")),
+                    cell(e.get("message")),
+                ]
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(resources) = arr("resources") {
+        let headers = [
+            "RESOURCE",
+            "GROUP",
+            "VERSION",
+            "KIND",
+            "NAMESPACED",
+            "ALIASES",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = resources
+            .iter()
+            .map(|r| {
+                [
+                    "resource",
+                    "group",
+                    "version",
+                    "kind",
+                    "namespaced",
+                    "aliases",
+                ]
+                .iter()
+                .map(|k| cell(r.get(k)))
+                .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(findings) = arr("findings") {
+        let headers = ["NAMESPACE", "POD", "CONTAINER", "SEVERITY", "ISSUE"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let rows = findings
+            .iter()
+            .map(|f| {
+                ["namespace", "pod", "container", "severity", "issue"]
+                    .iter()
+                    .map(|k| cell(f.get(k)))
+                    .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(lines) = arr("lines") {
+        for line in lines {
+            println!("{}", cell(Some(line)));
+        }
+    } else if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
+        println!("{}", kube_oxide::ui::clean_text(text));
+    } else if let Some(obj) = value.as_object() {
+        // pulse / get / misc: key-value table, nested flattened one level.
+        let mut rows = Vec::new();
+        for (k, v) in obj {
+            match v {
+                Value::Object(inner) => {
+                    for (ik, iv) in inner {
+                        rows.push(vec![format!("{k}.{ik}"), cell(Some(iv))]);
+                    }
+                }
+                Value::Array(_) => rows.push(vec![
+                    k.clone(),
+                    format!("[{} items]", v.as_array().map(|a| a.len()).unwrap_or(0)),
+                ]),
+                _ => rows.push(vec![k.clone(), cell(Some(v))]),
+            }
+        }
+        render(vec!["KEY".into(), "VALUE".into()], rows);
+    } else {
+        println!("{}", cell(Some(value)));
+    }
 }
 
 fn print_info(cli: &Cli) {
@@ -214,7 +370,10 @@ fn print_info(cli: &Cli) {
         cfg.config_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "none found (checked kube-oxide/ then k9s/ XDG dirs)".into())
+            .unwrap_or_else(|| {
+                "none found (checked K9S_CONFIG_DIR, kube-oxide/ then k9s/ XDG and macOS dirs)"
+                    .into()
+            })
     );
     println!(
         "Aliases: {}",
@@ -398,6 +557,7 @@ async fn run(cli: Cli) -> Result<()> {
     app.hotkeys = cfg.hotkeys.clone();
     app.views = cfg.views.clone();
     app.keybindings = cfg.keybindings.clone();
+    app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
     app.splash = !cli.splashless && !cfg.splashless;
     app.palette = if cli.invert {
         cfg.palette.inverted()
@@ -516,6 +676,7 @@ async fn event_loop(
             app.hotkeys = cfg.hotkeys.clone();
             app.views = cfg.views.clone();
             app.keybindings = cfg.keybindings.clone();
+            app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
             app.favorite_namespaces = cfg.favorite_namespaces.clone();
             app.workload_resources = cfg.workload_resources.clone();
             app.palette = cfg.palette;
@@ -1913,8 +2074,8 @@ async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Normal");
             let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-            let message = event.get("message").and_then(|v| v.as_str()).unwrap_or("");
-            let count = event.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+            let message = kube_oxide::resource::event_message(event).unwrap_or("");
+            let count = kube_oxide::resource::event_count(event).unwrap_or(1);
             lines.push(format!("  {kind} {reason} x{count}: {message}"));
         }
     }
@@ -2355,7 +2516,20 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
             let events = list_or_demo(runtime, "", "v1", "events", ns.as_deref()).await;
             let running = pods
                 .iter()
-                .filter(|p| p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+                .filter(|p| {
+                    if p.pointer("/status/phase").and_then(|v| v.as_str()) != Some("Running") {
+                        return false;
+                    }
+                    match p
+                        .pointer("/status/containerStatuses")
+                        .and_then(|v| v.as_array())
+                    {
+                        Some(s) if !s.is_empty() => s
+                            .iter()
+                            .all(|c| c.get("ready").and_then(|v| v.as_bool()) == Some(true)),
+                        _ => true,
+                    }
+                })
                 .count();
             let warnings = events
                 .iter()

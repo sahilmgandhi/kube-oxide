@@ -7,10 +7,10 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "kube-oxide",
+    name = "k9s-oxide",
     version,
     about = "A graphical CLI for your Kubernetes cluster management.",
-    long_about = "kube-oxide is a Rust port of k9s: a CLI to view and manage your Kubernetes clusters."
+    long_about = "k9s-oxide is a Rust port of k9s: a CLI to view and manage your Kubernetes clusters."
 )]
 pub struct Cli {
     /// Specify the default refresh rate as a float (sec)
@@ -54,7 +54,7 @@ pub struct Cli {
     pub command: Option<String>,
 
     /// Sets readOnly mode by overriding readOnly configuration setting
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "write")]
     pub readonly: bool,
 
     /// Sets write mode by overriding the readOnly configuration setting
@@ -70,7 +70,7 @@ pub struct Cli {
     pub kubeconfig: Option<String>,
 
     /// The length of time to wait before giving up on a single server request
-    #[arg(long = "request-timeout", value_name = "DURATION")]
+    #[arg(long = "request-timeout", value_name = "DURATION", global = true)]
     pub request_timeout: Option<String>,
 
     /// The name of the kubeconfig context to use
@@ -78,11 +78,11 @@ pub struct Cli {
     pub context: Option<String>,
 
     /// The name of the kubeconfig cluster to use
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub cluster: Option<String>,
 
     /// The name of the kubeconfig user to use
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub user: Option<String>,
 
     /// If present, the namespace scope for this CLI request
@@ -90,36 +90,36 @@ pub struct Cli {
     pub namespace: Option<String>,
 
     /// Username to impersonate for the operation
-    #[arg(long = "as", value_name = "USER")]
+    #[arg(long = "as", value_name = "USER", global = true)]
     pub impersonate: Option<String>,
 
     /// Group to impersonate for the operation
-    #[arg(long = "as-group", value_name = "GROUP")]
+    #[arg(long = "as-group", value_name = "GROUP", global = true)]
     pub impersonate_group: Vec<String>,
 
     /// If true, the server's caCertFile will not be checked for validity
-    #[arg(long = "insecure-skip-tls-verify")]
+    #[arg(long = "insecure-skip-tls-verify", global = true)]
     pub insecure_skip_tls_verify: bool,
 
     /// Path to a cert file for the certificate authority
-    #[arg(long = "certificate-authority", value_name = "PATH")]
+    #[arg(long = "certificate-authority", value_name = "PATH", global = true)]
     pub certificate_authority: Option<String>,
 
     /// Path to a client key file for TLS
-    #[arg(long = "client-key", value_name = "PATH")]
+    #[arg(long = "client-key", value_name = "PATH", global = true)]
     pub client_key: Option<String>,
 
     /// Path to a client certificate file for TLS
-    #[arg(long = "client-certificate", value_name = "PATH")]
+    #[arg(long = "client-certificate", value_name = "PATH", global = true)]
     pub client_certificate: Option<String>,
 
     /// Bearer token for authentication to the API server
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub token: Option<String>,
 
     /// File containing a bearer token (preferred over --token,
     /// which is visible in process listings; or KUBE_OXIDE_TOKEN)
-    #[arg(long = "token-file", value_name = "PATH")]
+    #[arg(long = "token-file", value_name = "PATH", global = true)]
     pub token_file: Option<String>,
 
     /// Reveal Secret values in agent commands (redacted by default)
@@ -144,7 +144,11 @@ pub enum Sub {
         args: Vec<String>,
     },
     /// Print version information
-    Version,
+    Version {
+        /// Short version output
+        #[arg(short = 's', long = "short")]
+        short: bool,
+    },
     /// Print runtime info (config, log and data locations)
     Info,
     /// Generate shell completions

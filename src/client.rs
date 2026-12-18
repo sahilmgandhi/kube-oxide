@@ -66,6 +66,101 @@ pub fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
     out
 }
 
+/// Run a kubeconfig exec credential plugin exactly once and fold the
+/// result into the config. kube-rs otherwise invokes it repeatedly
+/// while building the client (auth layer + TLS identity), which is
+/// ~1s+ per extra `aws eks get-token` run (issue #8).
+/// Trade-off: the token is not auto-refreshed on expiry in a
+/// long-running process; restart/reconnect after it expires.
+fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
+    let Some(exec) = config.auth_info.exec.take() else {
+        return Ok(());
+    };
+    // Explicit token / client cert already wins; don't run the plugin.
+    if config.auth_info.token.is_some()
+        || config.auth_info.client_certificate_data.is_some()
+        || config.auth_info.client_certificate.is_some()
+    {
+        return Ok(());
+    }
+    let command = exec
+        .command
+        .clone()
+        .ok_or_else(|| anyhow!("exec credential plugin: command must be specified"))?;
+    let mut cmd = std::process::Command::new(&command);
+    cmd.args(exec.args.clone().unwrap_or_default());
+    if let Some(env) = &exec.env {
+        for pair in env {
+            for (k, v) in pair {
+                cmd.env(k, v);
+            }
+        }
+    }
+    if exec.provide_cluster_info {
+        let info = serde_json::json!({
+            "kind": "ExecCredential",
+            "apiVersion": exec.api_version.clone().unwrap_or_else(|| "client.authentication.k8s.io/v1".into()),
+            "spec": {"cluster": {"server": config.cluster_url.to_string()}}
+        });
+        cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "auth exec command '{command}' failed with status {}",
+            out.status
+        ));
+    }
+    let cred: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| anyhow!("failed to parse exec credential output: {e}"))?;
+    let status = cred
+        .get("status")
+        .ok_or_else(|| anyhow!("exec-plugin response did not contain a status"))?;
+    if let (Some(cert), Some(key)) = (
+        status.get("clientCertificateData").and_then(Value::as_str),
+        status.get("clientKeyData").and_then(Value::as_str),
+    ) {
+        // kubeconfig *-data fields are base64 PEM; ExecCredential
+        // returns raw PEM, so encode to match.
+        config.auth_info.client_certificate_data = Some(base64_encode(cert.as_bytes()));
+        config.auth_info.client_key_data = Some(base64_encode(key.as_bytes()).into());
+    } else if let Some(token) = status.get("token").and_then(Value::as_str) {
+        config.auth_info.token = Some(token.to_string().into());
+    } else {
+        return Err(anyhow!(
+            "exec-plugin response contained neither token nor client certificate"
+        ));
+    }
+    Ok(())
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 impl KubeClient {
     pub async fn connect(cli: &Cli) -> Result<Self> {
         // kube-rs reads KUBECONFIG itself; honor --kubeconfig by pointing it
@@ -145,6 +240,7 @@ impl KubeClient {
         if let Some(path) = &cli.client_key {
             config.auth_info.client_key = Some(path.clone());
         }
+        resolve_exec_auth_once(&mut config)?;
         let cluster_url = config.cluster_url.to_string();
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config).context("building kubernetes client")?;
@@ -208,6 +304,11 @@ impl KubeClient {
         let req = Request::builder()
             .method(Method::PATCH)
             .uri(path)
+            .header("accept", "application/json")
+            .header(
+                "user-agent",
+                concat!("kube-oxide/", env!("CARGO_PKG_VERSION")),
+            )
             .header("content-type", content_type)
             .body(body)?;
         let value: Value = self.client.request(req).await?;
@@ -215,7 +316,14 @@ impl KubeClient {
     }
 
     async fn request_json(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let mut builder = Request::builder().method(method).uri(path);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("accept", "application/json")
+            .header(
+                "user-agent",
+                concat!("kube-oxide/", env!("CARGO_PKG_VERSION")),
+            );
         let req = match body {
             Some(body) => {
                 builder = builder.header("content-type", "application/json");

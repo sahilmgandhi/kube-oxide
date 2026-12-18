@@ -2,10 +2,13 @@
 //! Configuration: reads k9s's own config files so an existing k9s setup
 //! carries over.
 //!
-//! Paths (XDG, like k9s):
-//! - config:  `$XDG_CONFIG_HOME/k9s/config.yaml`   (fallback `~/.config/k9s/`)
-//! - aliases: `$XDG_DATA_HOME/k9s/aliases.yaml`    (fallback `~/.local/share/k9s/`)
-//! - skins:   `$XDG_DATA_HOME/k9s/skins/<name>.yaml`
+//! Paths (like k9s v0.60):
+//! - `$K9S_CONFIG_DIR` wins when set.
+//! - config + aliases/plugins/views/hotkeys/keybindings/skins:
+//!   `$XDG_CONFIG_HOME/k9s/` (fallback `~/.config/k9s/`), with the
+//!   legacy `$XDG_DATA_HOME/k9s/` (fallback `~/.local/share/k9s/`)
+//!   still searched for data files.
+//! - macOS default: `~/Library/Application Support/k9s/`.
 //!
 //! kube-oxide's own dir (`kube-oxide/` instead of `k9s/`) is checked first
 //! so users can diverge without touching their k9s setup.
@@ -24,6 +27,7 @@ pub struct AppConfig {
     pub crumbsless: bool,
     pub splashless: bool,
     pub mouse: bool,
+    pub no_exit_on_ctrl_c: bool,
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
     pub favorite_namespaces: Vec<String>,
@@ -54,6 +58,7 @@ impl Default for AppConfig {
             crumbsless: false,
             splashless: false,
             mouse: true,
+            no_exit_on_ctrl_c: false,
             aliases: Vec::new(),
             favorite_namespaces: Vec::new(),
             workload_resources: Vec::new(),
@@ -79,14 +84,51 @@ fn xdg_dir(env: &str, fallback: &str) -> PathBuf {
     PathBuf::from(home).join(fallback)
 }
 
-pub fn config_dirs() -> Vec<PathBuf> {
-    let base = xdg_dir("XDG_CONFIG_HOME", ".config");
+fn macos_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return Vec::new();
+    }
+    let base = PathBuf::from(home).join("Library/Application Support");
     vec![base.join("kube-oxide"), base.join("k9s")]
+}
+
+fn dedup(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    dirs.retain({
+        let mut seen = std::collections::HashSet::new();
+        move |d| seen.insert(d.clone())
+    });
+    dirs
+}
+
+pub fn config_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(dir) = std::env::var("K9S_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        dirs.push(PathBuf::from(dir));
+    }
+    let base = xdg_dir("XDG_CONFIG_HOME", ".config");
+    dirs.push(base.join("kube-oxide"));
+    dirs.push(base.join("k9s"));
+    dirs.extend(macos_dirs());
+    dedup(dirs)
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {
     let base = xdg_dir("XDG_DATA_HOME", ".local/share");
-    vec![base.join("kube-oxide"), base.join("k9s")]
+    let mut dirs = vec![base.join("kube-oxide"), base.join("k9s")];
+    dirs.extend(macos_dirs());
+    dedup(dirs)
+}
+
+/// All dirs searched for aliases/plugins/views/hotkeys/keybindings/
+/// skins: k9s v0.60 keeps them in the config dir; older layouts used
+/// the data dir, so search config first, then data (#22).
+pub fn all_dirs() -> Vec<PathBuf> {
+    let mut dirs = config_dirs();
+    dirs.extend(data_dirs());
+    dedup(dirs)
 }
 
 fn first_existing(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
@@ -102,33 +144,33 @@ impl AppConfig {
             }
             cfg.config_path = Some(path);
         }
-        if let Some(path) = first_existing(&data_dirs(), "aliases.yaml") {
+        if let Some(path) = first_existing(&all_dirs(), "aliases.yaml") {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 cfg.aliases = parse_aliases(&text);
             }
             cfg.aliases_path = Some(path);
         }
-        if let Some(path) = first_existing(&data_dirs(), "plugins.yaml")
+        if let Some(path) = first_existing(&all_dirs(), "plugins.yaml")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.plugins = parse_plugins(&text);
         }
-        if let Some(path) = first_existing(&data_dirs(), "hotkeys.yaml")
+        if let Some(path) = first_existing(&all_dirs(), "hotkeys.yaml")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.hotkeys = parse_hotkeys(&text);
         }
-        if let Some(path) = first_existing(&data_dirs(), "views.yaml")
+        if let Some(path) = first_existing(&all_dirs(), "views.yaml")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.views = parse_views(&text);
         }
-        if let Some(path) = first_existing(&data_dirs(), "fastforwards.yaml")
+        if let Some(path) = first_existing(&all_dirs(), "fastforwards.yaml")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.fast_forwards = parse_fast_forwards(&text);
         }
-        if let Some(path) = first_existing(&data_dirs(), "keybindings.yaml")
+        if let Some(path) = first_existing(&all_dirs(), "keybindings.yaml")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             cfg.keybindings = parse_keybindings(&text);
@@ -137,7 +179,10 @@ impl AppConfig {
         // overrides global when K9S_CONTEXT/K9S_CLUSTER identify it.
         if let (Ok(cluster), Ok(context)) =
             (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
-            && let Some(dir) = data_dirs().into_iter().next()
+            && let Some(dir) = all_dirs()
+                .into_iter()
+                .find(|d| d.join("clusters").join(&cluster).exists())
+                .or_else(|| data_dirs().into_iter().next())
         {
             // Cluster-level files (context-agnostic, k9s #4392)
             // load first; per-context files override them.
@@ -211,6 +256,9 @@ impl AppConfig {
         if let Some(v) = k9s.get("readOnly").and_then(|v| v.as_bool()) {
             self.read_only = v;
         }
+        if let Some(v) = k9s.get("noExitOnCtrlC").and_then(|v| v.as_bool()) {
+            self.no_exit_on_ctrl_c = v;
+        }
         if let Some(v) = k9s.get("defaultView").and_then(|v| v.as_str()) {
             self.default_view = v.to_string();
         }
@@ -270,7 +318,15 @@ pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
     };
     let mut out: Vec<(String, String)> = map
         .iter()
-        .filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_string())))
+        .filter_map(|(k, v)| {
+            let (k, v) = (k.as_str()?, v.as_str()?);
+            // `quit: Q` is action -> key; invert to pressed -> canonical.
+            if let Some(canonical) = canonical_key_for_action(k) {
+                Some((normalize_key_name(v), canonical.to_string()))
+            } else {
+                Some((k.to_string(), v.to_string()))
+            }
+        })
         .collect();
     out.sort();
     out
@@ -324,6 +380,21 @@ k9s:
         assert!(cfg.headless);
         assert!(!cfg.mouse);
         assert_eq!(cfg.favorite_namespaces, vec!["kube-system", "prod"]);
+    }
+
+    #[test]
+    fn views_jsonpath_and_keybindings_and_no_exit() {
+        let views =
+            parse_views("views:\n  v1/pods:\n    columns: [NAME:.metadata.name, STATUS, AGE|R]\n");
+        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
+        assert_eq!(views[0].column_exprs[0].as_deref(), Some(".metadata.name"));
+        assert_eq!(
+            parse_keybindings("quit: Q\n"),
+            vec![("Q".to_string(), "Ctrl-C".to_string())]
+        );
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  noExitOnCtrlC: true\n");
+        assert!(cfg.no_exit_on_ctrl_c);
     }
 
     #[test]
@@ -678,7 +749,7 @@ pub fn load_skin(name: &str) -> Palette {
     {
         return Palette::default();
     }
-    for dir in data_dirs() {
+    for dir in all_dirs() {
         let path = dir.join("skins").join(format!("{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path) {
             return parse_skin(&text);
@@ -797,6 +868,9 @@ pub struct CustomView {
     /// "v1/pods", "apps/v1/deployments", or bare resource name.
     pub key: String,
     pub columns: Vec<String>,
+    /// Parallel to `columns`: JSONPath (`.metadata.name`) for
+    /// `NAME:.metadata.name` style columns, else None.
+    pub column_exprs: Vec<Option<String>>,
     pub sort_column: Option<String>,
     /// (key, target resource/command)
     pub jumps: Vec<(String, String)>,
@@ -817,13 +891,24 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
     let mut out = Vec::new();
     for (key, spec) in map {
         let Some(key) = key.as_str() else { continue };
-        let columns = spec
+        let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
             .get("columns")
             .and_then(|v| v.as_sequence())
             .map(|list| {
                 list.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_uppercase()))
-                    .collect()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| {
+                        // k9s: `NAME:.metadata.name`, `AGE|R` (modifier).
+                        let (head, expr) = match s.split_once(':') {
+                            Some((h, e)) if e.trim_start().starts_with('.') => {
+                                (h, Some(e.trim().to_string()))
+                            }
+                            _ => (s, None),
+                        };
+                        let head = head.split('|').next().unwrap_or(head).trim();
+                        (head.to_uppercase(), expr)
+                    })
+                    .unzip()
             })
             .unwrap_or_default();
         let jumps = spec
@@ -846,6 +931,7 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
         out.push(CustomView {
             key: key.to_string(),
             columns,
+            column_exprs,
             sort_column: spec
                 .get("sortColumn")
                 .and_then(|v| v.as_str())
@@ -906,9 +992,12 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
         for (_, view) in views {
             if let Some(bindings) = view.get("keyBindings").and_then(|v| v.as_mapping()) {
                 for (action, spec) in bindings {
-                    let (Some(action), Some(key)) =
-                        (action.as_str(), spec.get("key").and_then(|v| v.as_str()))
-                    else {
+                    let key = spec
+                        .get("key")
+                        .or_else(|| spec.get("shortCut"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| spec.as_str());
+                    let (Some(action), Some(key)) = (action.as_str(), key) else {
                         continue;
                     };
                     if let Some(canonical) = canonical_key_for_action(action) {
@@ -927,7 +1016,15 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
     let Some(map) = map else { return Vec::new() };
     let mut out: Vec<(String, String)> = map
         .iter()
-        .filter_map(|(k, v)| Some((k.as_str()?.to_string(), v.as_str()?.to_string())))
+        .filter_map(|(k, v)| {
+            let (k, v) = (k.as_str()?, v.as_str()?);
+            // `quit: Q` is action -> key; invert to pressed -> canonical.
+            if let Some(canonical) = canonical_key_for_action(k) {
+                Some((normalize_key_name(v), canonical.to_string()))
+            } else {
+                Some((k.to_string(), v.to_string()))
+            }
+        })
         .collect();
     out.sort();
     out

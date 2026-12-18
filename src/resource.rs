@@ -582,10 +582,18 @@ pub fn resolve(cmd: &str, user_aliases: &[(String, String)]) -> Option<Resolved>
     let parts: Vec<&str> = cmd.split('/').collect();
     match parts.as_slice() {
         [version, resource] if version.starts_with('v') => {
-            return Some(Resolved::Dynamic(Gvr::new("", version, resource)));
+            let gvr = Gvr::new("", version, resource);
+            if let Some(def) = registry().into_iter().find(|d| d.gvr == gvr) {
+                return Some(Resolved::Resource(def));
+            }
+            return Some(Resolved::Dynamic(gvr));
         }
         [group, version, resource] => {
-            return Some(Resolved::Dynamic(Gvr::new(group, version, resource)));
+            let gvr = Gvr::new(group, version, resource);
+            if let Some(def) = registry().into_iter().find(|d| d.gvr == gvr) {
+                return Some(Resolved::Resource(def));
+            }
+            return Some(Resolved::Dynamic(gvr));
         }
         _ => {}
     }
@@ -657,6 +665,36 @@ pub fn obj_namespace(obj: &Value) -> &str {
     obj.pointer("/metadata/namespace")
         .and_then(Value::as_str)
         .unwrap_or("")
+}
+
+/// Event field accessors handling both core `v1/Event`
+/// (`message`/`involvedObject`/`count`/`lastTimestamp`) and
+/// `events.k8s.io/v1` (`note`/`regarding`/`deprecatedCount` or
+/// `series.count`/`deprecatedLastTimestamp`/`eventTime`) — #21.
+pub fn event_message(e: &Value) -> Option<&str> {
+    e.get("message")
+        .or_else(|| e.get("note"))
+        .and_then(Value::as_str)
+}
+pub fn event_object(e: &Value) -> (Option<&str>, Option<&str>) {
+    let obj = e.get("involvedObject").or_else(|| e.get("regarding"));
+    (
+        obj.and_then(|o| o.get("kind")).and_then(Value::as_str),
+        obj.and_then(|o| o.get("name")).and_then(Value::as_str),
+    )
+}
+pub fn event_count(e: &Value) -> Option<u64> {
+    e.get("count")
+        .or_else(|| e.get("deprecatedCount"))
+        .or_else(|| e.pointer("/series/count"))
+        .and_then(Value::as_u64)
+}
+pub fn event_last_seen(e: &Value) -> Option<&str> {
+    e.get("lastTimestamp")
+        .or_else(|| e.get("deprecatedLastTimestamp"))
+        .or_else(|| e.pointer("/series/lastObservedTime"))
+        .or_else(|| e.get("eventTime"))
+        .and_then(Value::as_str)
 }
 
 pub fn obj_age(obj: &Value, now_unix: i64) -> String {
@@ -1009,23 +1047,24 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push(age);
         }
         "events" => {
-            let last = obj
-                .pointer("/lastTimestamp")
-                .or_else(|| obj.pointer("/eventTime"))
-                .or_else(|| obj.pointer("/metadata/creationTimestamp"))
-                .and_then(Value::as_str)
+            let last = event_last_seen(obj)
+                .or_else(|| {
+                    obj.pointer("/metadata/creationTimestamp")
+                        .and_then(Value::as_str)
+                })
                 .and_then(parse_rfc3339_unix)
                 .map(|t| format_age(now - t))
                 .unwrap_or_default();
             row.push(last);
             row.push(s(obj.get("type")));
             row.push(s(obj.get("reason")));
+            let (kind, name) = event_object(obj);
             row.push(format!(
                 "{}/{}",
-                s(obj.pointer("/involvedObject/kind")).to_lowercase(),
-                s(obj.pointer("/involvedObject/name"))
+                kind.unwrap_or_default().to_lowercase(),
+                name.unwrap_or_default()
             ));
-            row.push(s(obj.get("message")));
+            row.push(event_message(obj).unwrap_or_default().to_string());
         }
         "horizontalpodautoscalers" => {
             row.push(format!(
@@ -1228,6 +1267,16 @@ pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
 
 /// Filter match: plain substring over name/namespace/labels, plus k9s-style
 /// `key=value` label match and `-l key=value`.
+/// Validate a filter expression; invalid `re:` regexes are an error
+/// instead of silently matching nothing (#23).
+pub fn validate_filter(filter: &str) -> Result<(), String> {
+    let f = filter.trim().trim_start_matches('!').trim();
+    if let Some(pattern) = f.strip_prefix("re:") {
+        regex::Regex::new(pattern).map_err(|e| format!("invalid regex filter: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn matches_filter(obj: &Value, filter: &str) -> bool {
     let f = filter.trim();
     if f.is_empty() {
@@ -1303,11 +1352,9 @@ mod tests {
             matches!(resolve("deploy", &[]), Some(Resolved::Resource(d)) if d.gvr.group == "apps")
         );
         assert!(
-            matches!(resolve("apps/v1/deployments", &[]), Some(Resolved::Dynamic(g)) if g.resource == "deployments")
+            matches!(resolve("apps/v1/deployments", &[]), Some(Resolved::Resource(d)) if d.kind == "Deployment")
         );
-        assert!(
-            matches!(resolve("v1/pods", &[]), Some(Resolved::Dynamic(g)) if g.group.is_empty())
-        );
+        assert!(matches!(resolve("v1/pods", &[]), Some(Resolved::Resource(d)) if d.kind == "Pod"));
         assert!(matches!(
             resolve("pulse", &[]),
             Some(Resolved::Special(SpecialView::Pulses))
@@ -1531,6 +1578,23 @@ mod tests {
         assert!(matches_filter(&obj, "name:web"));
         assert!(!matches_filter(&obj, "name:prod"));
         assert!(!matches_filter(&obj, "fz:xyz"));
+    }
+    #[test]
+    fn events_k8s_io_fields() {
+        let e = json!({"type":"Warning","reason":"Failed","note":"boom",
+            "regarding":{"kind":"Pod","name":"web-1"},
+            "deprecatedCount":3,"deprecatedLastTimestamp":"2026-01-01T00:00:00Z"});
+        assert_eq!(event_message(&e), Some("boom"));
+        assert_eq!(event_object(&e), (Some("Pod"), Some("web-1")));
+        assert_eq!(event_count(&e), Some(3));
+        assert_eq!(event_last_seen(&e), Some("2026-01-01T00:00:00Z"));
+        assert!(validate_filter("re:[unclosed").is_err());
+        assert!(validate_filter("re:^web").is_ok());
+        // Custom alias to GVR keeps registry kind/title (not "podses").
+        match resolve("mypods", &[("mypods".into(), "v1/pods".into())]) {
+            Some(Resolved::Resource(d)) => assert_eq!(d.title(), "Pods"),
+            _ => panic!("expected resource"),
+        }
     }
 }
 

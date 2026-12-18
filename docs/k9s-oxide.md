@@ -46,7 +46,7 @@ k9s v0.60.0. Reproduce with
 
 | Metric | k9s | k9s-oxide |
 |---|---|---|
-| Binary size | 1311.4 MB | **11.4 MB** |
+| Binary size | 139 MB | **11.4 MB** |
 | `version` startup | ~89 ms | **~2.6 ms** |
 | First pods render (10k pods) | ~2.9 s | **~0.65 s** |
 | RSS after settle (10k pods) | ~187 MB | **~120 MB** |
@@ -105,7 +105,7 @@ A few k9s-oxide-specific bits:
 ## How is this different from k9s?
 
 Same idea, same keys, same `~/.config/k9s` files. The differences:
-a 11 MB binaries instead of 139 MB, startup in milliseconds, and a
+11 MB binaries instead of 139 MB, startup in milliseconds, and a
 scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
 server, read-only by default). What's missing or partial is tracked
 honestly in [PARITY.md](../PARITY.md).

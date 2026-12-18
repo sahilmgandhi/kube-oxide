@@ -221,6 +221,7 @@ pub struct App {
     pub status: String,
     pub error: Option<String>,
     pub readonly: bool,
+    pub no_exit_on_ctrl_c: bool,
     pub demo: bool,
     pub context_name: String,
     pub cluster_url: String,
@@ -284,6 +285,7 @@ impl App {
             status: String::new(),
             error: None,
             readonly: false,
+            no_exit_on_ctrl_c: false,
             demo: false,
             context_name: String::new(),
             cluster_url: String::new(),
@@ -384,8 +386,11 @@ impl App {
             let picked: Vec<String> = view
                 .columns
                 .iter()
-                .filter(|c| all.contains(c))
-                .cloned()
+                .enumerate()
+                .filter(|(i, c)| {
+                    all.contains(c) || view.column_exprs.get(*i).is_some_and(|e| e.is_some())
+                })
+                .map(|(_, c)| c.clone())
                 .collect();
             if !picked.is_empty() {
                 return picked;
@@ -677,6 +682,13 @@ impl App {
             self.splash = false;
             return Action::None;
         }
+        if self.no_exit_on_ctrl_c
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.status = "noExitOnCtrlC: use :quit to exit".into();
+            return Action::None;
+        }
         // Keybinding overrides: pressed key -> canonical key.
         let pressed = key_name(key);
         let key = match self
@@ -802,8 +814,9 @@ impl App {
                 };
             }
             KeyCode::Char('/') => {
+                // Fresh filter each time; /<Enter> clears the old one.
                 self.mode = Mode::Filter {
-                    input: self.filter.clone(),
+                    input: String::new(),
                 };
             }
             KeyCode::Char('?') => return self.goto_special(SpecialView::Help),
@@ -883,6 +896,30 @@ impl App {
                 }
             }
             KeyCode::Char('y') => self.show_yaml(),
+            KeyCode::Char('x') if self.def.gvr.resource == "secrets" => {
+                if self.readonly {
+                    self.status = "read-only mode: secret decode disabled".into();
+                } else if let Some(obj) = self.selected_obj().cloned() {
+                    let decoded = decode_secret_data(&obj);
+                    let yaml = serde_yaml_ng::to_string(&decoded)
+                        .unwrap_or_else(|_| format!("{decoded:#}"));
+                    self.mode = Mode::Text {
+                        title: format!(
+                            "Secret {}/{} (decoded)",
+                            obj_namespace(&obj),
+                            obj_name(&obj)
+                        ),
+                        lines: yaml.lines().map(|l| l.to_string()).collect(),
+                        scroll: 0,
+                        source: Some(Box::new(obj)),
+                        decoded: true,
+                        search: String::new(),
+                        searching: false,
+                        managed: false,
+                    };
+                    self.status = "secret data decoded (x to re-encode)".into();
+                }
+            }
             KeyCode::Char('e') => {
                 if self.readonly {
                     self.status = "read-only mode: edit disabled".into();
@@ -1101,7 +1138,9 @@ impl App {
                 }
             }
             KeyCode::Char('L') => {
-                if self.target_obj().is_some() && !self.readonly {
+                if self.readonly {
+                    self.status = "read-only mode: label disabled".into();
+                } else if self.target_obj().is_some() {
                     self.mode = Mode::Prompt {
                         label: "Label key=value".into(),
                         input: String::new(),
@@ -1110,7 +1149,9 @@ impl App {
                 }
             }
             KeyCode::Char('A') => {
-                if self.target_obj().is_some() && !self.readonly {
+                if self.readonly {
+                    self.status = "read-only mode: annotate disabled".into();
+                } else if self.target_obj().is_some() {
                     self.mode = Mode::Prompt {
                         label: "Annotate key=value".into(),
                         input: String::new(),
@@ -1119,7 +1160,9 @@ impl App {
                 }
             }
             KeyCode::Char('i') => {
-                if matches!(
+                if self.readonly {
+                    self.status = "read-only mode: set image disabled".into();
+                } else if matches!(
                     self.def.gvr.resource.as_str(),
                     "deployments" | "statefulsets" | "daemonsets"
                 ) && self.target_obj().is_some()
@@ -2067,6 +2110,11 @@ impl App {
                 self.clamp_selection();
             }
             KeyCode::Enter => {
+                if let Err(e) = crate::resource::validate_filter(input) {
+                    self.error = Some(e);
+                    return Action::None;
+                }
+                self.error = None;
                 self.filter = input.clone();
                 self.mode = Mode::Table;
                 self.selected = 0;
@@ -2080,6 +2128,7 @@ impl App {
             KeyCode::Char(c) => {
                 input.push(c);
                 self.filter = input.clone();
+                self.error = crate::resource::validate_filter(input).err();
                 self.selected = 0;
                 self.clamp_selection();
             }
@@ -2196,6 +2245,10 @@ impl App {
                 ..
             } = &mut self.mode
             {
+                if !*decoded && self.readonly {
+                    self.status = "read-only mode: secret decode disabled".into();
+                    return Action::None;
+                }
                 *decoded = !*decoded;
                 let obj = if *decoded {
                     decode_secret_data(source)
@@ -2451,10 +2504,8 @@ pub fn help_lines() -> Vec<String> {
         "  d              describe    y    YAML          e  edit ($EDITOR)",
         "  l              pod logs (follow)   p  previous logs",
         "  s              shell (pods) / scale (workloads)   a  attach",
-        "  s              scale (deployments/statefulsets/replicasets)",
         "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
         "  f              port-forward pod/service (local:remote), :pf lists",
-        "  enter          pod -> containers, workload -> pods, ns -> warp",
         "  ctrl-r restart rollout   c cordon/uncordon node   D drain node",
         "  K kill (force)   t trigger cronjob/rerun job   u suspend cronjob",
         "  Y copy name    ctrl-s screen dump   [ ] back/forward   - last view",

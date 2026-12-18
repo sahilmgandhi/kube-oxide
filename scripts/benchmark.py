@@ -202,13 +202,11 @@ users:
 
 def rss_kb(pid):
     try:
-        with open(f"/proc/{pid}/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1])
-    except OSError:
-        pass
-    return 0
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5)
+        return int(out.stdout.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
 
 def bench_tui(binary, args, env, needle=b"web-000", timeout=30):
     """Time from spawn to needle appearing in pty output; RSS after settle."""
@@ -240,7 +238,15 @@ def bench_tui(binary, args, env, needle=b"web-000", timeout=30):
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-    os.waitpid(pid, 0)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    for _ in range(100):
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        time.sleep(0.05)
     return first, rss
 
 def bench_version(binary, runs=15):

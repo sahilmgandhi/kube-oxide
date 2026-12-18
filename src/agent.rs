@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use crate::client::KubeClient;
 use crate::demo;
 use crate::resource::{
-    Gvr, Resolved, ResourceDef, columns_for, matches_filter, obj_name, obj_namespace, registry,
-    resolve, row_for,
+    Gvr, Resolved, ResourceDef, columns_for, event_count, event_last_seen, event_message,
+    event_object, matches_filter, obj_name, obj_namespace, registry, resolve, row_for,
+    validate_filter,
 };
 
 pub struct Agent {
@@ -125,6 +126,9 @@ impl Agent {
         filter: Option<&str>,
         raw: bool,
     ) -> Result<Value> {
+        if let Some(filter) = filter {
+            validate_filter(filter).map_err(anyhow::Error::msg)?;
+        }
         let def = self.resolve_def(resource)?;
         let mut items = self.list_objects(&def, namespace).await?;
         if let Some(filter) = filter {
@@ -161,6 +165,7 @@ impl Agent {
             "kind": def.kind,
             "namespace": namespace,
             "count": rows.len(),
+            "column_order": columns,
             "items": rows,
         }))
     }
@@ -267,10 +272,11 @@ impl Agent {
                     "namespace": obj_namespace(e),
                     "type": e.get("type"),
                     "reason": e.get("reason"),
-                    "message": e.get("message"),
-                    "object": e.pointer("/involvedObject/name"),
-                    "count": e.get("count"),
-                    "last_seen": e.get("lastTimestamp").or_else(|| e.get("eventTime")),
+                    "message": event_message(e),
+                    "object": event_object(e).1,
+                    "object_kind": event_object(e).0,
+                    "count": event_count(e),
+                    "last_seen": event_last_seen(e),
                 })
             })
             .collect();
@@ -294,9 +300,24 @@ impl Agent {
         };
         let pods_def = self.resolve_def("pods")?;
         let pods = self.list_objects(&pods_def, namespace).await?;
+        // Running phase alone counts CrashLoopBackOff (0/1 ready) pods;
+        // require all containers ready (or no statuses yet but Running).
         let running = pods
             .iter()
-            .filter(|p| p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running"))
+            .filter(|p| {
+                if p.pointer("/status/phase").and_then(|v| v.as_str()) != Some("Running") {
+                    return false;
+                }
+                match p
+                    .pointer("/status/containerStatuses")
+                    .and_then(|v| v.as_array())
+                {
+                    Some(statuses) if !statuses.is_empty() => statuses
+                        .iter()
+                        .all(|s| s.get("ready").and_then(|v| v.as_bool()) == Some(true)),
+                    _ => true,
+                }
+            })
             .count();
         let warnings = self.events(namespace, true).await?["count"]
             .as_u64()
@@ -331,6 +352,7 @@ impl Agent {
                 let mut add = |issue: &str| {
                     findings.push(json!({
                         "namespace": ns, "pod": name, "container": cname, "issue": issue,
+                        "severity": "warn", "level": "WARN",
                     }));
                 };
                 if !image.contains(':') || image.ends_with(":latest") {
@@ -365,6 +387,7 @@ impl Agent {
                 findings.push(json!({
                     "namespace": ns, "pod": name, "container": null,
                     "issue": format!("{restarts} restarts"),
+                    "severity": "warn", "level": "WARN",
                 }));
             }
         }
@@ -447,19 +470,21 @@ impl Agent {
 /// MCP tool definitions (name, description, input schema, write-gated).
 pub fn mcp_tools(write: bool) -> Vec<Value> {
     let ns = json!({"type": "string", "description": "namespace; omit for all namespaces"});
+    let ns_one = json!({"type": "string", "description": "namespace of the object; omit for cluster-scoped or default namespace"});
+    let show_secrets = json!({"type": "boolean", "description": "reveal Secret values (only honored with --write); redacted by default"});
     let mut tools = vec![
         json!({"name": "resources", "description": "Catalog of known Kubernetes resources, kinds, aliases. Call first to discover what can be listed.",
                "inputSchema": {"type": "object", "properties": {}}}),
         json!({"name": "list", "description": "List resources as structured rows (same columns as the k9s table). Resource accepts aliases (po, deploy), names, kinds, or full GVR (apps/v1/deployments). Filter supports substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse.",
                "inputSchema": {"type": "object", "required": ["resource"], "properties": {
                    "resource": {"type": "string"}, "namespace": ns,
-                   "filter": {"type": "string"}, "raw": {"type": "boolean", "description": "include full objects"}, "show_secrets": {"type": "boolean", "description": "reveal Secret values (only honored with --write); redacted by default"}}}}),
+                   "filter": {"type": "string"}, "raw": {"type": "boolean", "description": "include full objects"}, "show_secrets": show_secrets.clone()}}}),
         json!({"name": "get", "description": "Get one object as JSON (managedFields stripped).",
                "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
-                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+                   "resource": {"type": "string"}, "namespace": ns_one.clone(), "name": {"type": "string"}, "show_secrets": show_secrets}}}),
         json!({"name": "describe", "description": "kubectl-style describe text plus related events and the object.",
                "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
-                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+                   "resource": {"type": "string"}, "namespace": ns_one.clone(), "name": {"type": "string"}}}}),
         json!({"name": "logs", "description": "Pod logs as an array of lines.",
                "inputSchema": {"type": "object", "required": ["namespace", "pod"], "properties": {
                    "namespace": {"type": "string"}, "pod": {"type": "string"},
@@ -484,7 +509,7 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
         tools.push(
             json!({"name": "delete", "description": "Delete one object.",
                "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
-                   "resource": {"type": "string"}, "namespace": ns, "name": {"type": "string"}}}}),
+                   "resource": {"type": "string"}, "namespace": ns_one, "name": {"type": "string"}}}}),
         );
     }
     tools
@@ -494,8 +519,16 @@ impl Agent {
     /// Dispatch one MCP tool call.
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         let s = |key: &str| args.get(key).and_then(|v| v.as_str());
-        let req =
-            |key: &str| s(key).ok_or_else(|| anyhow::anyhow!("missing required argument {key:?}"));
+        let req = |key: &str| -> Result<&str> {
+            match args.get(key) {
+                None | Some(Value::Null) => {
+                    Err(anyhow::anyhow!("missing required argument {key:?}"))
+                }
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("argument {key:?} must be a string, got {v}")),
+            }
+        };
         match name {
             "resources" => Ok(self.resources()),
             "list" => {
@@ -544,9 +577,16 @@ impl Agent {
                     req("resource")?,
                     req("namespace")?,
                     req("name")?,
-                    args.get("replicas")
-                        .and_then(|v| v.as_u64())
-                        .ok_or_else(|| anyhow::anyhow!("missing required argument \"replicas\""))?,
+                    match args.get("replicas") {
+                        None | Some(Value::Null) => {
+                            bail!("missing required argument \"replicas\"")
+                        }
+                        Some(v) => v.as_u64().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "argument \"replicas\" must be a non-negative integer, got {v}"
+                            )
+                        })?,
+                    },
                 )
                 .await
             }
@@ -567,6 +607,9 @@ impl Agent {
 /// Handles initialize, ping, tools/list, tools/call.
 pub async fn run_mcp(mut agent: Agent) -> Result<()> {
     use std::io::{BufRead, Write};
+    // structuredContent arrived in MCP 2025-06-18; don't emit it to
+    // clients that negotiated an older version (no outputSchema either).
+    let mut structured_ok = false;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -612,6 +655,12 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         // Notifications (no id) need no reply.
         let Some(id) = id else { continue };
+        if method == "initialize" {
+            structured_ok = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v >= "2025-06-18");
+        }
         let result: Result<Value> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": params
@@ -645,15 +694,20 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
                 let call_result = agent.call_tool(name, &args).await;
                 agent.show_secrets = restore;
                 match call_result {
-                    Ok(value) => Ok(json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&value)
-                                .unwrap_or_else(|_| value.to_string()),
-                        }],
-                        "structuredContent": value,
-                        "isError": false,
-                    })),
+                    Ok(value) => {
+                        let mut result = json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&value)
+                                    .unwrap_or_else(|_| value.to_string()),
+                            }],
+                            "isError": false,
+                        });
+                        if structured_ok {
+                            result["structuredContent"] = value;
+                        }
+                        Ok(result)
+                    }
                     Err(e) => Ok(json!({
                         "content": [{"type": "text", "text": format!("error: {e:#}")}],
                         "isError": true,

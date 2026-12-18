@@ -100,3 +100,25 @@ capacity uses allocatable + init-container/overhead accounting
 and skips terminal pods, tree strips secret payloads and
 cannot loop on owner cycles, stern/popeye use the context
 namespace, --color=false and NO_COLOR honored.
+
+## Open architecture / perf / testing items (Dec 17, 2026 issues)
+
+- [ ] #29 strict flag parsing: migrate kubectl/helm/krew hand-rolled
+      parsing to clap or a strict parser — unknown flags must exit 2,
+      never be silently ignored or treated as positionals; global
+      flags identical before/after subcommand; --help/-h exits 0
+      without contacting the API server. Root cause behind
+      #3,#4,#6,#7,#14,#15,#18,#20,#25,#26.
+- [ ] #30 helm template perf: 1.9x slower than Go helm on
+      ingress-nginx (93.4ms vs 49.7ms); profile template parsing /
+      AST caching / repeated include+tpl evaluation.
+- [ ] #31 test coverage: multi-node drain/PDB, TTY exec/attach
+      resize, TUI mutations, watch 410 relist, >1000 pagination,
+      auth plugins/proxy/IPv6, Helm hook edge cases, cross-platform
+      + Dockerfile TLS smoke tests.
+- [x] #8 exec credential plugin runs once per invocation
+      (pre-resolved in client.rs; token not auto-refreshed on
+      expiry in long-running processes).
+- [x] #9 gzip: kube `gzip` feature enabled (Accept-Encoding: gzip
+      + decompression); Accept/User-Agent headers sent.
+      Server-side `as=Table` for plain `get` table output not done.
