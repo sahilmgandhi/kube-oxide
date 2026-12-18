@@ -54,16 +54,24 @@ helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
 <h2>Benchmarks</h2>
 <table>
 <tr><th>Metric</th><th>k9s v0.60.0</th><th>k9s-oxide</th></tr>
-<tr><td>Binary size</td><td>139 MB</td><td><strong>11.4 MB</strong></td></tr>
-<tr><td>Startup</td><td>~89 ms</td><td><strong>~2.6 ms</strong></td></tr>
-<tr><td>First render, 10k pods</td><td>~2.9 s</td><td><strong>~0.65 s</strong></td></tr>
+<tr><td>Binary size</td><td>133.23 MB</td><td><strong>9.31 MB</strong></td></tr>
+<tr><td>Startup</td><td>43.1 ms</td><td><strong>6.9 ms</strong></td></tr>
+<tr><td>First render, 10k pods</td><td>748 ms</td><td><strong>325 ms</strong></td></tr>
 </table>
 <table>
 <tr><th>Metric</th><th>kubectl v1.32.2</th><th>kubectl-oxide</th></tr>
-<tr><td>Binary size</td><td>56 MB</td><td><strong>10.0 MB</strong></td></tr>
-<tr><td><code>version --client</code></td><td>~59 ms</td><td><strong>~2.6 ms</strong></td></tr>
-<tr><td><code>get po -A</code></td><td>~75 ms</td><td><strong>~13 ms</strong></td></tr>
+<tr><td>Binary size</td><td>56.98 MB</td><td><strong>8.14 MB</strong></td></tr>
+<tr><td>Startup</td><td>29.5 ms</td><td><strong>6.5 ms</strong></td></tr>
+<tr><td><code>get po -A</code> 1k pods</td><td>23.3 ms</td><td><strong>19.3 ms</strong></td></tr>
 </table>
+<table>
+<tr><th>Metric</th><th>helm v4.3.3</th><th>helm-oxide</th></tr>
+<tr><td>Binary size</td><td>63.40 MB</td><td><strong>8.14 MB</strong></td></tr>
+<tr><td>Startup</td><td>32.2 ms</td><td><strong>7.7 ms</strong></td></tr>
+<tr><td>template metrics-server</td><td>38.6 ms</td><td><strong>16.1 ms</strong></td></tr>
+<tr><td>template ingress-nginx</td><td><strong>49.7 ms</strong></td><td>93.4 ms</td></tr>
+</table>
+<p>v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0.</p>
 
 <h2>Pods view</h2>
 <img src="images/pods.svg" alt="k9s-oxide pods view">

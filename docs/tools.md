@@ -19,3 +19,15 @@ In the `kubectl-oxide` binary (`ko-ctl <tool>`), with `helm-oxide`
   index add/list/remove; sha256-verified plugin installs
 
 Known gaps are tracked in [../KUBECTL_PARITY.md](../KUBECTL_PARITY.md).
+
+## Benchmarks
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+
+| Command | Mean | RSS |
+|---|---|---|
+| ctx (20 contexts) | 4.0 ms | 8.0 MiB |
+| kubecm merge (5 files) | 5.1 ms | 7.8 MiB |
+| capacity (5 nodes, 1k pods) | 13.5 ms | 28.6 MiB |
+| popeye -A (1k pods) | 14.0 ms | 28.7 MiB |
+| conform (1 Deployment) | offline, no cluster (#41) | — |

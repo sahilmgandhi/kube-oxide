@@ -250,6 +250,7 @@ fn validate_flags(rest: &[String]) -> Result<()> {
         "--kustomize",
         "--limits",
         "--list",
+        "--live",
         "--local",
         "--manifest",
         "--match-server-version",
@@ -8683,8 +8684,9 @@ fn validate_schema_depth(
 }
 
 async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
-    // kubeconform-style: validate manifests against cluster OpenAPI.
-    let client = connect(opts).await?;
+    // Offline by default (#41): built-in kinds validated against the
+    // compiled registry + basic field checks, no kubeconfig/cluster.
+    // --live (or -live) fetches cluster OpenAPI for full schema/CRDs.
     let mut conform_opts = opts.clone();
     for positional in positionals(&opts.rest) {
         conform_opts.filename.push(positional);
@@ -8693,15 +8695,22 @@ async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     if manifests.is_empty() {
         bail!("error: no manifests to validate (use -f or pass files)");
     }
-    let openapi = client
-        .raw_request("GET", "/openapi/v2", None)
-        .await
-        .map_err(|e| anyhow::anyhow!("error: fetching cluster OpenAPI for validation: {e}"))?;
-    let definitions = openapi
-        .get("definitions")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+    let live = opts.has("--live") || opts.has("-live");
+    let definitions = if live {
+        let client = connect(opts).await?;
+        let openapi = client
+            .raw_request("GET", "/openapi/v2", None)
+            .await
+            .map_err(|e| anyhow::anyhow!("error: fetching cluster OpenAPI for validation: {e}"))?;
+        openapi
+            .get("definitions")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let builtin = registry();
     let ignore_missing =
         opts.has("-ignore-missing-schemas") || opts.has("--ignore-missing-schemas");
     let summary = opts.has("-summary") || opts.has("--summary");
@@ -8734,10 +8743,96 @@ async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                 })
                 .unwrap_or(false)
         });
-        let found = definition.is_some();
-        let schema_errors = definition
+        let is_builtin = builtin
+            .iter()
+            .any(|d| d.kind == kind && d.gvr.group == group && d.gvr.version == version);
+        let found = definition.is_some() || (!live && is_builtin);
+        let mut schema_errors = definition
             .map(|def| validate_schema(manifest, def, &definitions, ""))
             .unwrap_or_default();
+        if !live && is_builtin {
+            // Basic offline field checks.
+            const ROOT: &[&str] = &[
+                "apiVersion",
+                "kind",
+                "metadata",
+                "spec",
+                "data",
+                "stringData",
+                "type",
+                "status",
+                "immutable",
+                "binaryData",
+                "subjects",
+                "roleRef",
+                "rules",
+                "aggregationRule",
+                "webhooks",
+                "provisioner",
+                "parameters",
+                "reclaimPolicy",
+                "volumeBindingMode",
+                "allowVolumeExpansion",
+                "mountOptions",
+                "secrets",
+                "imagePullSecrets",
+                "automountServiceAccountToken",
+                "labels",
+                "annotations",
+            ];
+            if let Some(obj) = manifest.as_object() {
+                for k in obj.keys() {
+                    if !ROOT.contains(&k.as_str()) {
+                        schema_errors.push(format!("unknown field {k}"));
+                    }
+                }
+            }
+            if let Some(meta) = manifest.get("metadata") {
+                if !meta.is_object() {
+                    schema_errors.push("metadata must be object".into());
+                }
+            }
+            match kind {
+                "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
+                    if manifest.pointer("/spec/template").is_none() {
+                        schema_errors.push("spec.template required".into());
+                    }
+                    if let Some(r) = manifest.pointer("/spec/replicas") {
+                        if !r.is_u64() {
+                            schema_errors.push("spec.replicas must be non-negative integer".into());
+                        }
+                    }
+                }
+                "Pod" => {
+                    if manifest
+                        .pointer("/spec/containers")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true)
+                    {
+                        schema_errors.push("spec.containers required".into());
+                    }
+                }
+                "Service" => {
+                    if manifest.pointer("/spec/ports").is_none()
+                        && manifest.pointer("/spec/type").and_then(|v| v.as_str())
+                            != Some("ExternalName")
+                    {
+                        schema_errors.push("spec.ports required".into());
+                    }
+                }
+                "ConfigMap" | "Secret" => {
+                    for f in ["data", "stringData", "binaryData"] {
+                        if let Some(d) = manifest.get(f) {
+                            if !d.is_object() {
+                                schema_errors.push(format!("{f} must be object"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let (status, detail) = if kind.is_empty() || api.is_empty() {
             invalid += 1;
             ("INVALID", "missing apiVersion/kind".to_string())
@@ -10930,10 +11025,10 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let plugins = krew_all_plugins(&root);
-            let Some(manifest) = plugins.get(&name) else {
+            let Some(manifest) = krew_one_plugin(&root, &name) else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
+            let manifest = &manifest;
             println!("NAME: {name}");
             println!(
                 "VERSION: {}",
@@ -10988,10 +11083,10 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             if !valid_name(&name) {
                 bail!("error: invalid plugin name");
             }
-            let plugins = krew_all_plugins(&root);
-            let Some(manifest) = plugins.get(&name) else {
+            let Some(manifest_owned) = krew_one_plugin(&root, &name) else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
+            let manifest = &manifest_owned;
             let platforms = manifest
                 .pointer("/spec/platforms")
                 .and_then(|v| v.as_array())
@@ -11224,6 +11319,29 @@ async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             "error: krew subcommands: index, update, search, info, list, install, uninstall, upgrade, version"
         ),
     }
+}
+
+fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Value> {
+    if !valid_name(name) {
+        return None;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("index"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.sort_by_key(|p| p.file_name().map(|n| n != "default").unwrap_or(true));
+    for dir in dirs {
+        let path = dir.join(format!("plugins/{name}.yaml"));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_yaml_ng::from_str::<Value>(&text) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn krew_all_plugins(root: &std::path::Path) -> std::collections::BTreeMap<String, Value> {

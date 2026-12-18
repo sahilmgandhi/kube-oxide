@@ -15,3 +15,14 @@ Plugins install under `$KREW_ROOT` (default `~/.krew`) with sha256
 verification, tar.gz and zip archives, and `files:` relocation.
 Custom indexes are searchable, installable, and pulled on update.
 Installed plugins are executables — only install ones you trust.
+
+## Benchmarks
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0, ~280-plugin index)
+
+| Command | Mean | RSS |
+|---|---|---|
+| version | 4.3 ms | 7.0 MiB |
+| list | 4.1 ms | 7.6 MiB |
+| search | 32.3 ms | 15.4 MiB |
+| info ctx | single-file read (#42) | — |

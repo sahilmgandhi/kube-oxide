@@ -46,10 +46,13 @@ k9s v0.60.0. Reproduce with
 
 | Metric | k9s | k9s-oxide |
 |---|---|---|
-| Binary size | 139 MB | **11.4 MB** |
-| `version` startup | ~89 ms | **~2.6 ms** |
-| First pods render (10k pods) | ~2.9 s | **~0.65 s** |
-| RSS after settle (10k pods) | ~187 MB | **~120 MB** |
+| Binary size | 133.23 MB | **9.31 MB** |
+| Startup | 43.1 ms (74.0 MiB) | **6.9 ms (8.0 MiB)** |
+| TUI render 1k pods | 708 ms (100.0 MiB) | **39 ms (26.4 MiB)** |
+| TUI render 10k pods | 748 ms (173.0 MiB) | **325 ms (147.0 MiB)** |
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0; earlier VM numbers superseded. Per-pod growth 1k→10k is
++13.4 KiB/pod vs k9s +8.1.)
 
 Take these with the usual caveats. The mock apiserver is not a real
 cluster, and k9s does more work at startup than we do (discovery,

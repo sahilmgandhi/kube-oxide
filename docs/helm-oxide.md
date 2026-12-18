@@ -25,3 +25,14 @@ for your chart before trusting it, and treat release mutations as
 experimental (see the maturity tiers in the README). Known gaps:
 hook completion waiting, dict aliasing in templates, cluster
 `lookup`, OCI charts.
+
+## Benchmarks
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+
+| Metric | helm v4.3.3 | helm-oxide |
+|---|---|---|
+| Binary size | 63.40 MB | **8.14 MB** |
+| Startup | 32.2 ms (44.8 MiB) | **7.7 ms (8.2 MiB)** |
+| template metrics-server | 38.6 ms | **16.1 ms** |
+| template ingress-nginx | **49.7 ms** | 93.4 ms |

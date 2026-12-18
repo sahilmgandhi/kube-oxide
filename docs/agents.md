@@ -42,3 +42,14 @@ the args, which also exposes `scale`, `restart`, and `delete`.
 Secret values are redacted in this output by default. Pass
 `--show-secrets` on the CLI, or `show_secrets: true` on an MCP call
 against a `--write` server, if you actually need them.
+
+## Benchmarks
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0, demo)
+
+| Command | Mean | RSS |
+|---|---|---|
+| pulse -o json | 6.5 ms | 8.5 MiB |
+| list po -A -o json | 4.8 ms | 8.6 MiB |
+| sanitize -A -o json | 4.0 ms | 8.6 MiB |
+| mcp init+list+call | 4.7 ms | 8.8 MiB |

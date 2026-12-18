@@ -16,9 +16,16 @@ medians of 7 runs, 2026-12-15):
 
 | Metric | kubectl | kubectl-oxide |
 |---|---|---|
-| Binary size | 56 MB | **10.0 MB** |
-| `version --client` | ~59 ms | **~2.6 ms** |
-| `get po -A` | ~75 ms | **~13 ms** |
+| Binary size | 56.98 MB | **8.14 MB** |
+| Startup | 29.5 ms (42.2 MiB) | **6.5 ms (7.0 MiB)** |
+| `get po -A` 100 pods | 23.1 ms | **5.6 ms** |
+| `get po -A` 1k pods | 23.3 ms | **19.3 ms** |
+| `get po -A` 10k pods | **45.0 ms (61 MiB)** | 159.4 ms (187.7 MiB) |
+| `get -o json` 10k pods | 493.5 ms | **150.7 ms** |
+| `kustomize` 50 resources | 45.4 ms | **9.0 ms** |
+
+(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0, localhost mock; 10k table crossover is the missing
+server-side Table/gzip path, tracked as #9.)
 
 Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.
