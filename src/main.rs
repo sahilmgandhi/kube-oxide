@@ -78,7 +78,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
         demo: cli.demo,
         write: cli.write,
         aliases: cfg.aliases.clone(),
-        show_secrets: cli.show_secrets,
+        show_secrets: cli.show_secrets && !cli.readonly,
     };
     let ns = if cli.all_namespaces {
         None

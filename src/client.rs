@@ -324,6 +324,25 @@ impl KubeClient {
             .unwrap_or_default())
     }
 
+    pub async fn list_label_selector(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: &str,
+    ) -> Result<Vec<Value>> {
+        let encoded = selector.replace('=', "%3D").replace(',', "%2C");
+        let path = format!(
+            "{}?labelSelector={encoded}&limit=1000",
+            gvr.collection_path(namespace)
+        );
+        let doc = self.request_json(Method::GET, &path, None).await?;
+        Ok(doc
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Create an object in a collection.
     pub async fn create(&self, gvr: &Gvr, namespace: Option<&str>, object: Value) -> Result<Value> {
         self.request_json(Method::POST, &gvr.collection_path(namespace), Some(object))

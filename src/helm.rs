@@ -1859,9 +1859,8 @@ pub fn render_chart(
 
 pub fn release_payload(release: &Value) -> String {
     let json_bytes = serde_json::to_vec(release).unwrap_or_default();
-    let inner = b64_encode(&json_bytes);
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let _ = encoder.write_all(inner.as_bytes());
+    let _ = encoder.write_all(&json_bytes);
     let gz = encoder.finish().unwrap_or_default();
     b64_encode(&gz)
 }
@@ -1874,6 +1873,9 @@ pub fn decode_release_payload(data: &str) -> Option<Value> {
         .take(16 * 1024 * 1024)
         .read_to_string(&mut inner)
         .ok()?;
+    if let Ok(v) = serde_json::from_str::<Value>(inner.trim()) {
+        return Some(v);
+    }
     let json_bytes = b64_decode(inner.trim());
     serde_json::from_slice(&json_bytes).ok()
 }

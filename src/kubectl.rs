@@ -93,7 +93,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                     opts.dry_run = Some(value);
                 }
             }
-            "--context" => opts.context = Some(take(&opts)?),
+            "--context" | "--kube-context" => opts.context = Some(take(&opts)?),
             "--kubeconfig" => opts.kubeconfig = Some(take(&opts)?),
             "--cluster" => opts.cluster = Some(take(&opts)?),
             "--user" => opts.user = Some(take(&opts)?),
@@ -6256,7 +6256,10 @@ async fn helm_releases(
     namespace: Option<&str>,
 ) -> Result<Vec<Value>> {
     let def = resolve_def(client, "secrets").await?;
-    let secrets = client.list(&def.gvr, namespace).await.unwrap_or_default();
+    let secrets = client
+        .list_label_selector(&def.gvr, namespace, "owner=helm")
+        .await
+        .unwrap_or_default();
     let mut releases = Vec::new();
     for secret in secrets {
         let data = secret
@@ -6559,7 +6562,7 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 .map(|(path, rendered)| format!("---\n# Source: {}/{path}\n{rendered}", chart.name))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if opts.has("--dry-run") {
+            if opts.dry_run.is_some() {
                 println!("{manifest_text}");
                 return Ok(());
             }
@@ -6721,6 +6724,17 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         break;
                     }
                     if std::time::Instant::now() > deadline {
+                        if opts.has("--atomic") {
+                            for object in helm_apply_manifests(&manifests).iter().rev() {
+                                if let Ok(def) = def_for_object(&client, object).await {
+                                    let name = object
+                                        .pointer("/metadata/name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let _ = client.delete(&def.gvr, Some(&namespace), name).await;
+                                }
+                            }
+                        }
                         bail!("Error: timed out waiting for the condition");
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -6746,6 +6760,10 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let objects = helm_apply_manifests(&[("manifest".into(), manifest.to_string())]);
+            if opts.dry_run.is_some() {
+                println!("release \"{release_name}\" uninstalled (dry run)");
+                return Ok(());
+            }
             for object in objects.iter().rev() {
                 if let Ok(def) = def_for_object(&client, object).await {
                     let name = object

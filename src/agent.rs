@@ -35,11 +35,16 @@ fn now_secs() -> i64 {
 /// Strip noise agents don't need (managedFields is huge) and redact
 /// Secret data/stringData values unless opted in: an agent with read
 /// access to the cluster should not silently exfiltrate credentials.
-fn clean_with(obj: &mut Value, show_secrets: bool) {
+fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         meta.remove("managedFields");
+        if force_secret {
+            if let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut()) {
+                ann.remove("kubectl.kubernetes.io/last-applied-configuration");
+            }
+        }
     }
-    let is_secret = obj.get("kind").and_then(|v| v.as_str()) == Some("Secret");
+    let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
     if is_secret && !show_secrets {
         for field in ["data", "stringData"] {
             if let Some(map) = obj.get_mut(field).and_then(|d| d.as_object_mut()) {
@@ -143,7 +148,7 @@ impl Agent {
                 });
                 if raw {
                     let mut object = obj.clone();
-                    clean_with(&mut object, self.show_secrets);
+                    clean_with(&mut object, self.show_secrets, def.kind == "Secret");
                     row["object"] = object;
                 }
                 row
@@ -169,7 +174,7 @@ impl Agent {
                 .find(|o| obj_name(o) == name)
                 .ok_or_else(|| anyhow::anyhow!("{} {name} not found (demo)", def.gvr.resource))?;
             let mut found = found;
-            clean_with(&mut found, self.show_secrets);
+            clean_with(&mut found, self.show_secrets, def.kind == "Secret");
             return Ok(found);
         }
         let client = self
@@ -178,7 +183,7 @@ impl Agent {
             .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
         let ns = if def.namespaced { namespace } else { None };
         let mut obj = client.get(&def.gvr, ns, name).await?;
-        clean_with(&mut obj, self.show_secrets);
+        clean_with(&mut obj, self.show_secrets, def.kind == "Secret");
         Ok(obj)
     }
 
@@ -203,7 +208,7 @@ impl Agent {
                     .iter()
                     .map(|e| {
                         let mut e = e.clone();
-                        clean_with(&mut e, self.show_secrets);
+                        clean_with(&mut e, self.show_secrets, false);
                         e
                     })
                     .collect();
