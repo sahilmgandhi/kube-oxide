@@ -63,15 +63,163 @@ unsafe fn libc_signal_pipe() {
 unsafe fn libc_signal_pipe() {}
 
 pub(crate) fn print_help() {
-    println!("kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n");
-    println!("Commands:");
-    for cmd in KUBECTL_COMMANDS {
-        println!("  {cmd}");
-    }
-    println!(
-        "\nGlobal flags: -n/--namespace, -A, --context, --kubeconfig, --as, --token, --server"
-    );
-    println!("Parity and gaps: KUBECTL_PARITY.md");
+    print_help_for(&[]);
+}
+
+/// Per-command usage (#29): `help <cmd>`, `<cmd> --help`,
+/// `helm help <sub>`, `krew help <sub>` all print the specific
+/// usage offline. Returns false for an unknown topic.
+pub(crate) fn print_help_for(topic: &[String]) -> bool {
+    let usage = match topic {
+        [] => {
+            println!(
+                "kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n"
+            );
+            println!("Commands:");
+            for cmd in KUBECTL_COMMANDS {
+                println!("  {cmd}");
+            }
+            println!("  helm, krew (also helm-oxide / krew-oxide binaries)");
+            println!(
+                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
+            );
+            println!("Run `kubectl-oxide help <command>` for command usage.");
+            println!("Parity and gaps: KUBECTL_PARITY.md");
+            return true;
+        }
+        [cmd] => match cmd.as_str() {
+            "get" => {
+                "get TYPE [NAME...] [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
+            }
+            "describe" => "describe TYPE [NAME...]",
+            "create" => {
+                "create -f FILE | create namespace|configmap|secret|serviceaccount|deployment|job|cronjob|service|token NAME [flags]"
+            }
+            "apply" => {
+                "apply -f FILE|-k DIR [--server-side] [--prune -l selector] [--force-conflicts] [-R] [--dry-run=client|server]"
+            }
+            "delete" => {
+                "delete TYPE NAME... | delete -f FILE [--all] [--force] [--grace-period N] [--ignore-not-found]"
+            }
+            "edit" => "edit TYPE NAME",
+            "patch" => "patch TYPE NAME -p PATCH [--type strategic|merge|json]",
+            "replace" => "replace -f FILE [--force]",
+            "scale" => "scale TYPE NAME --replicas N",
+            "rollout" => {
+                "rollout status|history|restart|pause|resume|undo TYPE NAME [--timeout S] [--to-revision N]"
+            }
+            "set" => "set image|env|resources TYPE NAME [KEY=VALUE...] [--limits L] [--requests R]",
+            "expose" => {
+                "expose TYPE NAME --port P [--target-port P] [--type ClusterIP|NodePort|LoadBalancer] [--name NAME]"
+            }
+            "run" => {
+                "run NAME --image IMAGE [--restart Always|OnFailure|Never] [--port P] [--command] [-- CMD...]"
+            }
+            "autoscale" => "autoscale TYPE NAME --min N --max N [--cpu-percent N]",
+            "wait" => "wait TYPE NAME --for=condition=Ready|delete|jsonpath=... [--timeout S]",
+            "diff" => "diff -f FILE",
+            "label" => "label TYPE NAME KEY=VALUE... [--overwrite]",
+            "annotate" => "annotate TYPE NAME KEY=VALUE... [--overwrite]",
+            "logs" => {
+                "logs POD [-c CONTAINER] [--all-containers] [-f] [-p] [--tail N] [--since S] [--timestamps] [--prefix] [-l selector]"
+            }
+            "exec" => "exec POD [-c CONTAINER] [-i] [-t] -- CMD...",
+            "attach" => "attach POD [-c CONTAINER] [-i] [-t]",
+            "port-forward" => "port-forward TYPE/NAME [LOCAL:]REMOTE... [--address ADDR]",
+            "cp" => "cp SRC DST [-c CONTAINER]  (pod path: [NS/]POD:/path)",
+            "stern" => {
+                "stern QUERY [-c CONTAINER-REGEX] [-l selector] [--tail N] [--since S] [--timestamps] [--include RE] [--exclude RE] [--no-follow]"
+            }
+            "tree" => "tree TYPE NAME",
+            "capacity" => "capacity [--util] [--pods] [-o json]",
+            "ctx" => "ctx [CONTEXT|-] [-d CONTEXT...] [-u] [-c] [NEW=OLD]",
+            "ns" => "ns [NAMESPACE|-] [-u] [-c]",
+            "popeye" => "popeye [-A] [-o json|yaml]",
+            "conform" | "validate" => {
+                "conform FILE... [-f FILE] [-o json] [-summary] [-ignore-missing-schemas] [--kubernetes-version V] [--live]"
+            }
+            "kubecm" => "kubecm merge FILE... [-f FILE] [-o OUTPUT]",
+            "alpha" => "alpha events|debug ...",
+            "debug" => "debug POD|node/NODE [--image IMAGE] [-c CONTAINER] [-i] [-t] [-- CMD...]",
+            "proxy" => "proxy [--port P] [--address ADDR]",
+            "top" => "top pods|nodes [-A]",
+            "events" => "events [-A] [-w]",
+            "explain" => "explain TYPE[.FIELD...] [--recursive]",
+            "api-resources" => "api-resources",
+            "api-versions" => "api-versions",
+            "cluster-info" => "cluster-info",
+            "version" => "version [--client]",
+            "auth" => "auth can-i VERB RESOURCE | auth can-i --list | auth whoami",
+            "cordon" => "cordon NODE...",
+            "uncordon" => "uncordon NODE...",
+            "drain" => {
+                "drain NODE [--ignore-daemonsets] [--delete-emptydir-data] [--force] [--timeout S]"
+            }
+            "taint" => "taint NODE KEY=VALUE:EFFECT... [--overwrite]",
+            "certificate" => "certificate approve|deny CSR...",
+            "config" => {
+                "config view [--minify] [--flatten] [--raw] | current-context | get-contexts | use-context NAME | set-context NAME [--current] | delete-context NAME | rename-context OLD NEW | set-cluster NAME --server URL | set-credentials NAME | unset PATH"
+            }
+            "completion" => "completion bash|zsh|fish",
+            "kustomize" => "kustomize DIR",
+            "helm" => {
+                "helm template|lint|show|install|upgrade|uninstall|list|history|status|get|rollback|repo|search|package|pull|create|env|dependency|test|version|completion ... (helm help <subcommand>)"
+            }
+            "krew" => {
+                "krew index|update|search|info|list|install|uninstall|upgrade|version ... (krew help <subcommand>)"
+            }
+            "plugin" => "plugin list",
+            _ => return false,
+        },
+        [cmd, sub] if cmd == "helm" => match sub.as_str() {
+            "template" => {
+                "helm template [RELEASE] CHART [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
+            }
+            "lint" => "helm lint CHART [-f VALUES] [--set K=V]",
+            "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
+            "install" => {
+                "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--atomic] [--timeout S] [--dry-run]"
+            }
+            "upgrade" => {
+                "helm upgrade RELEASE CHART [--install] [--reuse-values] [-f VALUES] [--set K=V] [--wait] [--atomic] [--timeout S] [--dry-run]"
+            }
+            "uninstall" => "helm uninstall RELEASE [-n NS] [--keep-history] [--dry-run]",
+            "list" | "ls" => "helm list [-n NS] [-A] [-o json|yaml]",
+            "history" => "helm history RELEASE [-n NS]",
+            "status" => "helm status RELEASE [-n NS]",
+            "get" => "helm get manifest|values|notes|hooks|metadata|all RELEASE [--all]",
+            "rollback" => "helm rollback RELEASE [REVISION]",
+            "repo" => "helm repo add NAME URL [--force-update] | list | update | remove NAME",
+            "search" => "helm search repo KEYWORD [-o json|yaml]",
+            "package" => "helm package CHART [-d DIR]",
+            "pull" => "helm pull CHART [--version V] [-d DIR] [--untar] [--plain-http]",
+            "create" => "helm create NAME",
+            "env" => "helm env",
+            "dependency" | "dependencies" => "helm dependency list|update|build CHART",
+            "test" => "helm test RELEASE [-n NS]",
+            "version" => "helm version",
+            "completion" => "helm completion bash|zsh|fish",
+            "help" => "helm help [subcommand]",
+            _ => return false,
+        },
+        [cmd, sub] if cmd == "krew" => match sub.as_str() {
+            "index" => "krew index list | add NAME URL | remove NAME",
+            "update" => "krew update",
+            "search" => "krew search [KEYWORD]",
+            "info" => "krew info PLUGIN",
+            "list" => "krew list",
+            "install" => "krew install PLUGIN",
+            "uninstall" => "krew uninstall PLUGIN",
+            "upgrade" => "krew upgrade [PLUGIN...]",
+            "version" => "krew version",
+            "help" => "krew help [subcommand]",
+            _ => return false,
+        },
+        _ => return false,
+    };
+    println!("Usage: {usage}");
+    println!("\nGlobal flags may appear before or after the command. Unknown flags are errors.");
+    true
 }
 
 /// helm-oxide entry point (args without the leading "helm").
@@ -99,24 +247,77 @@ pub async fn run(args: Vec<String>) -> i32 {
         match args.first().map(|s| s.as_str()) {
             Some("events") | Some("debug") => {}
             _ => {
-                eprintln!("error: alpha subcommands: events, debug");
-                return 1;
+                eprintln!("error: unknown alpha subcommand (events|debug)");
+                return 2;
             }
         }
     }
-    // --help/-h anywhere before `--` prints usage, never runs live.
-    let help_at = args
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--help" || a == "-h")
-        || matches!(args.first().map(|s| s.as_str()), Some("help"))
-        || (matches!(args.first().map(|s| s.as_str()), Some("helm" | "krew"))
-            && args.get(1).map(|s| s.as_str()) == Some("help"));
-    if help_at || args.is_empty() {
-        print_help();
-        return 0;
+    // --help/-h anywhere before `--` prints per-command usage and
+    // exits 0 without contacting the API server (#29).
+    {
+        let help_flag = args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| matches!(a.as_str(), "--help" | "-h" | "--help=true"));
+        if args.is_empty() {
+            print_help();
+            return 0;
+        }
+        if args[0] == "help" {
+            return if print_help_for(&args[1..]) {
+                0
+            } else {
+                eprintln!("error: unknown help topic \"{}\"", args[1..].join(" "));
+                2
+            };
+        }
+        if matches!(args[0].as_str(), "helm" | "krew")
+            && args.get(1).map(|s| s.as_str()) == Some("help")
+        {
+            let mut topic = vec![args[0].clone()];
+            topic.extend_from_slice(&args[2..]);
+            return if print_help_for(&topic) {
+                0
+            } else {
+                eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
+                2
+            };
+        }
+        if help_flag {
+            let mut topic: Vec<String> = Vec::new();
+            for arg in &args {
+                if arg.starts_with('-') {
+                    break;
+                }
+                topic.push(arg.clone());
+                if topic.len() == 2 {
+                    break;
+                }
+            }
+            if topic.len() == 2 && !matches!(topic[0].as_str(), "helm" | "krew") {
+                topic.truncate(1);
+            }
+            return if print_help_for(&topic) {
+                0
+            } else {
+                eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
+                2
+            };
+        }
+        if matches!(args[0].as_str(), "helm" | "krew")
+            && args.len() == 2
+            && matches!(args[1].as_str(), "--version" | "-v")
+        {
+            args[1] = "version".into();
+        }
+        if matches!(args[0].as_str(), "--version" | "-v") && args.len() == 1 {
+            println!("kubectl-oxide {}", env!("CARGO_PKG_VERSION"));
+            return 0;
+        }
     }
-    // Global flags may precede the subcommand (kubectl --context x get).
+    // Global flags may precede the subcommand (kubectl --context x
+    // get, helm-oxide --kube-context x list). Reorder them after it
+    // so one parser handles both positions.
     {
         const VALUE_GLOBALS: &[&str] = &[
             "-n",
@@ -138,26 +339,57 @@ pub async fn run(args: Vec<String>) -> i32 {
             "--server",
             "-s",
             "--color",
+            "--dry-run",
+            "-f",
+            "--filename",
         ];
+        let prefix = if matches!(args[0].as_str(), "helm" | "krew") {
+            1
+        } else {
+            0
+        };
         let mut leading: Vec<String> = Vec::new();
-        let mut idx = 0;
+        let mut idx = prefix;
         while idx < args.len() && args[idx].starts_with('-') && args[idx] != "-" {
-            let flag = args[idx].split('=').next().unwrap_or("");
+            let flag = args[idx].split('=').next().unwrap_or("").to_string();
             leading.push(args[idx].clone());
             idx += 1;
-            if VALUE_GLOBALS.contains(&flag)
-                && !args[idx - 1].contains('=')
-                && idx < args.len()
-                && !(flag == "--color"
-                    && !matches!(args[idx].as_str(), "always" | "never" | "auto"))
-            {
-                leading.push(args[idx].clone());
-                idx += 1;
+            if VALUE_GLOBALS.contains(&flag.as_str()) && !leading.last().unwrap().contains('=') {
+                let needs_value = flag != "--color" && flag != "--dry-run";
+                match args.get(idx) {
+                    Some(value)
+                        if !(flag == "--color"
+                            && !matches!(value.as_str(), "always" | "never" | "auto")) =>
+                    {
+                        if needs_value
+                            && value.starts_with('-')
+                            && value.len() > 1
+                            && !value[1..].starts_with(|c: char| c.is_ascii_digit())
+                        {
+                            eprintln!("error: flag {flag} needs a value");
+                            return 2;
+                        }
+                        leading.push(value.clone());
+                        idx += 1;
+                    }
+                    _ if needs_value => {
+                        eprintln!("error: flag {flag} needs a value");
+                        return 2;
+                    }
+                    _ => {}
+                }
             }
         }
-        if !leading.is_empty() && idx < args.len() {
-            let command = args[idx].clone();
-            let mut reordered = vec![command];
+        if !leading.is_empty() {
+            if idx >= args.len() {
+                eprintln!(
+                    "error: missing command (flags given: {})",
+                    leading.join(" ")
+                );
+                return 2;
+            }
+            let mut reordered: Vec<String> = args[..prefix].to_vec();
+            reordered.push(args[idx].clone());
             reordered.extend(leading);
             reordered.extend_from_slice(&args[idx + 1..]);
             args = reordered;
@@ -284,8 +516,16 @@ pub async fn run(args: Vec<String>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("{}", format_api_error(&e.to_string()));
-            1
+            let message = e.to_string();
+            eprintln!("{}", format_api_error(&message));
+            if message.starts_with("error: unknown")
+                || message.starts_with("error: flag")
+                || message.contains("needs a value")
+            {
+                2
+            } else {
+                1
+            }
         }
     }
 }
@@ -382,6 +622,60 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn strict_per_command_flags() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // Flag valid elsewhere, not here.
+        assert!(parse("get", &["pods", "--atomic"]).is_err());
+        assert!(parse("get", &["pods", "--tail", "5"]).is_err());
+        assert!(parse("helm", &["list", "--set", "x=1"]).is_err());
+        assert!(parse("krew", &["search", "--wait"]).is_err());
+        assert!(parse("krew", &["-n", "x", "search"]).is_err());
+        // Missing values.
+        assert!(parse("logs", &["pod", "--since"]).is_err());
+        assert!(parse("logs", &["pod", "-c"]).is_err());
+        assert!(parse("get", &["pods", "--namespace"]).is_err());
+        assert!(parse("get", &["pods", "--namespace", "--all-namespaces"]).is_err());
+        assert!(parse("helm", &["install", "rel", "chart", "--set"]).is_err());
+        assert!(parse("get", &["pods", "--output="]).is_err());
+        // Boolean values validated.
+        assert!(parse("get", &["pods", "--all-namespaces=banana"]).is_err());
+        assert!(parse("logs", &["pod", "--all-containers=banana"]).is_err());
+        assert!(parse("apply", &["-f", "x.yaml", "--dry-run=banana"]).is_err());
+        // Unknown subcommands.
+        assert!(parse("helm", &["bogus"]).is_err());
+        assert!(parse("krew", &["bogus"]).is_err());
+        assert!(parse("config", &["bogus"]).is_err());
+        assert!(parse("rollout", &["bogus", "deploy/x"]).is_err());
+        // Valid forms still parse: attached, combined, inline, globals.
+        assert!(parse("logs", &["pod", "-cfoo", "--tail=5", "-pf"]).is_ok());
+        assert!(parse("exec", &["pod", "-it", "-c", "main"]).is_ok());
+        assert!(
+            parse(
+                "helm",
+                &["install", "rel", "chart", "--set", "a=1", "--wait"]
+            )
+            .is_ok()
+        );
+        assert!(parse("helm", &["--kube-context", "x", "list"]).is_ok());
+        assert!(parse("get", &["pods", "-A", "-ojson", "-lapp=web"]).is_ok());
+        assert!(parse("conform", &["-summary", "-output", "json", "f.yaml"]).is_ok());
+        assert!(parse("ctx", &["-d", "old"]).is_ok());
+        assert!(parse("ns", &["-d", "old"]).is_err());
+    }
+
+    #[test]
+    fn help_topics() {
+        assert!(print_help_for(&[]));
+        assert!(print_help_for(&["get".into()]));
+        assert!(print_help_for(&["helm".into(), "template".into()]));
+        assert!(print_help_for(&["krew".into(), "search".into()]));
+        assert!(!print_help_for(&["bogus".into()]));
+        assert!(!print_help_for(&["helm".into(), "bogus".into()]));
     }
 
     #[test]

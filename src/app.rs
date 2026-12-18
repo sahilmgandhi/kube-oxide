@@ -2904,6 +2904,25 @@ mod tests {
     }
 
     #[test]
+    fn watch_410_gone_signals_relist_and_churn_is_bounded() {
+        let mut app = app_with_pods();
+        // resourceVersion expiry: ERROR with Status code 410 must
+        // signal the caller to stop the watch and relist.
+        let gone = json!({"type": "ERROR", "object": {
+            "kind": "Status", "status": "Failure", "reason": "Expired",
+            "code": 410, "message": "too old resource version"}});
+        assert!(!app.apply_watch_event(&gone));
+        // Sustained churn on the same objects must not grow rows.
+        for i in 0..10_000 {
+            let ev = json!({"type": "MODIFIED", "object": {
+                "metadata": {"name": "a-pod", "namespace": "default"},
+                "status": {"phase": "Running", "restartCount": i}}});
+            assert!(app.apply_watch_event(&ev));
+        }
+        assert_eq!(app.rows.len(), 2);
+    }
+
+    #[test]
     fn multi_container_pod_opens_picker_for_shell() {
         let def = registry()
             .into_iter()

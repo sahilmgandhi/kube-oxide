@@ -256,6 +256,20 @@ pub(crate) async fn run_attached(
     let mut stdout = attached.stdout();
     let mut stderr = attached.stderr();
     let status = attached.take_status();
+    let mut resize = attached.terminal_size();
+    let resize_task = tokio::spawn(async move {
+        use futures::SinkExt;
+        let mut tracker = crate::client::ResizeTracker::default();
+        loop {
+            if let Ok((w, h)) = crossterm::terminal::size()
+                && let Some((width, height)) = tracker.next(w, h)
+                && let Some(tx) = resize.as_mut()
+            {
+                let _ = tx.send(kube::api::TerminalSize { width, height }).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    });
     let stdin_task = tokio::spawn(async move {
         if !stdin_enabled {
             if let Some(mut s) = stdin {
@@ -314,6 +328,7 @@ pub(crate) async fn run_attached(
     let _ = stdout_task.await;
     let _ = stderr_task.await;
     stdin_task.abort();
+    resize_task.abort();
     if let Some(status) = status
         && let Some(status) = status.await
         && status.status.as_deref() == Some("Failure")

@@ -213,7 +213,14 @@ pub(crate) fn helm_values_with_base(
     if let Some(base) = base {
         values = crate::helm::merge_values(&values, &base);
     }
-    values = crate::helm::merge_values(&values, &helm_user_values(opts)?);
+    let user_values = helm_user_values(opts)?;
+    if user_values
+        .as_object()
+        .map(|o| !o.is_empty())
+        .unwrap_or(true)
+    {
+        values = crate::helm::merge_values(&values, &user_values);
+    }
     if let Some(schema) = &chart.values_schema {
         let definitions = schema
             .get("$defs")
@@ -231,6 +238,112 @@ pub(crate) fn helm_values_with_base(
         }
     }
     Ok(values)
+}
+
+/// Helm hook annotations on one rendered object.
+pub(crate) fn hook_events(object: &Value) -> Vec<String> {
+    object
+        .pointer("/metadata/annotations/helm.sh~1hook")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split(',')
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+pub(crate) fn hook_weight(object: &Value) -> i64 {
+    object
+        .pointer("/metadata/annotations/helm.sh~1hook-weight")
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// helm.sh/hook-delete-policy values (before-hook-creation,
+/// hook-succeeded, hook-failed); empty means Helm's default.
+pub(crate) fn hook_delete_policies(object: &Value) -> Vec<String> {
+    object
+        .pointer("/metadata/annotations/helm.sh~1hook-delete-policy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split(',')
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+/// `helm.sh/resource-policy: keep` objects survive uninstall/prune.
+pub(crate) fn resource_policy_keep(object: &Value) -> bool {
+    object
+        .pointer("/metadata/annotations/helm.sh~1resource-policy")
+        .and_then(|v| v.as_str())
+        == Some("keep")
+}
+
+/// Phase ordering for install/upgrade apply: pre-hooks, regular
+/// resources, post-hooks. Other hooks (test/delete/rollback) are
+/// filtered out by `hook_runs_for` before sorting matters.
+pub(crate) fn hook_phase(object: &Value) -> u8 {
+    let hooks = hook_events(object);
+    if hooks
+        .iter()
+        .any(|h| h == "pre-install" || h == "pre-upgrade")
+    {
+        0
+    } else if hooks
+        .iter()
+        .any(|h| h == "post-install" || h == "post-upgrade")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// Does this object run during `operation`
+/// (install|upgrade|uninstall|test)? Non-hook objects always run on
+/// install/upgrade; hooks only on their named lifecycle event.
+pub(crate) fn hook_runs_for(object: &Value, operation: &str) -> bool {
+    let hooks = hook_events(object);
+    if hooks.is_empty() {
+        return matches!(operation, "install" | "upgrade");
+    }
+    let wanted: &[&str] = match operation {
+        "install" => &["pre-install", "post-install"],
+        "upgrade" => &["pre-upgrade", "post-upgrade"],
+        "uninstall" => &["pre-delete", "post-delete"],
+        "test" => &["test", "test-success"],
+        "rollback" => &["pre-rollback", "post-rollback"],
+        _ => &[],
+    };
+    hooks.iter().any(|h| wanted.contains(&h.as_str()))
+}
+
+/// Sort apply order: phase, then hook-weight ascending, then name
+/// (Helm sorts hooks by weight, then kind/name for determinism).
+pub(crate) fn sort_apply_objects(objects: &mut [Value]) {
+    objects.sort_by(|a, b| {
+        hook_phase(a)
+            .cmp(&hook_phase(b))
+            .then_with(|| hook_weight(a).cmp(&hook_weight(b)))
+            .then_with(|| {
+                a.pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .cmp(
+                        b.pointer("/metadata/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                    )
+            })
+    });
+}
+
+/// CRDs are install-only in Helm: an existing CRD is never upgraded
+/// or deleted by install/upgrade/uninstall.
+pub(crate) fn crd_action(exists: bool) -> &'static str {
+    if exists { "skip-existing" } else { "create" }
 }
 
 pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value> {
@@ -393,7 +506,7 @@ pub(crate) async fn helm_prune(
         .map(&key)
         .collect();
     for object in helm_apply_manifests(&[("manifest".into(), old_manifest.to_string())]) {
-        if new_keys.contains(&key(&object)) {
+        if new_keys.contains(&key(&object)) || resource_policy_keep(&object) {
             continue;
         }
         if let Ok(def) = def_for_object(client, &object).await {
@@ -687,53 +800,31 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if client.get(&def.gvr, None, &name).await.is_err() {
+                        let exists = client.get(&def.gvr, None, &name).await.is_ok();
+                        if crd_action(exists) == "create" {
                             let _ = client.create(&def.gvr, None, object).await;
                         }
                     }
                 }
             }
             let mut apply_objects = helm_apply_manifests(&manifests);
-            apply_objects.sort_by_key(|object| {
-                let hook = object
-                    .pointer("/metadata/annotations/helm.sh~1hook")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let hooks: Vec<&str> = hook.split(',').map(|h| h.trim()).collect();
-                if hooks
-                    .iter()
-                    .any(|h| *h == "pre-install" || *h == "pre-upgrade")
-                {
-                    0
-                } else if hooks
-                    .iter()
-                    .any(|h| *h == "post-install" || *h == "post-upgrade")
-                {
-                    2
-                } else {
-                    1
-                }
-            });
+            sort_apply_objects(&mut apply_objects);
             for mut object in apply_objects {
-                // test hooks run via `helm test`, not on install/upgrade
-                let hook = object
-                    .pointer("/metadata/annotations/helm.sh~1hook")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let hooks: Vec<&str> = hook.split(',').map(|h| h.trim()).collect();
-                let run_hook = if sub == "install" {
-                    hooks
-                        .iter()
-                        .any(|h| *h == "pre-install" || *h == "post-install")
-                } else {
-                    hooks
-                        .iter()
-                        .any(|h| *h == "pre-upgrade" || *h == "post-upgrade")
-                };
-                if !hook.is_empty() && !run_hook {
+                // test/delete/rollback hooks do not run on install/upgrade
+                if !hook_runs_for(&object, &sub) {
                     continue;
                 }
                 let def = def_for_object(&client, &object).await?;
+                if hook_delete_policies(&object)
+                    .iter()
+                    .any(|p| p == "before-hook-creation")
+                {
+                    let name = object
+                        .pointer("/metadata/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let _ = client.delete(&def.gvr, Some(&namespace), name).await;
+                }
                 if def.namespaced && object.pointer("/metadata/namespace").is_none() {
                     object["metadata"]["namespace"] = json!(namespace);
                 }
@@ -877,6 +968,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 return Ok(());
             }
             for object in objects.iter().rev() {
+                if resource_policy_keep(object) {
+                    continue;
+                }
                 if let Ok(def) = def_for_object(&client, object).await {
                     let name = object
                         .pointer("/metadata/name")
@@ -1758,4 +1852,91 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         false,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    fn obj(name: &str, annotations: Value) -> Value {
+        json!({"kind": "Job", "metadata": {"name": name, "annotations": annotations}})
+    }
+
+    #[test]
+    fn hook_lifecycle_filtering() {
+        let pre = obj("a", json!({"helm.sh/hook": "pre-install,pre-upgrade"}));
+        assert!(hook_runs_for(&pre, "install"));
+        assert!(hook_runs_for(&pre, "upgrade"));
+        assert!(!hook_runs_for(&pre, "uninstall"));
+        let del = obj("b", json!({"helm.sh/hook": "pre-delete"}));
+        assert!(hook_runs_for(&del, "uninstall"));
+        assert!(!hook_runs_for(&del, "install"));
+        let test = obj("c", json!({"helm.sh/hook": "test"}));
+        assert!(hook_runs_for(&test, "test"));
+        assert!(!hook_runs_for(&test, "upgrade"));
+        let plain = obj("d", json!({}));
+        assert!(hook_runs_for(&plain, "install"));
+        assert!(!hook_runs_for(&plain, "uninstall"));
+        let rollback = obj("e", json!({"helm.sh/hook": "post-rollback"}));
+        assert!(hook_runs_for(&rollback, "rollback"));
+        assert!(!hook_runs_for(&rollback, "upgrade"));
+    }
+
+    #[test]
+    fn hook_order_phase_then_weight_then_name() {
+        let mut objects = vec![
+            obj("post", json!({"helm.sh/hook": "post-install"})),
+            obj("regular", json!({})),
+            obj(
+                "pre-late",
+                json!({"helm.sh/hook": "pre-install", "helm.sh/hook-weight": "5"}),
+            ),
+            obj(
+                "pre-early",
+                json!({"helm.sh/hook": "pre-install", "helm.sh/hook-weight": "-5"}),
+            ),
+            obj("pre-mid", json!({"helm.sh/hook": "pre-install"})),
+        ];
+        sort_apply_objects(&mut objects);
+        let names: Vec<&str> = objects
+            .iter()
+            .map(|o| {
+                o.pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["pre-early", "pre-mid", "pre-late", "regular", "post"]
+        );
+    }
+
+    #[test]
+    fn hook_delete_policy_and_resource_keep() {
+        let o = obj(
+            "a",
+            json!({
+                "helm.sh/hook": "pre-install",
+                "helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded",
+                "helm.sh/resource-policy": "keep"
+            }),
+        );
+        assert_eq!(
+            hook_delete_policies(&o),
+            vec!["before-hook-creation", "hook-succeeded"]
+        );
+        assert!(resource_policy_keep(&o));
+        assert!(!resource_policy_keep(&obj("b", json!({}))));
+        assert_eq!(
+            hook_weight(&obj("c", json!({"helm.sh/hook-weight": "bogus"}))),
+            0
+        );
+    }
+
+    #[test]
+    fn crd_install_only() {
+        assert_eq!(crd_action(false), "create");
+        assert_eq!(crd_action(true), "skip-existing");
+    }
 }

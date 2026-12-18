@@ -977,3 +977,127 @@ mod tests {
         assert_eq!(url_encode("a/b+c="), "a%2Fb%2Bc%3D");
     }
 }
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    fn config_with_exec(script: &str) -> Config {
+        let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+        config.auth_info = serde_json::from_value(serde_json::json!({
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1",
+                "command": "sh",
+                "args": ["-c", script],
+                "interactiveMode": "Never",
+                "provideClusterInfo": true
+            }
+        }))
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn exec_plugin_token_oidc_style() {
+        // OIDC/GKE/AKS plugins all return ExecCredential status.token.
+        let mut config = config_with_exec("printf '{\"status\":{\"token\":\"oidc-token-123\"}}'");
+        resolve_exec_auth_once(&mut config).unwrap();
+        assert!(
+            config.auth_info.exec.is_none(),
+            "exec cleared after one run"
+        );
+        // SecretString Debug is redacted; presence is the assertion.
+        assert!(config.auth_info.token.is_some());
+    }
+
+    #[test]
+    fn exec_plugin_client_certificate_is_base64_encoded() {
+        let mut config = config_with_exec(
+            "printf '{\"status\":{\"clientCertificateData\":\"CERTPEM\",\"clientKeyData\":\"KEYPEM\"}}'",
+        );
+        resolve_exec_auth_once(&mut config).unwrap();
+        assert_eq!(
+            config.auth_info.client_certificate_data.as_deref(),
+            Some(base64_encode(b"CERTPEM").as_str())
+        );
+        assert!(config.auth_info.client_key_data.is_some());
+    }
+
+    #[test]
+    fn exec_plugin_provide_cluster_info_env() {
+        let mut config = config_with_exec(
+            "case \"$KUBERNETES_EXEC_INFO\" in *127.0.0.1:6443*) printf '{\"status\":{\"token\":\"t\"}}';; *) exit 3;; esac",
+        );
+        resolve_exec_auth_once(&mut config).unwrap();
+    }
+
+    #[test]
+    fn exec_plugin_failure_and_garbage_are_errors() {
+        let mut config = config_with_exec("exit 1");
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+        let mut config = config_with_exec("echo not-json");
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+        let mut config = config_with_exec("printf '{\"status\":{}}'");
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+    }
+
+    #[test]
+    fn explicit_token_skips_exec_plugin() {
+        // Plugin would fail; explicit token must win without running it.
+        let mut config = config_with_exec("exit 1");
+        config.auth_info.token = Some("explicit".into());
+        resolve_exec_auth_once(&mut config).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv6_cluster_url_constructs() {
+        let client = KubeClient::from_url("https://[::1]:6443", "default").unwrap();
+        assert_eq!(client.cluster_url, "https://[::1]:6443");
+        assert!(KubeClient::from_url("https://[::1", "default").is_err());
+    }
+
+    #[test]
+    fn proxy_url_config_is_preserved() {
+        // kube-rs loader fills proxy_url from kubeconfig proxy-url /
+        // HTTPS_PROXY with NO_PROXY matching (http-proxy feature);
+        // guard that the field exists and round-trips a proxy URI.
+        let mut config = Config::new("https://example.com:6443".parse().unwrap());
+        config.proxy_url = Some("http://proxy.corp:3128".parse().unwrap());
+        assert_eq!(config.proxy_url.unwrap().host(), Some("proxy.corp"));
+    }
+}
+
+/// Dedupe terminal resize events for exec/attach TTY sessions:
+/// forwards the initial size and each actual change, ignores
+/// zero-sized reports (some terminals report 0x0 on startup).
+#[derive(Default)]
+pub struct ResizeTracker {
+    last: (u16, u16),
+}
+
+impl ResizeTracker {
+    pub fn next(&mut self, width: u16, height: u16) -> Option<(u16, u16)> {
+        if width == 0 || height == 0 || (width, height) == self.last {
+            return None;
+        }
+        self.last = (width, height);
+        Some((width, height))
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::ResizeTracker;
+
+    #[test]
+    fn resize_dedupes_and_ignores_zero() {
+        let mut tracker = ResizeTracker::default();
+        assert_eq!(tracker.next(0, 0), None);
+        assert_eq!(tracker.next(80, 24), Some((80, 24)));
+        assert_eq!(tracker.next(80, 24), None);
+        assert_eq!(tracker.next(120, 40), Some((120, 40)));
+        assert_eq!(tracker.next(0, 40), None);
+        assert_eq!(tracker.next(120, 40), None);
+        assert_eq!(tracker.next(80, 24), Some((80, 24)));
+    }
+}

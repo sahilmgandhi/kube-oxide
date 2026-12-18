@@ -57,6 +57,16 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
             .into(),
         );
     }
+    if path.contains("/configmaps") && path.contains("continue=page2") {
+        return (
+            "application/json",
+            r#"{"kind":"ConfigMapList","metadata":{},"items":[{"metadata":{"name":"cm-2"}}]}"#
+                .into(),
+        );
+    }
+    if path.contains("/configmaps") {
+        return ("application/json", r#"{"kind":"ConfigMapList","metadata":{"continue":"page2","resourceVersion":"7"},"items":[{"metadata":{"name":"cm-1"}}]}"#.into());
+    }
     let path_only = path.split('?').next().unwrap_or(path);
     match (method, path_only) {
         ("GET", "/version") => (
@@ -252,4 +262,17 @@ async fn kill_evict_create_and_field_selector() {
     );
     assert!(seen.iter().any(|r| r.contains("/eviction")), "{seen:?}");
     assert!(seen.iter().any(|r| r.contains("fieldSelector")), "{seen:?}");
+}
+
+#[tokio::test]
+async fn list_pagination_follows_continue() {
+    let (url, _requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let cms = Gvr::new("", "v1", "configmaps");
+    let items = client.list(&cms, Some("default")).await.unwrap();
+    let names: Vec<&str> = items
+        .iter()
+        .map(|i| i["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["cm-1", "cm-2"]);
 }

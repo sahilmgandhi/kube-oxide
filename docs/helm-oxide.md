@@ -41,3 +41,9 @@ with anonymous token flow and layer digest verification.
 | Startup | 32.2 ms (44.8 MiB) | **7.7 ms (8.2 MiB)** |
 | template metrics-server | 38.6 ms | **16.1 ms** |
 | template ingress-nginx | **49.7 ms** | 93.4 ms |
+
+Re-measured Dec 18, 2026 (Linux VM, interleaved median of 25,
+helm v3.17.3, ingress-nginx chart 4.12.1, grafana 8.10.4) after
+removing per-lookup/per-include deep clones of the root context:
+ingress-nginx **12.9 ms** vs helm 71.0 ms (was 286 ms median on
+the same VM before the fix), grafana **22.3 ms** vs 69.4 ms.

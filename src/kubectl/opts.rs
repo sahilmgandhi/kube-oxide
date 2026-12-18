@@ -34,6 +34,14 @@ pub struct GlobalOpts {
     pub after_dashdash: Vec<String>,
 }
 
+pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("true" | "1" | "yes") => Ok(true),
+        Some("false" | "0" | "no") => Ok(false),
+        Some(other) => bail!("error: invalid boolean value \"{other}\" for {flag}"),
+    }
+}
+
 /// Split kubectl-style args into global options and positionals.
 /// Flags may appear anywhere, like kubectl.
 pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
@@ -52,25 +60,42 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         let mut take = |opts: &GlobalOpts| -> Result<String> {
             let _ = opts;
             if let Some(v) = &inline_val {
+                if v.is_empty() {
+                    bail!("error: flag {flag} needs a value");
+                }
                 return Ok(v.clone());
             }
             i += 1;
-            args.get(i)
+            let value = args
+                .get(i)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("flag {flag} needs a value"))
+                .ok_or_else(|| anyhow::anyhow!("error: flag {flag} needs a value"))?;
+            if value.starts_with('-')
+                && value.len() > 1
+                && !value[1..].starts_with(|c: char| c.is_ascii_digit())
+            {
+                bail!("error: flag {flag} needs a value");
+            }
+            Ok(value)
         };
         match flag.as_str() {
             "-n" | "--namespace" => opts.namespace = Some(take(&opts)?),
-            "-A" | "--all-namespaces" => opts.all_namespaces = true,
+            "-A" | "--all-namespaces" => {
+                opts.all_namespaces = parse_bool(&flag, inline_val.as_deref())?
+            }
             "-o" | "--output" => opts.output = Some(take(&opts)?),
             "-l" | "--selector" => opts.selector = Some(take(&opts)?),
             "--field-selector" => opts.field_selector = Some(take(&opts)?),
             "--sort-by" => opts.sort_by = Some(take(&opts)?),
-            "--show-labels" => opts.show_labels = true,
-            "--no-headers" => opts.no_headers = true,
-            "-w" | "--watch" => opts.watch = true,
-            "--show-managed-fields" => opts.show_managed_fields = true,
-            "--ignore-not-found" => opts.ignore_not_found = true,
+            "--show-labels" => opts.show_labels = parse_bool(&flag, inline_val.as_deref())?,
+            "--no-headers" => opts.no_headers = parse_bool(&flag, inline_val.as_deref())?,
+            "-w" | "--watch" => opts.watch = parse_bool(&flag, inline_val.as_deref())?,
+            "--show-managed-fields" => {
+                opts.show_managed_fields = parse_bool(&flag, inline_val.as_deref())?
+            }
+            "--ignore-not-found" => {
+                opts.ignore_not_found = parse_bool(&flag, inline_val.as_deref())?
+            }
             "--color" => {
                 // --color[=always|never|auto|true|false]; space form
                 // `--color always` also accepted (kubecolor style).
@@ -94,15 +119,20 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 };
             }
             "--watch-only" => {
-                opts.watch = true;
-                opts.watch_only = true;
+                let value = parse_bool(&flag, inline_val.as_deref())?;
+                opts.watch = value;
+                opts.watch_only = value;
             }
             "-f" if command == "logs" || command == "stern" => opts.rest.push("--follow".into()),
             "-f" | "--filename" => opts.filename.push(take(&opts)?),
             "--dry-run" => {
                 let value = inline_val.clone().unwrap_or_else(|| "client".into());
-                if value != "none" && value != "false" {
-                    opts.dry_run = Some(value);
+                match value.as_str() {
+                    "none" | "false" => {}
+                    "client" | "server" | "true" => opts.dry_run = Some(value),
+                    other => {
+                        bail!("error: invalid --dry-run value \"{other}\" (client|server|none)")
+                    }
                 }
             }
             "--context" | "--kube-context" => opts.context = Some(take(&opts)?),
@@ -114,13 +144,20 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--token" => opts.token = Some(take(&opts)?),
             "--server" | "-s" => opts.server = Some(take(&opts)?),
             "--insecure-skip-tls-verify" => {
-                opts.insecure = !matches!(inline_val.as_deref(), Some("false" | "0" | "no"))
+                opts.insecure = parse_bool(&flag, inline_val.as_deref())?
             }
             "--" => {
                 opts.after_dashdash.extend_from_slice(&args[i + 1..]);
                 break;
             }
             "-output" => opts.output = Some(take(&opts)?),
+            _ if flag.starts_with("-f")
+                && flag.len() > 2
+                && command != "logs"
+                && command != "stern" =>
+            {
+                opts.filename.push(flag[2..].to_string())
+            }
             _ if flag.starts_with("-o") && flag.len() > 2 => {
                 opts.output = Some(flag[2..].to_string())
             }
@@ -150,293 +187,485 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         }
         i += 1;
     }
-    validate_flags(&opts.rest)?;
+    validate_flags(command, &opts)?;
     Ok(opts)
 }
 
-/// Strict flag validation (#29): unknown flags error instead of being
-/// silently ignored / treated as positionals. Values of known
-/// value-flags are skipped. Returns the offending flag.
-pub(crate) fn validate_flags(rest: &[String]) -> Result<()> {
-    const KNOWN: &[&str] = &[
-        "--address",
-        "--all",
-        "--all-containers",
-        "--all-namespaces",
-        "--api-version",
-        "--api-versions",
-        "--as",
-        "--as-group",
-        "--atomic",
-        "--burst-limit",
-        "--ca-file",
-        "--cache-dir",
-        "--cascade",
-        "--cert",
-        "--cert-file",
-        "--certificate-authority",
-        "--chunk-size",
-        "--client",
-        "--client-certificate",
-        "--client-key",
-        "--cluster",
-        "--clusterip",
-        "--color",
-        "--command",
-        "--container",
-        "--context",
-        "--cpu-percent",
-        "--create-namespace",
-        "--current",
-        "--delete",
-        "--delete-emptydir-data",
-        "--depth",
-        "--destination",
-        "--disable-compression",
-        "--docker-email",
-        "--docker-password",
-        "--docker-server",
-        "--docker-username",
-        "--dry-run",
-        "--duration",
-        "--embed-certs",
-        "--exclude",
-        "--external-name",
-        "--ff-only",
-        "--field-selector",
-        "--filename",
-        "--flatten",
-        "--follow",
-        "--for",
-        "--force",
-        "--force-conflicts",
-        "--force-update",
-        "--from-env-file",
-        "--from-file",
-        "--from-literal",
-        "--generate-name",
-        "--grace-period",
-        "--help",
-        "--history-max",
-        "--ignore-daemonsets",
-        "--ignore-missing-schemas",
-        "--ignore-not-found",
-        "--image",
-        "--include",
-        "--include-crds",
-        "--insecure-skip-tls-verify",
-        "--install",
-        "--keep-history",
-        "--key",
-        "--key-file",
-        "--keyring",
-        "--kube-context",
-        "--kube-version",
-        "--kubeconfig",
-        "--kubernetes-version",
-        "--kustomize",
-        "--limits",
-        "--list",
-        "--live",
-        "--local",
-        "--manifest",
-        "--match-server-version",
-        "--max",
-        "--max-time",
-        "--min",
-        "--minify",
-        "--name",
-        "--namespace",
-        "--no-follow",
-        "--no-headers",
-        "--no-hooks",
-        "--output",
-        "--output-dir",
-        "--output-version",
-        "--overwrite",
-        "--password",
-        "--plain-http",
-        "--patch",
-        "--pod-running-timeout",
-        "--pods",
-        "--port",
-        "--post-renderer",
-        "--prefix",
-        "--previous",
-        "--profile",
-        "--profile-output",
-        "--proto",
-        "--proxy-url",
-        "--prune",
-        "--qps",
-        "--raw",
-        "--record",
-        "--recursive",
-        "--render-subchart-notes",
-        "--replace",
-        "--replicas",
-        "--repo",
-        "--request-timeout",
-        "--requests",
-        "--reset-values",
-        "--resource-version",
-        "--restart",
-        "--reuse-values",
-        "--rollback-on-failure",
-        "--schedule",
-        "--schema-location",
-        "--selector",
-        "--server",
-        "--server-side",
-        "--set",
-        "--set-file",
-        "--set-json",
-        "--set-literal",
-        "--set-string",
-        "--show-kind",
-        "--show-labels",
-        "--show-managed-fields",
-        "--show-namespaces",
-        "--show-only",
-        "--show-server-fields",
-        "--since",
-        "--skip-crds",
-        "--skip-tests",
-        "--sort-by",
-        "--stdin",
-        "--subresource",
-        "--summary",
-        "--tail",
-        "--target-port",
-        "--tcp",
-        "--template",
-        "--timeout",
-        "--timestamps",
-        "--tls-server-name",
-        "--to-revision",
-        "--token",
-        "--token-file",
-        "--tty",
-        "--type",
-        "--unset",
-        "--untar",
-        "--upgrade",
-        "--use-protocol-buffers",
-        "--user",
-        "--username",
-        "--util",
-        "--validate",
-        "--values",
-        "--verify",
-        "--version",
-        "--wait",
-        "--wait-for-delete",
-        "--warnings-as-errors",
-        "--watch",
-        "--watch-only",
+/// Per-command flag specification (#29). Only flags the command
+/// actually implements are accepted; anything else is an error
+/// (exit 2 via the caller), never silently ignored or treated as a
+/// positional. Global flags are consumed by `parse_args_for` before
+/// this runs, so `rest` holds only command-specific flags.
+struct FlagSpec {
+    bool_flags: &'static [&'static str],
+    value_flags: &'static [&'static str],
+    short_bool: &'static str,
+    short_value: &'static str,
+}
+
+const fn spec(
+    bool_flags: &'static [&'static str],
+    value_flags: &'static [&'static str],
+    short_bool: &'static str,
+    short_value: &'static str,
+) -> FlagSpec {
+    FlagSpec {
+        bool_flags,
+        value_flags,
+        short_bool,
+        short_value,
+    }
+}
+
+const NO_FLAGS: FlagSpec = spec(&[], &[], "", "");
+const HELM_VALUES: &[&str] = &[
+    "--values",
+    "--set",
+    "--set-string",
+    "--set-literal",
+    "--set-json",
+    "--set-file",
+    "--version",
+    "--username",
+    "--password",
+    "--kube-version",
+    "--api-versions",
+];
+const HELM_CHART_BOOL: &[&str] = &["--plain-http"];
+
+fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+    let sub2 = rest.get(1).map(|s| s.as_str()).unwrap_or("");
+    Ok(match command {
+        // Read commands: globals only, plus their own switches.
+        "get" | "describe" | "events" | "top" | "api-resources" | "api-versions"
+        | "cluster-info" | "cordon" | "uncordon" | "completion" | "kustomize" | "edit" | "diff"
+        | "tree" | "plugin" => NO_FLAGS,
+        "version" => spec(&["--client"], &[], "", ""),
+        "explain" => spec(&["--recursive"], &[], "", ""),
+        "auth" => {
+            if !matches!(sub, "can-i" | "whoami") {
+                bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami)");
+            }
+            spec(&["--list"], &[], "", "")
+        }
+        "certificate" => {
+            if !matches!(sub, "approve" | "deny") {
+                bail!("error: unknown certificate subcommand \"{sub}\" (approve|deny)");
+            }
+            NO_FLAGS
+        }
+        "create" => spec(
+            &[],
+            &[
+                "--duration",
+                "--from-literal",
+                "--from-file",
+                "--from-env-file",
+                "--cert",
+                "--key",
+                "--docker-server",
+                "--docker-username",
+                "--docker-password",
+                "--docker-email",
+                "--image",
+                "--replicas",
+                "--port",
+                "--schedule",
+                "--tcp",
+                "--external-name",
+                "--clusterip",
+            ],
+            "",
+            "",
+        ),
+        "apply" => spec(
+            &[
+                "--server-side",
+                "--prune",
+                "--force-conflicts",
+                "--recursive",
+            ],
+            &["--kustomize"],
+            "R",
+            "k",
+        ),
+        "delete" => spec(&["--all", "--force"], &["--grace-period"], "", ""),
+        "replace" => spec(&["--force"], &[], "", ""),
+        "patch" => spec(&[], &["--patch", "--type"], "", "p"),
+        "scale" => spec(&[], &["--replicas"], "", ""),
+        "rollout" => {
+            if !matches!(
+                sub,
+                "status" | "history" | "restart" | "pause" | "resume" | "undo"
+            ) {
+                bail!("error: unknown rollout subcommand \"{sub}\"");
+            }
+            spec(&[], &["--timeout", "--to-revision"], "", "")
+        }
+        "set" => {
+            if !matches!(sub, "image" | "env" | "resources") {
+                bail!("error: unknown set subcommand \"{sub}\" (image|env|resources)");
+            }
+            spec(&[], &["--limits", "--requests"], "", "")
+        }
+        "expose" => spec(
+            &[],
+            &["--port", "--target-port", "--type", "--name"],
+            "",
+            "",
+        ),
+        "run" => spec(&["--command"], &["--image", "--restart", "--port"], "", ""),
+        "autoscale" => spec(&[], &["--min", "--max", "--cpu-percent"], "", ""),
+        "wait" => spec(&[], &["--for", "--timeout"], "", ""),
+        "label" | "annotate" => spec(&["--overwrite"], &[], "", ""),
+        "logs" => spec(
+            &[
+                "--all-containers",
+                "--prefix",
+                "--previous",
+                "--timestamps",
+                "--follow",
+            ],
+            &["--container", "--tail", "--since"],
+            "pf",
+            "c",
+        ),
+        "exec" => spec(&["--stdin", "--tty"], &["--container"], "it", "c"),
+        "attach" => spec(&["--stdin", "--tty"], &["--container"], "it", "c"),
+        "port-forward" => spec(&[], &["--address"], "", ""),
+        "cp" => spec(&[], &["--container"], "", "c"),
+        "debug" => spec(&[], &["--image", "--container"], "it", "c"),
+        "proxy" => spec(&[], &["--port", "--address"], "", ""),
+        "drain" => spec(
+            &["--ignore-daemonsets", "--delete-emptydir-data", "--force"],
+            &["--timeout"],
+            "",
+            "",
+        ),
+        "taint" => spec(&["--overwrite"], &[], "", ""),
+        "config" => match sub {
+            "view" => spec(&["--minify", "--flatten", "--raw"], &[], "", ""),
+            "current-context" | "get-contexts" | "delete-context" | "rename-context" | "unset" => {
+                NO_FLAGS
+            }
+            "use-context" => spec(&["--current"], &[], "", ""),
+            "set-context" => spec(&["--current"], &[], "", ""),
+            "set-cluster" => spec(
+                &["--embed-certs"],
+                &[
+                    "--certificate-authority",
+                    "--tls-server-name",
+                    "--proxy-url",
+                ],
+                "",
+                "",
+            ),
+            "set-credentials" => spec(&[], &["--username", "--password"], "", ""),
+            other => bail!("error: unknown config subcommand \"{other}\""),
+        },
+        "stern" => spec(
+            &["--timestamps", "--no-follow", "--follow"],
+            &["--container", "--since", "--tail", "--include", "--exclude"],
+            "f",
+            "c",
+        ),
+        "capacity" => spec(&["--util", "--pods"], &[], "", ""),
+        "popeye" => NO_FLAGS,
+        "ctx" => spec(&["--delete", "--unset", "--current"], &[], "duc", ""),
+        "ns" => spec(&["--unset", "--current"], &[], "uc", ""),
+        "conform" | "validate" => spec(
+            &[
+                "--live",
+                "--ignore-missing-schemas",
+                "--summary",
+                "--strict",
+                "-live",
+                "-ignore-missing-schemas",
+                "-summary",
+                "-strict",
+            ],
+            &[
+                "--kubernetes-version",
+                "-kubernetes-version",
+                "--schema-location",
+            ],
+            "",
+            "",
+        ),
+        "kubecm" => {
+            if sub != "merge" {
+                bail!("error: unknown kubecm subcommand \"{sub}\" (merge)");
+            }
+            NO_FLAGS
+        }
+        "helm" => match sub {
+            "template" => spec(
+                &["--plain-http", "--skip-tests", "--include-crds"],
+                &[
+                    "--values",
+                    "--set",
+                    "--set-string",
+                    "--set-literal",
+                    "--set-json",
+                    "--set-file",
+                    "--version",
+                    "--username",
+                    "--password",
+                    "--kube-version",
+                    "--api-versions",
+                    "--show-only",
+                    "--output-dir",
+                ],
+                "",
+                "",
+            ),
+            "lint" | "show" => spec(HELM_CHART_BOOL, HELM_VALUES, "", ""),
+            "install" | "upgrade" => spec(
+                &[
+                    "--plain-http",
+                    "--create-namespace",
+                    "--generate-name",
+                    "--replace",
+                    "--install",
+                    "--reuse-values",
+                    "--wait",
+                    "--atomic",
+                    "--include-crds",
+                ],
+                &[
+                    "--values",
+                    "--set",
+                    "--set-string",
+                    "--set-literal",
+                    "--set-json",
+                    "--set-file",
+                    "--version",
+                    "--username",
+                    "--password",
+                    "--kube-version",
+                    "--api-versions",
+                    "--timeout",
+                ],
+                "",
+                "",
+            ),
+            "uninstall" => spec(&["--keep-history"], &[], "", ""),
+            "list" | "ls" => NO_FLAGS,
+            "history" | "status" | "test" => NO_FLAGS,
+            "get" => {
+                if !matches!(
+                    sub2,
+                    "manifest" | "values" | "notes" | "hooks" | "metadata" | "all"
+                ) {
+                    bail!("error: unknown helm get subcommand \"{sub2}\"");
+                }
+                spec(&["--all"], &[], "", "")
+            }
+            "rollback" => NO_FLAGS,
+            "repo" => match sub2 {
+                "add" => spec(
+                    &["--force-update", "--plain-http"],
+                    &["--username", "--password"],
+                    "",
+                    "",
+                ),
+                "list" | "update" | "remove" => NO_FLAGS,
+                other => bail!("error: unknown helm repo subcommand \"{other}\""),
+            },
+            "search" => {
+                if sub2 != "repo" {
+                    bail!("error: unknown helm search subcommand \"{sub2}\" (repo)");
+                }
+                NO_FLAGS
+            }
+            "package" => spec(&[], &["--destination"], "", "d"),
+            "pull" => spec(
+                &["--plain-http", "--untar"],
+                &["--version", "--username", "--password", "--destination"],
+                "",
+                "d",
+            ),
+            "create" | "env" | "version" | "completion" | "help" => NO_FLAGS,
+            "dependency" | "dependencies" => {
+                if !matches!(sub2, "list" | "update" | "build") {
+                    bail!("error: unknown helm dependency subcommand \"{sub2}\"");
+                }
+                NO_FLAGS
+            }
+            "registry" | "plugin" | "verify" => NO_FLAGS,
+            other => bail!(
+                "error: unknown helm subcommand \"{other}\" (template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, pull, create, env, dependency, test, version, completion, help)"
+            ),
+        },
+        "krew" => match sub {
+            "index" => {
+                if !matches!(sub2, "list" | "add" | "remove") {
+                    bail!("error: unknown krew index subcommand \"{sub2}\" (list|add|remove)");
+                }
+                NO_FLAGS
+            }
+            "update" | "search" | "info" | "list" | "install" | "uninstall" | "upgrade"
+            | "version" | "help" => NO_FLAGS,
+            other => bail!(
+                "error: unknown krew subcommand \"{other}\" (index, update, search, info, list, install, uninstall, upgrade, version)"
+            ),
+        },
+        // Unknown command: plugin discovery decides; still reject
+        // flag-shaped positionals after it via the generic check in
+        // the caller (command itself starting with '-' is rejected).
+        _ => return Ok(NO_FLAGS),
+    })
+}
+
+/// Globals that make no sense for a command are errors, not no-ops.
+fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
+    let used: &[(&str, bool)] = &[
+        ("-n/--namespace", opts.namespace.is_some()),
+        ("-A/--all-namespaces", opts.all_namespaces),
+        ("-o/--output", opts.output.is_some()),
+        ("-l/--selector", opts.selector.is_some()),
+        ("--field-selector", opts.field_selector.is_some()),
+        ("--sort-by", opts.sort_by.is_some()),
+        ("--show-labels", opts.show_labels),
+        ("--no-headers", opts.no_headers),
+        ("-w/--watch", opts.watch),
+        ("--show-managed-fields", opts.show_managed_fields),
+        ("--ignore-not-found", opts.ignore_not_found),
+        ("-f/--filename", !opts.filename.is_empty()),
+        ("--dry-run", opts.dry_run.is_some()),
+        ("--context", opts.context.is_some()),
+        ("--kubeconfig", opts.kubeconfig.is_some()),
+        ("--cluster", opts.cluster.is_some()),
+        ("--user", opts.user.is_some()),
+        ("--as", opts.impersonate.is_some()),
+        ("--as-group", !opts.impersonate_groups.is_empty()),
+        ("--token", opts.token.is_some()),
+        ("--server", opts.server.is_some()),
     ];
-    const VALUE: &[&str] = &[
-        "--address",
-        "--api-version",
-        "--api-versions",
-        "--as",
-        "--as-group",
-        "--burst-limit",
-        "--ca-file",
-        "--cache-dir",
-        "--cascade",
-        "--cert",
-        "--cert-file",
-        "--certificate-authority",
-        "--chunk-size",
-        "--client-certificate",
-        "--client-key",
-        "--cluster",
-        "--clusterip",
-        "--color",
-        "--container",
-        "--context",
-        "--cpu-percent",
-        "--destination",
-        "--docker-email",
-        "--docker-password",
-        "--docker-server",
-        "--docker-username",
-        "--duration",
-        "--exclude",
-        "--external-name",
-        "--field-selector",
-        "--filename",
-        "--for",
-        "--from-env-file",
-        "--from-file",
-        "--from-literal",
-        "--grace-period",
-        "--history-max",
-        "--image",
-        "--include",
-        "--key",
-        "--key-file",
-        "--keyring",
-        "--kube-context",
-        "--kube-version",
-        "--kubeconfig",
-        "--kubernetes-version",
-        "--kustomize",
-        "--limits",
-        "--manifest",
-        "--max",
-        "--min",
-        "--name",
-        "--namespace",
-        "--output",
-        "--output-dir",
-        "--output-version",
-        "--password",
-        "--patch",
-        "--pod-running-timeout",
-        "--port",
-        "--post-renderer",
-        "--profile",
-        "--profile-output",
-        "--proxy-url",
-        "--qps",
-        "--replicas",
-        "--repo",
-        "--request-timeout",
-        "--requests",
-        "--resource-version",
-        "--restart",
-        "--schedule",
-        "--schema-location",
-        "--selector",
-        "--server",
-        "--set",
-        "--set-file",
-        "--set-json",
-        "--set-literal",
-        "--set-string",
-        "--show-only",
-        "--since",
-        "--sort-by",
-        "--subresource",
-        "--tail",
-        "--target-port",
-        "--tcp",
-        "--template",
-        "--timeout",
-        "--tls-server-name",
-        "--to-revision",
-        "--token",
-        "--token-file",
-        "--type",
-        "--user",
-        "--username",
-        "--validate",
-        "--values",
-        "--version",
+    // Which globals each non-kubectl surface honors.
+    let allowed: &[&str] = match command {
+        "krew" => &[],
+        "helm" => &[
+            "-n/--namespace",
+            "-A/--all-namespaces",
+            "-o/--output",
+            "-f/--filename",
+            "--dry-run",
+            "--context",
+            "--kubeconfig",
+            "--cluster",
+            "--user",
+            "--as",
+            "--as-group",
+            "--token",
+            "--server",
+        ],
+        "stern" => &[
+            "-n/--namespace",
+            "-A/--all-namespaces",
+            "-l/--selector",
+            "--context",
+            "--kubeconfig",
+            "--cluster",
+            "--user",
+            "--as",
+            "--as-group",
+            "--token",
+            "--server",
+        ],
+        "tree" | "capacity" | "popeye" => &[
+            "-n/--namespace",
+            "-A/--all-namespaces",
+            "-o/--output",
+            "--no-headers",
+            "--context",
+            "--kubeconfig",
+            "--cluster",
+            "--user",
+            "--as",
+            "--as-group",
+            "--token",
+            "--server",
+        ],
+        "ctx" | "ns" => &["--kubeconfig", "--context"],
+        "conform" | "validate" => &["-o/--output", "-f/--filename", "--kubeconfig", "--context"],
+        "kubecm" => &["-o/--output", "-f/--filename"],
+        // kubectl commands accept kubectl's global flags anywhere.
+        _ => return Ok(()),
+    };
+    for (name, is_used) in used {
+        if *is_used && !allowed.contains(name) {
+            bail!("error: flag {name} is not supported for {command}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_flags(command: &str, opts: &GlobalOpts) -> Result<()> {
+    // Unknown commands go to kubectl plugin discovery; their flags
+    // belong to the plugin, not us.
+    const KNOWN_COMMANDS: &[&str] = &[
+        "get",
+        "describe",
+        "create",
+        "apply",
+        "delete",
+        "edit",
+        "patch",
+        "replace",
+        "scale",
+        "rollout",
+        "set",
+        "expose",
+        "run",
+        "autoscale",
+        "wait",
+        "diff",
+        "label",
+        "annotate",
+        "logs",
+        "exec",
+        "attach",
+        "port-forward",
+        "cp",
+        "stern",
+        "tree",
+        "capacity",
+        "ctx",
+        "ns",
+        "popeye",
+        "conform",
+        "validate",
+        "kubecm",
+        "debug",
+        "proxy",
+        "top",
+        "events",
+        "explain",
+        "api-resources",
+        "api-versions",
+        "cluster-info",
+        "version",
+        "auth",
+        "cordon",
+        "uncordon",
+        "drain",
+        "taint",
+        "certificate",
+        "config",
+        "completion",
+        "kustomize",
+        "helm",
+        "krew",
+        "plugin",
     ];
-    const SHORT: &str = "AacCdDfFhiklLnoPpRstTuvw";
+    if !KNOWN_COMMANDS.contains(&command) {
+        return Ok(());
+    }
+    validate_globals(command, opts)?;
+    let rest = &opts.rest;
+    let flags = flag_spec(command, rest)?;
     let mut i = 0;
     while i < rest.len() {
         let arg = &rest[i];
@@ -444,42 +673,70 @@ pub(crate) fn validate_flags(rest: &[String]) -> Result<()> {
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let name = format!("--{}", long.split('=').next().unwrap_or(""));
-            if !KNOWN.contains(&name.as_str()) {
-                bail!("error: unknown flag: {name}");
-            }
-            if VALUE.contains(&name.as_str()) && !arg.contains('=') {
-                i += 1;
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (format!("--{n}"), Some(v)),
+                None => (format!("--{long}"), None),
+            };
+            if flags.bool_flags.contains(&name.as_str()) {
+                parse_bool(&name, inline)?;
+            } else if flags.value_flags.contains(&name.as_str()) {
+                if inline.is_none() {
+                    let value = rest
+                        .get(i + 1)
+                        .ok_or_else(|| anyhow::anyhow!("error: flag {name} needs a value"))?;
+                    if value.starts_with('-')
+                        && value.len() > 1
+                        && !value[1..].starts_with(|c: char| c.is_ascii_digit())
+                    {
+                        bail!("error: flag {name} needs a value");
+                    }
+                    i += 1;
+                } else if inline == Some("") {
+                    bail!("error: flag {name} needs a value");
+                }
+            } else {
+                bail!("error: unknown flag: {name} for {command}");
             }
         } else if arg.starts_with('-')
             && arg.len() > 1
             && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
         {
-            // single-dash long flags (conform: -output, -summary)
+            // Single-dash long flags (conform: -summary, -output is
+            // consumed by the global parser).
             let body = arg[1..].split('=').next().unwrap_or("");
-            if body.len() > 1 && !body.chars().all(|c| SHORT.contains(c)) {
-                let name = format!("--{body}");
-                if !KNOWN.contains(&name.as_str()) {
-                    bail!("error: unknown shorthand flag: -{body}");
-                }
-                if VALUE.contains(&name.as_str()) && !arg.contains('=') {
+            let single = format!("-{body}");
+            if body.len() > 1 && flags.bool_flags.contains(&single.as_str()) {
+                parse_bool(&single, arg.split_once('=').map(|(_, v)| v))?;
+            } else if body.len() > 1 && flags.value_flags.contains(&single.as_str()) {
+                if !arg.contains('=') {
+                    if rest.get(i + 1).is_none() {
+                        bail!("error: flag {single} needs a value");
+                    }
                     i += 1;
                 }
             } else {
-                for c in body.chars() {
-                    if !SHORT.contains(c) {
-                        bail!("error: unknown shorthand flag: -{c}");
+                // Short cluster: bools, optionally ending in a
+                // value flag (attached `-cfoo` or separate `-c foo`).
+                let chars: Vec<char> = body.chars().collect();
+                let mut j = 0;
+                while j < chars.len() {
+                    let c = chars[j];
+                    if flags.short_bool.contains(c) {
+                        j += 1;
+                    } else if flags.short_value.contains(c) {
+                        if j + 1 == chars.len() && !arg.contains('=') {
+                            let value = rest
+                                .get(i + 1)
+                                .ok_or_else(|| anyhow::anyhow!("error: flag -{c} needs a value"))?;
+                            if value.starts_with('-') && value.len() > 1 {
+                                bail!("error: flag -{c} needs a value");
+                            }
+                            i += 1;
+                        }
+                        break;
+                    } else {
+                        bail!("error: unknown shorthand flag: -{c} for {command}");
                     }
-                }
-                if body
-                    .chars()
-                    .last()
-                    .map(|c| "cCdFklnoPpst".contains(c))
-                    .unwrap_or(false)
-                    && !arg.contains('=')
-                    && body.len() == 1
-                {
-                    i += 1;
                 }
             }
         }

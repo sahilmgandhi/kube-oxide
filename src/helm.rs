@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct Chart {
@@ -88,8 +89,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         crds.push(content);
     }
     let mut files = Vec::new();
-    collect_files(path, path, &mut files);
-    files.retain(|(rel, _)| !rel.starts_with("templates/") && !rel.starts_with("charts/"));
+    collect_chart_files(path, &mut files);
     let readme = std::fs::read_to_string(path.join("README.md")).unwrap_or_default();
     let values_schema = std::fs::read_to_string(path.join("values.schema.json"))
         .ok()
@@ -108,6 +108,29 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         files,
         dir: path.to_path_buf(),
     })
+}
+
+/// .Files contents: everything except templates/ and charts/
+/// (those are loaded separately; re-reading them doubled chart IO).
+fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "templates" || name == "charts" || name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files_depth(&path, root, out, 1);
+        } else if let Ok(content) = std::fs::read_to_string(&path) {
+            out.push((name.to_string_lossy().to_string(), content));
+        }
+    }
 }
 
 fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
@@ -457,7 +480,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static CTX_PATH: std::cell::RefCell<Vec<Option<String>>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static ROOT_OVERRIDE: std::cell::RefCell<Option<Value>> =
+    static ROOT_OVERRIDE: std::cell::RefCell<Option<Rc<Value>>> =
         const { std::cell::RefCell::new(None) };
     static WRITE_LOG: std::cell::RefCell<Vec<(String, Value)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -581,7 +604,7 @@ fn resolve_alias_expr(expr: &str) -> Option<String> {
         // `$_ := $src | mergeOverwrite $d` evaluates to $d.
         let parts = split_args(stages[stages.len() - 1].trim());
         if matches!(
-            parts.first().map(|s| s.as_str()),
+            parts.first().copied(),
             Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
         ) {
             return parts.get(1).and_then(|d| resolve_alias_expr(d));
@@ -589,14 +612,14 @@ fn resolve_alias_expr(expr: &str) -> Option<String> {
         return None;
     }
     let parts = split_args(expr);
-    match parts.first().map(|s| s.as_str()) {
+    match parts.first().copied() {
         Some("get") if parts.len() >= 3 => {
-            let base = resolve_alias_expr(&parts[1])?;
-            let key = literal_string(&parts[2])?;
+            let base = resolve_alias_expr(parts[1])?;
+            let key = literal_string(parts[2])?;
             Some(join_field(&base, &key))
         }
         Some("index") if parts.len() >= 3 => {
-            let mut base = resolve_alias_expr(&parts[1])?;
+            let mut base = resolve_alias_expr(parts[1])?;
             for key in &parts[2..] {
                 if let Some(s) = literal_string(key) {
                     base = join_field(&base, &s);
@@ -609,12 +632,12 @@ fn resolve_alias_expr(expr: &str) -> Option<String> {
             Some(base)
         }
         Some("first" | "mustFirst") if parts.len() >= 2 => {
-            Some(format!("{}[0]", resolve_alias_expr(&parts[1])?))
+            Some(format!("{}[0]", resolve_alias_expr(parts[1])?))
         }
         Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
             if parts.len() >= 2 =>
         {
-            resolve_alias_expr(&parts[1])
+            resolve_alias_expr(parts[1])
         }
         _ => None,
     }
@@ -753,17 +776,43 @@ fn parse_abs(path: &str) -> Option<(Option<String>, Vec<Seg>)> {
 
 fn read_path(path: &str) -> Option<Value> {
     let (root, segs) = parse_abs(path)?;
-    let mut cur = match root {
-        None => ROOT_OVERRIDE.with(|r| r.borrow().clone())?,
-        Some(var) => get_var(&var)?,
-    };
-    for seg in segs {
-        cur = match seg {
-            Seg::Field(f) => cur.get(&f).cloned()?,
-            Seg::Index(i) => cur.get(i).cloned()?,
-        };
+    match root {
+        None => ROOT_OVERRIDE.with(|r| {
+            let slot = r.borrow();
+            let mut cur: &Value = slot.as_ref()?;
+            for seg in &segs {
+                cur = match seg {
+                    Seg::Field(f) => cur.get(f)?,
+                    Seg::Index(i) => cur.get(*i)?,
+                };
+            }
+            Some(cur.clone())
+        }),
+        Some(var) => VARS.with(|v| {
+            let vars = v.borrow();
+            let mut cur: &Value = vars.get(&var)?;
+            for seg in &segs {
+                cur = match seg {
+                    Seg::Field(f) => cur.get(f)?,
+                    Seg::Index(i) => cur.get(*i)?,
+                };
+            }
+            Some(cur.clone())
+        }),
     }
-    Some(cur)
+}
+
+/// Read `$.a.b.c` (rest = "a.b.c") from the root override without
+/// cloning the whole root (the .Values hot path).
+fn read_root_fields(rest: &str) -> Option<Value> {
+    ROOT_OVERRIDE.with(|r| {
+        let slot = r.borrow();
+        let mut cur: &Value = slot.as_ref()?;
+        for part in rest.split('.').filter(|p| !p.is_empty()) {
+            cur = cur.get(part)?;
+        }
+        Some(cur.clone())
+    })
 }
 
 fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
@@ -803,9 +852,8 @@ fn write_path(path: &str, value: Value) {
     match root {
         None => ROOT_OVERRIDE.with(|r| {
             let mut slot = r.borrow_mut();
-            let mut cur = slot.take().unwrap_or_else(|| json!({}));
-            write_into(&mut cur, &segs, value.clone());
-            *slot = Some(cur);
+            let rc = slot.get_or_insert_with(|| Rc::new(json!({})));
+            write_into(Rc::make_mut(rc), &segs, value.clone());
         }),
         Some(var) => {
             let mut cur = get_var(&var).unwrap_or(Value::Null);
@@ -859,7 +907,7 @@ fn register_containment(base: &str, expr: &str, value: &Value) {
         return;
     }
     let parts = split_args(expr);
-    match parts.first().map(|s| s.as_str()) {
+    match parts.first().copied() {
         Some("dict") => {
             let mut iter = parts[1..].iter();
             while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
@@ -889,12 +937,12 @@ fn register_containment(base: &str, expr: &str, value: &Value) {
             if len == 0 {
                 return;
             }
-            if let Some(list) = resolve_alias_expr(&parts[1]) {
+            if let Some(list) = resolve_alias_expr(parts[1]) {
                 for i in 0..len - 1 {
                     register_alias(&format!("{base}[{i}]"), &format!("{list}[{i}]"));
                 }
             }
-            if let Some(alias) = resolve_alias_expr(&parts[2]) {
+            if let Some(alias) = resolve_alias_expr(parts[2]) {
                 register_alias(&format!("{base}[{}]", len - 1), &alias);
             }
         }
@@ -950,7 +998,13 @@ fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
         let start = mark.min(log.len());
         log.drain(start..).collect()
     });
-    VARS.with(|v| *v.borrow_mut() = saved.clone());
+    VARS.with(|v| *v.borrow_mut() = saved);
+    if entries.is_empty() {
+        SAVED_FRAMES.with(|frames| {
+            frames.borrow_mut().pop();
+        });
+        return;
+    }
     let known: std::collections::BTreeSet<String> = SAVED_FRAMES.with(|frames| {
         frames
             .borrow()
@@ -972,31 +1026,61 @@ fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
 }
 
 pub struct Renderer {
-    defines: BTreeMap<String, Vec<Node>>,
+    defines: BTreeMap<String, Rc<Vec<Node>>>,
     /// Pre-parsed template files (#30): include-by-path used to
     /// re-tokenize/re-parse on every call (ingress-nginx hot path).
-    parsed_files: BTreeMap<String, Vec<Node>>,
+    /// Rc so rendering a file / including it never clones the AST;
+    /// the chart-name-prefixed and bare keys share one parse.
+    parsed_files: BTreeMap<String, Rc<Vec<Node>>>,
     /// AST cache for tpl/render of repeated template strings.
-    ast_cache: std::cell::RefCell<std::collections::HashMap<u64, Vec<Node>>>,
+    ast_cache: std::cell::RefCell<std::collections::HashMap<u64, Rc<Vec<Node>>>>,
     /// Root context after template mutations ($.Values...), shared
     /// across template files of one chart like Helm's values map.
-    root_override: std::cell::RefCell<Option<Value>>,
+    /// Rc: handing the root to each template file is a refcount
+    /// bump, not a deep clone of the whole values tree.
+    root_override: std::cell::RefCell<Option<Rc<Value>>>,
 }
 
 impl Renderer {
     pub fn new(chart: &Chart) -> Self {
-        let mut defines = BTreeMap::new();
-        Self::collect_defines(chart, &mut defines, 0);
         let mut files = BTreeMap::new();
         Self::collect_files(chart, &mut files, 0);
-        let parsed_files = files
-            .iter()
-            .map(|(path, content)| {
+        // Parse each unique template body once: collect_files keys
+        // every file twice (bare + chart-prefixed) for include lookup.
+        let mut by_content: std::collections::HashMap<u64, Rc<Vec<Node>>> =
+            std::collections::HashMap::new();
+        let mut parsed_files: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
+        for (path, content) in &files {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            content.hash(&mut hasher);
+            let key = hasher.finish();
+            let nodes = by_content.entry(key).or_insert_with(|| {
                 let tokens = tokenize(content);
                 let mut pos = 0;
-                (path.clone(), parse_nodes(&tokens, &mut pos).0)
-            })
-            .collect();
+                Rc::new(parse_nodes(&tokens, &mut pos).0)
+            });
+            parsed_files.insert(path.clone(), Rc::clone(nodes));
+        }
+        // Defines come from the already-parsed files (previously every
+        // template was tokenized/parsed a second time here). Deeper
+        // paths (subcharts) first so parent defines win collisions,
+        // matching collect_defines' subchart-then-parent order.
+        let mut defines: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
+        let mut paths: Vec<&String> = parsed_files.keys().collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+        let mut seen_bodies: std::collections::HashSet<usize> = Default::default();
+        for path in paths {
+            let nodes = &parsed_files[path];
+            if !seen_bodies.insert(Rc::as_ptr(nodes) as usize) {
+                continue;
+            }
+            for node in nodes.iter() {
+                if let Node::Define { name, body } = node {
+                    defines.insert(name.clone(), Rc::new(body.clone()));
+                }
+            }
+        }
         Self {
             defines,
             parsed_files,
@@ -1026,41 +1110,15 @@ impl Renderer {
         }
     }
 
-    fn collect_defines(chart: &Chart, defines: &mut BTreeMap<String, Vec<Node>>, depth: usize) {
-        if depth > 10 {
-            return;
-        }
-        // subchart defines are visible to parent and vice versa in Helm
-        let charts_dir = chart.dir.join("charts");
-        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for subdir in subdirs {
-                if subdir.join("Chart.yaml").exists() {
-                    if let Ok(subchart) = load_chart(&subdir) {
-                        Self::collect_defines(&subchart, defines, depth + 1);
-                    }
-                }
-            }
-        }
-        for (_, content) in &chart.templates {
-            let tokens = tokenize(content);
-            let mut pos = 0;
-            let (nodes, _) = parse_nodes(&tokens, &mut pos);
-            for node in nodes {
-                if let Node::Define { name, body } = node {
-                    defines.insert(name, body);
-                }
-            }
-        }
-    }
-
     pub fn render(&self, template: &str, ctx: &Value) -> Result<String> {
         self.render_inner(template, ctx, Some("$".into()))
+    }
+
+    /// Render a pre-parsed template file by path (render_chart hot
+    /// path: no template hashing, no AST clone).
+    fn render_file(&self, path: &str, ctx: &Value) -> Option<Result<String>> {
+        let nodes = Rc::clone(self.parsed_files.get(path)?);
+        Some(self.render_nodes_top(&nodes, ctx, Some("$".into())))
     }
 
     fn render_inner(&self, template: &str, ctx: &Value, ctx_abs: Option<String>) -> Result<String> {
@@ -1074,11 +1132,20 @@ impl Renderer {
             None => {
                 let tokens = tokenize(template);
                 let mut pos = 0;
-                let (nodes, _) = parse_nodes(&tokens, &mut pos);
-                self.ast_cache.borrow_mut().insert(key, nodes.clone());
+                let nodes = Rc::new(parse_nodes(&tokens, &mut pos).0);
+                self.ast_cache.borrow_mut().insert(key, Rc::clone(&nodes));
                 nodes
             }
         };
+        self.render_nodes_top(&nodes, ctx, ctx_abs)
+    }
+
+    fn render_nodes_top(
+        &self,
+        nodes: &[Node],
+        ctx: &Value,
+        ctx_abs: Option<String>,
+    ) -> Result<String> {
         let mut out = String::new();
         let depth = RENDER_DEPTH.with(|d| {
             let v = d.get() + 1;
@@ -1095,16 +1162,18 @@ impl Renderer {
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
-        // context is the new root, restored afterwards.
-        let effective = if top {
+        // context is the new root, restored afterwards. Rc-shared:
+        // per-file cost is a refcount bump, not a values deep clone;
+        // mutation copy-on-writes via Rc::make_mut in write_path.
+        let effective: Rc<Value> = if top {
             self.root_override
                 .borrow()
                 .clone()
-                .unwrap_or_else(|| ctx.clone())
+                .unwrap_or_else(|| Rc::new(ctx.clone()))
         } else {
-            ctx.clone()
+            Rc::new(ctx.clone())
         };
-        let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(effective.clone()));
+        let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(Rc::clone(&effective)));
         // variables are scoped to one template file; save/restore for tpl
         let (saved, mark) = begin_frame();
         if !top {
@@ -1116,7 +1185,7 @@ impl Renderer {
             }
         }
         CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
-        let result = self.render_nodes(&nodes, &effective, &effective, &mut out);
+        let result = self.render_nodes(nodes, &effective, &effective, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
         });
@@ -1361,6 +1430,9 @@ impl Renderer {
             }
         }
         // pipeline: a | b | c (left to right)
+        if !expr.contains('|') {
+            return self.eval_call(expr, ctx, root, None);
+        }
         let stages = split_pipeline(expr);
         if stages.len() > 1 {
             let mut value = self.eval(stages[0].trim(), ctx, root)?;
@@ -1370,6 +1442,47 @@ impl Renderer {
             return Ok(value);
         }
         self.eval_call(expr, ctx, root, None)
+    }
+
+    fn render_include(
+        &self,
+        name: &str,
+        inner_ctx: &Value,
+        ctx_expr: &str,
+        root: &Value,
+    ) -> Result<String> {
+        let body = match self.defines.get(name) {
+            Some(body) => Rc::clone(body),
+            None => match self.parsed_files.get(name) {
+                Some(body) => Rc::clone(body),
+                None => bail!("error: template \"{name}\" not defined"),
+            },
+        };
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let depth = DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        if depth > 50 {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            bail!("error: template include depth exceeded");
+        }
+        let mut out = String::new();
+        let (saved, mark) = begin_frame();
+        let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
+        CTX_PATH.with(|c| c.borrow_mut().push(abs));
+        let result = self.render_nodes(&body, inner_ctx, root, &mut out);
+        CTX_PATH.with(|c| {
+            c.borrow_mut().pop();
+        });
+        cleanup_synthetic(&synthetic);
+        end_frame(saved, mark);
+        DEPTH.with(|d| d.set(d.get() - 1));
+        result?;
+        Ok(out)
     }
 
     fn eval_call(
@@ -1383,17 +1496,71 @@ impl Renderer {
         if parts.is_empty() {
             return Ok(piped.unwrap_or(Value::Null));
         }
-        let head = parts[0].as_str();
+        let head = parts[0];
+        // include/template hot path: `include "name" .` must not
+        // deep-clone the whole root context as an evaluated arg
+        // (ingress-nginx does this ~200 times per render).
+        if matches!(head, "include" | "template") && piped.is_none() && parts.len() >= 2 {
+            let name = value_to_string(&self.eval_atom(parts[1], ctx, root)?);
+            let ctx_expr = parts.get(2).copied().unwrap_or(".");
+            let owned;
+            let inner_ctx: &Value = match ctx_expr {
+                "." => ctx,
+                "$" => root,
+                other => {
+                    owned = self.eval_atom(other, ctx, root)?;
+                    &owned
+                }
+            };
+            return Ok(Value::String(
+                self.render_include(&name, inner_ctx, ctx_expr, root)?,
+            ));
+        }
         let args: Vec<Value> = parts[1..]
             .iter()
             .map(|a| self.eval_atom(a, ctx, root))
             .collect::<Result<_>>()?;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         // pipeline value is the last argument: `2 | set $d "b"`,
-        // `$src | mergeOverwrite $dest`
-        let mut eff_args = args.clone();
-        if let Some(piped_value) = &piped {
-            eff_args.push(piped_value.clone());
+        // `$src | mergeOverwrite $dest`. Only materialize the cloned
+        // arg list for heads that read it (args can hold big dicts).
+        let needs_eff = matches!(
+            head,
+            "merge"
+                | "mustMerge"
+                | "mustMergeOverwrite"
+                | "mergeOverwrite"
+                | "set"
+                | "unset"
+                | "regexMatch"
+                | "mustRegexMatch"
+                | "regexReplaceAll"
+                | "mustRegexReplaceAll"
+                | "regexReplaceAllLiteral"
+                | "mustRegexReplaceAllLiteral"
+                | "regexFind"
+                | "mustRegexFind"
+                | "regexFindAll"
+                | "mustRegexFindAll"
+                | "regexSplit"
+                | "mustRegexSplit"
+                | "slice"
+                | "mustSlice"
+                | "dig"
+                | "squote"
+                | "dateInZone"
+                | "htmlDateInZone"
+                | "dateModify"
+                | "mustDateModify"
+                | ".Capabilities.APIVersions.Has"
+                | ".Files.Glob"
+                | ".Files.Lines"
+        );
+        let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
+        if needs_eff {
+            if let Some(piped_value) = &piped {
+                eff_args.push(piped_value.clone());
+            }
         }
         let last = piped
             .clone()
@@ -1635,7 +1802,7 @@ impl Renderer {
             "tpl" => {
                 let template = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                let ctx_expr = parts.get(2).map(|s| s.as_str()).unwrap_or(".");
+                let ctx_expr = parts.get(2).copied().unwrap_or(".");
                 let (abs, synthetic) = ctx_for(ctx_expr, &inner_ctx);
                 let result = self.render_inner(&template, &inner_ctx, abs);
                 cleanup_synthetic(&synthetic);
@@ -2421,52 +2588,19 @@ impl Renderer {
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                let body_ref = match self.defines.get(&name) {
-                    Some(body) => Some(body),
-                    None => self.parsed_files.get(&name),
-                };
-                match body_ref {
-                    Some(body) => {
-                        thread_local! {
-                            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-                        }
-                        let depth = DEPTH.with(|d| {
-                            let v = d.get() + 1;
-                            d.set(v);
-                            v
-                        });
-                        if depth > 50 {
-                            DEPTH.with(|d| d.set(d.get() - 1));
-                            bail!("error: template include depth exceeded");
-                        }
-                        let mut out = String::new();
-                        let ctx_expr = parts.get(2).map(|s| s.as_str()).unwrap_or(".");
-                        let (saved, mark) = begin_frame();
-                        let (abs, synthetic) = ctx_for(ctx_expr, &inner_ctx);
-                        CTX_PATH.with(|c| c.borrow_mut().push(abs));
-                        let result = self.render_nodes(body, &inner_ctx, root, &mut out);
-                        CTX_PATH.with(|c| {
-                            c.borrow_mut().pop();
-                        });
-                        cleanup_synthetic(&synthetic);
-                        end_frame(saved, mark);
-                        DEPTH.with(|d| d.set(d.get() - 1));
-                        result?;
-                        Ok(Value::String(out))
-                    }
-                    None => bail!("error: template \"{name}\" not defined"),
-                }
+                let ctx_expr = parts.get(2).copied().unwrap_or(".");
+                Ok(Value::String(
+                    self.render_include(&name, &inner_ctx, ctx_expr, root)?,
+                ))
             }
             ".Capabilities.APIVersions.Has" => {
                 let want = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
-                let versions = root
+                let found = root
                     .pointer("/Capabilities/APIVersions")
                     .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(Value::Bool(
-                    versions.iter().any(|v| v.as_str() == Some(want.as_str())),
-                ))
+                    .map(|versions| versions.iter().any(|v| v.as_str() == Some(want.as_str())))
+                    .unwrap_or(false);
+                Ok(Value::Bool(found))
             }
             ".Files.Get" | ".Files.GetBytes" => Ok(root
                 .get("Files")
@@ -2821,84 +2955,110 @@ fn split_pipeline(expr: &str) -> Vec<&str> {
     out
 }
 
-fn split_args(expr: &str) -> Vec<String> {
+/// Split a template call into whitespace-separated atoms at paren
+/// depth 0. Zero-copy slices of `expr` (was Vec<String> per eval).
+fn split_args(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut cur = String::new();
     let mut in_string = false;
     let mut in_raw = false;
     let mut depth = 0i32;
     let mut prev_backslash = false;
-    for c in expr.chars() {
+    let mut start: Option<usize> = None;
+    for (i, c) in expr.char_indices() {
         match c {
-            '`' if !in_string => {
-                in_raw = !in_raw;
-                cur.push(c);
-            }
-            '"' if !in_raw && !prev_backslash => {
-                in_string = !in_string;
-                cur.push(c);
-            }
-            '(' if !in_string && !in_raw => {
-                depth += 1;
-                cur.push(c);
-            }
-            ')' if !in_string && !in_raw => {
-                depth -= 1;
-                cur.push(c);
-            }
+            '`' if !in_string => in_raw = !in_raw,
+            '"' if !in_raw && !prev_backslash => in_string = !in_string,
+            '(' if !in_string && !in_raw => depth += 1,
+            ')' if !in_string && !in_raw => depth -= 1,
             ' ' | '\t' | '\n' | '\r' if !in_string && !in_raw && depth == 0 => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+                if let Some(s) = start.take() {
+                    out.push(&expr[s..i]);
                 }
+                prev_backslash = false;
+                continue;
             }
-            _ => cur.push(c),
+            _ => {}
+        }
+        if start.is_none() {
+            start = Some(i);
         }
         prev_backslash = c == '\\' && !prev_backslash;
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if let Some(s) = start {
+        out.push(&expr[s..]);
     }
     out
 }
 
 fn lookup(path: &str, ctx: &Value, root: &Value) -> Value {
-    // Dot/root may have been mutated through an alias since the
-    // snapshot in ctx/root was taken; read current storage first.
-    if path == "." || path.starts_with('.') || path == "$" || path.starts_with("$.") {
-        if let Some(abs) = canonical_path(path) {
-            if let Some(value) = read_path(&abs) {
-                return value;
+    // Fast paths traverse by reference and clone only the leaf.
+    // (Previously every .Values access deep-cloned the whole root.)
+    if let Some(rest) = path.strip_prefix("$.") {
+        if let Some(value) = read_root_fields(rest) {
+            return value;
+        }
+    } else if path == "$" {
+        if let Some(value) = read_root_fields("") {
+            return value;
+        }
+        return root.clone();
+    } else if path == "." || path.starts_with('.') {
+        // Dot may have been mutated through an alias since the ctx
+        // snapshot was taken; read current storage when we know it.
+        match ctx_path().as_deref() {
+            Some("$") => {
+                if let Some(value) = read_root_fields(path.trim_start_matches('.')) {
+                    return value;
+                }
+            }
+            Some(abs) => {
+                let full = if path == "." {
+                    abs.to_string()
+                } else {
+                    format!("{abs}{path}")
+                };
+                if let Some(value) = read_path(&full) {
+                    return value;
+                }
+            }
+            None => {}
+        }
+        if path == "." {
+            return ctx.clone();
+        }
+        let mut cur = ctx;
+        for part in path
+            .trim_start_matches('.')
+            .split('.')
+            .filter(|p| !p.is_empty())
+        {
+            match cur.get(part) {
+                Some(value) => cur = value,
+                None => return Value::Null,
             }
         }
+        return cur.clone();
     }
-    if path.starts_with('$') && path != "$" && !path.starts_with("$.") {
+    if path.starts_with('$') {
         let (var, rest) = match path.split_once('.') {
             Some((var, rest)) => (var, rest),
             None => (path, ""),
         };
-        let mut cur = get_var(var).unwrap_or(Value::Null);
-        for part in rest.split('.').filter(|p| !p.is_empty()) {
-            cur = cur.get(part).cloned().unwrap_or(Value::Null);
-        }
-        return cur;
+        return VARS.with(|v| {
+            let vars = v.borrow();
+            let Some(mut cur) = vars.get(var) else {
+                return Value::Null;
+            };
+            for part in rest.split('.').filter(|p| !p.is_empty()) {
+                match cur.get(part) {
+                    Some(value) => cur = value,
+                    None => return Value::Null,
+                }
+            }
+            cur.clone()
+        });
     }
-    let (base, rest) = if let Some(rest) = path.strip_prefix("$.") {
-        (root, rest)
-    } else if path == "$" {
-        return root.clone();
-    } else if path == "." {
-        return ctx.clone();
-    } else {
-        (ctx, path.trim_start_matches('.'))
-    };
-    let mut cur = base.clone();
-    for part in rest.split('.').filter(|p| !p.is_empty()) {
-        cur = match cur.get(part) {
-            Some(value) => value.clone(),
-            None => return Value::Null,
-        };
-    }
-    cur
+    Value::Null
 }
 
 pub fn truthy(value: &Value) -> bool {
@@ -3457,7 +3617,10 @@ pub fn render_chart_opts(
         {
             continue;
         }
-        let rendered = renderer.render(content, &ctx)?;
+        let rendered = match renderer.render_file(path, &ctx) {
+            Some(rendered) => rendered?,
+            None => renderer.render(content, &ctx)?,
+        };
         if rendered.trim().is_empty() {
             continue;
         }
@@ -3915,7 +4078,7 @@ mod tests {
         for (name, body) in defines {
             let tokens = tokenize(body);
             let mut pos = 0;
-            map.insert(name.to_string(), parse_nodes(&tokens, &mut pos).0);
+            map.insert(name.to_string(), Rc::new(parse_nodes(&tokens, &mut pos).0));
         }
         let renderer = Renderer {
             defines: map,

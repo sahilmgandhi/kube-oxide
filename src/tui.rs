@@ -1674,20 +1674,13 @@ async fn shell_or_attach(
     });
     let resize_task = tokio::spawn(async move {
         use futures::SinkExt;
-        let mut last = (0u16, 0u16);
+        let mut tracker = crate::client::ResizeTracker::default();
         loop {
             if let Ok((w, h)) = crossterm::terminal::size()
-                && (w, h) != last
+                && let Some((width, height)) = tracker.next(w, h)
+                && let Some(tx) = resize.as_mut()
             {
-                last = (w, h);
-                if let Some(tx) = resize.as_mut() {
-                    let _ = tx
-                        .send(kube::api::TerminalSize {
-                            width: w,
-                            height: h,
-                        })
-                        .await;
-                }
+                let _ = tx.send(kube::api::TerminalSize { width, height }).await;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

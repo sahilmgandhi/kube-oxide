@@ -634,7 +634,7 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let ignore_not_found = opts.has("--ignore-not-found");
+    let ignore_not_found = opts.ignore_not_found;
     let grace = opts.flag("--grace-period");
     let force = opts.has("--force");
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
@@ -770,6 +770,27 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "-kubernetes-version",
         "--schema-location",
         "--api-version",
+        "--cert",
+        "--key",
+        "--docker-server",
+        "--docker-username",
+        "--docker-password",
+        "--docker-email",
+        "--duration",
+        "--address",
+        "--include",
+        "--exclude",
+        "--from-env-file",
+        "--tcp",
+        "--external-name",
+        "--clusterip",
+        "--schedule",
+        "--limits",
+        "--requests",
+        "--certificate-authority",
+        "--tls-server-name",
+        "--proxy-url",
+        "-d",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -928,7 +949,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     for name in &names {
         match sub.as_str() {
             "status" => {
-                let watch = opts.rest.iter().any(|a| a == "-w" || a == "--watch");
+                let watch = opts.watch;
                 let timeout_secs: u64 = opts
                     .flag("--timeout")
                     .and_then(|v| v.trim_end_matches('s').parse().ok())
