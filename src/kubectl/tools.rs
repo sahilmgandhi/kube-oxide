@@ -275,10 +275,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             .and_then(|v| v.as_str())
             .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
             .unwrap_or("");
-        if std::env::var("KUBECTL_OXIDE_COLOR")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-        {
+        if color_enabled() {
             println!(
                 "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
                 crate::ui::clean_text(kind),

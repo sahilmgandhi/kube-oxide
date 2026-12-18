@@ -114,6 +114,7 @@ pub(crate) fn object_ns(opts: &GlobalOpts, def: &ResourceDef, obj: &Value) -> Op
     }
     obj.pointer("/metadata/namespace")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| opts.namespace.clone())
         .or_else(|| Some("default".into()))
@@ -151,6 +152,110 @@ pub(crate) async fn create_maybe_dry(
         Some(_) => Ok(obj),
         None => client.create(&def.gvr, ns, obj).await,
     }
+}
+
+/// `--dry-run=client` (and legacy `=true`): preview only, never send
+/// a mutating request. `--dry-run=server`: send the mutation with
+/// `dryRun=All` so the apiserver validates without persisting (#59).
+pub(crate) fn is_client_dry(opts: &GlobalOpts) -> bool {
+    matches!(opts.dry_run.as_deref(), Some("client" | "true"))
+}
+
+pub(crate) fn is_server_dry(opts: &GlobalOpts) -> bool {
+    opts.dry_run.as_deref() == Some("server")
+}
+
+pub(crate) fn dry_verb(opts: &GlobalOpts, verb: &str) -> String {
+    if opts.dry_run.is_some() {
+        format!("{verb} (dry run)")
+    } else {
+        verb.to_string()
+    }
+}
+
+/// Apply a JSON merge patch (RFC 7386) locally for client dry-run
+/// previews: objects merge recursively, `null` deletes a key.
+pub(crate) fn apply_merge_patch(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (key, value) in patch_map {
+                if value.is_null() {
+                    base_map.remove(key);
+                } else {
+                    apply_merge_patch(
+                        base_map.entry(key.clone()).or_insert_with(|| json!({})),
+                        value,
+                    );
+                }
+            }
+        }
+        (base, patch) => *base = patch.clone(),
+    }
+}
+
+/// Merge-patch honoring `--dry-run`: client previews locally (on
+/// `base` when the caller already fetched the object, else a minimal
+/// synthetic object), server sends `PATCH ...?dryRun=All`.
+pub(crate) async fn merge_patch_maybe_dry(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    patch: Value,
+    base: Option<Value>,
+) -> Result<Value> {
+    if is_client_dry(opts) {
+        let api_version = if def.gvr.group.is_empty() {
+            def.gvr.version.clone()
+        } else {
+            format!("{}/{}", def.gvr.group, def.gvr.version)
+        };
+        let mut obj = base.unwrap_or_else(|| {
+            let mut metadata = json!({"name": name});
+            if let Some(ns) = ns {
+                metadata["namespace"] = Value::String(ns.to_string());
+            }
+            json!({"apiVersion": api_version, "kind": def.kind, "metadata": metadata})
+        });
+        apply_merge_patch(&mut obj, &patch);
+        return Ok(obj);
+    }
+    if is_server_dry(opts) {
+        return client
+            .patch_typed(
+                &format!("{}?dryRun=All", def.gvr.object_path(ns, name)),
+                "application/merge-patch+json",
+                serde_json::to_vec(&patch)?,
+            )
+            .await;
+    }
+    client.merge_patch(&def.gvr, ns, name, patch).await
+}
+
+/// Replace (PUT) honoring `--dry-run`: client returns the object
+/// untouched, server sends `PUT ...?dryRun=All`.
+pub(crate) async fn replace_maybe_dry(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    obj: Value,
+) -> Result<Value> {
+    if is_client_dry(opts) {
+        return Ok(obj);
+    }
+    if is_server_dry(opts) {
+        return client
+            .raw_request(
+                "PUT",
+                &format!("{}?dryRun=All", def.gvr.object_path(ns, name)),
+                Some(obj),
+            )
+            .await;
+    }
+    client.replace(&def.gvr, ns, name, obj).await
 }
 
 pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
@@ -586,18 +691,37 @@ pub(crate) async fn prune_applied(
                 obj_name(&obj)
             );
             if !keep.contains(&key) {
-                if opts.dry_run.is_some() {
+                let delete_ns = if def.namespaced {
+                    Some(obj_namespace(&obj))
+                } else {
+                    None
+                };
+                if is_client_dry(opts) {
                     println!(
                         "{}/{name} pruned (dry run)",
                         def.kind.to_lowercase(),
                         name = obj_name(&obj)
                     );
+                } else if is_server_dry(opts) {
+                    client
+                        .raw_request(
+                            "DELETE",
+                            &format!(
+                                "{}?dryRun=All",
+                                def.gvr.object_path(delete_ns, obj_name(&obj))
+                            ),
+                            Some(json!({
+                                "kind": "DeleteOptions", "apiVersion": "v1",
+                                "propagationPolicy": "Background", "dryRun": ["All"]
+                            })),
+                        )
+                        .await?;
+                    println!(
+                        "{}/{} pruned (dry run)",
+                        def.kind.to_lowercase(),
+                        obj_name(&obj)
+                    );
                 } else {
-                    let delete_ns = if def.namespaced {
-                        Some(obj_namespace(&obj))
-                    } else {
-                        None
-                    };
                     client.delete(&def.gvr, delete_ns, obj_name(&obj)).await?;
                     println!("{}/{} pruned", def.kind.to_lowercase(), obj_name(&obj));
                 }
@@ -617,11 +741,14 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
         let name = obj_name(&obj).to_string();
-        if opts.dry_run.is_some() {
+        if is_client_dry(opts) {
             result_line(&def, &obj, "replaced (dry run)", opts);
             continue;
         }
-        if force {
+        // Server dry-run validates via a dry PUT even for --force:
+        // a dry delete+create would either persist nothing to create
+        // against or fail AlreadyExists on the live object.
+        if force && !is_server_dry(opts) {
             let _ = client.delete(&def.gvr, ns.as_deref(), &name).await;
             let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
             result_line(&def, &created, "replaced", opts);
@@ -632,10 +759,31 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
         {
             obj["metadata"]["resourceVersion"] = rv.clone();
         }
-        let replaced = client.replace(&def.gvr, ns.as_deref(), &name, obj).await?;
-        result_line(&def, &replaced, "replaced", opts);
+        let replaced = replace_maybe_dry(opts, &client, &def, ns.as_deref(), &name, obj).await?;
+        result_line(&def, &replaced, &dry_verb(opts, "replaced"), opts);
     }
     Ok(())
+}
+
+/// Namespace for deleting one listed object (#67): cluster-scoped
+/// objects have no namespace — `Some("")` would build
+/// `/namespaces//<resource>/<name>` and 404. Namespaced objects use
+/// their own namespace (correct under `-A`), falling back to the
+/// requested scope if the object somehow omits it.
+pub(crate) fn delete_target_namespace(
+    def: &ResourceDef,
+    obj: &Value,
+    fallback: Option<&str>,
+) -> Option<String> {
+    if !def.namespaced {
+        return None;
+    }
+    let ns = obj_namespace(obj);
+    if ns.is_empty() {
+        fallback.map(|s| s.to_string())
+    } else {
+        Some(ns.to_string())
+    }
 }
 
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
@@ -680,7 +828,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             for obj in objects {
                 targets.push((
                     def.clone(),
-                    Some(obj_namespace(&obj).to_string()),
+                    delete_target_namespace(&def, &obj, ns.as_deref()),
                     obj_name(&obj).to_string(),
                 ));
             }
@@ -694,17 +842,46 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         bail!("error: You must specify the type of resource to delete.");
     }
     for (def, ns, name) in targets {
-        if opts.dry_run.is_some() {
+        if is_client_dry(opts) {
             println!("{}/{name} deleted (dry run)", def.kind.to_lowercase());
             continue;
         }
-        let result = if force || grace.as_deref() == Some("0") {
+        let result = if is_server_dry(opts) {
+            // DELETE with dryRun=All: apiserver validates (existence,
+            // finalizers, admission) without deleting.
+            let mut body = json!({
+                "kind": "DeleteOptions",
+                "apiVersion": "v1",
+                "propagationPolicy": "Background",
+                "dryRun": ["All"]
+            });
+            if force || grace.as_deref() == Some("0") {
+                body["gracePeriodSeconds"] = json!(0);
+            } else if let Some(secs) = grace.as_deref().and_then(|g| g.parse::<i64>().ok()) {
+                body["gracePeriodSeconds"] = json!(secs);
+            }
+            // Cluster-scoped targets collected via list may carry an
+            // empty namespace; never emit `namespaces//`.
+            let delete_ns = ns.as_deref().filter(|s| !s.is_empty());
+            client
+                .raw_request(
+                    "DELETE",
+                    &format!("{}?dryRun=All", def.gvr.object_path(delete_ns, &name)),
+                    Some(body),
+                )
+                .await
+                .map(|_| ())
+        } else if force || grace.as_deref() == Some("0") {
             client.kill(&def.gvr, ns.as_deref(), &name).await
         } else {
             client.delete(&def.gvr, ns.as_deref(), &name).await
         };
         match result {
-            Ok(()) => println!("{}/{name} deleted", def.kind.to_lowercase()),
+            Ok(()) => println!(
+                "{}/{name} {}",
+                def.kind.to_lowercase(),
+                dry_verb(opts, "deleted")
+            ),
             Err(e) => {
                 if ignore_not_found && format!("{e}").contains("not found") {
                     continue;
@@ -850,18 +1027,21 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
         _ => "application/strategic-merge-patch+json",
     };
     for name in names {
-        if opts.dry_run.is_some() {
+        if is_client_dry(opts) {
             println!("{}/{name} patched (dry run)", def.kind.to_lowercase());
             continue;
         }
+        // Server dry-run must reach the apiserver so invalid patches
+        // (e.g. JSON Patch removing a missing path) fail validation.
+        let path = if is_server_dry(opts) {
+            format!("{}?dryRun=All", def.gvr.object_path(ns.as_deref(), &name))
+        } else {
+            def.gvr.object_path(ns.as_deref(), &name)
+        };
         let patched = client
-            .patch_typed(
-                &def.gvr.object_path(ns.as_deref(), &name),
-                content_type,
-                patch_text.clone().into_bytes(),
-            )
+            .patch_typed(&path, content_type, patch_text.clone().into_bytes())
             .await?;
-        result_line(&def, &patched, "patched", opts);
+        result_line(&def, &patched, &dry_verb(opts, "patched"), opts);
     }
     Ok(())
 }
@@ -877,15 +1057,17 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --replicas is required"))?;
     for name in names {
-        let patched = client
-            .merge_patch(
-                &def.gvr,
-                ns.as_deref(),
-                &name,
-                json!({"spec": {"replicas": replicas}}),
-            )
-            .await?;
-        result_line(&def, &patched, "scaled", opts);
+        let patched = merge_patch_maybe_dry(
+            opts,
+            &client,
+            &def,
+            ns.as_deref(),
+            &name,
+            json!({"spec": {"replicas": replicas}}),
+            None,
+        )
+        .await?;
+        result_line(&def, &patched, &dry_verb(opts, "scaled"), opts);
     }
     Ok(())
 }
@@ -910,6 +1092,7 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
         }
     }
     for name in names {
+        let mut base = None;
         if !opts.has("--overwrite") {
             let current = client.get(&def.gvr, ns.as_deref(), &name).await?;
             let existing = current.pointer(&format!("/metadata/{field}"));
@@ -923,26 +1106,134 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
                     bail!("error: '{k}' already has a value ({old}), and --overwrite is false");
                 }
             }
+            base = Some(current);
         }
-        let patched = client
-            .merge_patch(
-                &def.gvr,
-                ns.as_deref(),
-                &name,
-                json!({"metadata": {field: patch_map}}),
-            )
-            .await?;
+        let patched = merge_patch_maybe_dry(
+            opts,
+            &client,
+            &def,
+            ns.as_deref(),
+            &name,
+            json!({"metadata": {field: patch_map.clone()}}),
+            base,
+        )
+        .await?;
         result_line(
             &def,
             &patched,
-            if annotate { "annotated" } else { "labeled" },
+            &dry_verb(opts, if annotate { "annotated" } else { "labeled" }),
             opts,
         );
     }
     Ok(())
 }
 
+/// Parse `--timeout` as a Go duration (`5s`, `1m`, `1m30s`).
+/// `default_secs` applies when the flag is absent; an explicit `0`
+/// means no timeout (kubectl semantics). Invalid values error
+/// instead of silently falling back.
+pub(crate) fn parse_timeout_flag(
+    opts: &GlobalOpts,
+    default_secs: Option<f64>,
+) -> Result<Option<std::time::Duration>> {
+    let secs = match opts.flag("--timeout") {
+        Some(v) => crate::client::parse_duration_secs(&v)
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --timeout value \"{v}\""))?,
+        None => match default_secs {
+            Some(secs) => secs,
+            None => return Ok(None),
+        },
+    };
+    Ok((secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs)))
+}
+
+/// Await `fut`, but never past `deadline`: the kube-rs retry layer
+/// retries 429/5xx with its own backoff, so without this a single
+/// request (e.g. a PDB-refused eviction) can hang far past the
+/// caller's `--timeout`.
+pub(crate) async fn await_before_deadline<T>(
+    deadline: Option<std::time::Instant>,
+    timeout_msg: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            tokio::time::timeout(remaining, fut)
+                .await
+                .map_err(|_| anyhow::anyhow!("{timeout_msg}"))?
+        }
+        None => fut.await,
+    }
+}
+
+/// Why a rollout is not finished yet, or `None` when it is complete
+/// (kubectl `rollout status` semantics, #60): the controller must
+/// have observed the latest generation, all desired replicas must
+/// be updated, no old replicas may remain, and all desired
+/// replicas must be available/ready. Checking only
+/// ready==updated==desired false-greens stuck rolling updates
+/// (old pod available, new pod failing) in CI.
+pub(crate) fn rollout_waiting_reason(kind: &str, obj: &Value) -> Option<String> {
+    let field = |path: &str| obj.pointer(path).and_then(|v| v.as_i64()).unwrap_or(0);
+    let generation = field("/metadata/generation");
+    let observed = field("/status/observedGeneration");
+    if generation > observed {
+        return Some("deployment spec update not yet observed...".into());
+    }
+    let (desired, replicas, updated, ready, available) = if kind == "DaemonSet" {
+        (
+            field("/status/desiredNumberScheduled"),
+            field("/status/currentNumberScheduled"),
+            field("/status/updatedNumberScheduled"),
+            field("/status/numberReady"),
+            field("/status/numberAvailable"),
+        )
+    } else {
+        let desired = obj
+            .pointer("/spec/replicas")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        let ready = field("/status/readyReplicas");
+        // StatefulSet availableReplicas is newer than readyReplicas;
+        // fall back to ready when the field is absent entirely.
+        let available =
+            if kind == "StatefulSet" && obj.pointer("/status/availableReplicas").is_none() {
+                ready
+            } else {
+                field("/status/availableReplicas")
+            };
+        (
+            desired,
+            field("/status/replicas"),
+            field("/status/updatedReplicas"),
+            ready,
+            available,
+        )
+    };
+    if updated < desired {
+        return Some(format!(
+            "{updated} out of {desired} new replicas have been updated..."
+        ));
+    }
+    if replicas > updated {
+        return Some(format!(
+            "{} old replicas are pending termination...",
+            replicas - updated
+        ));
+    }
+    if available < desired || ready < desired {
+        return Some(format!(
+            "{} of {desired} updated replicas are available...",
+            available.min(ready)
+        ));
+    }
+    None
+}
+
 pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
+    // Validate --timeout before connecting so a bad value fails fast.
+    let timeout = parse_timeout_flag(opts, None)?;
     let client = connect(opts).await?;
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let positional = positionals(opts.rest.get(1..).unwrap_or(&[]));
@@ -955,47 +1246,47 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     for name in &names {
         match sub.as_str() {
             "status" => {
-                let watch = opts.watch;
-                let timeout_secs: u64 = opts
-                    .flag("--timeout")
-                    .and_then(|v| v.trim_end_matches('s').parse().ok())
-                    .unwrap_or(0);
-                let deadline = if timeout_secs > 0 {
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
-                } else {
-                    None
-                };
+                // kubectl defaults --watch=true for rollout status;
+                // only an explicit --watch=false prints once (#60).
+                let watch = !opts.watch_set || opts.watch;
+                let deadline = timeout.map(|d| std::time::Instant::now() + d);
+                let mut last_reason: Option<String> = None;
                 loop {
-                    let obj = client.get(&def.gvr, ns.as_deref(), name).await?;
-                    let desired = obj
-                        .pointer("/spec/replicas")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(1);
-                    let ready = obj
-                        .pointer("/status/readyReplicas")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let updated = obj
-                        .pointer("/status/updatedReplicas")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    if ready == desired && updated == desired {
-                        println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
-                        break;
-                    } else {
-                        println!(
-                            "Waiting for {}/{name} rollout to finish: {updated} out of {desired} new replicas have been updated...",
-                            def.kind.to_lowercase()
-                        );
-                        if !watch {
+                    let obj = await_before_deadline(
+                        deadline,
+                        "error: timed out waiting for the condition",
+                        client.get(&def.gvr, ns.as_deref(), name),
+                    )
+                    .await?;
+                    match rollout_waiting_reason(&def.kind, &obj) {
+                        None => {
+                            println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
                             break;
                         }
-                        if let Some(deadline) = deadline
-                            && std::time::Instant::now() > deadline
-                        {
-                            bail!("error: timed out waiting for rollout");
+                        Some(reason) => {
+                            if last_reason.as_deref() != Some(&reason) {
+                                println!(
+                                    "Waiting for {}/{name} rollout to finish: {reason}",
+                                    def.kind.to_lowercase()
+                                );
+                                last_reason = Some(reason);
+                            }
+                            if !watch {
+                                break;
+                            }
+                            let sleep = match deadline {
+                                Some(deadline) => {
+                                    let remaining = deadline
+                                        .saturating_duration_since(std::time::Instant::now());
+                                    if remaining.is_zero() {
+                                        bail!("error: timed out waiting for the condition");
+                                    }
+                                    remaining.min(std::time::Duration::from_secs(2))
+                                }
+                                None => std::time::Duration::from_secs(2),
+                            };
+                            tokio::time::sleep(sleep).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     }
                 }
             }
@@ -1038,31 +1329,35 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
             }
             "restart" => {
                 let now = chrono_now();
-                let patched = client
-                    .merge_patch(
-                        &def.gvr,
-                        ns.as_deref(),
-                        name,
-                        json!({"spec": {"template": {"metadata": {"annotations": {
-                            "kubectl.kubernetes.io/restartedAt": now
-                        }}}}}),
-                    )
-                    .await?;
-                result_line(&def, &patched, "restarted", opts);
+                let patched = merge_patch_maybe_dry(
+                    opts,
+                    &client,
+                    &def,
+                    ns.as_deref(),
+                    name,
+                    json!({"spec": {"template": {"metadata": {"annotations": {
+                        "kubectl.kubernetes.io/restartedAt": now
+                    }}}}}),
+                    None,
+                )
+                .await?;
+                result_line(&def, &patched, &dry_verb(opts, "restarted"), opts);
             }
             "pause" | "resume" => {
-                let patched = client
-                    .merge_patch(
-                        &def.gvr,
-                        ns.as_deref(),
-                        name,
-                        json!({"spec": {"paused": sub == "pause"}}),
-                    )
-                    .await?;
+                let patched = merge_patch_maybe_dry(
+                    opts,
+                    &client,
+                    &def,
+                    ns.as_deref(),
+                    name,
+                    json!({"spec": {"paused": sub == "pause"}}),
+                    None,
+                )
+                .await?;
                 result_line(
                     &def,
                     &patched,
-                    if sub == "pause" { "paused" } else { "resumed" },
+                    &dry_verb(opts, if sub == "pause" { "paused" } else { "resumed" }),
                     opts,
                 );
             }
@@ -1109,15 +1404,17 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                     .pointer("/spec/template")
                     .cloned()
                     .unwrap_or(json!({}));
-                let patched = client
-                    .merge_patch(
-                        &def.gvr,
-                        ns.as_deref(),
-                        name,
-                        json!({"spec": {"template": template}}),
-                    )
-                    .await?;
-                result_line(&def, &patched, "rolled back", opts);
+                let patched = merge_patch_maybe_dry(
+                    opts,
+                    &client,
+                    &def,
+                    ns.as_deref(),
+                    name,
+                    json!({"spec": {"template": template}}),
+                    None,
+                )
+                .await?;
+                result_line(&def, &patched, &dry_verb(opts, "rolled back"), opts);
             }
             other => bail!("error: unknown rollout subcommand \"{other}\""),
         }
@@ -1173,10 +1470,11 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                         .and_then(|v| v.as_array_mut())
                     {
                         for c in containers.iter_mut() {
-                            if container == "*"
-                                || c.get("name").and_then(|v| v.as_str()) == Some(container)
+                            if (container == "*"
+                                || c.get("name").and_then(|v| v.as_str()) == Some(container))
+                                && let Some(obj) = c.as_object_mut()
                             {
-                                c["image"] = Value::String(image.into());
+                                obj.insert("image".into(), Value::String(image.into()));
                             }
                         }
                     }
@@ -1190,11 +1488,12 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                         .and_then(|v| v.as_array_mut())
                     {
                         for c in containers.iter_mut() {
-                            let env = c
-                                .as_object_mut()
-                                .unwrap()
-                                .entry("env")
-                                .or_insert_with(|| json!([]));
+                            // Non-object container entry: skip, don't
+                            // panic on malformed cluster data (#66).
+                            let Some(container_obj) = c.as_object_mut() else {
+                                continue;
+                            };
+                            let env = container_obj.entry("env").or_insert_with(|| json!([]));
                             if let Some(arr) = env.as_array_mut() {
                                 arr.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(key));
                                 arr.push(json!({"name": key, "value": value}));
@@ -1213,6 +1512,9 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                             .and_then(|v| v.as_array_mut())
                         {
                             for c in containers.iter_mut() {
+                                if !c.is_object() {
+                                    continue;
+                                }
                                 for pair in spec.split(',') {
                                     if let Some((k, v)) = pair.split_once('=') {
                                         c["resources"][field][k] = Value::String(v.into());
@@ -1233,10 +1535,15 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                 .cloned()
                 .unwrap_or(json!({}))}}})
         };
-        let replaced = client
-            .merge_patch(&def.gvr, ns.as_deref(), name, patch)
-            .await?;
-        result_line(&def, &replaced, &format!("{sub} updated"), opts);
+        let replaced =
+            merge_patch_maybe_dry(opts, &client, &def, ns.as_deref(), name, patch, Some(obj))
+                .await?;
+        result_line(
+            &def,
+            &replaced,
+            &dry_verb(opts, &format!("{sub} updated")),
+            opts,
+        );
     }
     Ok(())
 }
@@ -1274,8 +1581,8 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
                      "ports": [{"port": port, "targetPort": target_port}]}
         });
         let svc_def = resolve_def(&client, "services").await?;
-        let created = client.create(&svc_def.gvr, ns.as_deref(), svc).await?;
-        result_line(&svc_def, &created, "exposed", opts);
+        let created = create_maybe_dry(opts, &client, &svc_def, ns.as_deref(), svc).await?;
+        result_line(&svc_def, &created, &dry_verb(opts, "exposed"), opts);
     }
     Ok(())
 }
@@ -1356,8 +1663,8 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
             }
         });
         let hpa_def = resolve_def(&client, "hpa").await?;
-        let created = client.create(&hpa_def.gvr, ns.as_deref(), hpa).await?;
-        result_line(&hpa_def, &created, "autoscaled", opts);
+        let created = create_maybe_dry(opts, &client, &hpa_def, ns.as_deref(), hpa).await?;
+        result_line(&hpa_def, &created, &dry_verb(opts, "autoscaled"), opts);
     }
     Ok(())
 }
@@ -1532,24 +1839,11 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         if let Some(meta) = clean.get_mut("metadata").and_then(|v| v.as_object_mut()) {
             meta.remove("managedFields");
         }
-        let dir = std::env::temp_dir().join(format!(
-            "kubectl-oxide-edit-{}-{}",
-            std::process::id(),
-            now_unix() % 1_000_000
-        ));
-        std::fs::create_dir(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let file = dir.join("edit.yaml");
-        std::fs::write(&file, serde_yaml_ng::to_string(&clean)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-        }
+        // 0o700 random dir + 0o600 create_new file from the start:
+        // edited YAML may be a Secret, no world-readable window (#65).
+        let dir_guard = crate::fsutil::private_temp_dir("kubectl-oxide-edit")?;
+        let file = dir_guard.path().join("edit.yaml");
+        crate::fsutil::write_private_file(&file, serde_yaml_ng::to_string(&clean)?.as_bytes())?;
         let mut editor_parts = editor.split_whitespace();
         let editor_bin = editor_parts.next().unwrap_or("vi");
         let editor_args: Vec<&str> = editor_parts.collect();
@@ -1559,7 +1853,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
             .env_remove("KUBE_OXIDE_TOKEN")
             .status();
         let edited_text = std::fs::read_to_string(&file);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(dir_guard);
         let status = status?;
         if !status.success() {
             bail!("error: editor exited with {status}");
@@ -1578,3 +1872,165 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
 }
 
 // ---- debug commands ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(namespaced: bool) -> ResourceDef {
+        ResourceDef {
+            gvr: Gvr::new("rbac.authorization.k8s.io", "v1", "clusterroles"),
+            kind: "ClusterRole".into(),
+            namespaced,
+            aliases: &[],
+        }
+    }
+
+    #[test]
+    fn delete_target_namespace_cluster_scoped_is_none() {
+        // #67: `delete clusterrole -l ...` / `--all` must not send
+        // DELETE .../namespaces//clusterroles/<name>.
+        let obj = json!({"metadata": {"name": "audit"}});
+        assert_eq!(delete_target_namespace(&def(false), &obj, None), None);
+        assert_eq!(
+            delete_target_namespace(&def(false), &obj, Some("default")),
+            None
+        );
+        // Even a stray namespace on the object is ignored.
+        let obj = json!({"metadata": {"name": "audit", "namespace": "kube-system"}});
+        assert_eq!(delete_target_namespace(&def(false), &obj, None), None);
+    }
+
+    #[test]
+    fn delete_target_namespace_namespaced_uses_object_namespace() {
+        let obj = json!({"metadata": {"name": "web", "namespace": "prod"}});
+        // Under -A the fallback scope is None; the object's own
+        // namespace wins.
+        assert_eq!(
+            delete_target_namespace(&def(true), &obj, None).as_deref(),
+            Some("prod")
+        );
+        let obj = json!({"metadata": {"name": "web"}});
+        assert_eq!(
+            delete_target_namespace(&def(true), &obj, Some("staging")).as_deref(),
+            Some("staging")
+        );
+        let obj = json!({"metadata": {"name": "web", "namespace": ""}});
+        assert_eq!(
+            delete_target_namespace(&def(true), &obj, Some("staging")).as_deref(),
+            Some("staging")
+        );
+    }
+
+    #[test]
+    fn dry_run_classification_and_merge_preview() {
+        // #59: client (and legacy true) never mutates; server must
+        // reach the apiserver with dryRun=All.
+        let opts = |v: Option<&str>| GlobalOpts {
+            dry_run: v.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        assert!(is_client_dry(&opts(Some("client"))));
+        assert!(is_client_dry(&opts(Some("true"))));
+        assert!(!is_client_dry(&opts(Some("server"))));
+        assert!(is_server_dry(&opts(Some("server"))));
+        assert!(!is_server_dry(&opts(None)));
+        assert_eq!(
+            dry_verb(&opts(Some("client")), "scaled"),
+            "scaled (dry run)"
+        );
+        assert_eq!(dry_verb(&opts(None), "scaled"), "scaled");
+        // Client preview applies the merge patch locally, incl.
+        // null-deletes (label/annotation removal).
+        let mut obj = json!({"metadata": {"name": "cm", "labels": {"a": "1", "b": "2"}},
+                             "spec": {"replicas": 1}});
+        apply_merge_patch(
+            &mut obj,
+            &json!({"metadata": {"labels": {"a": null, "c": "3"}},
+                    "spec": {"replicas": 3}}),
+        );
+        assert_eq!(obj.pointer("/metadata/labels/a"), None);
+        assert_eq!(obj.pointer("/metadata/labels/b").unwrap(), "2");
+        assert_eq!(obj.pointer("/metadata/labels/c").unwrap(), "3");
+        assert_eq!(obj.pointer("/spec/replicas").unwrap(), 3);
+    }
+
+    fn deploy(status: Value) -> Value {
+        json!({
+            "metadata": {"name": "web", "generation": 2},
+            "spec": {"replicas": 1},
+            "status": status,
+        })
+    }
+
+    #[test]
+    fn rollout_status_complete_only_when_fully_available() {
+        // #60 repro 1: new pod failing readiness (0/1 ready).
+        let stalled = deploy(json!({
+            "observedGeneration": 2, "replicas": 1, "updatedReplicas": 1,
+            "readyReplicas": 0, "availableReplicas": 0,
+        }));
+        assert!(rollout_waiting_reason("Deployment", &stalled).is_some());
+        // #60 repro 2: old pod available, new pod failing
+        // (replicas=2, updated=1, ready=available=desired=1) must
+        // not report success.
+        let stuck_update = deploy(json!({
+            "observedGeneration": 2, "replicas": 2, "updatedReplicas": 1,
+            "readyReplicas": 1, "availableReplicas": 1,
+        }));
+        let reason = rollout_waiting_reason("Deployment", &stuck_update).unwrap();
+        assert!(
+            reason.contains("old replicas are pending termination"),
+            "{reason}"
+        );
+        // Generation not yet observed.
+        let unobserved = deploy(json!({
+            "observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
+            "readyReplicas": 1, "availableReplicas": 1,
+        }));
+        assert!(rollout_waiting_reason("Deployment", &unobserved).is_some());
+        // Available lags ready (minReadySeconds).
+        let unavailable = deploy(json!({
+            "observedGeneration": 2, "replicas": 1, "updatedReplicas": 1,
+            "readyReplicas": 1, "availableReplicas": 0,
+        }));
+        assert!(rollout_waiting_reason("Deployment", &unavailable).is_some());
+        // Genuinely complete, and scaled to zero.
+        let done = deploy(json!({
+            "observedGeneration": 2, "replicas": 1, "updatedReplicas": 1,
+            "readyReplicas": 1, "availableReplicas": 1,
+        }));
+        assert_eq!(rollout_waiting_reason("Deployment", &done), None);
+        let mut zero = deploy(json!({"observedGeneration": 2}));
+        zero["spec"]["replicas"] = json!(0);
+        assert_eq!(rollout_waiting_reason("Deployment", &zero), None);
+    }
+
+    #[test]
+    fn rollout_status_watches_by_default_and_parses_timeout() {
+        let parse = |args: &[&str]| {
+            parse_args_for(
+                "rollout",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        // Unset --watch: status watches (watch_set distinguishes
+        // unset from explicit --watch=false).
+        let opts = parse(&["status", "deploy/web", "--timeout=1m"]);
+        assert!(!opts.watch_set && !opts.watch);
+        assert_eq!(
+            parse_timeout_flag(&opts, None).unwrap(),
+            Some(std::time::Duration::from_secs(60))
+        );
+        let opts = parse(&["status", "deploy/web", "--watch=false"]);
+        assert!(opts.watch_set && !opts.watch);
+        let opts = parse(&["status", "deploy/web", "-w"]);
+        assert!(opts.watch_set && opts.watch);
+        // Explicit 0 = no timeout; invalid errors instead of 0.
+        let opts = parse(&["status", "deploy/web", "--timeout=0"]);
+        assert_eq!(parse_timeout_flag(&opts, None).unwrap(), None);
+        let opts = parse(&["status", "deploy/web", "--timeout=banana"]);
+        assert!(parse_timeout_flag(&opts, None).is_err());
+    }
+}

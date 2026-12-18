@@ -19,24 +19,6 @@ if [ "${1:-}" = "--publish" ]; then
     echo "ERROR: working tree is dirty; commit/stash before --publish" >&2
     exit 1
   fi
-  # Sync the Homebrew formula to this version. packaging/ is excluded from
-  # the crate, so the .crate sha256 is unaffected by the formula edit.
-  cargo package --locked --no-verify >/dev/null
-  crate_sha="$(sha256 "target/package/kube-oxide-${VERSION}.crate")"
-  python3 - "$FORMULA" "$VERSION" "$crate_sha" <<'PY'
-import re, sys
-path, version, sha = sys.argv[1:4]
-text = open(path).read()
-text = re.sub(r'(crates/kube-oxide/)[^/]+(/download)', rf'\g<1>{version}\g<2>', text)
-text = re.sub(r'sha256 "[0-9a-f]+"', f'sha256 "{sha}"', text)
-open(path, "w").write(text)
-PY
-  # Formula sha is of the .crate, which embeds no formula; if it changed,
-  # commit it automatically so --publish does not loop.
-  if [ -n "$(git status --porcelain -- "$FORMULA")" ]; then
-    git add "$FORMULA" && git commit -m "chore: homebrew ${VERSION}" >/dev/null
-    echo "Homebrew formula updated to ${VERSION} and committed."
-  fi
 elif ! grep -q "crates/kube-oxide/${VERSION}/download" "$FORMULA"; then
   echo "WARNING: $FORMULA is not at ${VERSION} (--publish syncs it)" >&2
 fi
@@ -107,7 +89,30 @@ done
 ls -la dist
 
 if [ "${1:-}" = "--publish" ]; then
+  # Publish FIRST: committing the formula before publish advances HEAD,
+  # changing .cargo_vcs_info.json in the .crate and guaranteeing a
+  # Homebrew sha mismatch. Formula is synced from the published crate.
+  git push origin HEAD
   cargo publish --locked
+  # Wait for crates.io to serve the exact published .crate, hash it.
+  crate_file="$(mktmp)/kube-oxide-${VERSION}.crate"
+  for attempt in $(seq 1 30); do
+    if curl -fsSL "https://crates.io/api/v1/crates/kube-oxide/${VERSION}/download" -o "$crate_file"; then break; fi
+    sleep 10
+  done
+  crate_sha="$(sha256 "$crate_file")"
+  python3 - "$FORMULA" "$VERSION" "$crate_sha" <<'PYEOF'
+import re, sys
+path, version, sha = sys.argv[1:4]
+text = open(path).read()
+text = re.sub(r'(crates/kube-oxide/)[^/]+(/download)', rf'\g<1>{version}\g<2>', text)
+text = re.sub(r'sha256 "[0-9a-f]+"', f'sha256 "{sha}"', text)
+open(path, "w").write(text)
+PYEOF
+  if [ -n "$(git status --porcelain -- "$FORMULA")" ]; then
+    git add "$FORMULA" && git commit -m "chore: homebrew ${VERSION}"
+    git push origin HEAD
+  fi
   gh release create "v${VERSION}" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json \
     --title "v${VERSION}" \
     --notes "kube-oxide v${VERSION}: k9s, kubectl, Helm, and Krew in Rust. cargo install kube-oxide"

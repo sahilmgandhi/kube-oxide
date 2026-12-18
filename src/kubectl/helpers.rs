@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// Process-wide --color decision, set once at dispatch. Replaces the
+/// old KUBECTL_OXIDE_COLOR env var: set_var inside the multi-threaded
+/// Tokio runtime is UB (#66).
+static COLOR_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_color_enabled(enabled: bool) {
+    COLOR_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn color_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none()
+        && COLOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
     if resource.is_empty() {
         bail!("error: You must specify the type of resource.");
@@ -268,10 +282,7 @@ pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: 
         }
     }
     let render = |cells: &[String], is_header: bool| {
-        let color = std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("KUBECTL_OXIDE_COLOR")
-                .map(|v| !v.is_empty() && v != "0" && v != "false")
-                .unwrap_or(false);
+        let color = color_enabled();
         let cells: Vec<String> = cells
             .iter()
             .map(|c| {

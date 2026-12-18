@@ -546,11 +546,17 @@ pub(crate) async fn helm_load_chart_ref(
         if !full_url.starts_with("https://") {
             bail!("Error: chart URL must be https");
         }
-        let tmp =
-            std::env::temp_dir().join(format!("helm-{chart_name}-{}.tgz", std::process::id()));
+        // Private random dir: the verified archive must not be
+        // swappable between digest check and load (#65 TOCTOU).
+        let dir_guard = crate::fsutil::private_temp_dir("helm-chart-dl")?;
+        let tmp = dir_guard.path().join("chart.tgz");
         let status = tokio::process::Command::new("curl")
             .args([
                 "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--max-time",
                 "120",
                 "-o",
@@ -564,13 +570,22 @@ pub(crate) async fn helm_load_chart_ref(
         if !status.success() {
             bail!("Error: downloading chart {chart_ref} failed");
         }
-        if let Some(digest) = entry.get("digest").and_then(|v| v.as_str()) {
-            let actual = sha256_hex(&std::fs::read(&tmp)?);
-            if actual != digest.to_lowercase() {
-                bail!("Error: chart digest verification failed for {chart_ref}");
-            }
+        let digest = entry
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Error: chart index entry for {chart_ref} has no valid sha256 digest"
+                )
+            })?;
+        let actual = sha256_hex(&std::fs::read(&tmp)?);
+        if actual != digest.to_lowercase() {
+            bail!("Error: chart digest verification failed for {chart_ref}");
         }
-        return crate::helm::load_chart(&tmp);
+        let chart = crate::helm::load_chart(&tmp);
+        drop(dir_guard);
+        return chart;
     }
     crate::helm::load_chart(path)
 }
@@ -731,14 +746,248 @@ pub(crate) async fn helm_atomic_rollback(
     }
 }
 
+/// Wait for a hook Job/Pod to complete; other kinds succeed on create.
+/// Returns Ok(true)=succeeded, Ok(false)=failed.
+pub(crate) async fn helm_wait_hook(
+    client: &crate::client::KubeClient,
+    def: &crate::resource::ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    kind: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    if kind != "Job" && kind != "Pod" {
+        return Ok(true);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let live = client.get(&def.gvr, ns, name).await?;
+        let done = if kind == "Job" {
+            let cond = live
+                .pointer("/status/conditions")
+                .and_then(|v| v.as_array());
+            if cond
+                .map(|cs| {
+                    cs.iter().any(|c| {
+                        c.get("type").and_then(|v| v.as_str()) == Some("Complete")
+                            && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                    })
+                })
+                .unwrap_or(false)
+                || live
+                    .pointer("/status/succeeded")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    >= 1
+            {
+                Some(true)
+            } else if cond
+                .map(|cs| {
+                    cs.iter().any(|c| {
+                        c.get("type").and_then(|v| v.as_str()) == Some("Failed")
+                            && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                    })
+                })
+                .unwrap_or(false)
+                || live
+                    .pointer("/status/failed")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    >= 1
+                    && live
+                        .pointer("/status/active")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        == 0
+            {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            match live.pointer("/status/phase").and_then(|v| v.as_str()) {
+                Some("Succeeded") => Some(true),
+                Some("Failed") => Some(false),
+                _ => None,
+            }
+        };
+        if let Some(ok) = done {
+            return Ok(ok);
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("Error: timed out waiting for hook {kind}/{name}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Apply one hook object, wait for completion, honor hook-delete-policy.
+pub(crate) async fn helm_run_one_hook(
+    client: &crate::client::KubeClient,
+    mut object: Value,
+    namespace: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let def = def_for_object(client, &object).await?;
+    if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+        object["metadata"]["namespace"] = json!(namespace);
+    }
+    let name = object
+        .pointer("/metadata/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let kind = object
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let obj_ns = object_namespace(&object, def.namespaced, namespace);
+    let policies = hook_delete_policies(&object);
+    if policies.iter().any(|p| p == "before-hook-creation") {
+        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+        // wait briefly for deletion so recreate does not conflict
+        for _ in 0..20 {
+            if client
+                .get(&def.gvr, obj_ns.as_deref(), &name)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+        Ok(existing) => {
+            // Jobs are immutable; delete+recreate existing hook jobs.
+            if kind == "Job" {
+                let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+                for _ in 0..40 {
+                    if client
+                        .get(&def.gvr, obj_ns.as_deref(), &name)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                client
+                    .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                    .await?;
+            } else {
+                let mut updated = object.clone();
+                updated["metadata"]["resourceVersion"] = existing
+                    .pointer("/metadata/resourceVersion")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                client
+                    .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
+                    .await?;
+            }
+        }
+        Err(_) => {
+            client
+                .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                .await?;
+        }
+    }
+    let succeeded =
+        helm_wait_hook(client, &def, obj_ns.as_deref(), &name, &kind, timeout_secs).await?;
+    let should_delete = if succeeded {
+        policies.iter().any(|p| p == "hook-succeeded")
+    } else {
+        policies.iter().any(|p| p == "hook-failed")
+    };
+    if should_delete {
+        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+    }
+    if !succeeded {
+        bail!("Error: hook {kind}/{name} failed");
+    }
+    Ok(())
+}
+
+/// Run stored hooks for an operation (e.g. pre-delete/post-delete).
+pub(crate) async fn helm_run_stored_hooks(
+    client: &crate::client::KubeClient,
+    release: &Value,
+    operation: &str,
+    namespace: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let Some(hooks) = release.get("hooks").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let mut objects = Vec::new();
+    for hook in hooks {
+        let events: Vec<String> = hook
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wanted = match operation {
+            "pre-delete" => events.iter().any(|e| e == "pre-delete"),
+            "post-delete" => events.iter().any(|e| e == "post-delete"),
+            _ => false,
+        };
+        if !wanted {
+            continue;
+        }
+        if let Some(manifest) = hook.get("manifest").and_then(|v| v.as_str()) {
+            objects.extend(helm_apply_manifests(&[(
+                "hook".into(),
+                manifest.to_string(),
+            )]));
+        }
+    }
+    sort_apply_objects(&mut objects);
+    for object in objects {
+        // manifest may contain multiple docs; only run matching hooks
+        if hook_events(&object).iter().any(|e| e == operation) {
+            helm_run_one_hook(client, object, namespace, timeout_secs).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Wait for a CRD to become Established so discovery can serve it.
+pub(crate) async fn helm_wait_crd_established(
+    client: &crate::client::KubeClient,
+    def: &crate::resource::ResourceDef,
+    name: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(live) = client.get(&def.gvr, None, name).await {
+            let established = live
+                .pointer("/status/conditions")
+                .and_then(|v| v.as_array())
+                .map(|cs| {
+                    cs.iter().any(|c| {
+                        c.get("type").and_then(|v| v.as_str()) == Some("Established")
+                            && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                    })
+                })
+                .unwrap_or(false);
+            if established {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("Error: timed out waiting for CRD {name} to become Established");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
-    if let Some(version) = opts.flag("--kube-version") {
-        unsafe { std::env::set_var("HELM_OXIDE_KUBE_VERSION", version) };
-    }
-    let api_versions = opts.flag_all("--api-versions");
-    if !api_versions.is_empty() {
-        unsafe { std::env::set_var("HELM_OXIDE_API_VERSIONS", api_versions.join(",")) };
-    }
+    crate::helm::set_capabilities(opts.flag("--kube-version"), opts.flag_all("--api-versions"));
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
     let namespace = opts
@@ -1006,8 +1255,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                             .to_string();
                         let exists = client.get(&def.gvr, None, &name).await.is_ok();
                         if crd_action(exists) == "create" {
-                            let _ = client.create(&def.gvr, None, object).await;
+                            client.create(&def.gvr, None, object).await?;
                         }
+                        helm_wait_crd_established(&client, &def, &name).await?;
                     }
                 }
             }
@@ -1023,6 +1273,11 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 for mut object in apply_objects {
                     // test/delete/rollback hooks do not run on install/upgrade
                     if !hook_runs_for(&object, &sub) {
+                        continue;
+                    }
+                    if !hook_events(&object).is_empty() {
+                        let timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+                        helm_run_one_hook(&client, object, &namespace, timeout).await?;
                         continue;
                     }
                     let def = def_for_object(&client, &object).await?;
@@ -1186,14 +1441,20 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 println!("release \"{release_name}\" uninstalled (dry run)");
                 return Ok(());
             }
-            // Rendered manifests usually carry no
-            // metadata.namespace; namespaced resources live in the
-            // release namespace.
             let release_namespace = latest
                 .get("namespace")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&namespace)
                 .to_string();
+            let hook_timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+            helm_run_stored_hooks(
+                &client,
+                &latest,
+                "pre-delete",
+                &release_namespace,
+                hook_timeout,
+            )
+            .await?;
             for object in objects.iter().rev() {
                 if resource_policy_keep(object) {
                     continue;
@@ -1228,6 +1489,14 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         .await;
                 }
             }
+            helm_run_stored_hooks(
+                &client,
+                &latest,
+                "post-delete",
+                &release_namespace,
+                hook_timeout,
+            )
+            .await?;
             println!("release \"{release_name}\" uninstalled");
             Ok(())
         }
@@ -1895,7 +2164,14 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             let cache = helm_cache_dir();
             std::fs::create_dir_all(&cache)?;
             std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
-            let list = repos["repositories"].as_array_mut().unwrap();
+            // repositories: null / {} in an existing file must not
+            // panic; start from an empty list (#66).
+            if !repos["repositories"].is_array() {
+                repos["repositories"] = json!([]);
+            }
+            let list = repos["repositories"]
+                .as_array_mut()
+                .expect("just ensured array");
             list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
             list.push(json!({"name": name, "url": url}));
             std::fs::write(&file, serde_yaml_ng::to_string(&repos)?)?;
@@ -1982,16 +2258,26 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
+    // An https repo must not redirect-downgrade to http (#65); an
+    // explicitly http repo stays http-capable.
+    let proto = if url.starts_with("https://") {
+        "=https"
+    } else {
+        "=https,http"
+    };
     let output = tokio::process::Command::new("curl")
         .args([
             "-fsSL",
             "--proto",
-            "=https,http",
+            proto,
+            "--proto-redir",
+            proto,
             "--max-time",
             "30",
             "--",
             url,
         ])
+        .env_remove("KUBE_OXIDE_TOKEN")
         .output()
         .await?;
     if !output.status.success() {

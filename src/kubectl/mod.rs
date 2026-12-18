@@ -519,7 +519,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     };
     let opts = match parse_args_for(&command, &args[1..]) {
         Ok(opts) => {
-            unsafe { std::env::set_var("KUBECTL_OXIDE_COLOR", if opts.color { "1" } else { "0" }) };
+            set_color_enabled(opts.color);
             opts
         }
         Err(e) => {

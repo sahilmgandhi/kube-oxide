@@ -41,15 +41,19 @@ fn now_secs() -> i64 {
 /// Secret data/stringData values unless opted in: an agent with read
 /// access to the cluster should not silently exfiltrate credentials.
 fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
+    let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         meta.remove("managedFields");
-        if force_secret
+        // last-applied embeds the full Secret manifest; strip it
+        // whenever we redact, regardless of how the caller flagged
+        // the object (#65).
+        if is_secret
+            && !show_secrets
             && let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut())
         {
             ann.remove("kubectl.kubernetes.io/last-applied-configuration");
         }
     }
-    let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
     if is_secret && !show_secrets {
         for field in ["data", "stringData"] {
             if let Some(map) = obj.get_mut(field).and_then(|d| d.as_object_mut()) {
@@ -612,7 +616,12 @@ impl Agent {
                     req("namespace")?,
                     req("pod")?,
                     s("container"),
-                    args.get("tail").and_then(|v| v.as_u64()).unwrap_or(200) as u32,
+                    match args.get("tail").and_then(|v| v.as_u64()) {
+                        None => 200,
+                        Some(v) => u32::try_from(v).map_err(|_| {
+                            invalid_params(format!("argument \"tail\" must fit in u32, got {v}"))
+                        })?,
+                    },
                     args.get("previous")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
@@ -918,6 +927,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got["data"]["token"], "ZGVtby10b2tlbg==");
+    }
+
+    #[test]
+    fn last_applied_stripped_whenever_secret_redacted() {
+        // #65: kind=Secret with force_secret=false must still strip
+        // the annotation embedding the full manifest.
+        let mut obj = json!({
+            "kind": "Secret",
+            "metadata": {"annotations": {
+                "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"token\":\"c2VjcmV0\"}}"
+            }},
+            "data": {"token": "c2VjcmV0"}
+        });
+        clean_with(&mut obj, false, false);
+        assert!(
+            obj["metadata"]["annotations"]
+                .get("kubectl.kubernetes.io/last-applied-configuration")
+                .is_none()
+        );
+        assert!(
+            obj["data"]["token"]
+                .as_str()
+                .unwrap()
+                .starts_with("<redacted")
+        );
     }
 
     #[tokio::test]

@@ -24,18 +24,17 @@ pub struct Chart {
     pub crds: Vec<String>,
     files: Vec<(String, String)>,
     pub dir: PathBuf,
+    /// Unpacked-archive temp dir, removed when the last Chart clone
+    /// drops (#65: predictable /tmp chart dirs leaked forever).
+    pub temp_dir: Option<std::sync::Arc<crate::fsutil::TempDir>>,
 }
 
 pub fn load_chart(path: &Path) -> Result<Chart> {
     if path.extension().map(|e| e == "tgz").unwrap_or(false)
         || path.to_string_lossy().ends_with(".tar.gz")
     {
-        let tmp = std::env::temp_dir().join(format!(
-            "helm-chart-{}-{}",
-            std::process::id(),
-            path.file_stem().unwrap_or_default().to_string_lossy()
-        ));
-        std::fs::create_dir_all(&tmp)?;
+        let tmp_guard = crate::fsutil::private_temp_dir("helm-chart")?;
+        let tmp = tmp_guard.path().to_path_buf();
         let file = std::fs::File::open(path)?;
         let gz = flate2::read::GzDecoder::new(file);
         let mut tar = tar::Archive::new(gz);
@@ -59,7 +58,9 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
             .collect();
         roots.sort();
         if let Some(root) = roots.first() {
-            return load_chart(root);
+            let mut chart = load_chart(root)?;
+            chart.temp_dir = Some(std::sync::Arc::new(tmp_guard));
+            return Ok(chart);
         }
         bail!("error: no chart found in archive");
     }
@@ -107,6 +108,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         crds,
         files,
         dir: path.to_path_buf(),
+        temp_dir: None,
     })
 }
 
@@ -3876,8 +3878,24 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// --kube-version / --api-versions for `.Capabilities`, set once by
+/// cmd_helm. Replaces HELM_OXIDE_* env vars: set_var inside the
+/// multi-threaded Tokio runtime is UB (#66).
+static CAPABILITIES: std::sync::RwLock<(Option<String>, Vec<String>)> =
+    std::sync::RwLock::new((None, Vec::new()));
+
+pub fn set_capabilities(kube_version: Option<String>, api_versions: Vec<String>) {
+    if let Ok(mut caps) = CAPABILITIES.write() {
+        *caps = (kube_version, api_versions);
+    }
+}
+
 fn kube_version_json() -> Value {
-    let version = std::env::var("HELM_OXIDE_KUBE_VERSION").unwrap_or_else(|_| "v1.32.0".into());
+    let version = CAPABILITIES
+        .read()
+        .ok()
+        .and_then(|caps| caps.0.clone())
+        .unwrap_or_else(|| "v1.32.0".into());
     let version = if version.starts_with('v') {
         version
     } else {
@@ -3915,8 +3933,13 @@ fn api_versions_json() -> Value {
     .iter()
     .map(|v| Value::String(v.to_string()))
     .collect();
-    if let Ok(extra) = std::env::var("HELM_OXIDE_API_VERSIONS") {
-        for version in extra.split(',').filter(|v| !v.is_empty()) {
+    if let Ok(caps) = CAPABILITIES.read() {
+        for version in caps
+            .1
+            .iter()
+            .flat_map(|v| v.split(','))
+            .filter(|v| !v.is_empty())
+        {
             versions.push(Value::String(version.to_string()));
         }
     }
@@ -4294,11 +4317,51 @@ impl HttpResponse {
 /// One HTTP GET via curl (same transport as chart/repo downloads).
 /// Redirects are NOT followed; callers handle 3xx so credentials are
 /// never forwarded to a redirect target (e.g. S3 blob storage).
-fn oci_http_get(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> Result<HttpResponse> {
-    let dir = std::env::temp_dir().join(format!("helm-oci-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let header_file = dir.join("headers");
-    let body_file = dir.join("body");
+fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
+    let ok = if plain_http {
+        url.starts_with("https://") || url.starts_with("http://")
+    } else {
+        url.starts_with("https://")
+    };
+    if !ok {
+        bail!("Error: refusing non-HTTPS OCI URL: {url}");
+    }
+    // Block obvious SSRF targets unless plain_http (local registry).
+    if !plain_http {
+        let host = url
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split(['/', ':', '?'])
+            .next()
+            .unwrap_or("");
+        if matches!(
+            host,
+            "localhost"
+                | "127.0.0.1"
+                | "::1"
+                | "[::1]"
+                | "169.254.169.254"
+                | "metadata.google.internal"
+        ) {
+            bail!("Error: refusing OCI URL to internal host: {host}");
+        }
+    }
+    Ok(())
+}
+
+fn oci_http_get_proto(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    plain_http: bool,
+) -> Result<HttpResponse> {
+    oci_validate_url(url, plain_http)?;
+    // Private random dir: header/body files can carry auth material
+    // and must not be predictable or shared (#65).
+    let dir_guard = crate::fsutil::private_temp_dir("helm-oci")?;
+    let header_file = dir_guard.path().join("headers");
+    let body_file = dir_guard.path().join("body");
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
         "-sS",
@@ -4313,13 +4376,32 @@ fn oci_http_get(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> Result<H
         "-w",
         "%{http_code}",
     ]);
-    for (name, value) in headers {
-        cmd.args(["-H", &format!("{name}: {value}")]);
-    }
+    // Headers (incl. Authorization) via curl config on stdin, never argv
+    // (visible in ps / /proc/<pid>/cmdline).
+    cmd.args([
+        "--proto",
+        if plain_http { "=https,http" } else { "=https" },
+        "-K",
+        "-",
+    ]);
     cmd.args(["--", url]);
     cmd.env_remove("KUBE_OXIDE_TOKEN");
-    let output = cmd
-        .output()
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("Error: running curl for {url}: {e}"))?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        for (name, value) in headers {
+            let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(stdin, "header = \"{name}: {esc}\"");
+        }
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|e| anyhow::anyhow!("Error: running curl for {url}: {e}"))?;
     if !output.status.success() {
         bail!(
@@ -4333,8 +4415,7 @@ fn oci_http_get(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> Result<H
         .unwrap_or(0);
     let headers = std::fs::read_to_string(&header_file).unwrap_or_default();
     let body = std::fs::read(&body_file).unwrap_or_default();
-    let _ = std::fs::remove_file(&header_file);
-    let _ = std::fs::remove_file(&body_file);
+    drop(dir_guard);
     Ok(HttpResponse {
         status,
         headers,
@@ -4381,6 +4462,7 @@ struct OciClient {
     repository: String,
     bearer: Option<String>,
     basic: Option<String>, // base64 user:pass
+    plain_http: bool,
 }
 
 impl OciClient {
@@ -4394,7 +4476,7 @@ impl OciClient {
             auth_header = format!("Basic {basic}");
             headers.push(("Authorization", &auth_header));
         }
-        let resp = oci_http_get(url, &headers, max_bytes)?;
+        let resp = oci_http_get_proto(url, &headers, max_bytes, self.plain_http)?;
         if resp.status != 401 {
             return Ok(resp);
         }
@@ -4425,7 +4507,9 @@ impl OciClient {
             basic_header = format!("Basic {basic}");
             token_headers.push(("Authorization", &basic_header));
         }
-        let token_resp = oci_http_get(&token_url, &token_headers, 1024 * 1024)?;
+        oci_validate_url(&token_url, self.plain_http)?;
+        let token_resp =
+            oci_http_get_proto(&token_url, &token_headers, 1024 * 1024, self.plain_http)?;
         if token_resp.status != 200 {
             bail!(
                 "Error: registry token request failed (HTTP {}) for {}",
@@ -4442,10 +4526,11 @@ impl OciClient {
             .ok_or_else(|| anyhow::anyhow!("Error: registry token response has no token"))?;
         self.bearer = Some(token.to_string());
         let auth = format!("Bearer {token}");
-        oci_http_get(
+        oci_http_get_proto(
             url,
             &[("Accept", accept), ("Authorization", &auth)],
             max_bytes,
+            self.plain_http,
         )
     }
 
@@ -4459,7 +4544,9 @@ impl OciClient {
             let Some(location) = resp.header("location") else {
                 return Ok(resp);
             };
-            resp = oci_http_get(&location, &[("Accept", accept)], max_bytes)?;
+            oci_validate_url(&location, self.plain_http)?;
+            resp =
+                oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)?;
         }
         Ok(resp)
     }
@@ -4486,6 +4573,7 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         repository: parsed.repository.clone(),
         bearer: None,
         basic,
+        plain_http: plain,
     };
     let reference = match opts.version.clone().or(parsed.reference) {
         Some(reference) => reference,
@@ -4592,7 +4680,13 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             resp.status
         );
     }
-    if let Some(expected) = digest.strip_prefix("sha256:") {
+    {
+        let expected = digest
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Error: unsupported OCI layer digest {digest} for {chart_ref}")
+            })?;
         use sha2::Digest;
         let actual: String = sha2::Sha256::digest(&resp.body)
             .iter()
@@ -4602,15 +4696,14 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             bail!("Error: chart layer digest verification failed for {chart_ref}");
         }
     }
-    let name = parsed
-        .repository
-        .rsplit('/')
-        .next()
-        .unwrap_or("chart")
-        .to_string();
-    let tmp = std::env::temp_dir().join(format!("helm-oci-{name}-{}.tgz", std::process::id()));
-    std::fs::write(&tmp, &resp.body)?;
-    load_chart(&tmp)
+    let dir_guard = crate::fsutil::private_temp_dir("helm-oci-chart")?;
+    let tmp = dir_guard.path().join("chart.tgz");
+    crate::fsutil::write_private_file(&tmp, &resp.body)?;
+    // load_chart unpacks into its own Chart-owned private dir, so
+    // this .tgz can go as soon as it returns.
+    let chart = load_chart(&tmp);
+    drop(dir_guard);
+    chart
 }
 
 #[cfg(test)]
@@ -4877,6 +4970,15 @@ mod tests {
                 .unwrap(),
             "01"
         );
+    }
+
+    #[test]
+    fn oci_url_validation() {
+        assert!(oci_validate_url("https://registry.example.com/v2/", false).is_ok());
+        assert!(oci_validate_url("http://registry.example.com/v2/", false).is_err());
+        assert!(oci_validate_url("file:///etc/passwd", false).is_err());
+        assert!(oci_validate_url("https://169.254.169.254/latest/", false).is_err());
+        assert!(oci_validate_url("http://localhost:5000/v2/", true).is_ok());
     }
 
     #[test]

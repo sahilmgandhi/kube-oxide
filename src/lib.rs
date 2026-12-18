@@ -31,6 +31,7 @@ pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod demo;
+pub(crate) mod fsutil;
 pub mod helm;
 pub mod krew;
 pub mod kubectl;
