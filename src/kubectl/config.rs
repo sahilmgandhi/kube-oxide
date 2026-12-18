@@ -471,9 +471,10 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     map.remove("current-context");
                 }
             } else if let Some((section, name)) = key.split_once('.')
-                && let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                    arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
-                }
+                && let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut())
+            {
+                arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
+            }
             save_config(&config)?;
             println!("Property \"{key}\" unset.");
         }

@@ -589,9 +589,10 @@ pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Valu
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(v) = serde_yaml_ng::from_str::<Value>(&text) {
-                return Some(v);
-            }
+            && let Ok(v) = serde_yaml_ng::from_str::<Value>(&text)
+        {
+            return Some(v);
+        }
     }
     None
 }
@@ -631,16 +632,17 @@ pub(crate) fn krew_plugins(
         let path = entry.path();
         if path.extension().map(|e| e == "yaml").unwrap_or(false)
             && let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) {
-                    let name = value
-                        .pointer("/metadata/name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !name.is_empty() {
-                        out.insert(name, value);
-                    }
-                }
+            && let Ok(value) = serde_yaml_ng::from_str::<Value>(&text)
+        {
+            let name = value
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if !name.is_empty() {
+                out.insert(name, value);
+            }
+        }
     }
     Ok(out)
 }

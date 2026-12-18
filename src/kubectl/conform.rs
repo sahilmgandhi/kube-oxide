@@ -24,9 +24,10 @@ pub(crate) fn validate_schema_depth(
         return errors;
     }
     if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array())
-        && !allowed.contains(value) {
-            errors.push(format!("{path}: value not in enum"));
-        }
+        && !allowed.contains(value)
+    {
+        errors.push(format!("{path}: value not in enum"));
+    }
     if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
         let key = reference.trim_start_matches("#/definitions/");
         if let Some(def) = definitions.get(key) {
@@ -231,18 +232,20 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             if let Some(meta) = manifest.get("metadata")
-                && !meta.is_object() {
-                    schema_errors.push("metadata must be object".into());
-                }
+                && !meta.is_object()
+            {
+                schema_errors.push("metadata must be object".into());
+            }
             match kind {
                 "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
                     if manifest.pointer("/spec/template").is_none() {
                         schema_errors.push("spec.template required".into());
                     }
                     if let Some(r) = manifest.pointer("/spec/replicas")
-                        && !r.is_u64() {
-                            schema_errors.push("spec.replicas must be non-negative integer".into());
-                        }
+                        && !r.is_u64()
+                    {
+                        schema_errors.push("spec.replicas must be non-negative integer".into());
+                    }
                 }
                 "Pod" => {
                     if manifest
@@ -265,9 +268,10 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                 "ConfigMap" | "Secret" => {
                     for f in ["data", "stringData", "binaryData"] {
                         if let Some(d) = manifest.get(f)
-                            && !d.is_object() {
-                                schema_errors.push(format!("{f} must be object"));
-                            }
+                            && !d.is_object()
+                        {
+                            schema_errors.push(format!("{f} must be object"));
+                        }
                     }
                 }
                 _ => {}

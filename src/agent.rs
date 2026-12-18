@@ -44,9 +44,10 @@ fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         meta.remove("managedFields");
         if force_secret
-            && let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut()) {
-                ann.remove("kubectl.kubernetes.io/last-applied-configuration");
-            }
+            && let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut())
+        {
+            ann.remove("kubectl.kubernetes.io/last-applied-configuration");
+        }
     }
     let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
     if is_secret && !show_secrets {
