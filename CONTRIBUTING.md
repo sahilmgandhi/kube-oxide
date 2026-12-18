@@ -1,8 +1,9 @@
 # Contributing
 
-Thanks for looking. This is a Rust ports of k9s, kubectl, Helm, and Krew, and
-[PARITY.md and KUBECTL_PARITY.md](PARITY.md) is the map: it tracks what's done, what's
-partial, and what isn't there yet. Start there.
+Thanks for looking. This is a Rust port of k9s, kubectl, Helm, and Krew, and
+[PARITY.md](PARITY.md) and [KUBECTL_PARITY.md](KUBECTL_PARITY.md)
+are the map: they track what's done, what's partial, and what
+isn't there yet. Start there.
 
 ## Building
 
@@ -21,10 +22,11 @@ kubelet so pods run and logs/exec/port-forward work end to end.
 ## Ground rules
 
 - Small commits, clean one-line messages.
-- Match k9s behavior where it exists: keybindings, config formats,
-  view names. When unsure, check what k9s does.
-- New k9s features that aren't implemented go in PARITY.md, never
-  silently dropped.
+- Match upstream behavior where it exists: k9s keybindings/config/
+  view names, kubectl/Helm/Krew flags and output. When unsure,
+  check what the upstream tool does.
+- Features that aren't implemented go in PARITY.md (k9s) or
+  KUBECTL_PARITY.md (kubectl/Helm/Krew/tools), never silently dropped.
 - Bugs get a test that fails before the fix where practical.
 - Docs are for humans. Plain language, no hype.
 

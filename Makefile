@@ -5,7 +5,7 @@ help:
 	@echo "build   cargo build"
 	@echo "release cargo build --release"
 	@echo "test    cargo test"
-	@echo "lint    cargo clippy --all-targets && cargo fmt --check"
+	@echo "lint    cargo clippy --all-targets -- -D warnings && cargo fmt --check"
 	@echo "fmt     cargo fmt"
 	@echo "demo    run the TUI against built-in demo data"
 
@@ -19,7 +19,7 @@ test:
 	cargo test
 
 lint:
-	cargo clippy --all-targets
+	cargo clippy --all-targets -- -D warnings
 	cargo fmt --check
 
 fmt:

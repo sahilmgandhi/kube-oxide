@@ -5,6 +5,12 @@ differential-tested against kubectl v1.32.2 on a real
 kube-apiserver (envtest + KWOK fake kubelet). Same rules as
 PARITY.md: nothing silently dropped.
 
+`[x]` means implemented and exercised in testing, not full
+upstream parity: flag coverage and edge cases lag upstream, and
+known regressions are tracked as GitHub issues. Mutating commands
+and helm-oxide releases are verify-before-production /
+experimental — see the maturity tiers in README.md.
+
 ## Done
 
 - [x] get: table/wide/name/json/yaml/jsonpath/custom-columns,
@@ -73,7 +79,8 @@ PARITY.md: nothing silently dropped.
       (verified rendering ingress-nginx chart + conform)
 - [x] conform schema validation: required/type/enum/unknown fields
 - [x] krew index add/list/remove (custom indexes)
-- [x] real charts render: ingress-nginx, prometheus, grafana, cert-manager
+- [x] real charts render in testing: ingress-nginx, prometheus,
+      grafana, cert-manager (template subset; diff vs upstream)
 - [x] helm template mutation: set/unset/merge write back to
       $var, ($var), and $var.field; piped value/source forms;
       $var reassignment; malformed calls error instead of
@@ -103,19 +110,28 @@ namespace, --color=false and NO_COLOR honored.
 
 ## Open architecture / perf / testing items (Dec 17, 2026 issues)
 
-- [ ] #29 strict flag parsing: migrate kubectl/helm/krew hand-rolled
-      parsing to clap or a strict parser — unknown flags must exit 2,
-      never be silently ignored or treated as positionals; global
-      flags identical before/after subcommand; --help/-h exits 0
-      without contacting the API server. Root cause behind
-      #3,#4,#6,#7,#14,#15,#18,#20,#25,#26.
-- [ ] #30 helm template perf: 1.9x slower than Go helm on
-      ingress-nginx (93.4ms vs 49.7ms); profile template parsing /
-      AST caching / repeated include+tpl evaluation.
-- [ ] #31 test coverage: multi-node drain/PDB, TTY exec/attach
-      resize, TUI mutations, watch 410 relist, >1000 pagination,
-      auth plugins/proxy/IPv6, Helm hook edge cases, cross-platform
-      + Dockerfile TLS smoke tests.
+- [x] #29 strict flag parsing: unknown long/short flags error
+      exit 2 (validate_flags allowlist in kubectl.rs, covers
+      kubectl/helm/krew); global flags before/after subcommand;
+      --help/-h exits 0 offline. Full clap migration not done.
+- [~] #30 helm template perf: template files pre-parsed once
+      (parsed_files) + tpl/render AST cache; include-by-path no
+      longer re-parses. Re-benchmark vs Go helm on ingress-nginx
+      still needed to confirm closing the 1.9x gap.
+- [~] #31 test coverage: pagination continue-token + strict-flag
+      tests added. Still open: multi-node drain/PDB, TTY exec/attach
+      resize, TUI mutations, watch 410 relist, auth plugins/proxy/
+      IPv6, Helm hook edge cases, cross-platform + Dockerfile TLS
+      smoke tests.
+- [~] #38 FIPS: opt-in `fips` Cargo feature (aws-lc-rs FIPS via
+      kube/aws-lc-rs + rustls fips), documented in SECURITY.md.
+      FIPS build not verified in VM (bindgen failure); no FIPS
+      release artifacts.
+- [~] #39 supply chain: scripts/pre-release.sh gates (fmt, clippy
+      -D warnings, test, cargo-audit required, main/k9so diff) wired
+      into release.sh; CycloneDX SBOM (scripts/sbom.py) shipped in
+      GitHub release. Still open: signed/notarized macOS binaries,
+      SLSA provenance, multi-target CI (no GitHub Actions rule).
 - [x] #8 exec credential plugin runs once per invocation
       (pre-resolved in client.rs; token not auto-refreshed on
       expiry in long-running processes).

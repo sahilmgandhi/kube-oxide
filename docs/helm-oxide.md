@@ -18,6 +18,10 @@ Values merge from chart defaults, `--values` files, and `--set` /
 versa. CRDs install first; test hooks are skipped on install,
 pre/post hooks run in order. `.Files.Get` reads chart files.
 
-Verified rendering real charts: ingress-nginx, prometheus, grafana,
-cert-manager, argo-cd, external-secrets. Known gaps: `--wait`,
-hook completion waiting, dict aliasing in templates, `lookup`.
+Rendered in testing: ingress-nginx, prometheus, grafana,
+cert-manager, argo-cd, external-secrets — but the template engine
+is a subset, so diff `helm-oxide template` against upstream Helm
+for your chart before trusting it, and treat release mutations as
+experimental (see the maturity tiers in the README). Known gaps:
+hook completion waiting, dict aliasing in templates, cluster
+`lookup`, OCI charts.

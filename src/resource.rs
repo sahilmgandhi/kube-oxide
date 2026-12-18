@@ -1338,6 +1338,24 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
     haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
 }
 
+/// Percent-encode one URL path segment (names/namespaces/GVR parts
+/// must never inject extra segments or query strings).
+pub fn encode_segment(segment: &str) -> String {
+    if segment == "." || segment == ".." {
+        return segment.replace('.', "%2E");
+    }
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1596,22 +1614,4 @@ mod tests {
             _ => panic!("expected resource"),
         }
     }
-}
-
-/// Percent-encode one URL path segment (names/namespaces/GVR parts
-/// must never inject extra segments or query strings).
-pub fn encode_segment(segment: &str) -> String {
-    if segment == "." || segment == ".." {
-        return segment.replace('.', "%2E");
-    }
-    let mut out = String::new();
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }

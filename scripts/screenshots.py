@@ -2,14 +2,50 @@
 """Regenerate README screenshots: run the TUI (demo data) in tmux,
 capture panes with escape sequences, render to SVG (for the repo)
 and PNG (for eyeballing)."""
-import os, re, subprocess, time
+import os, re, shutil, subprocess, sys, time
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "docs", "images")
-BIN = os.path.join(ROOT, "target", "debug", "k9s-oxide")
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+BIN = os.environ.get("K9S_OXIDE_BIN",
+                     os.path.join(ROOT, "target", "debug", "k9s-oxide"))
+
+def find_font(env_var, candidates):
+    override = os.environ.get(env_var)
+    if override:
+        return override
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+FONT = find_font("SCREENSHOT_FONT", [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/Library/Fonts/DejaVuSansMono.ttf",
+    os.path.expanduser("~/Library/Fonts/DejaVuSansMono.ttf"),
+])
+FONT_BOLD = find_font("SCREENSHOT_FONT_BOLD", [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/Library/Fonts/DejaVuSansMono-Bold.ttf",
+    os.path.expanduser("~/Library/Fonts/DejaVuSansMono-Bold.ttf"),
+]) or FONT
+
+def check_prereqs():
+    problems = []
+    if not os.path.isfile(BIN) or not os.access(BIN, os.X_OK):
+        problems.append(f"{BIN} not found/executable; run `cargo build` "
+                        "first (or set K9S_OXIDE_BIN)")
+    if shutil.which("tmux") is None:
+        problems.append("tmux not found on PATH")
+    if not FONT or not os.path.isfile(FONT):
+        problems.append("no monospace font found; set SCREENSHOT_FONT "
+                        "(and SCREENSHOT_FONT_BOLD)")
+    if problems:
+        for problem in problems:
+            print("error:", problem, file=sys.stderr)
+        sys.exit(2)
 COLS, ROWS = 132, 36
 CELL_W, CELL_H, FONT_SIZE, PAD = 9, 18, 15, 14
 BG, FG = (10, 12, 16), (220, 220, 220)
@@ -128,6 +164,7 @@ def capture(name, keys):
     render(lines, os.path.join(OUT, name))
     render_svg(lines, os.path.join(OUT, name.replace(".png", ".svg")))
 
+check_prereqs()
 os.makedirs(OUT, exist_ok=True)
 capture("pods.png", [])
 capture("describe.png", ["d"])

@@ -39,13 +39,13 @@ footer{color:var(--muted);margin-top:48px;font-size:14px}
 <pre><code>cargo install kube-oxide
 k9s-oxide --demo -A        # no cluster handy?
 k9s-oxide -A               # all namespaces
-ko-ctl get po -A        # the kubectl port
+ko-ctl get po -A           # the kubectl port
 helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
 
 <div class="grid">
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h2><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — your existing k9s config just works.</p></div>
+<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h2><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>
 <div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/kubectl-oxide.md">kubectl-oxide</a> <code>ko-ctl</code></h2><p>The kubectl port. get/describe/apply (three-way and server-side)/logs/exec/kustomize and the rest of the command surface, differential-tested against real kubectl.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h2><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Real charts render: ingress-nginx, prometheus, grafana, cert-manager, argo-cd.</p></div>
+<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h2><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Renders common charts (ingress-nginx, prometheus, and others) — experimental for releases; diff against upstream Helm first.</p></div>
 <div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md">krew-oxide</a> <code>k-o</code></h2><p>The Krew plugin manager port. Search, install, upgrade, custom indexes, checksum-verified.</p></div>
 <div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md">Extra tools</a></h2><p>stern, tree, capacity, ctx/ns, popeye, conform, kubecm, and --color as kubectl-oxide subcommands.</p></div>
 <div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md">Agents</a></h2><p>JSON CLI subcommands and an MCP server over stdio, read-only by default, secret values redacted. Built for Claude Code, Cursor, and scripts.</p></div>
@@ -54,7 +54,7 @@ helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
 <h2>Benchmarks</h2>
 <table>
 <tr><th>Metric</th><th>k9s v0.60.0</th><th>k9s-oxide</th></tr>
-<tr><td>Binary size</td><td>1311.4 MB</td><td><strong>11.4 MB</strong></td></tr>
+<tr><td>Binary size</td><td>139 MB</td><td><strong>11.4 MB</strong></td></tr>
 <tr><td>Startup</td><td>~89 ms</td><td><strong>~2.6 ms</strong></td></tr>
 <tr><td>First render, 10k pods</td><td>~2.9 s</td><td><strong>~0.65 s</strong></td></tr>
 </table>

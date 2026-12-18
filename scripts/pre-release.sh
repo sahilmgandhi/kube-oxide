@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Pre-release security/quality gates (#39). No GitHub Actions (owner
+# rule): run locally before ./scripts/release.sh --publish.
+#   ./scripts/pre-release.sh [--sbom]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "== fmt"; cargo fmt --check
+echo "== clippy"; cargo clippy --all-targets -- -D warnings
+echo "== test"; cargo test
+echo "== audit"
+if command -v cargo-audit >/dev/null; then
+  cargo audit
+elif command -v cargo-deny >/dev/null; then
+  cargo deny check advisories
+else
+  echo "ERROR: install cargo-audit (cargo install cargo-audit) - gate not skipped" >&2
+  exit 1
+fi
+# k9so.rs is a copy of main.rs; keep them identical (#32 class).
+diff -q src/main.rs src/bin/k9so.rs
+
+if [ "${1:-}" = "--sbom" ]; then
+  echo "== SBOM (CycloneDX from Cargo.lock)"
+  mkdir -p dist
+  python3 scripts/sbom.py > dist/sbom.cdx.json
+  echo "wrote dist/sbom.cdx.json"
+fi
+echo "all gates passed"

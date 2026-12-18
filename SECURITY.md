@@ -18,6 +18,19 @@ with 0600 permissions. Client-side apply stores the full manifest
 (including Secret data) in the last-applied annotation, same as
 kubectl.
 
+## Maturity and safe adoption
+
+- **Read-only first:** `k9s-oxide --readonly`, read-only
+  `kubectl-oxide` queries, `helm-oxide template`/`lint`, and local
+  `krew-oxide` are the recommended starting point.
+- **Verify before production:** mutating `kubectl-oxide` commands
+  (`apply`, `patch`, `delete`, `drain`, `cp`, `exec`, `ctx`,
+  `kubecm`) and `k9s-oxide mcp --write`. Prefer read-only MCP.
+- **Experimental:** `helm-oxide` release mutations (`install`,
+  `upgrade`, `rollback`, `uninstall`) until template and lifecycle
+  parity is proven on your charts; diff template output against
+  upstream Helm first.
+
 ## Reporting a vulnerability
 
 Please report security issues privately via GitHub Security
@@ -34,3 +47,19 @@ Helm and Krew downloads are HTTPS-only with checksum verification
 (chart digests, plugin sha256). Chart `.Files` access is confined
 to the chart directory. Krew plugins are executables installed
 under your Krew root; only install plugins you trust.
+
+## TLS / cryptography
+
+Default builds use `rustls` with the `ring` crypto provider.
+`ring` is not a FIPS 140-2/140-3 validated module.
+
+For FIPS-mandated environments, build with the opt-in `fips`
+feature, which switches the provider to `aws-lc-rs` with its
+FIPS feature (AWS-LC FIPS 140-3 validated module):
+
+    cargo build --release --no-default-features --features fips
+
+FIPS builds are not currently published as release artifacts;
+build from source and validate against your compliance
+requirements (module version, operational environment) before
+use in regulated environments.

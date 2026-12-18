@@ -1,8 +1,15 @@
 # AGENTS.md
 
-kube-oxide is a Rust port of [k9s](https://github.com/derailed/k9s).
-Parity target: k9s master. `PARITY.md` is the source of truth for what is
-done, partial, and still to do — update it in the same commit as the work.
+kube-oxide is a Rust port of [k9s](https://github.com/derailed/k9s),
+kubectl, Helm, and Krew, plus smaller tools (stern, tree, capacity,
+ctx/ns, popeye, conform, kubecm) as kubectl-oxide subcommands.
+Binaries: `k9s-oxide`/`k9so`, `kubectl-oxide`/`ko-ctl`,
+`helm-oxide`/`h-o`, `krew-oxide`/`k-o` (crate and repo stay
+`kube-oxide`). Parity targets: k9s master and current
+kubectl/Helm/Krew behavior. `PARITY.md` (k9s) and
+`KUBECTL_PARITY.md` (kubectl/Helm/Krew/tools) are the source of
+truth for what is done, partial, and still to do — update them in
+the same commit as the work.
 
 ## Rules
 
@@ -24,19 +31,28 @@ done, partial, and still to do — update it in the same commit as the work.
 
 - No GitHub Actions for now. Tests run locally; real-cluster tests use
   kind or a mock API server, documented in PARITY.md.
-- No real cluster is available for testing. `--demo` mode and the mock
-  API server tests are the stand-ins.
-- Record every unimplemented k9s feature in PARITY.md so later sessions
-  can pick it up. Never silently drop a feature.
+- No real cluster is available for testing. `--demo` mode, the mock
+  API server tests, `scripts/envtest.sh` (real etcd + kube-apiserver)
+  and `scripts/kwok-test.sh` (fake kubelet) are the stand-ins.
+- Record every unimplemented upstream feature in PARITY.md or
+  KUBECTL_PARITY.md so later sessions can pick it up. Never
+  silently drop a feature.
 
 ## Layout
 
 - `src/resource.rs` — resource registry (GVRs, aliases, columns), the
   generic engine behind every table view.
 - `src/client.rs` — dynamic JSON client over kube-rs (works for CRDs).
-- `src/app.rs` — state machine: keys in, actions out.
+- `src/app.rs` — TUI state machine: keys in, actions out.
 - `src/ui.rs` — ratatui rendering, k9s-style layout.
-- `src/config.rs` — reads k9s config/aliases so existing setups carry over.
+- `src/config.rs` — reads k9s config/aliases/skins so existing setups
+  carry over.
+- `src/cli.rs` — k9s-oxide CLI flags and subcommands.
 - `src/demo.rs` — built-in demo data (`--demo`).
 - `src/agent.rs` — agent surface: structured CLI subcommands + MCP
-  stdio server (`kube-oxide mcp`), read-only unless `--write`.
+  stdio server (`k9s-oxide mcp`), read-only unless `--write`.
+- `src/kubectl.rs` — kubectl-oxide command surface, extra tools,
+  and the helm/krew command implementations.
+- `src/helm.rs` — Helm chart loading and Go-template/Sprig subset.
+- `src/main.rs`, `src/bin/*` — binary entry points (k9s-oxide/k9so,
+  kubectl-oxide/ko-ctl, helm-oxide/h-o, krew-oxide/k-o).

@@ -2,6 +2,7 @@
 name = "kube-oxide"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, small fast binaries, plus an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
@@ -9,7 +10,7 @@ homepage = "https://www.sahilmgandhi.com/kube-oxide/"
 readme = "README.md"
 keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["dist/", "docs/images/*.png", "docs/images/*.gif", "docs/index.html", "scripts/__pycache__/", "PARITY.md", "KUBECTL_PARITY.md", "AGENTS.md", "packaging/"]
+exclude = ["dist/", "docs/images/*.png", "docs/images/*.gif", "docs/images/*.svg", "docs/*.md", "docs/index.html", "scripts/", "Dockerfile", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "PARITY.md", "KUBECTL_PARITY.md", "AGENTS.md", "packaging/", ".github/"]
 
 [[bin]]
 name = "k9s-oxide"
@@ -55,13 +56,21 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 futures = "0.3"
 http = "1"
 k8s-openapi = { version = "0.29", features = ["v1_34"] }
-kube = { version = "5", default-features = false, features = ["client", "config", "rustls-tls", "ring", "ws", "http-proxy", "gzip"] }
+kube = { version = "5", default-features = false, features = ["client", "config", "rustls-tls", "ws", "http-proxy", "gzip"] }
+rustls = { version = "0.23", default-features = false, optional = true, features = ["aws-lc-rs", "fips", "std", "tls12"] }
 ratatui = "0.30"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["full"] }
+
+[features]
+default = ["ring"]
+ring = ["kube/ring"]
+# FIPS 140-3 validated crypto via aws-lc-rs. Build with:
+#   cargo build --no-default-features --features fips
+fips = ["kube/aws-lc-rs", "dep:rustls"]
 
 [profile.release]
 lto = true

@@ -439,7 +439,11 @@ fn get_var(name: &str) -> Option<Value> {
 
 pub struct Renderer {
     defines: BTreeMap<String, Vec<Node>>,
-    files: BTreeMap<String, String>,
+    /// Pre-parsed template files (#30): include-by-path used to
+    /// re-tokenize/re-parse on every call (ingress-nginx hot path).
+    parsed_files: BTreeMap<String, Vec<Node>>,
+    /// AST cache for tpl/render of repeated template strings.
+    ast_cache: std::cell::RefCell<std::collections::HashMap<u64, Vec<Node>>>,
 }
 
 impl Renderer {
@@ -448,7 +452,19 @@ impl Renderer {
         Self::collect_defines(chart, &mut defines, 0);
         let mut files = BTreeMap::new();
         Self::collect_files(chart, &mut files, 0);
-        Self { defines, files }
+        let parsed_files = files
+            .iter()
+            .map(|(path, content)| {
+                let tokens = tokenize(content);
+                let mut pos = 0;
+                (path.clone(), parse_nodes(&tokens, &mut pos).0)
+            })
+            .collect();
+        Self {
+            defines,
+            parsed_files,
+            ast_cache: Default::default(),
+        }
     }
 
     fn collect_files(chart: &Chart, files: &mut BTreeMap<String, String>, depth: usize) {
@@ -506,9 +522,21 @@ impl Renderer {
     }
 
     pub fn render(&self, template: &str, ctx: &Value) -> Result<String> {
-        let tokens = tokenize(template);
-        let mut pos = 0;
-        let (nodes, _) = parse_nodes(&tokens, &mut pos);
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        template.hash(&mut hasher);
+        let key = hasher.finish();
+        let cached = self.ast_cache.borrow().get(&key).cloned();
+        let nodes = match cached {
+            Some(nodes) => nodes,
+            None => {
+                let tokens = tokenize(template);
+                let mut pos = 0;
+                let (nodes, _) = parse_nodes(&tokens, &mut pos);
+                self.ast_cache.borrow_mut().insert(key, nodes.clone());
+                nodes
+            }
+        };
         let mut out = String::new();
         // variables are scoped to one template file; save/restore for tpl
         let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
@@ -1741,18 +1769,9 @@ impl Renderer {
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                let file_body;
                 let body_ref = match self.defines.get(&name) {
                     Some(body) => Some(body),
-                    None => match self.files.get(&name) {
-                        Some(content) => {
-                            let tokens = tokenize(content);
-                            let mut pos = 0;
-                            file_body = parse_nodes(&tokens, &mut pos).0;
-                            Some(&file_body)
-                        }
-                        None => None,
-                    },
+                    None => self.parsed_files.get(&name),
                 };
                 match body_ref {
                     Some(body) => {
@@ -1792,7 +1811,7 @@ impl Renderer {
             }
             ".Files.Get" | ".Files.GetBytes" => Ok(root
                 .get("Files")
-                .and_then(|f| f.get(&value_to_string(&arg(0))))
+                .and_then(|f| f.get(value_to_string(&arg(0))))
                 .cloned()
                 .unwrap_or(Value::String(String::new()))),
             ".Files.Glob" => {
@@ -2806,6 +2825,13 @@ pub fn decode_release_payload(data: &str) -> Option<Value> {
     serde_json::from_slice(&json_bytes).ok()
 }
 
+/// helm-oxide CLI entry point. Implementation lives in kubectl.rs
+/// (shared flag parsing/helpers); this is the stable public surface
+/// so helm binaries do not route through kubectl::run directly.
+pub async fn run(args: Vec<String>) -> i32 {
+    crate::kubectl::run_helm(args).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2813,7 +2839,8 @@ mod tests {
     fn render(template: &str) -> Result<String> {
         let renderer = Renderer {
             defines: BTreeMap::new(),
-            files: BTreeMap::new(),
+            parsed_files: BTreeMap::new(),
+            ast_cache: Default::default(),
         };
         renderer.render(
             template,

@@ -13,8 +13,8 @@ In the `kubectl-oxide` binary (`ko-ctl <tool>`), with `helm-oxide`
 - `--color` — kubecolor-style status coloring on `get`
 - `helm` — template/lint/show/install/upgrade/uninstall/list/history/
   status/get/rollback/repo/search/package; releases are Helm-compatible
-  Secrets; repo charts render (ingress-nginx, prometheus, grafana,
-  cert-manager, argo-cd verified)
+  Secrets; repo charts render in testing (ingress-nginx, prometheus,
+  grafana, cert-manager, argo-cd — diff against upstream Helm)
 - `krew` — update/search/info/list/install/uninstall/upgrade,
   index add/list/remove; sha256-verified plugin installs
 

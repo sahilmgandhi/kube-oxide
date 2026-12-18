@@ -11,11 +11,27 @@
 # kube-scheduler}, ~/tools/kwok, ~/tools/kubectl (see envtest.sh).
 set -euo pipefail
 WORK="${K8S_TEST_DIR:-$HOME/k8s-test}"
+BIN="${K8S_BIN:-$HOME/tools/k8s}"
+KUBECTL="${KUBECTL:-$HOME/tools/kubectl}"
+KWOK="${KWOK_BIN:-$HOME/tools/kwok}"
+KWOK_VERSION="${KWOK_VERSION:-v0.8.0}"
 export KUBECONFIG="$WORK/kubeconfig"
+mkdir -p "$WORK/pids"
+if [ "${1:-}" = "--stop" ]; then
+  for name in kwok scheduler; do
+    pidfile="$WORK/pids/$name.pid"
+    if [ -f "$pidfile" ]; then
+      kill "$(cat "$pidfile")" 2>/dev/null || true
+      rm -f "$pidfile"
+    fi
+  done
+  bash "$(dirname "$0")/envtest.sh" --stop
+  exit 0
+fi
 bash "$(dirname "$0")/envtest.sh"
 mkdir -p "$WORK/kwok-stages"
 cd "$WORK/kwok-stages"
-base=https://raw.githubusercontent.com/kubernetes-sigs/kwok/main/kustomize/stage
+base="https://raw.githubusercontent.com/kubernetes-sigs/kwok/$KWOK_VERSION/kustomize/stage"
 for u in pod/fast/pod-ready.yaml pod/fast/pod-complete.yaml \
          pod/fast/pod-delete.yaml node/fast/node-initialize.yaml \
          node/heartbeat-with-lease/node-heartbeat-with-lease.yaml; do
@@ -59,7 +75,7 @@ if [ ! -f "$WORK/certs/kwok.crt" ]; then
   openssl x509 -req -in kwok.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
     -days 365 -out kwok.crt -extfile kwok-ext.cnf 2>/dev/null
 fi
-"$HOME/tools/kubectl" apply -f - <<'YAML'
+"$KUBECTL" apply -f - <<'YAML'
 apiVersion: v1
 kind: Node
 metadata:
@@ -75,9 +91,17 @@ status:
   nodeInfo: {kubeletVersion: v1.32.2, operatingSystem: linux, architecture: amd64}
 YAML
 # Pods need the kwok toleration to schedule onto the fake node.
-nohup "$HOME/tools/k8s/kube-scheduler" --kubeconfig="$KUBECONFIG" \
-  --leader-elect=false > "$WORK/scheduler.log" 2>&1 &
-nohup "$HOME/tools/kwok" --kubeconfig="$KUBECONFIG" \
+if [ -f "$WORK/pids/scheduler.pid" ] && kill -0 "$(cat "$WORK/pids/scheduler.pid")" 2>/dev/null; then
+  echo "kube-scheduler already running"
+else
+  nohup "$BIN/kube-scheduler" --kubeconfig="$KUBECONFIG" \
+    --leader-elect=false > "$WORK/scheduler.log" 2>&1 &
+  echo $! > "$WORK/pids/scheduler.pid"
+fi
+if [ -f "$WORK/pids/kwok.pid" ] && kill -0 "$(cat "$WORK/pids/kwok.pid")" 2>/dev/null; then
+  echo "kwok already running"
+else
+nohup "$KWOK" --kubeconfig="$KUBECONFIG" \
   --manage-single-node=kwok-node-1 \
   --node-ip=127.0.0.1 --node-port=10250 --server-address=127.0.0.1:10250 \
   --tls-cert-file="$WORK/certs/kwok.crt" \
@@ -91,9 +115,23 @@ nohup "$HOME/tools/kwok" --kubeconfig="$KUBECONFIG" \
   -c "$WORK/kwok-stages/cluster-exec.yaml" \
   -c "$WORK/kwok-stages/cluster-portforward.yaml" \
   > "$WORK/kwok.log" 2>&1 &
-sleep 6
+echo $! > "$WORK/pids/kwok.pid"
+fi
+# Poll node readiness instead of a fixed sleep.
+ready=0
+for i in $(seq 1 60); do
+  status="$("$KUBECTL" get node kwok-node-1 \
+    -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+  if [ "$status" = "True" ]; then ready=1; break; fi
+  sleep 2
+done
+if [ "$ready" != 1 ]; then
+  echo "kwok node did not become Ready; see $WORK/kwok.log" >&2
+  exit 1
+fi
 # KWOK stages can clear node addresses; apiserver needs InternalIP
 # to reach the kubelet endpoint for logs/exec/port-forward.
-"$HOME/tools/kubectl" patch node kwok-node-1 --subresource=status \
+"$KUBECTL" patch node kwok-node-1 --subresource=status \
   --type=merge -p '{"status":{"addresses":[{"type":"InternalIP","address":"127.0.0.1"}]}}'
 echo "KWOK e2e cluster up. KUBECONFIG=$KUBECONFIG cargo run --bin k9s-oxide -- -A"
+echo "stop with: scripts/kwok-test.sh --stop"

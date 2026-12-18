@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/sahilmgandhi/kube-oxide/blob/master/LICENSE)
 
 The Kubernetes tools you use every day, rewritten in Rust:
 [k9s](https://github.com/derailed/k9s), kubectl, Helm, and Krew,
@@ -21,12 +21,12 @@ capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
 There's also a JSON CLI and MCP server for scripting and AI agents.
 
 This started as an experiment: how much of k9s can one generic engine
-cover, and what does that buy you? It kept growing. [PARITY.md](PARITY.md)
-and [KUBECTL_PARITY.md](KUBECTL_PARITY.md) track what's done, what's
+cover, and what does that buy you? It kept growing. [PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/PARITY.md)
+and [KUBECTL_PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/KUBECTL_PARITY.md) track what's done, what's
 partial, and what isn't there yet, feature by feature. If something
 matters to you and isn't working here, those files will say so.
 
-![Pods view](docs/images/pods.svg)
+![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 
 ## Install
 
@@ -59,17 +59,37 @@ krew-oxide search ctx
 everything that changes the cluster: delete, scale, edit, shell,
 plugins, all of it. Good for poking around production.
 
+## Maturity and safe adoption
+
+These tools are young and parity is tracked honestly in the parity
+files, but different operations carry very different blast radii.
+Adopt in stages:
+
+- **Start here (read-only):** `k9s-oxide --readonly`, read-only
+  `kubectl-oxide` (`get`, `describe`, `logs`, `top`, `events`,
+  `explain`), `helm-oxide template`/`lint`, and local `krew-oxide`.
+- **Verify before production:** mutating `kubectl-oxide` commands
+  (`apply`, `kustomize`, `patch`, `delete`, `drain`, `cp`, `exec`,
+  `ctx`, `kubecm`) and the MCP server — run `k9s-oxide mcp`
+  read-only (no `--write`) unless you mean it. Try these against a
+  non-production cluster first and diff against upstream kubectl.
+- **Experimental:** `helm-oxide` release mutations (`install`,
+  `upgrade`, `rollback`, `uninstall`). The template engine is a
+  Go-template/Sprig subset; diff `helm-oxide template` output
+  against upstream Helm for your charts before trusting a release
+  to it.
+
 ## What's in here
 
-- [k9s-oxide](docs/k9s-oxide.md) — the k9s TUI port: keys,
+- [k9s-oxide](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md) — the k9s TUI port: keys,
   benchmarks, multiplexers, configuration
-- [kubectl-oxide](docs/kubectl-oxide.md) — the kubectl port
-- [helm-oxide](docs/helm-oxide.md) — the Helm port
-- [krew-oxide](docs/krew-oxide.md) — the Krew port
-- [Extra tools](docs/tools.md) — stern, tree, capacity, ctx/ns,
+- [kubectl-oxide](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/kubectl-oxide.md) — the kubectl port
+- [helm-oxide](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md) — the Helm port
+- [krew-oxide](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md) — the Krew port
+- [Extra tools](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md) — stern, tree, capacity, ctx/ns,
   popeye, conform, kubecm
-- [Scripting and AI agents](docs/agents.md) — JSON CLI and MCP server
-- [PARITY.md](PARITY.md) / [KUBECTL_PARITY.md](KUBECTL_PARITY.md) —
+- [Scripting and AI agents](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md) — JSON CLI and MCP server
+- [PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/PARITY.md) / [KUBECTL_PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/KUBECTL_PARITY.md) —
   honest checklists of what's done and what isn't
 
 ## Development
@@ -90,7 +110,7 @@ mock apiserver. For a closer-to-real setup there are two scripts:
   through a real apiserver without Docker
 
 `scripts/kind-test.sh` does the same against kind if you have
-Docker. See [AGENTS.md](AGENTS.md) for how work is organized here
+Docker. See [AGENTS.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/AGENTS.md) for how work is organized here
 and the parity files for the checklists.
 
 ## License

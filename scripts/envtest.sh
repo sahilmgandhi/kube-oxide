@@ -14,7 +14,22 @@ set -euo pipefail
 BIN="${K8S_BIN:-$HOME/tools/k8s}"
 WORK="${K8S_TEST_DIR:-$HOME/k8s-test}"
 CERTS="$WORK/certs"
-mkdir -p "$CERTS" "$WORK/etcd-data"
+mkdir -p "$CERTS" "$WORK/etcd-data" "$WORK/pids"
+if [ "${1:-}" = "--stop" ]; then
+  for name in cm apiserver etcd; do
+    pidfile="$WORK/pids/$name.pid"
+    if [ -f "$pidfile" ]; then
+      kill "$(cat "$pidfile")" 2>/dev/null || true
+      rm -f "$pidfile"
+    fi
+  done
+  echo "envtest stopped"
+  exit 0
+fi
+running() { # running <name>: PID file exists and process is alive
+  local pidfile="$WORK/pids/$1.pid"
+  [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
+}
 if [ ! -f "$CERTS/ca.crt" ]; then
   cd "$CERTS"
   openssl genrsa -out ca.key 2048 2>/dev/null
@@ -51,7 +66,16 @@ if ! curl -s http://127.0.0.1:2379/health | grep -q true; then
     --listen-client-urls=http://127.0.0.1:2379 \
     --advertise-client-urls=http://127.0.0.1:2379 \
     > "$WORK/etcd.log" 2>&1 &
-  sleep 3
+  echo $! > "$WORK/pids/etcd.pid"
+  for i in $(seq 1 30); do
+    curl -s http://127.0.0.1:2379/health | grep -q true && break
+    sleep 1
+    if [ "$i" = 30 ]; then echo "etcd did not become healthy; see $WORK/etcd.log" >&2; exit 1; fi
+  done
+fi
+if curl -sk https://127.0.0.1:6443/healthz | grep -q ok; then
+  echo "apiserver already up. KUBECONFIG=$WORK/kubeconfig cargo run --bin k9s-oxide -- -A"
+  exit 0
 fi
 nohup "$BIN/kube-apiserver" \
   --etcd-servers=http://127.0.0.1:2379 \
@@ -64,13 +88,23 @@ nohup "$BIN/kube-apiserver" \
   --service-cluster-ip-range=10.0.0.0/24 \
   --authorization-mode=RBAC --allow-privileged=true \
   > "$WORK/apiserver.log" 2>&1 &
+echo $! > "$WORK/pids/apiserver.pid"
+ready=0
 for i in $(seq 1 30); do
-  curl -sk https://127.0.0.1:6443/healthz | grep -q ok && break
+  if curl -sk https://127.0.0.1:6443/healthz | grep -q ok; then ready=1; break; fi
   sleep 2
 done
-nohup "$BIN/kube-controller-manager" \
-  --kubeconfig="$WORK/kubeconfig" \
-  --service-account-private-key-file="$CERTS/sa.key" \
-  --root-ca-file="$CERTS/ca.crt" --leader-elect=false \
-  > "$WORK/cm.log" 2>&1 &
+if [ "$ready" != 1 ]; then
+  echo "apiserver did not become ready; see $WORK/apiserver.log" >&2
+  exit 1
+fi
+if ! running cm; then
+  nohup "$BIN/kube-controller-manager" \
+    --kubeconfig="$WORK/kubeconfig" \
+    --service-account-private-key-file="$CERTS/sa.key" \
+    --root-ca-file="$CERTS/ca.crt" --leader-elect=false \
+    > "$WORK/cm.log" 2>&1 &
+  echo $! > "$WORK/pids/cm.pid"
+fi
 echo "apiserver up. KUBECONFIG=$WORK/kubeconfig cargo run --bin k9s-oxide -- -A"
+echo "stop with: scripts/envtest.sh --stop"

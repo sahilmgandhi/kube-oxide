@@ -2,8 +2,10 @@
 # Build release tarballs for linux/macOS (amd64/arm64) where toolchains allow.
 set -euo pipefail
 VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
+./scripts/pre-release.sh --sbom
 rm -rf dist
 mkdir -p dist
+python3 scripts/sbom.py > dist/sbom.cdx.json
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
   if rustup target list --installed | grep -qx "$target"; then
@@ -28,7 +30,7 @@ ls -la dist
 #   ./scripts/release.sh --publish
 if [ "${1:-}" = "--publish" ]; then
   cargo publish
-  gh release create "v${VERSION}" dist/*.tar.gz dist/SHA256SUMS \
+  gh release create "v${VERSION}" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json \
     --title "v${VERSION}" \
     --notes "kube-oxide v${VERSION}: k9s, kubectl, Helm, and Krew in Rust. cargo install kube-oxide"
 fi

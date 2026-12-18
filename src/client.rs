@@ -14,6 +14,16 @@ use serde_json::Value;
 use crate::cli::Cli;
 use crate::resource::Gvr;
 
+/// Consistent User-Agent for audit-log attribution across all binaries.
+pub fn user_agent() -> String {
+    format!(
+        "kube-oxide/{} ({}/{})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
 #[derive(Clone)]
 pub struct KubeClient {
     client: Client,
@@ -305,10 +315,7 @@ impl KubeClient {
             .method(Method::PATCH)
             .uri(path)
             .header("accept", "application/json")
-            .header(
-                "user-agent",
-                concat!("kube-oxide/", env!("CARGO_PKG_VERSION")),
-            )
+            .header("user-agent", user_agent())
             .header("content-type", content_type)
             .body(body)?;
         let value: Value = self.client.request(req).await?;
@@ -320,10 +327,7 @@ impl KubeClient {
             .method(method)
             .uri(path)
             .header("accept", "application/json")
-            .header(
-                "user-agent",
-                concat!("kube-oxide/", env!("CARGO_PKG_VERSION")),
-            );
+            .header("user-agent", user_agent());
         let req = match body {
             Some(body) => {
                 builder = builder.header("content-type", "application/json");
@@ -396,6 +400,8 @@ impl KubeClient {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
+            .header("accept", "application/json")
+            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let stream = self
             .client
@@ -525,6 +531,8 @@ impl KubeClient {
         let req = Request::builder()
             .method(Method::PATCH)
             .uri(gvr.object_path(namespace, name))
+            .header("accept", "application/json")
+            .header("user-agent", user_agent())
             .header("content-type", "application/merge-patch+json")
             .body(serde_json::to_vec(&patch)?)?;
         let value: Value = self.client.request(req).await?;
@@ -556,6 +564,8 @@ impl KubeClient {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
+            .header("accept", "application/json")
+            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let text = self
             .client
@@ -587,6 +597,8 @@ impl KubeClient {
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
+            .header("accept", "application/json")
+            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let stream = self
             .client

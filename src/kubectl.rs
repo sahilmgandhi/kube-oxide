@@ -163,7 +163,340 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         }
         i += 1;
     }
+    validate_flags(&opts.rest)?;
     Ok(opts)
+}
+
+/// Strict flag validation (#29): unknown flags error instead of being
+/// silently ignored / treated as positionals. Values of known
+/// value-flags are skipped. Returns the offending flag.
+fn validate_flags(rest: &[String]) -> Result<()> {
+    const KNOWN: &[&str] = &[
+        "--address",
+        "--all",
+        "--all-containers",
+        "--all-namespaces",
+        "--api-version",
+        "--api-versions",
+        "--as",
+        "--as-group",
+        "--atomic",
+        "--burst-limit",
+        "--ca-file",
+        "--cache-dir",
+        "--cascade",
+        "--cert",
+        "--cert-file",
+        "--certificate-authority",
+        "--chunk-size",
+        "--client",
+        "--client-certificate",
+        "--client-key",
+        "--cluster",
+        "--clusterip",
+        "--color",
+        "--command",
+        "--container",
+        "--context",
+        "--cpu-percent",
+        "--create-namespace",
+        "--current",
+        "--delete",
+        "--delete-emptydir-data",
+        "--depth",
+        "--destination",
+        "--disable-compression",
+        "--docker-email",
+        "--docker-password",
+        "--docker-server",
+        "--docker-username",
+        "--dry-run",
+        "--duration",
+        "--embed-certs",
+        "--exclude",
+        "--external-name",
+        "--ff-only",
+        "--field-selector",
+        "--filename",
+        "--flatten",
+        "--follow",
+        "--for",
+        "--force",
+        "--force-conflicts",
+        "--force-update",
+        "--from-env-file",
+        "--from-file",
+        "--from-literal",
+        "--generate-name",
+        "--grace-period",
+        "--help",
+        "--history-max",
+        "--ignore-daemonsets",
+        "--ignore-missing-schemas",
+        "--ignore-not-found",
+        "--image",
+        "--include",
+        "--include-crds",
+        "--insecure-skip-tls-verify",
+        "--install",
+        "--keep-history",
+        "--key",
+        "--key-file",
+        "--keyring",
+        "--kube-context",
+        "--kube-version",
+        "--kubeconfig",
+        "--kubernetes-version",
+        "--kustomize",
+        "--limits",
+        "--list",
+        "--local",
+        "--manifest",
+        "--match-server-version",
+        "--max",
+        "--max-time",
+        "--min",
+        "--minify",
+        "--name",
+        "--namespace",
+        "--no-follow",
+        "--no-headers",
+        "--no-hooks",
+        "--output",
+        "--output-dir",
+        "--output-version",
+        "--overwrite",
+        "--password",
+        "--patch",
+        "--pod-running-timeout",
+        "--pods",
+        "--port",
+        "--post-renderer",
+        "--prefix",
+        "--previous",
+        "--profile",
+        "--profile-output",
+        "--proto",
+        "--proxy-url",
+        "--prune",
+        "--qps",
+        "--raw",
+        "--record",
+        "--recursive",
+        "--render-subchart-notes",
+        "--replace",
+        "--replicas",
+        "--repo",
+        "--request-timeout",
+        "--requests",
+        "--reset-values",
+        "--resource-version",
+        "--restart",
+        "--reuse-values",
+        "--rollback-on-failure",
+        "--schedule",
+        "--schema-location",
+        "--selector",
+        "--server",
+        "--server-side",
+        "--set",
+        "--set-file",
+        "--set-json",
+        "--set-literal",
+        "--set-string",
+        "--show-kind",
+        "--show-labels",
+        "--show-managed-fields",
+        "--show-namespaces",
+        "--show-only",
+        "--show-server-fields",
+        "--since",
+        "--skip-crds",
+        "--skip-tests",
+        "--sort-by",
+        "--stdin",
+        "--subresource",
+        "--summary",
+        "--tail",
+        "--target-port",
+        "--tcp",
+        "--template",
+        "--timeout",
+        "--timestamps",
+        "--tls-server-name",
+        "--to-revision",
+        "--token",
+        "--token-file",
+        "--tty",
+        "--type",
+        "--unset",
+        "--untar",
+        "--upgrade",
+        "--use-protocol-buffers",
+        "--user",
+        "--username",
+        "--util",
+        "--validate",
+        "--values",
+        "--verify",
+        "--version",
+        "--wait",
+        "--wait-for-delete",
+        "--warnings-as-errors",
+        "--watch",
+        "--watch-only",
+    ];
+    const VALUE: &[&str] = &[
+        "--address",
+        "--api-version",
+        "--api-versions",
+        "--as",
+        "--as-group",
+        "--burst-limit",
+        "--ca-file",
+        "--cache-dir",
+        "--cascade",
+        "--cert",
+        "--cert-file",
+        "--certificate-authority",
+        "--chunk-size",
+        "--client-certificate",
+        "--client-key",
+        "--cluster",
+        "--clusterip",
+        "--color",
+        "--container",
+        "--context",
+        "--cpu-percent",
+        "--destination",
+        "--docker-email",
+        "--docker-password",
+        "--docker-server",
+        "--docker-username",
+        "--duration",
+        "--exclude",
+        "--external-name",
+        "--field-selector",
+        "--filename",
+        "--for",
+        "--from-env-file",
+        "--from-file",
+        "--from-literal",
+        "--grace-period",
+        "--history-max",
+        "--image",
+        "--include",
+        "--key",
+        "--key-file",
+        "--keyring",
+        "--kube-context",
+        "--kube-version",
+        "--kubeconfig",
+        "--kubernetes-version",
+        "--kustomize",
+        "--limits",
+        "--manifest",
+        "--max",
+        "--min",
+        "--name",
+        "--namespace",
+        "--output",
+        "--output-dir",
+        "--output-version",
+        "--password",
+        "--patch",
+        "--pod-running-timeout",
+        "--port",
+        "--post-renderer",
+        "--profile",
+        "--profile-output",
+        "--proxy-url",
+        "--qps",
+        "--replicas",
+        "--repo",
+        "--request-timeout",
+        "--requests",
+        "--resource-version",
+        "--restart",
+        "--schedule",
+        "--schema-location",
+        "--selector",
+        "--server",
+        "--set",
+        "--set-file",
+        "--set-json",
+        "--set-literal",
+        "--set-string",
+        "--show-only",
+        "--since",
+        "--sort-by",
+        "--subresource",
+        "--tail",
+        "--target-port",
+        "--tcp",
+        "--template",
+        "--timeout",
+        "--tls-server-name",
+        "--to-revision",
+        "--token",
+        "--token-file",
+        "--type",
+        "--user",
+        "--username",
+        "--validate",
+        "--values",
+        "--version",
+    ];
+    const SHORT: &str = "AacCdDfFhiklLnoPpRstTuvw";
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = &rest[i];
+        if arg == "--" || arg == "-" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = format!("--{}", long.split('=').next().unwrap_or(""));
+            if !KNOWN.contains(&name.as_str()) {
+                bail!("error: unknown flag: {name}");
+            }
+            if VALUE.contains(&name.as_str()) && !arg.contains('=') {
+                i += 1;
+            }
+        } else if arg.starts_with('-')
+            && arg.len() > 1
+            && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            // single-dash long flags (conform: -output, -summary)
+            let body = arg[1..].split('=').next().unwrap_or("");
+            if body.len() > 1 && !body.chars().all(|c| SHORT.contains(c)) {
+                let name = format!("--{body}");
+                if !KNOWN.contains(&name.as_str()) {
+                    bail!("error: unknown shorthand flag: -{body}");
+                }
+                if VALUE.contains(&name.as_str()) && !arg.contains('=') {
+                    i += 1;
+                }
+            } else {
+                for c in body.chars() {
+                    if !SHORT.contains(c) {
+                        bail!("error: unknown shorthand flag: -{c}");
+                    }
+                }
+                if body
+                    .chars()
+                    .last()
+                    .map(|c| "cCdFklnoPpst".contains(c))
+                    .unwrap_or(false)
+                    && !arg.contains('=')
+                    && body.len() == 1
+                {
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 impl GlobalOpts {
@@ -678,7 +1011,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                                 ("", _) => !got.is_empty(),
                                 ("==", Some(w)) => got.iter().any(|g| {
                                     g.as_str().map(|s| s == w).unwrap_or(false)
-                                        || g.to_string() == *w
+                                        || g.to_string().as_str() == w.as_str()
                                 }),
                                 ("!=", Some(w)) => !got
                                     .iter()
@@ -3289,10 +3622,8 @@ async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                     }
                     None => !jsonpath(expr, &obj).is_empty(),
                 }
-            } else if condition == "delete" {
-                false // get succeeded, so not deleted yet
             } else {
-                false
+                false // delete: get succeeded, so not deleted yet
             };
             if !met {
                 all_met = false;
@@ -4775,19 +5106,19 @@ async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                             for (k, v) in map.iter_mut() {
                                 if k == "certificate-authority-data" {
                                     *v = Value::String("DATA+OMITTED".into());
-                                } else if k == "exec" || k == "auth-provider" {
-                                    *v = Value::String("REDACTED".into());
-                                } else if [
-                                    "token",
-                                    "password",
-                                    "client-key-data",
-                                    "client-certificate-data",
-                                    "id-token",
-                                    "access-token",
-                                    "refresh-token",
-                                    "client-secret",
-                                ]
-                                .contains(&k.as_str())
+                                } else if k == "exec"
+                                    || k == "auth-provider"
+                                    || [
+                                        "token",
+                                        "password",
+                                        "client-key-data",
+                                        "client-certificate-data",
+                                        "id-token",
+                                        "access-token",
+                                        "refresh-token",
+                                        "client-secret",
+                                    ]
+                                    .contains(&k.as_str())
                                 {
                                     *v = Value::String("REDACTED".into());
                                 } else {
@@ -10337,7 +10668,7 @@ async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                                 .into(),
                             latest
                                 .get("appVersion")
-                                .map(|v| crate::helm::value_to_string(v))
+                                .map(crate::helm::value_to_string)
                                 .unwrap_or_default(),
                             latest
                                 .get("description")
@@ -10976,6 +11307,20 @@ fn print_help() {
     println!("Parity and gaps: KUBECTL_PARITY.md");
 }
 
+/// helm-oxide entry point (args without the leading "helm").
+pub async fn run_helm(args: Vec<String>) -> i32 {
+    let mut full = vec!["helm".to_string()];
+    full.extend(args);
+    run(full).await
+}
+
+/// krew-oxide entry point (args without the leading "krew").
+pub async fn run_krew(args: Vec<String>) -> i32 {
+    let mut full = vec!["krew".to_string()];
+    full.extend(args);
+    run(full).await
+}
+
 pub async fn run(args: Vec<String>) -> i32 {
     // Die quietly on broken pipe like kubectl (head, grep -q, ...).
     unsafe {
@@ -11062,7 +11407,7 @@ pub async fn run(args: Vec<String>) -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
-            return 1;
+            return 2;
         }
     };
     let result = match command.as_str() {
@@ -11226,7 +11571,7 @@ mod tests {
         )
         .unwrap();
         let docs = kustomize_build(&dir).unwrap();
-        let names: Vec<&str> = docs.iter().map(|d| obj_name(d)).collect();
+        let names: Vec<&str> = docs.iter().map(obj_name).collect();
         assert!(names.contains(&"my-cfg-fbm84kfh86"), "{names:?}");
         assert!(names.contains(&"my-sec-h224c8cmk2"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -11240,6 +11585,36 @@ mod tests {
             parse_args_for("logs", &["pod".into(), "--all-containers=false".into()]).unwrap();
         assert!(!opts.has("--all-containers"));
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn strict_unknown_flags() {
+        assert!(parse_args_for("get", &["pods".into(), "--bogus".into()]).is_err());
+        assert!(
+            parse_args_for("get", &["pods".into(), "--kube-contex".into(), "x".into()]).is_err()
+        );
+        assert!(
+            parse_args_for(
+                "helm",
+                &["list".into(), "--kube-context".into(), "x".into()]
+            )
+            .is_ok()
+        );
+        assert!(parse_args_for("get", &["pods".into(), "-Z".into()]).is_err());
+        assert!(
+            parse_args_for(
+                "exec",
+                &["pod".into(), "--".into(), "ls".into(), "-la".into()]
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_args_for(
+                "conform",
+                &["-output".into(), "json".into(), "f.yaml".into()]
+            )
+            .is_ok()
+        );
     }
 
     #[test]
