@@ -118,7 +118,7 @@ Legend: ✅ done · 🟡 partial · ⬜ not started
 - ✅ kind integration script (`scripts/kind-test.sh`, manual; needs Docker) + KWOK e2e (`scripts/kwok-test.sh`): envtest apiserver + scheduler + KWOK fake kubelet, verified 2026-12-14 pods Running/logs/exec-shell/port-forward through real apiserver (found+fixed exec tty+stderr bug). Docker/kind/k3s/k0s/minikube-none all need containerd/iptables/setns, unavailable in this VM.
 - ✅ envtest script (`scripts/envtest.sh`) — verified 2026-12-14 vs real kube-apiserver v1.32.2 + etcd + controller-manager: list/describe/yaml/pulse/rbac/sanitize, cronjob trigger, scale/label/set-image/restart/watch all confirmed server-side. Pods Pending (no kubelet): logs/exec/port-forward untested. Docker/kind can't run in this VM (setns blocked, no CAP_SYS_ADMIN).
 - ✅ Renderer fixture tests (table-driven, 14 resource types)
-- ✅ Dockerfile + Homebrew formula; v0.1.0 published 2026-12-16 on crates.io and GitHub Releases; other targets via scripts/release.sh where toolchains allow
+- ✅ Dockerfile + Homebrew formula; crates.io and GitHub Releases; all four Linux/macOS targets via scripts/release.sh (Linux cross-builds use Zig + cargo-zigbuild)
 - ✅ Service benchmark concurrent (200 req, 10 workers), plugin confirm enforced, logs since window (`1` cycles 1m/5m/15m/1h)
 - ⬜ No GitHub Actions for now (owner decision, 2026-12-14)
 
