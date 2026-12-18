@@ -49,7 +49,11 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
   if rustup target list --installed | grep -qx "$target"; then
     echo "== $target"
-    cargo build --release --locked --target "$target"
+    if [[ "$target" == *-unknown-linux-gnu ]] && command -v cargo-zigbuild >/dev/null; then
+      cargo zigbuild --release --locked --target "$target"
+    else
+      cargo build --release --locked --target "$target"
+    fi
     stage="$(mktmp)"
     cp "target/$target/release/k9s-oxide" "target/$target/release/kubectl-oxide" \
        "target/$target/release/helm-oxide" "target/$target/release/krew-oxide" "$stage/"
