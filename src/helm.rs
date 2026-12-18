@@ -343,6 +343,31 @@ fn set_var(name: &str, value: Value) {
     VARS.with(|v| v.borrow_mut().insert(name.to_string(), value));
 }
 
+fn take_var(name: &str) -> Option<Value> {
+    VARS.with(|v| v.borrow_mut().remove(name))
+}
+
+fn restore_var(name: &str, value: Option<Value>) {
+    VARS.with(|v| match value {
+        Some(value) => {
+            v.borrow_mut().insert(name.to_string(), value);
+        }
+        None => {
+            v.borrow_mut().remove(name);
+        }
+    });
+}
+
+fn declared_var(expr: &str) -> Option<String> {
+    let (var, _) = expr.split_once(":=")?;
+    let var = var.trim();
+    if var.starts_with('$') && !var.contains(char::is_whitespace) && !var.contains(',') {
+        Some(var.to_string())
+    } else {
+        None
+    }
+}
+
 fn get_var(name: &str) -> Option<Value> {
     VARS.with(|v| v.borrow().get(name).cloned())
 }
@@ -468,12 +493,20 @@ impl Renderer {
                     out.push_str(&value_to_string(&value));
                 }
                 Node::If { cond, then, els } => {
+                    let shadowed = declared_var(cond).map(|v| {
+                        let old = take_var(&v);
+                        (v, old)
+                    });
                     let value = self.eval_decl(cond, ctx, root)?;
-                    if truthy(&value) {
-                        self.render_nodes(then, ctx, root, out)?;
+                    let result = if truthy(&value) {
+                        self.render_nodes(then, ctx, root, out)
                     } else {
-                        self.render_nodes(els, ctx, root, out)?;
+                        self.render_nodes(els, ctx, root, out)
+                    };
+                    if let Some((var, old)) = shadowed {
+                        restore_var(&var, old);
                     }
+                    result?;
                 }
                 Node::Range { expr, body, els } => {
                     let (range_vars, range_expr) = match expr.split_once(":=") {
@@ -512,12 +545,20 @@ impl Renderer {
                     }
                 }
                 Node::With { expr, body, els } => {
+                    let shadowed = declared_var(expr).map(|v| {
+                        let old = take_var(&v);
+                        (v, old)
+                    });
                     let value = self.eval_decl(expr, ctx, root)?;
-                    if truthy(&value) {
-                        self.render_nodes(body, &value, root, out)?;
+                    let result = if truthy(&value) {
+                        self.render_nodes(body, &value, root, out)
                     } else {
-                        self.render_nodes(els, ctx, root, out)?;
+                        self.render_nodes(els, ctx, root, out)
+                    };
+                    if let Some((var, old)) = shadowed {
+                        restore_var(&var, old);
                     }
+                    result?;
                 }
             }
         }
