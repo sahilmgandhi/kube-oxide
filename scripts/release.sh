@@ -31,9 +31,11 @@ text = re.sub(r'(crates/kube-oxide/)[^/]+(/download)', rf'\g<1>{version}\g<2>', 
 text = re.sub(r'sha256 "[0-9a-f]+"', f'sha256 "{sha}"', text)
 open(path, "w").write(text)
 PY
+  # Formula sha is of the .crate, which embeds no formula; if it changed,
+  # commit it automatically so --publish does not loop.
   if [ -n "$(git status --porcelain -- "$FORMULA")" ]; then
-    echo "Homebrew formula updated to ${VERSION}; commit it, then re-run --publish." >&2
-    exit 1
+    git add "$FORMULA" && git commit -m "chore: homebrew ${VERSION}" >/dev/null
+    echo "Homebrew formula updated to ${VERSION} and committed."
   fi
 elif ! grep -q "crates/kube-oxide/${VERSION}/download" "$FORMULA"; then
   echo "WARNING: $FORMULA is not at ${VERSION} (--publish syncs it)" >&2
