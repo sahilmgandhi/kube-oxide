@@ -5255,7 +5255,7 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
             lines.push("  Resources  Non-Resource URLs  Resource Names  Verbs".into());
             lines.push("  ---------  -----------------  --------------  -----".into());
             if let Some(rules) = obj.get("rules").and_then(|v| v.as_array()) {
-                let join = |rule: &Value, key: &str| {
+                let _join = |rule: &Value, key: &str| {
                     rule.get(key)
                         .and_then(|v| v.as_array())
                         .map(|arr| {

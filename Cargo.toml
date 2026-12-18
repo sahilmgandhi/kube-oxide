@@ -1,6 +1,6 @@
 [package]
 name = "kube-oxide"
-version = "0.1.22"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, small fast binaries, plus an agent-friendly CLI/MCP surface"
@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "k9so"
-path = "src/main.rs"
+path = "src/bin/k9so.rs"
 
 [[bin]]
 name = "kubectl-oxide"
@@ -25,7 +25,7 @@ path = "src/bin/kubectl-oxide.rs"
 
 [[bin]]
 name = "ko-ctl"
-path = "src/bin/kubectl-oxide.rs"
+path = "src/bin/ko-ctl.rs"
 
 [[bin]]
 name = "helm-oxide"
@@ -33,7 +33,7 @@ path = "src/bin/helm-oxide.rs"
 
 [[bin]]
 name = "h-o"
-path = "src/bin/helm-oxide.rs"
+path = "src/bin/h-o.rs"
 
 [[bin]]
 name = "krew-oxide"
@@ -41,7 +41,7 @@ path = "src/bin/krew-oxide.rs"
 
 [[bin]]
 name = "k-o"
-path = "src/bin/krew-oxide.rs"
+path = "src/bin/k-o.rs"
 
 [dependencies]
 anyhow = "1"

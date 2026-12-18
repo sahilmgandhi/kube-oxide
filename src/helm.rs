@@ -18,7 +18,7 @@ pub struct Chart {
     pub values: Value,
     pub templates: Vec<(String, String)>, // path, content
     pub crds: Vec<String>,
-    pub files: Vec<(String, String)>,
+    files: Vec<(String, String)>,
     pub dir: PathBuf,
 }
 
@@ -373,8 +373,8 @@ fn get_var(name: &str) -> Option<Value> {
 }
 
 pub struct Renderer {
-    pub defines: BTreeMap<String, Vec<Node>>,
-    pub files: BTreeMap<String, String>,
+    defines: BTreeMap<String, Vec<Node>>,
+    files: BTreeMap<String, String>,
 }
 
 impl Renderer {
@@ -1252,7 +1252,7 @@ impl Renderer {
             "genPrivateKey" | "genCA" | "genSelfSignedCert" | "genSignedCert" => {
                 bail!("error: certificate generation not supported")
             }
-            "derivePassword" | "buildCustomCert" | "getHostByName" => {
+            "derivePassword" | "buildCustomCert" => {
                 bail!("error: function not supported")
             }
             "until" => Ok(Value::Array(
@@ -1868,7 +1868,7 @@ pub fn release_payload(release: &Value) -> String {
 
 pub fn decode_release_payload(data: &str) -> Option<Value> {
     let gz = b64_decode(data);
-    let mut decoder = flate2::read::GzDecoder::new(&gz[..]);
+    let decoder = flate2::read::GzDecoder::new(&gz[..]);
     let mut inner = String::new();
     decoder
         .take(16 * 1024 * 1024)
