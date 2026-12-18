@@ -10,6 +10,8 @@ helm-oxide template rel ingress-nginx/ingress-nginx
 helm-oxide install rel ./chart -n my-ns --create-namespace
 helm-oxide upgrade rel ./chart --set image.tag=v2
 helm-oxide rollback rel 1
+helm-oxide pull oci://registry-1.docker.io/bitnamicharts/redis --version 20.0.0
+helm-oxide template rel oci://registry-1.docker.io/bitnamicharts/redis:20.0.0
 ```
 
 Values merge from chart defaults, `--values` files, and `--set` /
@@ -23,8 +25,11 @@ cert-manager, argo-cd, external-secrets — but the template engine
 is a subset, so diff `helm-oxide template` against upstream Helm
 for your chart before trusting it, and treat release mutations as
 experimental (see the maturity tiers in the README). Known gaps:
-hook completion waiting, dict aliasing in templates, cluster
-`lookup`, OCI charts.
+hook completion waiting, cluster
+`lookup`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
+`--plain-http`, `--username`/`--password` or stored
+`helm registry login` credentials) pull via the registry HTTP API
+with anonymous token flow and layer digest verification.
 
 ## Benchmarks
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! krew-oxide entry point. Implementation still lives in kubectl.rs
+//! krew-oxide entry point. Implementation lives in kubectl/krew_cmd.rs
 //! (shared flag parsing/helpers); this module is the stable public
 //! surface so the krew binaries do not route through kubectl::run.
 

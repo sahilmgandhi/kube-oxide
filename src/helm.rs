@@ -437,6 +437,540 @@ fn get_var(name: &str) -> Option<Value> {
     VARS.with(|v| v.borrow().get(name).cloned())
 }
 
+// ---------------------------------------------------------------------
+// Dict aliasing.
+//
+// Go maps are reference types: `$e := $d; set $e "k" v` mutates $d,
+// a dict passed to `include` can be mutated via `.`, and a range item
+// shares storage with the ranged list. serde_json::Value clones, so
+// instead we track alias groups over absolute paths ("$d", "$d.sub",
+// "$list[0]", "$.Values.x"). Mutating functions (set/unset/merge*)
+// write their result back to the destination path and every
+// equivalent path (same group, or an alias substituted for a prefix).
+// `.` is resolved through a ctx-path stack pushed by with/range/
+// include/tpl, and root mutations ($.Values...) land in ROOT_OVERRIDE
+// so later lookups and later template files see them.
+// ---------------------------------------------------------------------
+
+thread_local! {
+    static ALIASES: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CTX_PATH: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static ROOT_OVERRIDE: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
+    static WRITE_LOG: std::cell::RefCell<Vec<(String, Value)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static DECLARED: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Variable names saved by each enclosing include/tpl frame, so
+    /// nested-include mutations replay frame by frame to the caller.
+    static SAVED_FRAMES: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static RENDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SYNTHETIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn ctx_path() -> Option<String> {
+    CTX_PATH.with(|c| c.borrow().last().cloned().flatten())
+}
+
+fn join_field(base: &str, key: &str) -> String {
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        format!("{base}.{key}")
+    } else {
+        format!("{base}[{}]", serde_json::to_string(key).unwrap_or_default())
+    }
+}
+
+/// Canonical absolute path for a template path expression, if it has
+/// one: `$d.sub`, `$.Values.x`, `.` / `.sub` via the ctx stack.
+fn strip_outer_parens(expr: &str) -> &str {
+    let expr = expr.trim();
+    if expr.starts_with('(') && expr.ends_with(')') && expr.len() >= 2 {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        for (i, c) in expr.char_indices() {
+            match c {
+                '"' => in_string = !in_string,
+                '(' if !in_string => depth += 1,
+                ')' if !in_string => {
+                    depth -= 1;
+                    if depth == 0 && i != expr.len() - 1 {
+                        return expr;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return expr[1..expr.len() - 1].trim();
+        }
+    }
+    expr
+}
+
+fn canonical_path(expr: &str) -> Option<String> {
+    let expr = strip_outer_parens(expr);
+    if expr == "$" {
+        return Some("$".into());
+    }
+    if let Some(rest) = expr.strip_prefix("$.") {
+        if valid_field_path(rest) {
+            return Some(format!("$.{rest}"));
+        }
+        return None;
+    }
+    if expr.starts_with('$') {
+        let (var, rest) = match expr.split_once('.') {
+            Some((var, rest)) => (var, Some(rest)),
+            None => (expr, None),
+        };
+        if var.len() < 2
+            || !var[1..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        return match rest {
+            None => Some(var.to_string()),
+            Some(rest) if valid_field_path(rest) => Some(format!("{var}.{rest}")),
+            _ => None,
+        };
+    }
+    if expr == "." {
+        return ctx_path();
+    }
+    if let Some(rest) = expr.strip_prefix('.') {
+        if valid_field_path(rest) {
+            return ctx_path().map(|base| format!("{base}.{rest}"));
+        }
+    }
+    None
+}
+
+fn valid_field_path(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn literal_string(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if expr.len() >= 2 && expr.starts_with('"') && expr.ends_with('"') {
+        Some(unescape_go_string(&expr[1..expr.len() - 1]))
+    } else if expr.len() >= 2 && expr.starts_with('`') && expr.ends_with('`') {
+        Some(expr[1..expr.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// The existing dict/list an expression evaluates to (same storage in
+/// Go), if statically known: paths, get/index/first, and the
+/// destination of set/unset/merge (which return their destination).
+fn resolve_alias_expr(expr: &str) -> Option<String> {
+    let expr = strip_outer_parens(expr);
+    if let Some(path) = canonical_path(expr) {
+        return Some(path);
+    }
+    let stages = split_pipeline(expr);
+    if stages.len() > 1 {
+        // `$_ := $src | mergeOverwrite $d` evaluates to $d.
+        let parts = split_args(stages[stages.len() - 1].trim());
+        if matches!(
+            parts.first().map(|s| s.as_str()),
+            Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
+        ) {
+            return parts.get(1).and_then(|d| resolve_alias_expr(d));
+        }
+        return None;
+    }
+    let parts = split_args(expr);
+    match parts.first().map(|s| s.as_str()) {
+        Some("get") if parts.len() >= 3 => {
+            let base = resolve_alias_expr(&parts[1])?;
+            let key = literal_string(&parts[2])?;
+            Some(join_field(&base, &key))
+        }
+        Some("index") if parts.len() >= 3 => {
+            let mut base = resolve_alias_expr(&parts[1])?;
+            for key in &parts[2..] {
+                if let Some(s) = literal_string(key) {
+                    base = join_field(&base, &s);
+                } else if let Ok(i) = key.parse::<usize>() {
+                    base = format!("{base}[{i}]");
+                } else {
+                    return None;
+                }
+            }
+            Some(base)
+        }
+        Some("first" | "mustFirst") if parts.len() >= 2 => {
+            Some(format!("{}[0]", resolve_alias_expr(&parts[1])?))
+        }
+        Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
+            if parts.len() >= 2 =>
+        {
+            resolve_alias_expr(&parts[1])
+        }
+        _ => None,
+    }
+}
+
+fn register_alias(a: &str, b: &str) {
+    if a == b {
+        return;
+    }
+    ALIASES.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        let mut merged = std::collections::BTreeSet::new();
+        merged.insert(a.to_string());
+        merged.insert(b.to_string());
+        groups.retain(|g| {
+            if g.contains(a) || g.contains(b) {
+                merged.extend(g.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        groups.push(merged);
+    });
+}
+
+fn remove_alias_paths(pred: impl Fn(&str) -> bool) {
+    ALIASES.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        for group in groups.iter_mut() {
+            group.retain(|p| !pred(p));
+        }
+        groups.retain(|g| g.len() > 1);
+    });
+}
+
+/// A variable is being (re)bound to a fresh value: its old aliases
+/// (and aliases of its fields) no longer describe the same storage.
+fn break_var_aliases(var: &str) {
+    remove_alias_paths(|p| {
+        p == var
+            || p.strip_prefix(var)
+                .map(|rest| rest.starts_with('.') || rest.starts_with('['))
+                .unwrap_or(false)
+    });
+}
+
+/// All paths equivalent to `path` under the alias groups, including
+/// substituting an alias for any prefix: $e.sub ~ $d.sub ~ $f.
+fn equivalent_paths(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_string()];
+    let mut seen = std::collections::BTreeSet::from([path.to_string()]);
+    let mut queue = vec![path.to_string()];
+    while let Some(cur) = queue.pop() {
+        let groups = ALIASES.with(|g| g.borrow().clone());
+        for group in &groups {
+            for member in group {
+                let suffix = if cur == *member {
+                    Some("")
+                } else {
+                    cur.strip_prefix(member.as_str())
+                        .filter(|rest| rest.starts_with('.') || rest.starts_with('['))
+                };
+                if let Some(suffix) = suffix {
+                    for other in group {
+                        let equiv = format!("{other}{suffix}");
+                        if seen.insert(equiv.clone()) {
+                            out.push(equiv.clone());
+                            queue.push(equiv);
+                        }
+                    }
+                }
+            }
+        }
+        if out.len() > 256 {
+            break;
+        }
+    }
+    out
+}
+
+/// Replacing dest[key] detaches aliases of the old dest.key storage.
+fn detach_child(dest: &str, key: &str) {
+    let child = join_field(dest, key);
+    let equivs: std::collections::BTreeSet<String> = equivalent_paths(&child).into_iter().collect();
+    remove_alias_paths(|p| equivs.contains(p));
+}
+
+enum Seg {
+    Field(String),
+    Index(usize),
+}
+
+fn parse_abs(path: &str) -> Option<(Option<String>, Vec<Seg>)> {
+    // (None = root $, Some(var) = variable)
+    let (root, mut rest) = if path == "$" {
+        (None, "")
+    } else if let Some(rest) = path.strip_prefix("$.") {
+        (None, rest)
+    } else if path.starts_with('$') {
+        let end = path.find(['.', '[']).unwrap_or(path.len());
+        (Some(path[..end].to_string()), &path[end..])
+    } else {
+        return None;
+    };
+    let mut segs = Vec::new();
+    if !rest.is_empty() && !rest.starts_with('.') && !rest.starts_with('[') {
+        // "$.Values" stripped to "Values"
+        let end = rest.find(['.', '[']).unwrap_or(rest.len());
+        segs.push(Seg::Field(rest[..end].to_string()));
+        rest = &rest[end..];
+    }
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            if end == 0 {
+                return None;
+            }
+            segs.push(Seg::Field(after[..end].to_string()));
+            rest = &after[end..];
+        } else if rest.starts_with('[') {
+            let close = rest.find(']')?;
+            let inner = &rest[1..close];
+            if let Ok(i) = inner.parse::<usize>() {
+                segs.push(Seg::Index(i));
+            } else {
+                segs.push(Seg::Field(literal_string(inner)?));
+            }
+            rest = &rest[close + 1..];
+        } else {
+            return None;
+        }
+    }
+    Some((root, segs))
+}
+
+fn read_path(path: &str) -> Option<Value> {
+    let (root, segs) = parse_abs(path)?;
+    let mut cur = match root {
+        None => ROOT_OVERRIDE.with(|r| r.borrow().clone())?,
+        Some(var) => get_var(&var)?,
+    };
+    for seg in segs {
+        cur = match seg {
+            Seg::Field(f) => cur.get(&f).cloned()?,
+            Seg::Index(i) => cur.get(i).cloned()?,
+        };
+    }
+    Some(cur)
+}
+
+fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
+    if segs.is_empty() {
+        *cur = value;
+        return;
+    }
+    match &segs[0] {
+        Seg::Field(f) => {
+            if !cur.is_object() {
+                *cur = json!({});
+            }
+            let entry = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(f.clone())
+                .or_insert(Value::Null);
+            write_into(entry, &segs[1..], value);
+        }
+        Seg::Index(i) => {
+            if !cur.is_array() {
+                *cur = json!([]);
+            }
+            let arr = cur.as_array_mut().unwrap();
+            while arr.len() <= *i {
+                arr.push(Value::Null);
+            }
+            write_into(&mut arr[*i], &segs[1..], value);
+        }
+    }
+}
+
+fn write_path(path: &str, value: Value) {
+    let Some((root, segs)) = parse_abs(path) else {
+        return;
+    };
+    match root {
+        None => ROOT_OVERRIDE.with(|r| {
+            let mut slot = r.borrow_mut();
+            let mut cur = slot.take().unwrap_or_else(|| json!({}));
+            write_into(&mut cur, &segs, value.clone());
+            *slot = Some(cur);
+        }),
+        Some(var) => {
+            let mut cur = get_var(&var).unwrap_or(Value::Null);
+            write_into(&mut cur, &segs, value.clone());
+            set_var(&var, cur);
+        }
+    }
+    WRITE_LOG.with(|log| log.borrow_mut().push((path.to_string(), value)));
+}
+
+/// Write a mutated dict to its destination and every alias of it.
+fn propagate_write(dest: &str, value: &Value) {
+    for path in equivalent_paths(dest) {
+        write_path(&path, value.clone());
+    }
+}
+
+fn declare_var(name: &str, value: Value) {
+    DECLARED.with(|frames| {
+        if let Some(frame) = frames.borrow_mut().last_mut() {
+            frame.insert(name.to_string());
+        }
+    });
+    set_var(name, value);
+}
+
+/// Bind $var to the already-evaluated value of `expr`, recording
+/// aliasing ($e := $d, $e := get $d "sub") and containment
+/// ($o := dict "inner" $d) so later mutations propagate.
+fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
+    let alias = resolve_alias_expr(expr);
+    if alias.as_deref() != Some(var) {
+        break_var_aliases(var);
+    }
+    if declare {
+        declare_var(var, value.clone());
+    } else {
+        set_var(var, value.clone());
+    }
+    if let Some(alias) = alias {
+        if alias != var {
+            register_alias(var, &alias);
+        }
+    }
+    register_containment(var, expr, &value);
+}
+
+fn register_containment(base: &str, expr: &str, value: &Value) {
+    let expr = strip_outer_parens(expr);
+    if split_pipeline(expr).len() > 1 {
+        return;
+    }
+    let parts = split_args(expr);
+    match parts.first().map(|s| s.as_str()) {
+        Some("dict") => {
+            let mut iter = parts[1..].iter();
+            while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                let Some(key) = literal_string(k) else {
+                    continue;
+                };
+                let child = join_field(base, &key);
+                if let Some(alias) = resolve_alias_expr(v) {
+                    register_alias(&child, &alias);
+                }
+                let child_value = value.get(&key).cloned().unwrap_or(Value::Null);
+                register_containment(&child, v, &child_value);
+            }
+        }
+        Some("list" | "tuple") => {
+            for (i, v) in parts[1..].iter().enumerate() {
+                let child = format!("{base}[{i}]");
+                if let Some(alias) = resolve_alias_expr(v) {
+                    register_alias(&child, &alias);
+                }
+                let child_value = value.get(i).cloned().unwrap_or(Value::Null);
+                register_containment(&child, v, &child_value);
+            }
+        }
+        Some("append" | "mustAppend" | "push" | "mustPush") if parts.len() >= 3 => {
+            let len = value.as_array().map(|a| a.len()).unwrap_or(0);
+            if len == 0 {
+                return;
+            }
+            if let Some(list) = resolve_alias_expr(&parts[1]) {
+                for i in 0..len - 1 {
+                    register_alias(&format!("{base}[{i}]"), &format!("{list}[{i}]"));
+                }
+            }
+            if let Some(alias) = resolve_alias_expr(&parts[2]) {
+                register_alias(&format!("{base}[{}]", len - 1), &alias);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Absolute path for a new dot context. Computed dicts/lists get a
+/// synthetic variable so containment aliasing still works; caller
+/// must clean it up with `cleanup_synthetic`.
+fn ctx_for(expr: &str, value: &Value) -> (Option<String>, Option<String>) {
+    if let Some(path) = canonical_path(expr) {
+        return (Some(path), None);
+    }
+    if value.is_object() || value.is_array() {
+        let n = SYNTHETIC.with(|s| {
+            let v = s.get() + 1;
+            s.set(v);
+            v
+        });
+        let name = format!("$__ctx{n}");
+        set_var(&name, value.clone());
+        register_containment(&name, expr, value);
+        return (Some(name.clone()), Some(name));
+    }
+    (None, None)
+}
+
+fn cleanup_synthetic(name: &Option<String>) {
+    if let Some(name) = name {
+        break_var_aliases(name);
+        take_var(name);
+    }
+}
+
+/// include/tpl run with a fresh variable scope. Mutations of caller
+/// storage (via dot/aliases) are logged and replayed into the
+/// caller's scope afterwards; define-local declarations are not.
+fn begin_frame() -> (BTreeMap<String, Value>, usize) {
+    DECLARED.with(|frames| frames.borrow_mut().push(Default::default()));
+    let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    SAVED_FRAMES.with(|frames| frames.borrow_mut().push(saved.keys().cloned().collect()));
+    let mark = WRITE_LOG.with(|log| log.borrow().len());
+    (saved, mark)
+}
+
+fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
+    let declared = DECLARED
+        .with(|frames| frames.borrow_mut().pop())
+        .unwrap_or_default();
+    let entries: Vec<(String, Value)> = WRITE_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let start = mark.min(log.len());
+        log.drain(start..).collect()
+    });
+    VARS.with(|v| *v.borrow_mut() = saved.clone());
+    let known: std::collections::BTreeSet<String> = SAVED_FRAMES.with(|frames| {
+        frames
+            .borrow()
+            .iter()
+            .flat_map(|f| f.iter().cloned())
+            .collect()
+    });
+    SAVED_FRAMES.with(|frames| {
+        frames.borrow_mut().pop();
+    });
+    for (path, value) in entries {
+        let Some((Some(var), _)) = parse_abs(&path) else {
+            continue; // root writes already landed in ROOT_OVERRIDE
+        };
+        if known.contains(&var) && !declared.contains(&var) {
+            write_path(&path, value);
+        }
+    }
+}
+
 pub struct Renderer {
     defines: BTreeMap<String, Vec<Node>>,
     /// Pre-parsed template files (#30): include-by-path used to
@@ -444,6 +978,9 @@ pub struct Renderer {
     parsed_files: BTreeMap<String, Vec<Node>>,
     /// AST cache for tpl/render of repeated template strings.
     ast_cache: std::cell::RefCell<std::collections::HashMap<u64, Vec<Node>>>,
+    /// Root context after template mutations ($.Values...), shared
+    /// across template files of one chart like Helm's values map.
+    root_override: std::cell::RefCell<Option<Value>>,
 }
 
 impl Renderer {
@@ -464,6 +1001,7 @@ impl Renderer {
             defines,
             parsed_files,
             ast_cache: Default::default(),
+            root_override: Default::default(),
         }
     }
 
@@ -522,6 +1060,10 @@ impl Renderer {
     }
 
     pub fn render(&self, template: &str, ctx: &Value) -> Result<String> {
+        self.render_inner(template, ctx, Some("$".into()))
+    }
+
+    fn render_inner(&self, template: &str, ctx: &Value, ctx_abs: Option<String>) -> Result<String> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         template.hash(&mut hasher);
@@ -538,10 +1080,62 @@ impl Renderer {
             }
         };
         let mut out = String::new();
+        let depth = RENDER_DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        let top = depth == 1;
+        if top {
+            ALIASES.with(|a| a.borrow_mut().clear());
+            CTX_PATH.with(|c| c.borrow_mut().clear());
+            WRITE_LOG.with(|l| l.borrow_mut().clear());
+            DECLARED.with(|d| d.borrow_mut().clear());
+            SAVED_FRAMES.with(|f| f.borrow_mut().clear());
+        }
+        // Top-level: reuse the chart root so $.Values mutations from
+        // earlier template files persist. Nested (tpl): the passed
+        // context is the new root, restored afterwards.
+        let effective = if top {
+            self.root_override
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| ctx.clone())
+        } else {
+            ctx.clone()
+        };
+        let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(effective.clone()));
         // variables are scoped to one template file; save/restore for tpl
-        let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
-        let result = self.render_nodes(&nodes, ctx, ctx, &mut out);
-        VARS.with(|v| *v.borrow_mut() = saved);
+        let (saved, mark) = begin_frame();
+        if !top {
+            // tpl: $ is the passed context, alias of the caller's path
+            if let Some(abs) = &ctx_abs {
+                if abs != "$" {
+                    register_alias("$", abs);
+                }
+            }
+        }
+        CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
+        let result = self.render_nodes(&nodes, &effective, &effective, &mut out);
+        CTX_PATH.with(|c| {
+            c.borrow_mut().pop();
+        });
+        if top {
+            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
+            *self.root_override.borrow_mut() = mutated;
+            VARS.with(|v| *v.borrow_mut() = saved);
+            DECLARED.with(|d| {
+                d.borrow_mut().pop();
+            });
+            SAVED_FRAMES.with(|f| {
+                f.borrow_mut().pop();
+            });
+        } else {
+            remove_alias_paths(|p| p == "$");
+            end_frame(saved, mark);
+        }
+        ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        RENDER_DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
     }
@@ -576,7 +1170,7 @@ impl Renderer {
                         let var = var.trim();
                         if var.starts_with('$') {
                             let value = self.eval(expr.trim(), ctx, root)?;
-                            set_var(var, value);
+                            assign_var(var, expr.trim(), value, true);
                             continue;
                         }
                     }
@@ -589,7 +1183,7 @@ impl Renderer {
                             && !expr.starts_with('=')
                         {
                             let value = self.eval(expr.trim(), ctx, root)?;
-                            set_var(var, value);
+                            assign_var(var, expr.trim(), value, false);
                             continue;
                         }
                     }
@@ -608,6 +1202,7 @@ impl Renderer {
                         self.render_nodes(els, ctx, root, out)
                     };
                     if let Some((var, old)) = shadowed {
+                        break_var_aliases(&var);
                         restore_var(&var, old);
                     }
                     result?;
@@ -623,37 +1218,78 @@ impl Renderer {
                         None => (Vec::new(), expr.clone()),
                     };
                     let value = self.eval(&range_expr, ctx, root)?;
-                    let items: Vec<(Value, Value)> = match &value {
+                    // Item storage: $list[i] / $.Values.items[i] /
+                    // $map.key, so set $item / set . propagates.
+                    let (base, synthetic) = if value.is_array() || value.is_object() {
+                        ctx_for(&range_expr, &value)
+                    } else {
+                        (None, None)
+                    };
+                    let items: Vec<(Value, Value, Option<String>)> = match &value {
                         Value::Number(n) => (0..n.as_i64().unwrap_or(0).clamp(0, 100000))
-                            .map(|i| (json!(i), json!(i)))
+                            .map(|i| (json!(i), json!(i), None))
                             .collect(),
                         Value::Array(items) => items
                             .iter()
                             .enumerate()
-                            .map(|(i, v)| (json!(i), v.clone()))
+                            .map(|(i, v)| {
+                                (
+                                    json!(i),
+                                    v.clone(),
+                                    base.as_ref().map(|b| format!("{b}[{i}]")),
+                                )
+                            })
                             .collect(),
                         Value::Object(map) => map
                             .iter()
-                            .map(|(k, v)| (Value::String(k.clone()), v.clone()))
+                            .map(|(k, v)| {
+                                (
+                                    Value::String(k.clone()),
+                                    v.clone(),
+                                    base.as_ref().map(|b| join_field(b, k)),
+                                )
+                            })
                             .collect(),
                         _ => Vec::new(),
                     };
+                    let mut result = Ok(());
                     if items.is_empty() {
-                        self.render_nodes(els, ctx, root, out)?;
+                        result = self.render_nodes(els, ctx, root, out);
                     }
-                    for (key, item) in &items {
-                        if range_vars.len() == 2 {
-                            set_var(&range_vars[0], key.clone());
-                            set_var(&range_vars[1], item.clone());
-                        } else if range_vars.len() == 1 {
-                            set_var(&range_vars[0], key.clone());
+                    for (key, item, item_abs) in &items {
+                        if result.is_err() {
+                            break;
                         }
-                        self.render_nodes(body, item, root, out)?;
+                        // fresh copy: an earlier iteration may have
+                        // mutated this item through an alias
+                        let item = item_abs
+                            .as_ref()
+                            .and_then(|abs| read_path(abs))
+                            .unwrap_or_else(|| item.clone());
+                        if range_vars.len() == 2 {
+                            break_var_aliases(&range_vars[0]);
+                            declare_var(&range_vars[0], key.clone());
+                            break_var_aliases(&range_vars[1]);
+                            declare_var(&range_vars[1], item.clone());
+                            if let Some(abs) = item_abs {
+                                register_alias(&range_vars[1], abs);
+                            }
+                        } else if range_vars.len() == 1 {
+                            break_var_aliases(&range_vars[0]);
+                            declare_var(&range_vars[0], key.clone());
+                        }
+                        CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
+                        result = self.render_nodes(body, &item, root, out);
+                        CTX_PATH.with(|c| {
+                            c.borrow_mut().pop();
+                        });
                         let flow = FLOW.with(|f| f.replace(0));
                         if flow == 1 {
                             break;
                         }
                     }
+                    cleanup_synthetic(&synthetic);
+                    result?;
                 }
                 Node::With { expr, body, els } => {
                     let shadowed = declared_var(expr).map(|v| {
@@ -662,11 +1298,23 @@ impl Renderer {
                     });
                     let value = self.eval_decl(expr, ctx, root)?;
                     let result = if truthy(&value) {
-                        self.render_nodes(body, &value, root, out)
+                        let inner_expr = match expr.split_once(":=") {
+                            Some((_, rest)) => rest.trim(),
+                            None => expr.trim(),
+                        };
+                        let (abs, synthetic) = ctx_for(inner_expr, &value);
+                        CTX_PATH.with(|c| c.borrow_mut().push(abs));
+                        let result = self.render_nodes(body, &value, root, out);
+                        CTX_PATH.with(|c| {
+                            c.borrow_mut().pop();
+                        });
+                        cleanup_synthetic(&synthetic);
+                        result
                     } else {
                         self.render_nodes(els, ctx, root, out)
                     };
                     if let Some((var, old)) = shadowed {
+                        break_var_aliases(&var);
                         restore_var(&var, old);
                     }
                     result?;
@@ -681,7 +1329,7 @@ impl Renderer {
             let var = var.trim();
             if var.starts_with('$') && !var.contains(char::is_whitespace) {
                 let value = self.eval(rest.trim(), ctx, root)?;
-                set_var(var, value.clone());
+                assign_var(var, rest.trim(), value.clone(), true);
                 return Ok(value);
             }
         }
@@ -987,7 +1635,11 @@ impl Renderer {
             "tpl" => {
                 let template = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                Ok(Value::String(self.render(&template, &inner_ctx)?))
+                let ctx_expr = parts.get(2).map(|s| s.as_str()).unwrap_or(".");
+                let (abs, synthetic) = ctx_for(ctx_expr, &inner_ctx);
+                let result = self.render_inner(&template, &inner_ctx, abs);
+                cleanup_synthetic(&synthetic);
+                Ok(Value::String(result?))
             }
             "randAlphaNum" | "randAlpha" | "randNumeric" => {
                 let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
@@ -1788,9 +2440,16 @@ impl Renderer {
                             bail!("error: template include depth exceeded");
                         }
                         let mut out = String::new();
-                        let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+                        let ctx_expr = parts.get(2).map(|s| s.as_str()).unwrap_or(".");
+                        let (saved, mark) = begin_frame();
+                        let (abs, synthetic) = ctx_for(ctx_expr, &inner_ctx);
+                        CTX_PATH.with(|c| c.borrow_mut().push(abs));
                         let result = self.render_nodes(body, &inner_ctx, root, &mut out);
-                        VARS.with(|v| *v.borrow_mut() = saved);
+                        CTX_PATH.with(|c| {
+                            c.borrow_mut().pop();
+                        });
+                        cleanup_synthetic(&synthetic);
+                        end_frame(saved, mark);
                         DEPTH.with(|d| d.set(d.get() - 1));
                         result?;
                         Ok(Value::String(out))
@@ -1867,44 +2526,40 @@ impl Renderer {
             }
             _ => bail!("error: function \"{head}\" not defined"),
         };
-        // sprig set/unset/merge mutate the destination dict; write back
-        // when the destination is a variable, incl. ($d) and $d.sub.
-        // Aliasing ($e := $d) and .Values/$ destinations still do not
-        // propagate: values are clones, not Go reference maps.
+        // sprig set/unset/merge mutate the destination dict in Go.
+        // Write the result back to the destination path ($d, $d.sub,
+        // ., .Values, $.Values, get/index destinations) and every
+        // alias of it, so $e := $d / include / range-item mutations
+        // are visible through all names for the same storage.
         if matches!(
             head,
             "set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
         ) {
-            if let (Some(dest), Ok(value)) = (parts.get(1), &result) {
-                let dest = dest.trim_matches(|c| c == '(' || c == ')');
-                if dest.starts_with('$') && dest != "$" && !dest.starts_with("$.") {
-                    let (var, rest) = match dest.split_once('.') {
-                        Some((var, rest)) => (var, rest),
-                        None => (dest, ""),
-                    };
-                    if rest.is_empty() {
-                        set_var(var, value.clone());
-                    } else if let Some(mut root_value) = get_var(var) {
-                        let mut cur = &mut root_value;
-                        let fields: Vec<&str> = rest.split('.').collect();
-                        for field in &fields[..fields.len() - 1] {
-                            if !cur.is_object() {
-                                *cur = json!({});
+            if let (Some(dest_text), Ok(value)) = (parts.get(1), &result) {
+                if let Some(dest) = resolve_alias_expr(dest_text) {
+                    match head {
+                        "set" | "unset" => {
+                            if eff_args.len() >= 2 {
+                                detach_child(&dest, &value_to_string(&eff_args[1]));
                             }
-                            cur = cur
-                                .as_object_mut()
-                                .unwrap()
-                                .entry(field.to_string())
-                                .or_insert_with(|| json!({}));
                         }
-                        if !cur.is_object() {
-                            *cur = json!({});
+                        _ => {
+                            // merge: replaced child keys detach their
+                            // aliases (dest-wins merge keeps existing)
+                            let dest_wins = !head.contains("Overwrite");
+                            for source in eff_args.iter().skip(1) {
+                                if let Some(obj) = source.as_object() {
+                                    for key in obj.keys() {
+                                        if dest_wins && eff_args[0].get(key).is_some() {
+                                            continue;
+                                        }
+                                        detach_child(&dest, key);
+                                    }
+                                }
+                            }
                         }
-                        cur.as_object_mut()
-                            .unwrap()
-                            .insert(fields[fields.len() - 1].to_string(), value.clone());
-                        set_var(var, root_value);
                     }
+                    propagate_write(&dest, value);
                 }
             }
         }
@@ -2207,6 +2862,15 @@ fn split_args(expr: &str) -> Vec<String> {
 }
 
 fn lookup(path: &str, ctx: &Value, root: &Value) -> Value {
+    // Dot/root may have been mutated through an alias since the
+    // snapshot in ctx/root was taken; read current storage first.
+    if path == "." || path.starts_with('.') || path == "$" || path.starts_with("$.") {
+        if let Some(abs) = canonical_path(path) {
+            if let Some(value) = read_path(&abs) {
+                return value;
+            }
+        }
+    }
     if path.starts_with('$') && path != "$" && !path.starts_with("$.") {
         let (var, rest) = match path.split_once('.') {
             Some((var, rest)) => (var, rest),
@@ -2832,20 +3496,588 @@ pub async fn run(args: Vec<String>) -> i32 {
     crate::kubectl::run_helm(args).await
 }
 
+// ---- OCI registry chart pull (oci://host/repo/chart[:tag]) ----
+
+/// Options for pulling a chart from an OCI registry.
+#[derive(Debug, Clone, Default)]
+pub struct OciOpts {
+    /// Chart version/tag (`--version`); overrides a `:tag` in the ref.
+    pub version: Option<String>,
+    /// Use plain HTTP instead of HTTPS (`--plain-http`); localhost
+    /// registries default to HTTP like upstream Helm.
+    pub plain_http: bool,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+struct OciRef {
+    host: String,
+    repository: String,
+    reference: Option<String>, // tag or sha256:digest
+}
+
+fn parse_oci_ref(chart_ref: &str) -> Result<OciRef> {
+    let rest = chart_ref
+        .strip_prefix("oci://")
+        .ok_or_else(|| anyhow::anyhow!("Error: not an OCI reference: {chart_ref}"))?;
+    let (host, path) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow::anyhow!("Error: invalid OCI reference: {chart_ref}"))?;
+    if host.is_empty() || path.is_empty() {
+        bail!("Error: invalid OCI reference: {chart_ref}");
+    }
+    // Digest form: repo@sha256:<hex>
+    if let Some((repo, digest)) = path.split_once('@') {
+        if repo.is_empty() || !digest.starts_with("sha256:") {
+            bail!("Error: invalid OCI digest reference: {chart_ref}");
+        }
+        return Ok(OciRef {
+            host: host.to_string(),
+            repository: repo.to_string(),
+            reference: Some(digest.to_string()),
+        });
+    }
+    // Tag form: repo:tag — the colon must be after the last slash so a
+    // registry port (host:5000/repo) is not mistaken for a tag. The host
+    // was already split off, so any colon in `path` after its last '/'
+    // is a tag.
+    let (repository, reference) = match path.rfind(':') {
+        Some(idx) if idx > path.rfind('/').unwrap_or(0) => {
+            (path[..idx].to_string(), Some(path[idx + 1..].to_string()))
+        }
+        _ => (path.to_string(), None),
+    };
+    if repository.is_empty()
+        || repository
+            .chars()
+            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || "._-/".contains(c)))
+    {
+        bail!("Error: invalid OCI repository in reference: {chart_ref}");
+    }
+    Ok(OciRef {
+        host: host.to_string(),
+        repository,
+        reference,
+    })
+}
+
+struct HttpResponse {
+    status: u32,
+    headers: String,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<String> {
+        // Last occurrence wins: a proxy CONNECT block may precede the
+        // real response headers.
+        self.headers
+            .lines()
+            .rev()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+    }
+}
+
+/// One HTTP GET via curl (same transport as chart/repo downloads).
+/// Redirects are NOT followed; callers handle 3xx so credentials are
+/// never forwarded to a redirect target (e.g. S3 blob storage).
+fn oci_http_get(url: &str, headers: &[(&str, &str)], max_bytes: u64) -> Result<HttpResponse> {
+    let dir = std::env::temp_dir().join(format!("helm-oci-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let header_file = dir.join("headers");
+    let body_file = dir.join("body");
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        &max_bytes.to_string(),
+        "-D",
+        &header_file.to_string_lossy(),
+        "-o",
+        &body_file.to_string_lossy(),
+        "-w",
+        "%{http_code}",
+    ]);
+    for (name, value) in headers {
+        cmd.args(["-H", &format!("{name}: {value}")]);
+    }
+    cmd.args(["--", url]);
+    cmd.env_remove("KUBE_OXIDE_TOKEN");
+    let output = cmd
+        .output()
+        .map_err(|e| anyhow::anyhow!("Error: running curl for {url}: {e}"))?;
+    if !output.status.success() {
+        bail!(
+            "Error: fetching {url}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let status: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let headers = std::fs::read_to_string(&header_file).unwrap_or_default();
+    let body = std::fs::read(&body_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&header_file);
+    let _ = std::fs::remove_file(&body_file);
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn url_query_escape(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => vec![c],
+            _ => format!("%{:02X}", c as u32).chars().collect(),
+        })
+        .collect()
+}
+
+/// Stored registry credentials from `helm registry login`
+/// (~/.config/helm/registry/config.json, Docker config format).
+fn oci_stored_auth(host: &str) -> Option<String> {
+    let config_home = std::env::var("HELM_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".config/helm")
+        });
+    let text = std::fs::read_to_string(config_home.join("registry/config.json")).ok()?;
+    let config: Value = serde_json::from_str(&text).ok()?;
+    let auths = config.get("auths")?.as_object()?;
+    for key in [host, &format!("https://{host}"), &format!("http://{host}")] {
+        if let Some(auth) = auths
+            .get(key)
+            .and_then(|v| v.get("auth"))
+            .and_then(|v| v.as_str())
+        {
+            return Some(auth.to_string());
+        }
+    }
+    None
+}
+
+struct OciClient {
+    base: String,
+    repository: String,
+    bearer: Option<String>,
+    basic: Option<String>, // base64 user:pass
+}
+
+impl OciClient {
+    fn get(&mut self, url: &str, accept: &str, max_bytes: u64) -> Result<HttpResponse> {
+        let auth_header;
+        let mut headers: Vec<(&str, &str)> = vec![("Accept", accept)];
+        if let Some(token) = &self.bearer {
+            auth_header = format!("Bearer {token}");
+            headers.push(("Authorization", &auth_header));
+        } else if let Some(basic) = &self.basic {
+            auth_header = format!("Basic {basic}");
+            headers.push(("Authorization", &auth_header));
+        }
+        let resp = oci_http_get(url, &headers, max_bytes)?;
+        if resp.status != 401 {
+            return Ok(resp);
+        }
+        // Anonymous (or basic-auth) token flow: parse WWW-Authenticate.
+        let challenge = resp.header("www-authenticate").unwrap_or_default();
+        let field = |name: &str| -> Option<String> {
+            let needle = format!("{name}=\"");
+            let start = challenge.find(&needle)? + needle.len();
+            let end = challenge[start..].find('"')? + start;
+            Some(challenge[start..end].to_string())
+        };
+        let Some(realm) = field("realm") else {
+            return Ok(resp);
+        };
+        let mut token_url = realm;
+        let mut params = Vec::new();
+        if let Some(service) = field("service") {
+            params.push(format!("service={}", url_query_escape(&service)));
+        }
+        let scope =
+            field("scope").unwrap_or_else(|| format!("repository:{}:pull", self.repository));
+        params.push(format!("scope={}", url_query_escape(&scope)));
+        token_url.push(if token_url.contains('?') { '&' } else { '?' });
+        token_url.push_str(&params.join("&"));
+        let mut token_headers: Vec<(&str, &str)> = Vec::new();
+        let basic_header;
+        if let Some(basic) = &self.basic {
+            basic_header = format!("Basic {basic}");
+            token_headers.push(("Authorization", &basic_header));
+        }
+        let token_resp = oci_http_get(&token_url, &token_headers, 1024 * 1024)?;
+        if token_resp.status != 200 {
+            bail!(
+                "Error: registry token request failed (HTTP {}) for {}",
+                token_resp.status,
+                self.repository
+            );
+        }
+        let token_json: Value = serde_json::from_slice(&token_resp.body)
+            .map_err(|e| anyhow::anyhow!("Error: parsing registry token response: {e}"))?;
+        let token = token_json
+            .get("token")
+            .or_else(|| token_json.get("access_token"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Error: registry token response has no token"))?;
+        self.bearer = Some(token.to_string());
+        let auth = format!("Bearer {token}");
+        oci_http_get(
+            url,
+            &[("Accept", accept), ("Authorization", &auth)],
+            max_bytes,
+        )
+    }
+
+    /// GET following redirects without forwarding credentials.
+    fn get_follow(&mut self, url: &str, accept: &str, max_bytes: u64) -> Result<HttpResponse> {
+        let mut resp = self.get(url, accept, max_bytes)?;
+        for _ in 0..5 {
+            if !(300..400).contains(&resp.status) {
+                return Ok(resp);
+            }
+            let Some(location) = resp.header("location") else {
+                return Ok(resp);
+            };
+            resp = oci_http_get(&location, &[("Accept", accept)], max_bytes)?;
+        }
+        Ok(resp)
+    }
+}
+
+const OCI_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
+    application/vnd.oci.image.index.v1+json, \
+    application/vnd.docker.distribution.manifest.v2+json, \
+    application/vnd.docker.distribution.manifest.list.v2+json, \
+    application/vnd.cncf.helm.chart.manifest.v1+json";
+
+/// Pull a chart from an OCI registry and load it.
+pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
+    let parsed = parse_oci_ref(chart_ref)?;
+    let host_only = parsed.host.split(':').next().unwrap_or("");
+    let plain = opts.plain_http || matches!(host_only, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let scheme = if plain { "http" } else { "https" };
+    let basic = match (&opts.username, &opts.password) {
+        (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
+        _ => oci_stored_auth(&parsed.host),
+    };
+    let mut client = OciClient {
+        base: format!("{scheme}://{}/v2/{}", parsed.host, parsed.repository),
+        repository: parsed.repository.clone(),
+        bearer: None,
+        basic,
+    };
+    let reference = match opts.version.clone().or(parsed.reference) {
+        Some(reference) => reference,
+        None => {
+            // No tag: pick the highest semver-ish tag, like `helm pull`
+            // resolving the latest chart version.
+            let url = format!("{}/tags/list?n=1000", client.base);
+            let resp = client.get(&url, "application/json", 4 * 1024 * 1024)?;
+            if resp.status != 200 {
+                bail!(
+                    "Error: listing tags for {chart_ref} failed (HTTP {}); specify --version",
+                    resp.status
+                );
+            }
+            let json: Value = serde_json::from_slice(&resp.body).unwrap_or(json!({}));
+            let mut tags: Vec<String> = json
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|tags| {
+                    tags.iter()
+                        .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Skip attestation/signature tags (sha256-*.sig etc.).
+            tags.retain(|tag| {
+                let tag = tag.trim_start_matches('v');
+                tag.contains('.') && tag.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+            let semver_key = |tag: &str| -> Vec<u64> {
+                tag.trim_start_matches('v')
+                    .split(['.', '-'])
+                    .map(|part| part.parse().unwrap_or(0))
+                    .collect()
+            };
+            tags.sort_by(|a, b| semver_key(a).cmp(&semver_key(b)).then(a.cmp(b)));
+            tags.pop().ok_or_else(|| {
+                anyhow::anyhow!("Error: no tags found for {chart_ref}; specify --version")
+            })?
+        }
+    };
+    // Fetch manifest; resolve an index/manifest-list to its first entry.
+    let mut manifest_ref = reference.clone();
+    let manifest = loop {
+        let url = format!("{}/manifests/{manifest_ref}", client.base);
+        let resp = client.get(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)?;
+        if resp.status != 200 {
+            bail!(
+                "Error: fetching manifest {chart_ref}:{reference} failed (HTTP {}): {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body).trim()
+            );
+        }
+        let json: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| anyhow::anyhow!("Error: parsing OCI manifest: {e}"))?;
+        if let Some(manifests) = json.get("manifests").and_then(|v| v.as_array()) {
+            let digest = manifests
+                .first()
+                .and_then(|m| m.get("digest"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Error: OCI index has no manifests"))?;
+            if manifest_ref == digest {
+                bail!("Error: OCI index references itself");
+            }
+            manifest_ref = digest.to_string();
+            continue;
+        }
+        break json;
+    };
+    let layers = manifest
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let layer = layers
+        .iter()
+        .find(|l| {
+            l.get("mediaType")
+                .and_then(|v| v.as_str())
+                .map(|m| m.contains("helm.chart.content"))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            layers.iter().find(|l| {
+                l.get("mediaType")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m.contains("tar+gzip") || m.contains("tar.gzip"))
+                    .unwrap_or(false)
+            })
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("Error: no Helm chart layer in OCI manifest for {chart_ref}")
+        })?;
+    let digest = layer
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Error: OCI chart layer has no digest"))?
+        .to_string();
+    let url = format!("{}/blobs/{digest}", client.base);
+    let resp = client.get_follow(&url, "application/octet-stream", 100 * 1024 * 1024)?;
+    if resp.status != 200 {
+        bail!(
+            "Error: downloading chart layer for {chart_ref} failed (HTTP {})",
+            resp.status
+        );
+    }
+    if let Some(expected) = digest.strip_prefix("sha256:") {
+        use sha2::Digest;
+        let actual: String = sha2::Sha256::digest(&resp.body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual != expected.to_lowercase() {
+            bail!("Error: chart layer digest verification failed for {chart_ref}");
+        }
+    }
+    let name = parsed
+        .repository
+        .rsplit('/')
+        .next()
+        .unwrap_or("chart")
+        .to_string();
+    let tmp = std::env::temp_dir().join(format!("helm-oci-{name}-{}.tgz", std::process::id()));
+    std::fs::write(&tmp, &resp.body)?;
+    load_chart(&tmp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn render(template: &str) -> Result<String> {
+        render_with_defines(template, &[])
+    }
+
+    fn render_with_defines(template: &str, defines: &[(&str, &str)]) -> Result<String> {
+        let mut map = BTreeMap::new();
+        for (name, body) in defines {
+            let tokens = tokenize(body);
+            let mut pos = 0;
+            map.insert(name.to_string(), parse_nodes(&tokens, &mut pos).0);
+        }
         let renderer = Renderer {
-            defines: BTreeMap::new(),
+            defines: map,
             parsed_files: BTreeMap::new(),
             ast_cache: Default::default(),
+            root_override: Default::default(),
         };
         renderer.render(
             template,
-            &json!({"Values": {"d": {"a": 1}, "emptyMap": {}}}),
+            &json!({"Values": {
+                "d": {"a": 1},
+                "emptyMap": {},
+                "items": [{"name": "a"}, {"name": "b"}],
+            }}),
         )
+    }
+
+    #[test]
+    fn dict_aliasing_var_include_and_range() {
+        // $e := $d shares storage
+        assert_eq!(
+            render(r#"{{- $d := dict }}{{- $e := $d }}{{- $_ := set $e "b" 2 }}{{$d.b}}"#).unwrap(),
+            "2"
+        );
+        // nested alias both directions, transitive chain
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "sub" (dict) }}{{- $e := $d }}{{- $f := $e.sub }}{{- $_ := set $f "b" 1 }}{{$d.sub.b}}"#
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "sub" (dict) }}{{- $e := get $d "sub" }}{{- $_ := set $d.sub "b" 2 }}{{$e.b}}"#
+            )
+            .unwrap(),
+            "2"
+        );
+        // containment: dict holding $d
+        assert_eq!(
+            render(
+                r#"{{- $d := dict }}{{- $o := dict "inner" $d }}{{- $_ := set $o.inner "b" 3 }}{{$d.b}}"#
+            )
+            .unwrap(),
+            "3"
+        );
+        // include argument mutated via dot (incl. nested include)
+        assert_eq!(
+            render_with_defines(
+                r#"{{- $d := dict }}{{- include "mutate" $d }}{{$d.k}}"#,
+                &[("mutate", r#"{{- $_ := set . "k" "v" }}"#)],
+            )
+            .unwrap(),
+            "v"
+        );
+        assert_eq!(
+            render_with_defines(
+                r#"{{- $d := dict }}{{- include "outer" $d }}{{$d.k}}"#,
+                &[
+                    ("outer", r#"{{- include "mutate" . }}"#),
+                    ("mutate", r#"{{- $_ := set . "k" "v" }}"#),
+                ],
+            )
+            .unwrap(),
+            "v"
+        );
+        // include of .Values subdict and dict literal containing $d
+        assert_eq!(
+            render_with_defines(
+                r#"{{- include "mutate" .Values.d }}{{ .Values.d.k }}"#,
+                &[("mutate", r#"{{- $_ := set . "k" "v" }}"#)],
+            )
+            .unwrap(),
+            "v"
+        );
+        assert_eq!(
+            render_with_defines(
+                r#"{{- $d := dict }}{{- include "mutateInner" (dict "inner" $d) }}{{$d.k}}"#,
+                &[("mutateInner", r#"{{- $_ := set .inner "k" "v" }}"#)],
+            )
+            .unwrap(),
+            "v"
+        );
+        // define-local shadowing does not leak into the caller
+        assert_eq!(
+            render_with_defines(
+                r#"{{- $d := dict "k" "outer" }}{{- include "shadow" $d }}{{$d.k}}"#,
+                &[(
+                    "shadow",
+                    r#"{{- $d := dict }}{{- $_ := set $d "k" "inner" }}"#,
+                )],
+            )
+            .unwrap(),
+            "outer"
+        );
+        // range item and range dot share storage with the list
+        assert_eq!(
+            render(
+                r#"{{- $list := list (dict) (dict) }}{{- range $i, $item := $list }}{{- $_ := set $item "seen" true }}{{- end }}{{(index $list 1).seen}}"#
+            )
+            .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            render(
+                r#"{{- $list := list (dict) }}{{- range $list }}{{- $_ := set . "seen" true }}{{- end }}{{(index $list 0).seen}}"#
+            )
+            .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            render(
+                r#"{{- range $i, $item := .Values.items }}{{- $_ := set $item "seen" true }}{{- end }}{{(index .Values.items 0).seen}}"#
+            )
+            .unwrap(),
+            "true"
+        );
+        // with dot / with variable
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "a" 1 }}{{- with $d }}{{- $_ := set . "b" 2 }}{{ end }}{{$d.b}}"#
+            )
+            .unwrap(),
+            "2"
+        );
+        // merge/unset through an alias
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "a" 1 }}{{- $e := $d }}{{- $_ := mergeOverwrite $e (dict "b" 2) }}{{$d.b}}"#
+            )
+            .unwrap(),
+            "2"
+        );
+        // deepCopy and reassignment break aliasing; replacing a
+        // parent key detaches the old child alias
+        assert_eq!(
+            render(
+                r#"{{- $d := dict }}{{- $e := deepCopy $d }}{{- $_ := set $e "b" 2 }}{{$d.b | default "none"}}"#
+            )
+            .unwrap(),
+            "none"
+        );
+        assert_eq!(
+            render(
+                r#"{{- $d := dict }}{{- $e := $d }}{{- $e = dict }}{{- $_ := set $e "b" 2 }}{{$d.b | default "none"}}"#
+            )
+            .unwrap(),
+            "none"
+        );
+        assert_eq!(
+            render(
+                r#"{{- $d := dict "sub" (dict) }}{{- $e := $d.sub }}{{- $_ := set $d "sub" (dict "x" 1) }}{{- $_ := set $e "b" 2 }}{{$d.sub.b | default "none"}}"#
+            )
+            .unwrap(),
+            "none"
+        );
+        // .Values mutation visible later in the same template
+        assert_eq!(
+            render(r#"{{- $_ := set .Values.d "z" 9 }}{{ .Values.d.z }}"#).unwrap(),
+            "9"
+        );
     }
 
     #[test]
@@ -2934,6 +4166,22 @@ mod tests {
                 .unwrap(),
             "01"
         );
+    }
+
+    #[test]
+    fn oci_ref_parsing() {
+        let r = parse_oci_ref("oci://registry-1.docker.io/bitnamicharts/redis:20.0.0").unwrap();
+        assert_eq!(r.host, "registry-1.docker.io");
+        assert_eq!(r.repository, "bitnamicharts/redis");
+        assert_eq!(r.reference.as_deref(), Some("20.0.0"));
+        let r = parse_oci_ref("oci://localhost:5000/charts/web").unwrap();
+        assert_eq!(r.host, "localhost:5000");
+        assert_eq!(r.repository, "charts/web");
+        assert_eq!(r.reference, None);
+        let r = parse_oci_ref("oci://ghcr.io/foo/bar@sha256:abc123").unwrap();
+        assert_eq!(r.reference.as_deref(), Some("sha256:abc123"));
+        assert!(parse_oci_ref("oci://ghcr.io/Foo/Bar").is_err());
+        assert!(parse_oci_ref("oci://ghcr.io").is_err());
     }
 
     #[test]

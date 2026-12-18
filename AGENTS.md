@@ -51,8 +51,10 @@ the same commit as the work.
 - `src/demo.rs` — built-in demo data (`--demo`).
 - `src/agent.rs` — agent surface: structured CLI subcommands + MCP
   stdio server (`k9s-oxide mcp`), read-only unless `--write`.
-- `src/kubectl.rs` — kubectl-oxide command surface, extra tools,
-  and the helm/krew command implementations.
+- `src/kubectl/` — kubectl-oxide command surface (`mod.rs` dispatch +
+  opts/helpers/get/write/debug/cluster/config/kustomize/describe/
+  tools/conform/helm_cmd/krew_cmd submodules), extra tools, and the
+  helm/krew command implementations.
 - `src/helm.rs` — Helm chart loading and Go-template/Sprig subset.
 - `src/main.rs`, `src/bin/*` — binary entry points (k9s-oxide/k9so,
   kubectl-oxide/ko-ctl, helm-oxide/h-o, krew-oxide/k-o).
