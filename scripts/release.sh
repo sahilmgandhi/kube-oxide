@@ -49,7 +49,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
   if rustup target list --installed | grep -qx "$target"; then
     echo "== $target"
-    if [[ "$target" == *-unknown-linux-gnu ]] && command -v cargo-zigbuild >/dev/null; then
+    if [[ "$target" == *-unknown-linux-gnu ]]; then
+      if ! command -v zig >/dev/null 2>&1 || ! command -v cargo-zigbuild >/dev/null 2>&1; then
+        echo "ERROR: Linux release builds require zig and cargo-zigbuild." >&2
+        echo "Install with: brew install zig && cargo install cargo-zigbuild --locked" >&2
+        exit 1
+      fi
       cargo zigbuild --release --locked --target "$target"
     else
       cargo build --release --locked --target "$target"
