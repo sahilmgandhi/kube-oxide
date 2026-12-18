@@ -928,7 +928,7 @@ impl Renderer {
                 )))
             }
             "now" => Ok(Value::String(now_rfc3339())),
-            "lookup" => Ok(json!({})),
+            "lookup" => bail!("error: lookup not supported (no cluster access during template)"),
             "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
             "fromYaml" | "mustFromYaml" => {
                 Ok(serde_yaml_ng::from_str(&value_to_string(&last)).unwrap_or(json!({})))
