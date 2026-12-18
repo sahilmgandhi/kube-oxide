@@ -1,0 +1,980 @@
+// SPDX-License-Identifier: Apache-2.0
+//! kubectl::debug — split from the former monolithic kubectl.rs.
+
+use super::*;
+
+pub(crate) async fn resolve_pod(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    target: &str,
+) -> Result<(String, String)> {
+    // pod name, or deploy/name, svc/name, job/name -> a pod behind it.
+    let ns = opts.namespace.as_deref().unwrap_or("default").to_string();
+    if let Some((ty, name)) = target.split_once('/') {
+        let def = resolve_def(client, ty).await?;
+        if def.gvr.resource == "pods" {
+            return Ok((ns, name.to_string()));
+        }
+        let obj = client.get(&def.gvr, Some(&ns), name).await?;
+        let selector = obj
+            .pointer("/spec/selector/matchLabels")
+            .or_else(|| obj.pointer("/spec/selector"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let sel = selector
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let pods = client
+            .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
+            .await
+            .unwrap_or_default();
+        if sel.is_empty() {
+            bail!("error: {target} has no selector; specify a pod directly");
+        }
+        let pod = pods
+            .iter()
+            .find(|p| {
+                let labels = p.pointer("/metadata/labels").cloned().unwrap_or(json!({}));
+                selector_matches(&sel, &labels)
+                    && p.pointer("/metadata/deletionTimestamp").is_none()
+                    && p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
+            })
+            .ok_or_else(|| anyhow::anyhow!("error: no pods found for {target}"))?;
+        return Ok((ns, obj_name(pod).to_string()));
+    }
+    Ok((ns, target.to_string()))
+}
+
+pub(crate) async fn default_container(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<String>,
+) -> Result<Option<String>> {
+    if container.is_some() {
+        return Ok(container);
+    }
+    let pod_obj = client
+        .get(&Gvr::new("", "v1", "pods"), Some(ns), pod)
+        .await?;
+    // kubectl honors the default-container annotation, else first container.
+    if let Some(name) = pod_obj
+        .pointer("/metadata/annotations/kubectl.kubernetes.io~1default-container")
+        .and_then(|v| v.as_str())
+    {
+        return Ok(Some(name.to_string()));
+    }
+    let names: Vec<String> = pod_obj
+        .pointer("/spec/containers")
+        .and_then(|v| v.as_array())
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.len() > 1 {
+        eprintln!(
+            "Defaulted container \"{}\" out of: {}",
+            names[0],
+            names.join(", ")
+        );
+    }
+    Ok(names.into_iter().next())
+}
+
+pub(crate) fn pod_container_names(pod: &Value) -> Vec<String> {
+    pod.pointer("/spec/containers")
+        .and_then(|v| v.as_array())
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    if let Some(selector) = &opts.selector {
+        // kubectl logs -l app=web [--all-containers] [--prefix]
+        let ns = opts
+            .namespace
+            .as_deref()
+            .unwrap_or(&client.default_namespace)
+            .to_string();
+        let pods = client.list(&Gvr::new("", "v1", "pods"), Some(&ns)).await?;
+        let tail: u32 = opts
+            .flag("--tail")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u32::MAX);
+        let all_containers = opts.has("--all-containers");
+        let prefix = opts.has("--prefix");
+        let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+        let previous = opts.has("-p") || opts.has("--previous");
+        let since = opts
+            .flag("--since")
+            .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
+        for pod in pods {
+            let labels = pod
+                .pointer("/metadata/labels")
+                .cloned()
+                .unwrap_or(json!({}));
+            if !selector_matches(selector, &labels) {
+                continue;
+            }
+            let name = obj_name(&pod).to_string();
+            let containers = if all_containers {
+                pod_container_names(&pod)
+            } else if let Some(c) = &container {
+                vec![c.clone()]
+            } else {
+                pod_container_names(&pod).into_iter().take(1).collect()
+            };
+            for c in containers {
+                let text = client
+                    .pod_logs(&ns, &name, Some(&c), tail, previous, since)
+                    .await
+                    .unwrap_or_default();
+                for line in text.lines() {
+                    if prefix {
+                        println!("[pod/{name}/{c}] {line}");
+                    } else {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let tail: u32 = opts
+        .flag("--tail")
+        .and_then(|v| {
+            if v == "-1" {
+                Some(u32::MAX)
+            } else {
+                v.parse().ok()
+            }
+        })
+        .unwrap_or(u32::MAX);
+    let previous = opts.rest.iter().any(|a| a == "-p" || a == "--previous");
+    let follow = opts.rest.iter().any(|a| a == "-f" || a == "--follow");
+    let timestamps = opts.has("--timestamps");
+    let since = opts
+        .flag("--since")
+        .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
+    let all_containers = opts.has("--all-containers");
+    let prefix = opts.has("--prefix");
+    if all_containers {
+        let pod_obj = client
+            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .await?;
+        let containers: Vec<String> = pod_obj
+            .pointer("/spec/containers")
+            .and_then(|v| v.as_array())
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| {
+                        c.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for c in containers {
+            let text = client
+                .pod_logs(&ns, &pod, Some(&c), tail, previous, since)
+                .await?;
+            for line in text.lines() {
+                if prefix {
+                    println!("[pod/{pod}/{c}] {line}");
+                } else {
+                    println!("{line}");
+                }
+            }
+        }
+        return Ok(());
+    }
+    if follow {
+        let container = default_container(&client, &ns, &pod, container.clone()).await?;
+        use futures::StreamExt;
+        use futures::io::AsyncBufReadExt;
+        let stream = client
+            .pod_logs_stream(&ns, &pod, container.as_deref(), tail, timestamps, since)
+            .await?;
+        let mut lines = stream.lines();
+        while let Some(Ok(line)) = lines.next().await {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let text = client
+        .pod_logs(&ns, &pod, container.as_deref(), tail, previous, since)
+        .await?;
+    print!("{text}");
+    if !text.ends_with('\n') && !text.is_empty() {
+        println!();
+    }
+    Ok(())
+}
+
+pub(crate) fn status_exit_code(
+    status: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Status,
+) -> Option<i32> {
+    status.details.as_ref().and_then(|d| {
+        d.causes.as_ref().and_then(|causes| {
+            causes
+                .iter()
+                .find(|c| c.reason.as_deref() == Some("ExitCode"))
+                .and_then(|c| c.message.as_deref())
+                .and_then(|m| m.parse::<i32>().ok())
+        })
+    })
+}
+
+pub(crate) async fn run_attached(
+    mut attached: kube::api::AttachedProcess,
+    stdin_enabled: bool,
+) -> Result<i32> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stdin = attached.stdin();
+    let mut stdout = attached.stdout();
+    let mut stderr = attached.stderr();
+    let status = attached.take_status();
+    let stdin_task = tokio::spawn(async move {
+        if !stdin_enabled {
+            if let Some(mut s) = stdin {
+                let _ = s.shutdown().await;
+            }
+            return;
+        }
+        let mut input = tokio::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match input.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(s) = stdin.as_mut() {
+                        let _ = s.write_all(&buf[..n]).await;
+                        let _ = s.flush().await;
+                    }
+                }
+            }
+        }
+        if let Some(mut s) = stdin {
+            // Dropping does not close stdin in kube-rs; shutdown signals EOF.
+            let _ = s.shutdown().await;
+        }
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut out) = stdout.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stdout();
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut err) = stderr.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stderr();
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    stdin_task.abort();
+    if let Some(status) = status
+        && let Some(status) = status.await
+        && status.status.as_deref() == Some("Failure")
+    {
+        if let Some(code) = status_exit_code(&status) {
+            eprintln!("command terminated with exit code {code}");
+            return Ok(code);
+        }
+        if let Some(message) = &status.message
+            && !message.is_empty()
+        {
+            eprintln!("{message}");
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let tty = opts
+        .rest
+        .iter()
+        .any(|a| a == "-t" || a == "--tty" || a == "-it" || a == "-ti");
+    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
+        opts.after_dashdash.clone()
+    } else {
+        positional[1..].to_vec()
+    };
+    if command.is_empty() {
+        bail!("error: You must specify a command to execute. Use \"--\" to separate.");
+    }
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let attached = client
+        .exec_command(&ns, &pod, container.as_deref(), &command, tty)
+        .await?;
+    let stdin_enabled = tty
+        || opts.rest.iter().any(|a| {
+            matches!(a.as_str(), "-i" | "--stdin" | "-it" | "-ti") || a.starts_with("--stdin=")
+        });
+    let code = run_attached(attached, stdin_enabled).await?;
+    std::process::exit(code);
+}
+
+pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let attached = client.attach(&ns, &pod, container.as_deref()).await?;
+    let code = run_attached(attached, true).await?;
+    std::process::exit(code);
+}
+
+pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a resource to forward to."))?;
+    // For a Service, the requested port is the service port; resolve
+    // targetPort (numeric or named) before forwarding to the pod.
+    let mut service_ports: Vec<Value> = Vec::new();
+    if let Some((ty, name)) = target.split_once('/')
+        && matches!(ty, "svc" | "service" | "services")
+    {
+        let ns = opts.namespace.as_deref().unwrap_or("default");
+        let svc = client
+            .get(&Gvr::new("", "v1", "services"), Some(ns), name)
+            .await?;
+        service_ports = svc
+            .pointer("/spec/ports")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+    }
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    // Named pod ports, for targetPort names and local:name specs.
+    let pod_obj = client
+        .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+        .await
+        .unwrap_or(json!({}));
+    let named_port = |name: &str| -> Option<u16> {
+        pod_obj
+            .pointer("/spec/containers")
+            .and_then(|v| v.as_array())
+            .and_then(|cs| {
+                cs.iter().find_map(|c| {
+                    c.get("ports").and_then(|v| v.as_array()).and_then(|ports| {
+                        ports.iter().find_map(|port| {
+                            if port.get("name").and_then(|v| v.as_str()) == Some(name) {
+                                port.get("containerPort")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|p| p as u16)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                })
+            })
+    };
+    let resolve_remote = |spec: &str| -> Result<u16> {
+        if !service_ports.is_empty() {
+            // Match by service port number or port name.
+            for port in &service_ports {
+                let svc_port = port.get("port").and_then(|v| v.as_u64());
+                let svc_name = port.get("name").and_then(|v| v.as_str());
+                if svc_port.map(|p| p.to_string()).as_deref() == Some(spec)
+                    || svc_name == Some(spec)
+                {
+                    return match port.get("targetPort") {
+                        Some(Value::Number(n)) => Ok(n.as_u64().unwrap_or(0) as u16),
+                        Some(Value::String(name)) => named_port(name).ok_or_else(|| {
+                            anyhow::anyhow!("error: targetPort \"{name}\" not found on pod")
+                        }),
+                        _ => Ok(svc_port.unwrap_or(0) as u16),
+                    };
+                }
+            }
+            bail!("error: service does not have a port \"{spec}\"");
+        }
+        if let Ok(port) = spec.parse::<u16>() {
+            return Ok(port);
+        }
+        named_port(spec).ok_or_else(|| anyhow::anyhow!("error: port \"{spec}\" not found on pod"))
+    };
+    let mut forwards: Vec<(u16, u16)> = Vec::new();
+    for spec in &positional[1..] {
+        match spec.split_once(':') {
+            // ":8080" and "0:8080": ephemeral local port.
+            Some(("", remote)) => forwards.push((0, resolve_remote(remote)?)),
+            Some((local, remote)) => forwards.push((local.parse()?, resolve_remote(remote)?)),
+            None => {
+                let remote = resolve_remote(spec)?;
+                let local = spec.parse::<u16>().unwrap_or(remote);
+                forwards.push((local, remote));
+            }
+        }
+    }
+    if forwards.is_empty() {
+        bail!("error: You must specify at least one port to forward.");
+    }
+    let mut tasks = Vec::new();
+    for (local, remote) in forwards {
+        let client = client.clone();
+        let ns = ns.clone();
+        let pod = pod.clone();
+        tasks.push(tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", local)).await?;
+            let bound = listener.local_addr()?.port();
+            println!("Forwarding from 127.0.0.1:{bound} -> {remote}");
+            loop {
+                let (mut socket, _) = listener.accept().await?;
+                let client = client.clone();
+                let ns = ns.clone();
+                let pod = pod.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                        && let Some(mut stream) = forwarder.take_stream(remote)
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+    for task in tasks {
+        task.await??;
+    }
+    Ok(())
+}
+
+/// Run exec, feeding stdin bytes, collecting stdout/stderr/status.
+/// Returns (stdout, exit_code, stderr).
+pub(crate) async fn exec_collect(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<&str>,
+    command: &[String],
+    input: Vec<u8>,
+) -> Result<(Vec<u8>, i32, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut attached = client
+        .exec_command(ns, pod, container, command, false)
+        .await?;
+    let status = attached.take_status();
+    let mut stdin = attached.stdin();
+    let mut stdout = attached.stdout();
+    let mut stderr = attached.stderr();
+    let write_task = tokio::spawn(async move {
+        if let Some(mut s) = stdin.take() {
+            let _ = s.write_all(&input).await;
+            let _ = s.flush().await;
+            // Dropping does not close stdin in kube-rs; shutdown is EOF.
+            let _ = s.shutdown().await;
+        }
+    });
+    let out_task = tokio::spawn(async move {
+        let mut data = Vec::new();
+        if let Some(mut out) = stdout.take() {
+            let _ = out.read_to_end(&mut data).await;
+        }
+        data
+    });
+    let err_task = tokio::spawn(async move {
+        let mut data = Vec::new();
+        if let Some(mut err) = stderr.take() {
+            let _ = err.read_to_end(&mut data).await;
+        }
+        data
+    });
+    let data = out_task.await.unwrap_or_default();
+    let err = err_task.await.unwrap_or_default();
+    let _ = write_task.await;
+    let mut code = 0;
+    if let Some(status) = status
+        && let Some(status) = status.await
+        && status.status.as_deref() == Some("Failure")
+    {
+        code = status_exit_code(&status).unwrap_or(1);
+    }
+    Ok((data, code, String::from_utf8_lossy(&err).to_string()))
+}
+
+pub(crate) fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    if positional.len() < 2 {
+        bail!("error: You must specify source and destination.");
+    }
+    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let (src, dst) = (&positional[0], &positional[1]);
+    // pod:path forms, optionally ns/pod:path. A local path with a colon
+    // only counts as remote if the part before ':' has no '.' or '/'
+    // beyond ns/pod (so ./a:b and file.txt:x stay local-ish; kubectl
+    // uses the same heuristic).
+    let parse_remote = |s: &str| -> Option<(String, String, String)> {
+        let (left, path) = s.split_once(':')?;
+        if left.is_empty() || left.starts_with('.') || left.starts_with('/') {
+            return None;
+        }
+        match left.split_once('/') {
+            Some((ns, pod)) if !pod.contains('/') => Some((ns.into(), pod.into(), path.into())),
+            Some(_) => None,
+            None => Some((
+                opts.namespace
+                    .as_deref()
+                    .unwrap_or(&client.default_namespace)
+                    .into(),
+                left.into(),
+                path.into(),
+            )),
+        }
+    };
+    if let Some((ns, pod, remote_path)) = parse_remote(src) {
+        // Download: tar the basename from its parent so members are
+        // relative (real-remote.txt, rdir/sub/f.txt), like kubectl.
+        let container = default_container(&client, &ns, &pod, container.clone()).await?;
+        let trimmed = remote_path.trim_end_matches('/');
+        let (parent, base) = match trimmed.rsplit_once('/') {
+            Some((p, b)) if !b.is_empty() => (
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p.to_string()
+                },
+                b.to_string(),
+            ),
+            _ => (".".to_string(), trimmed.to_string()),
+        };
+        let command = vec![
+            "tar".into(),
+            "cf".into(),
+            "-".into(),
+            "-C".into(),
+            parent,
+            base.clone(),
+        ];
+        let (data, code, err) = exec_collect(
+            &client,
+            &ns,
+            &pod,
+            container.as_deref(),
+            &command,
+            Vec::new(),
+        )
+        .await?;
+        if code != 0 || data.is_empty() {
+            bail!(
+                "error: {}",
+                if err.trim().is_empty() {
+                    format!("tar: {remote_path}: not found in container")
+                } else {
+                    err.trim().to_string()
+                }
+            );
+        }
+        // Extract to a temp dir, validating members, then move into place.
+        let tmp = std::env::temp_dir().join(format!(
+            "kube-oxide-cp-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&tmp)?;
+        let extract = (|| -> Result<()> {
+            let mut archive = tar::Archive::new(std::io::Cursor::new(&data));
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.into_owned();
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!("error: refusing unsafe tar member {}", path.display());
+                }
+                let kind = entry.header().entry_type();
+                if !kind.is_file() && !kind.is_dir() {
+                    bail!("error: refusing non-regular tar member {}", path.display());
+                }
+                entry.unpack_in(&tmp)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = extract {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        let extracted = tmp.join(&base);
+        if !extracted.exists() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("error: {remote_path} not found in container");
+        }
+        let dst_path = std::path::Path::new(dst);
+        let target = if dst_path.is_dir() || dst.ends_with('/') {
+            std::fs::create_dir_all(dst_path)?;
+            dst_path.join(&base)
+        } else {
+            if let Some(parent) = dst_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            dst_path.to_path_buf()
+        };
+        if target.exists() {
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target)?;
+            } else {
+                std::fs::remove_file(&target)?;
+            }
+        }
+        std::fs::rename(&extracted, &target).or_else(|_| -> Result<()> {
+            // Cross-filesystem fallback.
+            if extracted.is_dir() {
+                copy_dir(&extracted, &target)
+            } else {
+                std::fs::copy(&extracted, &target)?;
+                Ok(())
+            }
+        })?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        println!("copied {remote_path} to {dst}");
+    } else if let Some((ns, pod, remote_path)) = parse_remote(dst) {
+        // Upload: tar basename from local parent, extract into remote
+        // parent (or into remote_path itself if it ends with '/').
+        let container = default_container(&client, &ns, &pod, container.clone()).await?;
+        let src_path = std::path::Path::new(src);
+        if !src_path.exists() {
+            bail!("error: {src}: no such file or directory");
+        }
+        let base = src_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("error: invalid source path {src}"))?
+            .to_string_lossy()
+            .to_string();
+        let parent = src_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into());
+        let output = std::process::Command::new("tar")
+            .args(["cf", "-", "-C", &parent, &base])
+            .output()?;
+        if !output.status.success() {
+            bail!(
+                "error: tar: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let remote_dir = if remote_path.ends_with('/') {
+            remote_path.trim_end_matches('/').to_string()
+        } else {
+            match remote_path.rsplit_once('/') {
+                Some((p, _)) if !p.is_empty() => p.to_string(),
+                Some(_) => "/".to_string(),
+                None => ".".to_string(),
+            }
+        };
+        // If dest is an explicit file path with a different name, rename
+        // after extract; kubectl cp does the same via tar member naming.
+        let dest_name = if remote_path.ends_with('/') {
+            base.clone()
+        } else {
+            remote_path.rsplit('/').next().unwrap_or(&base).to_string()
+        };
+        let script = format!(
+            "mkdir -p {dir} && tar xf - -C {dir}{rename}",
+            dir = shell_quote(&remote_dir),
+            rename = if dest_name != base {
+                format!(
+                    " && mv {}/{} {}/{}",
+                    shell_quote(&remote_dir),
+                    shell_quote(&base),
+                    shell_quote(&remote_dir),
+                    shell_quote(&dest_name)
+                )
+            } else {
+                String::new()
+            }
+        );
+        let command = vec!["sh".into(), "-c".into(), script];
+        let (_, code, err) = exec_collect(
+            &client,
+            &ns,
+            &pod,
+            container.as_deref(),
+            &command,
+            output.stdout,
+        )
+        .await?;
+        if code != 0 {
+            bail!(
+                "error: {}",
+                if err.trim().is_empty() {
+                    "remote tar extract failed".to_string()
+                } else {
+                    err.trim().to_string()
+                }
+            );
+        }
+        println!("copied {src} to {remote_path}");
+    } else {
+        bail!("error: one of source/destination must be pod:path");
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let positional = positionals(&opts.rest);
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod or node."))?;
+    let image = opts
+        .flag("--image")
+        .unwrap_or_else(|| "busybox:1.37".into());
+    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
+        opts.after_dashdash.clone()
+    } else {
+        positional[1..].to_vec()
+    };
+    let command = if command.is_empty() {
+        vec!["sh".into()]
+    } else {
+        command
+    };
+    if let Some(node) = target.strip_prefix("node/") {
+        // Node debug pod like kubectl debug node/X.
+        let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {
+                "hostNetwork": true, "hostPID": true, "hostIPC": true,
+                "nodeName": node, "restartPolicy": "Never",
+                "tolerations": [{"operator": "Exists"}],
+                "containers": [{"name": "debugger", "image": image,
+                    "command": command, "stdin": true, "tty": true,
+                    "securityContext": {"privileged": true},
+                    "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}],
+                "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
+            }
+        });
+        let def = resolve_def(&client, "pods").await?;
+        client.create(&def.gvr, Some("default"), pod).await?;
+        println!("Creating debugging pod {name} with container debugger on node {node}.");
+        println!("Attach with: kubectl-oxide attach {name} -n default -it");
+        println!("Delete when done: kubectl-oxide delete pod {name} -n default");
+        return Ok(());
+    }
+    // Ephemeral container on a pod.
+    let (ns, pod_name) = resolve_pod(&client, opts, &target).await?;
+    let patch = json!({"spec": {"ephemeralContainers": [{
+        "name": format!("debugger-{}", now_unix() % 100000),
+        "image": image, "command": command, "stdin": true, "tty": true
+    }]}});
+    let path = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/ephemeralcontainers");
+    client
+        .patch_typed(
+            &path,
+            "application/strategic-merge-patch+json",
+            serde_json::to_vec(&patch)?,
+        )
+        .await?;
+    println!(
+        "Targeting container \"debugger\". If you don't see a command prompt, try pressing enter."
+    );
+    Ok(())
+}
+
+pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
+    let client = connect(opts).await?;
+    let port: u16 = opts
+        .flag("--port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8001);
+    let address = opts.flag("--address").unwrap_or_else(|| "127.0.0.1".into());
+    if address != "127.0.0.1" && address != "localhost" && address != "::1" {
+        eprintln!(
+            "WARNING: proxy on {address} exposes cluster credentials to the network without authentication"
+        );
+    }
+    let listener = tokio::net::TcpListener::bind((address.as_str(), port)).await?;
+    println!("Starting to serve on {address}:{port}");
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let client = client.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // DNS-rebinding guard: only localhost Host headers, like
+            // kubectl's default --accept-hosts.
+            let header_block = request.split("\r\n\r\n").next().unwrap_or("");
+            let hosts: Vec<String> = header_block
+                .lines()
+                .filter_map(|line| {
+                    let lower = line.to_lowercase();
+                    lower
+                        .strip_prefix("host:")
+                        .map(|host| host.trim().to_string())
+                })
+                .collect();
+            let host_ok = hosts.len() == 1 && {
+                let host = hosts[0].trim();
+                let host = if let Some(rest) = host.strip_prefix('[') {
+                    rest.split(']').next().unwrap_or("")
+                } else {
+                    host.split(':').next().unwrap_or("")
+                };
+                matches!(host, "127.0.0.1" | "localhost" | "::1")
+            };
+            let csrf = header_block.lines().any(|line| {
+                let lower = line.to_lowercase();
+                lower.starts_with("origin:")
+                    || (lower.starts_with("sec-fetch-site:")
+                        && !lower.contains("same-origin")
+                        && !lower.contains("none"))
+            });
+            if csrf {
+                let payload = "{\"error\": \"forbidden origin\"}";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
+            if !host_ok {
+                let payload = "{\"error\": \"forbidden host\"}";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
+            let mut parts = request.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            if !path.starts_with('/') || path.starts_with("//") {
+                let payload = "{\"error\": \"bad path\"}";
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
+            let body = request
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            let body_json = if body.is_empty() {
+                None
+            } else {
+                serde_json::from_str(&body).ok()
+            };
+            match client.raw_request(&method, &path, body_json).await {
+                Ok(value) => {
+                    let payload = serde_json::to_string(&value).unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+                Err(e) => {
+                    let payload = serde_json::json!({"error": format!("{e}")}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+    }
+}
+
+// ---- cluster / config commands ----

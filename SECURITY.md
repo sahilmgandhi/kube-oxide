@@ -59,7 +59,23 @@ FIPS feature (AWS-LC FIPS 140-3 validated module):
 
     cargo build --release --no-default-features --features fips
 
+Building the FIPS variant requires Go, CMake, and a C compiler
+(aws-lc-fips-sys builds AWS-LC from source); verified with
+`cargo check --no-default-features --features fips` on Linux.
+
 FIPS builds are not currently published as release artifacts;
 build from source and validate against your compliance
 requirements (module version, operational environment) before
 use in regulated environments.
+
+## Signed macOS releases
+
+`scripts/release.sh` codesigns macOS binaries when
+`APPLE_SIGNING_IDENTITY` is set (Developer ID Application
+certificate), with hardened runtime and timestamp. Set
+`NOTARY_PROFILE` (a `notarytool` keychain profile) or
+`APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`
+(app-specific password) to also notarize. Bare binaries
+cannot be stapled, so Gatekeeper verifies notarization
+online on first run. Without these variables, macOS
+tarballs are unsigned.

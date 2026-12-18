@@ -85,10 +85,19 @@ experimental — see the maturity tiers in README.md.
       $var, ($var), and $var.field; piped value/source forms;
       $var reassignment; malformed calls error instead of
       silently rendering null
-- [ ] helm known gaps: dict aliasing ($e := $d, range items,
-      include-arg and .Values mutation do not propagate),
-      hooks/--wait/--atomic, ownership labels and prune on
-      upgrade, lookup against the cluster
+- [x] helm dict aliasing: $e := $d, nested/get/index aliases,
+      dict/list containment, include-arg and tpl mutation via
+      dot, range item/dot, with, .Values mutation (persisted
+      across template files); deepCopy/reassignment/parent-key
+      replacement break aliasing. Limits: aliasing through
+      default/coalesce/ternary/first-of-unknown-length, computed
+      keys, and append piped forms is not tracked
+- [x] helm OCI charts: oci:// pull/template/install via registry
+      HTTP API (anonymous Bearer token flow, manifest/index, chart
+      layer download + sha256 verify, --version/:tag/@digest,
+      latest-tag resolution, --plain-http, stored registry auth)
+- [ ] helm known gaps: hooks/--wait/--atomic, ownership labels
+      and prune on upgrade, lookup against the cluster
 
 ## Review rounds (Dec 15, 2026)
 
@@ -111,7 +120,7 @@ namespace, --color=false and NO_COLOR honored.
 ## Open architecture / perf / testing items (Dec 17, 2026 issues)
 
 - [x] #29 strict flag parsing: unknown long/short flags error
-      exit 2 (validate_flags allowlist in kubectl.rs, covers
+      exit 2 (validate_flags allowlist in kubectl/opts.rs, covers
       kubectl/helm/krew); global flags before/after subcommand;
       --help/-h exits 0 offline. Full clap migration not done.
 - [~] #30 helm template perf: template files pre-parsed once
@@ -125,7 +134,7 @@ namespace, --color=false and NO_COLOR honored.
       smoke tests.
 - [~] #38 FIPS: opt-in `fips` Cargo feature (aws-lc-rs FIPS via
       kube/aws-lc-rs + rustls fips), documented in SECURITY.md.
-      FIPS build not verified in VM (bindgen failure); no FIPS
+      FIPS verified: cargo check --no-default-features --features fips passes (needs Go/CMake/cc); no FIPS
       release artifacts.
 - [~] #39 supply chain: scripts/pre-release.sh gates (fmt, clippy
       -D warnings, test, cargo-audit required, main/k9so diff) wired

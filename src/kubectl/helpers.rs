@@ -1,0 +1,856 @@
+// SPDX-License-Identifier: Apache-2.0
+//! kubectl::helpers — split from the former monolithic kubectl.rs.
+
+use super::*;
+
+pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
+    if resource.is_empty() {
+        bail!("error: You must specify the type of resource.");
+    }
+    match resolve(resource, &[]) {
+        Some(Resolved::Resource(def)) => Ok(def),
+        Some(Resolved::Dynamic(gvr)) => Ok(ResourceDef {
+            kind: gvr.resource.clone(),
+            namespaced: true,
+            aliases: &[],
+            gvr,
+        }),
+        _ => {
+            // Discovery fallback for CRDs and full names.
+            let discovered = client.discover().await.unwrap_or_default();
+            for (gvr, namespaced, kind) in &discovered {
+                let (gvr, namespaced, kind) = (gvr.clone(), *namespaced, kind.clone());
+                // `widgets.example.com` = plural.group
+                let qualified = resource
+                    .split_once('.')
+                    .map(|(plural, group)| plural == gvr.resource && group == gvr.group)
+                    .unwrap_or(false);
+                if gvr.resource == resource || kind.eq_ignore_ascii_case(resource) || qualified {
+                    return Ok(ResourceDef {
+                        kind,
+                        namespaced,
+                        aliases: &[],
+                        gvr,
+                    });
+                }
+            }
+            // CRD shortNames / singular names aren't in discovery.
+            let crd_gvr = Gvr::new("apiextensions.k8s.io", "v1", "customresourcedefinitions");
+            if let Ok(crds) = client.list(&crd_gvr, None).await {
+                for crd in &crds {
+                    let names = crd.pointer("/spec/names");
+                    let plural = names
+                        .and_then(|n| n.get("plural"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let group = crd
+                        .pointer("/spec/group")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let hit = plural == resource
+                        || format!("{plural}.{group}") == resource
+                        || names
+                            .and_then(|n| n.get("singular"))
+                            .and_then(|v| v.as_str())
+                            == Some(resource)
+                        || names
+                            .and_then(|n| n.get("shortNames"))
+                            .and_then(|v| v.as_array())
+                            .map(|ss| ss.iter().any(|s| s.as_str() == Some(resource)))
+                            .unwrap_or(false);
+                    if hit {
+                        let version = crd
+                            .pointer("/spec/versions")
+                            .and_then(|v| v.as_array())
+                            .and_then(|vs| {
+                                vs.iter()
+                                    .find(|v| {
+                                        v.get("storage").and_then(|s| s.as_bool()) == Some(true)
+                                    })
+                                    .or_else(|| vs.first())
+                            })
+                            .and_then(|v| v.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("v1")
+                            .to_string();
+                        return Ok(ResourceDef {
+                            kind: names
+                                .and_then(|n| n.get("kind"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(plural)
+                                .to_string(),
+                            namespaced: crd.pointer("/spec/scope").and_then(|v| v.as_str())
+                                == Some("Namespaced"),
+                            aliases: &[],
+                            gvr: Gvr::new(group, &version, plural),
+                        });
+                    }
+                }
+            }
+            bail!("error: the server doesn't have a resource type \"{resource}\"")
+        }
+    }
+}
+
+pub(crate) fn scope_ns<'a>(opts: &'a GlobalOpts, def: &ResourceDef) -> Option<&'a str> {
+    if !def.namespaced || opts.all_namespaces {
+        None
+    } else {
+        Some(opts.namespace.as_deref().unwrap_or("default"))
+    }
+}
+
+/// Label selector match: k=v, k!=v, k, !k, k in (a,b), comma = AND.
+pub fn selector_matches(selector: &str, labels: &Value) -> bool {
+    let get = |k: &str| labels.get(k).and_then(|v| v.as_str());
+    // Split on commas not inside parentheses.
+    let mut parts = Vec::new();
+    let mut depth = 0;
+    let mut cur = String::new();
+    for c in selector.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(cur.clone());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    // Validate keys: malformed selector parts match nothing
+    // (kubectl rejects them; matching everything would mass-delete).
+    let valid_key = |k: &str| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+            && k.chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false)
+    };
+    if parts.is_empty() {
+        return selector.trim().is_empty();
+    }
+    parts.iter().all(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((k, rest)) = part.split_once(" in ") {
+            if !valid_key(k.trim()) {
+                return false;
+            }
+            let vals: Vec<&str> = rest
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(',')
+                .map(|s| s.trim())
+                .collect();
+            return get(k.trim()).map(|v| vals.contains(&v)).unwrap_or(false);
+        }
+        if let Some((k, rest)) = part.split_once(" notin ") {
+            if !valid_key(k.trim()) {
+                return false;
+            }
+            let vals: Vec<&str> = rest
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(',')
+                .map(|s| s.trim())
+                .collect();
+            return get(k.trim()).map(|v| !vals.contains(&v)).unwrap_or(true);
+        }
+        if let Some((k, v)) = part.split_once("!=") {
+            return valid_key(k.trim()) && get(k.trim()) != Some(v.trim());
+        }
+        if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
+            return valid_key(k.trim()) && get(k.trim()) == Some(v.trim());
+        }
+        if let Some(k) = part.strip_prefix('!') {
+            return valid_key(k.trim()) && get(k.trim()).is_none();
+        }
+        valid_key(part) && get(part).is_some()
+    })
+}
+
+pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
+    selector.split(',').all(|part| {
+        let part = part.trim();
+        let (k, v, neg) = if let Some((k, v)) = part.split_once("!=") {
+            (k, v, true)
+        } else if let Some((k, v)) = part.split_once('=') {
+            (k, v, false)
+        } else {
+            return false; // malformed part matches nothing
+        };
+        let actual = match k.trim() {
+            "metadata.name" => obj_name(obj).to_string(),
+            "metadata.namespace" => obj_namespace(obj).to_string(),
+            "status.phase" => obj
+                .pointer("/status/phase")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            "spec.nodeName" => obj
+                .pointer("/spec/nodeName")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            _ => return false, // unknown key matches nothing
+        };
+        (actual == v.trim()) != neg
+    })
+}
+
+pub(crate) fn filter_objects(opts: &GlobalOpts, objects: Vec<Value>) -> Vec<Value> {
+    objects
+        .into_iter()
+        .filter(|obj| {
+            if let Some(sel) = &opts.selector {
+                let labels = obj
+                    .pointer("/metadata/labels")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if !selector_matches(sel, &labels) {
+                    return false;
+                }
+            }
+            if let Some(fs) = &opts.field_selector
+                && !field_matches(fs, obj)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+pub(crate) fn sort_objects(opts: &GlobalOpts, objects: &mut [Value]) {
+    if let Some(sort_by) = &opts.sort_by {
+        let path = sort_by.trim_start_matches('.').replace('.', "/");
+        objects.sort_by(|a, b| {
+            let av = a
+                .pointer(&format!("/{path}"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let bv = b
+                .pointer(&format!("/{path}"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            match (&av, &bv) {
+                (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+                (Value::Null, _) => std::cmp::Ordering::Less,
+                (_, Value::Null) => std::cmp::Ordering::Greater,
+                _ => av.to_string().cmp(&bv.to_string()),
+            }
+        });
+    } else {
+        objects
+            .sort_by(|a, b| (obj_namespace(a), obj_name(a)).cmp(&(obj_namespace(b), obj_name(b))));
+    }
+}
+
+pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: bool) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+    let render = |cells: &[String]| {
+        let color = std::env::var_os("NO_COLOR").is_none()
+            && std::env::var("KUBECTL_OXIDE_COLOR")
+                .map(|v| !v.is_empty() && v != "0" && v != "false")
+                .unwrap_or(false);
+        let cells: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                let clean = crate::ui::clean_text(c);
+                if !color {
+                    return clean;
+                }
+                match clean.as_str() {
+                    "Running" | "Ready" | "Active" | "Bound" | "Available" => {
+                        format!("\x1b[32m{clean}\x1b[0m")
+                    }
+                    "Pending" | "Terminating" | "ContainerCreating" => {
+                        format!("\x1b[33m{clean}\x1b[0m")
+                    }
+                    s if s.contains("CrashLoop")
+                        || s.contains("Error")
+                        || s.contains("Failed")
+                        || s.contains("NotReady") =>
+                    {
+                        format!("\x1b[31m{clean}\x1b[0m")
+                    }
+                    _ => clean,
+                }
+            })
+            .collect();
+        let visible: Vec<usize> = cells
+            .iter()
+            .map(|c| {
+                // Width without ANSI color escapes.
+                let mut n = 0;
+                let mut chars = c.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\x1b' {
+                        for c2 in chars.by_ref() {
+                            if c2 == 'm' {
+                                break;
+                            }
+                        }
+                    } else {
+                        n += 1;
+                    }
+                }
+                n
+            })
+            .collect();
+        let mut line = String::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(cell);
+                line.push_str(&" ".repeat(widths[i].saturating_sub(visible[i]) + 3));
+            }
+        }
+        println!("{}", line.trim_end());
+    };
+    if !no_headers {
+        render(headers);
+    }
+    for row in rows {
+        render(row);
+    }
+}
+
+pub(crate) fn join_strs(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn labels_string(obj: &Value) -> String {
+    match obj.pointer("/metadata/labels").and_then(|v| v.as_object()) {
+        Some(map) if !map.is_empty() => map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => "<none>".into(),
+    }
+}
+
+/// jsonpath: {.metadata.name}, {.items[*].metadata.name},
+/// {.status.conditions[?(@.type=="Ready")].status},
+/// {.metadata.annotations['note']}, escaped dots
+/// {.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration},
+/// {range .items[*]}{.metadata.name}{"\n"}{end}
+pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
+    fn eval_path(path: &str, value: &Value) -> Vec<Value> {
+        // Split on unescaped dots outside brackets/quotes.
+        let mut segments: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = path.chars().peekable();
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if depth == 0 && quote.is_none() => {
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                }
+                '\'' | '"' if depth > 0 => {
+                    if quote == Some(c) {
+                        quote = None;
+                    } else if quote.is_none() {
+                        quote = Some(c);
+                    }
+                    cur.push(c);
+                }
+                '[' if quote.is_none() => {
+                    depth += 1;
+                    cur.push(c);
+                }
+                ']' if quote.is_none() => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(c);
+                }
+                '.' if depth == 0 && quote.is_none() => {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            }
+        }
+        segments.push(cur);
+        let mut current: Vec<Value> = vec![value.clone()];
+        for segment in segments.iter().filter(|s| !s.is_empty()) {
+            let mut next = Vec::new();
+            // A segment may be `field`, `field[...]`, `[...]` or `*`,
+            // with repeated brackets: items[0]['key'].
+            let (field, mut rest) = match segment.find('[') {
+                Some(i) => (&segment[..i], &segment[i..]),
+                None => (segment.as_str(), ""),
+            };
+            if !field.is_empty() {
+                for item in &current {
+                    if field == "*" {
+                        match item {
+                            Value::Array(arr) => next.extend(arr.iter().cloned()),
+                            Value::Object(map) => next.extend(map.values().cloned()),
+                            _ => {}
+                        }
+                    } else if let Some(v) = item.get(field) {
+                        next.push(v.clone());
+                    }
+                }
+                current = next;
+                next = Vec::new();
+            }
+            while rest.starts_with('[') {
+                let Some(close) = rest.find(']') else { break };
+                let bracket = rest[1..close].trim();
+                rest = &rest[close + 1..];
+                for item in &current {
+                    if bracket == "*" {
+                        match item {
+                            Value::Array(arr) => next.extend(arr.iter().cloned()),
+                            Value::Object(map) => next.extend(map.values().cloned()),
+                            _ => {}
+                        }
+                    } else if let Some(filter) =
+                        bracket.strip_prefix("?(").and_then(|f| f.strip_suffix(')'))
+                    {
+                        let filter = filter.trim().trim_start_matches('@');
+                        let (fpath, op, want) = if let Some((a, b)) = filter.split_once("==") {
+                            (a, "==", Some(b))
+                        } else if let Some((a, b)) = filter.split_once("!=") {
+                            (a, "!=", Some(b))
+                        } else {
+                            (filter, "", None)
+                        };
+                        let want =
+                            want.map(|w| w.trim().trim_matches('"').trim_matches('\'').to_string());
+                        let entries: Vec<Value> = match item {
+                            Value::Array(arr) => arr.clone(),
+                            Value::Object(map) => map.values().cloned().collect(),
+                            _ => Vec::new(),
+                        };
+                        for entry in entries {
+                            let got = eval_path(fpath.trim_start_matches('.'), &entry);
+                            let matched = match (op, &want) {
+                                ("", _) => !got.is_empty(),
+                                ("==", Some(w)) => got.iter().any(|g| {
+                                    g.as_str().map(|s| s == w).unwrap_or(false)
+                                        || g.to_string().as_str() == w.as_str()
+                                }),
+                                ("!=", Some(w)) => !got
+                                    .iter()
+                                    .any(|g| g.as_str().map(|s| s == w).unwrap_or(false)),
+                                _ => false,
+                            };
+                            if matched {
+                                next.push(entry);
+                            }
+                        }
+                    } else if let Ok(idx) = bracket.parse::<usize>() {
+                        if let Some(v) = item.as_array().and_then(|a| a.get(idx)) {
+                            next.push(v.clone());
+                        }
+                    } else {
+                        let key = bracket.trim_matches('"').trim_matches('\'');
+                        if let Some(v) = item.get(key) {
+                            next.push(v.clone());
+                        }
+                    }
+                }
+                current = next;
+                next = Vec::new();
+            }
+        }
+        current
+    }
+    let expr = expr.trim();
+    // {range <path>}...{end}
+    if let Some(rest) = expr.strip_prefix("{range ") {
+        if let Some((path, body)) = rest.split_once('}') {
+            let body = body.strip_suffix("{end}").unwrap_or(body);
+            let mut out = Vec::new();
+            for item in eval_path(path.trim().trim_start_matches('.'), value) {
+                out.extend(jsonpath(body, &item));
+            }
+            return out;
+        }
+    }
+    // Multiple {..} blocks with literal text between them.
+    if expr.matches('{').count() > 1 || (expr.starts_with('{') && !expr.ends_with('}')) {
+        let mut out = String::new();
+        let mut rest = expr;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            let Some(end) = rest[start..].find('}') else {
+                break;
+            };
+            let inner = &rest[start + 1..start + end];
+            if let Some(lit) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                out.push_str(&lit.replace("\\n", "\n").replace("\\t", "\t"));
+            } else {
+                out.push_str(&jsonpath(&format!("{{{inner}}}"), value).join(" "));
+            }
+            rest = &rest[start + end + 1..];
+        }
+        out.push_str(rest);
+        return vec![out];
+    }
+    let path = expr.trim_start_matches('{').trim_end_matches('}');
+    if let Some(lit) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return vec![lit.replace("\\n", "\n").replace("\\t", "\t")];
+    }
+    eval_path(path.trim().trim_start_matches('.'), value)
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn list_value(objects: &[Value]) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": objects,
+        "metadata": {"resourceVersion": ""},
+    })
+}
+
+pub(crate) fn print_objects(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    objects: &[Value],
+    single: bool,
+) -> Result<()> {
+    let output = opts.output.as_deref().unwrap_or("");
+    let stripped: Vec<Value>;
+    let objects: &[Value] = if opts.show_managed_fields || !matches!(output, "json" | "yaml") {
+        objects
+    } else {
+        stripped = objects
+            .iter()
+            .map(|obj| {
+                let mut obj = obj.clone();
+                if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    meta.remove("managedFields");
+                }
+                obj
+            })
+            .collect();
+        &stripped
+    };
+    match output {
+        "json" => {
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(objects)
+            };
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        "yaml" => {
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(objects)
+            };
+            print!("{}", serde_yaml_ng::to_string(&value)?);
+        }
+        "name" => {
+            for obj in objects {
+                println!(
+                    "{}/{}",
+                    def.gvr.resource.trim_end_matches('s'),
+                    obj_name(obj)
+                );
+            }
+        }
+        "wide" | "" => {
+            let all_ns = opts.all_namespaces && def.namespaced;
+            let mut cols: Vec<String> = columns_for(def, all_ns)
+                .iter()
+                .filter(|c| **c != "CPU" && **c != "MEM")
+                .map(|c| c.to_string())
+                .collect();
+            if output == "wide" {
+                match def.gvr.resource.as_str() {
+                    "pods" => cols.extend([
+                        "IP".into(),
+                        "NODE".into(),
+                        "NOMINATED NODE".into(),
+                        "READINESS GATES".into(),
+                    ]),
+                    "nodes" => cols.extend([
+                        "INTERNAL-IP".into(),
+                        "EXTERNAL-IP".into(),
+                        "OS-IMAGE".into(),
+                        "KERNEL-VERSION".into(),
+                        "CONTAINER-RUNTIME".into(),
+                    ]),
+                    "services" => cols.push("SELECTOR".into()),
+                    _ => {}
+                }
+            }
+            if opts.show_labels {
+                cols.push("LABELS".into());
+            }
+            let now = now_unix();
+            let full_cols = columns_for(def, all_ns);
+            let mut rows: Vec<Vec<String>> = objects
+                .iter()
+                .map(|obj| {
+                    let full = row_for(def, obj, all_ns, now);
+                    let row: Vec<String> = cols
+                        .iter()
+                        .map(|col| match col.as_str() {
+                            "IP" => obj
+                                .pointer("/status/podIP")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                            "NODE" => obj
+                                .pointer("/spec/nodeName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                            "INTERNAL-IP" => obj
+                                .pointer("/status/addresses")
+                                .and_then(|v| v.as_array())
+                                .and_then(|addrs| {
+                                    addrs.iter().find(|a| {
+                                        a.get("type").and_then(|t| t.as_str()) == Some("InternalIP")
+                                    })
+                                })
+                                .and_then(|a| a.get("address"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                            "EXTERNAL-IP" => obj
+                                .pointer("/status/addresses")
+                                .and_then(|v| v.as_array())
+                                .and_then(|addrs| {
+                                    addrs.iter().find(|a| {
+                                        a.get("type").and_then(|t| t.as_str()) == Some("ExternalIP")
+                                    })
+                                })
+                                .and_then(|a| a.get("address"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                            "KERNEL-VERSION" => obj
+                                .pointer("/status/nodeInfo/kernelVersion")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unknown>")
+                                .to_string(),
+                            "CONTAINER-RUNTIME" => obj
+                                .pointer("/status/nodeInfo/containerRuntimeVersion")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unknown>")
+                                .to_string(),
+                            "OS-IMAGE" => obj
+                                .pointer("/status/nodeInfo/osImage")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unknown>")
+                                .to_string(),
+                            "SELECTOR" => match obj.pointer("/spec/selector") {
+                                Some(Value::Object(map)) => map
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                                    .collect::<Vec<_>>()
+                                    .join(","),
+                                _ => "<none>".into(),
+                            },
+                            "NOMINATED NODE" => obj
+                                .pointer("/status/nominatedNodeName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<none>")
+                                .to_string(),
+                            "READINESS GATES" => "<none>".into(),
+                            "LABELS" => labels_string(obj),
+                            _ => full_cols
+                                .iter()
+                                .position(|c| c == col)
+                                .and_then(|idx| full.get(idx).cloned())
+                                .unwrap_or_default(),
+                        })
+                        .collect();
+                    row
+                })
+                .collect();
+            if def.gvr.resource == "pods" {
+                // kubectl counts native sidecars in READY, shows
+                // Completed (not Succeeded) and restart age.
+                for (obj, row) in objects.iter().zip(rows.iter_mut()) {
+                    let sidecars: Vec<&str> = obj
+                        .pointer("/spec/initContainers")
+                        .and_then(|v| v.as_array())
+                        .map(|cs| {
+                            cs.iter()
+                                .filter(|c| {
+                                    c.get("restartPolicy").and_then(|v| v.as_str())
+                                        == Some("Always")
+                                })
+                                .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let total = obj
+                        .pointer("/spec/containers")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0)
+                        + sidecars.len();
+                    let ready_of = |ptr: &str, only: Option<&Vec<&str>>| -> usize {
+                        obj.pointer(ptr)
+                            .and_then(|v| v.as_array())
+                            .map(|ss| {
+                                ss.iter()
+                                    .filter(|s| {
+                                        only.map(|names| {
+                                            s.get("name")
+                                                .and_then(|v| v.as_str())
+                                                .map(|n| names.contains(&n))
+                                                .unwrap_or(false)
+                                        })
+                                        .unwrap_or(true)
+                                            && s.get("ready").and_then(|v| v.as_bool())
+                                                == Some(true)
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(0)
+                    };
+                    let ready = ready_of("/status/containerStatuses", None)
+                        + ready_of("/status/initContainerStatuses", Some(&sidecars));
+                    let mut restarts: i64 = 0;
+                    let mut last_restart: Option<i64> = None;
+                    for ptr in ["/status/containerStatuses", "/status/initContainerStatuses"] {
+                        if let Some(ss) = obj.pointer(ptr).and_then(|v| v.as_array()) {
+                            for s in ss {
+                                restarts +=
+                                    s.get("restartCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if let Some(ts) = s
+                                    .pointer("/lastState/terminated/finishedAt")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(crate::resource::parse_rfc3339_unix)
+                                {
+                                    last_restart = Some(last_restart.map_or(ts, |p| p.max(ts)));
+                                }
+                            }
+                        }
+                    }
+                    for (col, cell) in cols.iter().zip(row.iter_mut()) {
+                        match col.as_str() {
+                            "READY" => *cell = format!("{ready}/{total}"),
+                            "STATUS" if cell == "Succeeded" => *cell = "Completed".into(),
+                            "RESTARTS" => {
+                                *cell = match (restarts, last_restart) {
+                                    (r, Some(ts)) if r > 0 => format!(
+                                        "{r} ({} ago)",
+                                        crate::resource::format_age(now - ts)
+                                    ),
+                                    (r, _) => r.to_string(),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if objects.is_empty() && !opts.no_headers {
+                let ns_msg = if opts.all_namespaces {
+                    "No resources found".to_string()
+                } else {
+                    format!(
+                        "No resources found in {} namespace.",
+                        opts.namespace.as_deref().unwrap_or("default")
+                    )
+                };
+                eprintln!("{ns_msg}");
+                return Ok(());
+            }
+            print_table(&cols, &rows, opts.no_headers);
+        }
+        other if other.starts_with("jsonpath=") => {
+            let expr = &other["jsonpath=".len()..];
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(objects)
+            };
+            print!("{}", jsonpath(expr, &value).join(" "));
+        }
+        other if other.starts_with("jsonpath-as-json=") => {
+            let expr = &other["jsonpath-as-json=".len()..];
+            let value = list_value(objects);
+            println!("{}", json!(jsonpath(expr, &value)));
+        }
+        other if other.starts_with("go-template=") => {
+            let template = &other["go-template=".len()..];
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(objects)
+            };
+            print!("{}", go_template(template, &value));
+        }
+        other if other.starts_with("custom-columns=") => {
+            let spec = &other["custom-columns=".len()..];
+            let mut headers = Vec::new();
+            let mut paths = Vec::new();
+            for pair in spec.split(',') {
+                if let Some((name, path)) = pair.split_once(':') {
+                    headers.push(name.to_string());
+                    paths.push(path.to_string());
+                }
+            }
+            let rows: Vec<Vec<String>> = objects
+                .iter()
+                .map(|obj| {
+                    paths
+                        .iter()
+                        .map(|p| {
+                            let vals = jsonpath(&format!("{{{p}}}"), obj);
+                            if vals.is_empty() {
+                                "<none>".into()
+                            } else {
+                                vals.join(",")
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            print_table(&headers, &rows, opts.no_headers);
+        }
+        other => bail!("error: output format \"{other}\" not recognized"),
+    }
+    Ok(())
+}
