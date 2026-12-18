@@ -228,7 +228,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     let expr = o.trim_start_matches("jsonpath-as-json=");
                     println!("{}", jsonpath(expr, &view).join(" "));
                 }
-                _ => print!("{}", serde_yaml_ng::to_string(&view)?),
+                _ => print!("{}", serde_saphyr::to_string(&view)?),
             }
         }
         "current-context" => {
@@ -582,7 +582,7 @@ pub(crate) fn kubeconfig_paths(opts: &GlobalOpts) -> Vec<String> {
 pub(crate) fn load_kubeconfig(path: &str) -> Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let value: Value = serde_yaml_ng::from_str(&text)
+            let value: Value = serde_saphyr::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("error: parsing kubeconfig {path}: {e}"))?;
             if value.is_null() {
                 Ok(json!({}))
@@ -626,7 +626,7 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(serde_yaml_ng::to_string(config)?.as_bytes())?;
+        file.write_all(serde_saphyr::to_string(config)?.as_bytes())?;
         file.sync_all()?;
     }
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());

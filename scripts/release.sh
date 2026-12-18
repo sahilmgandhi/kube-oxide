@@ -97,7 +97,7 @@ if [ "${1:-}" = "--publish" ]; then
   # Wait for crates.io to serve the exact published .crate, hash it.
   crate_file="$(mktmp)/kube-oxide-${VERSION}.crate"
   for attempt in $(seq 1 30); do
-    if curl -fsSL "https://crates.io/api/v1/crates/kube-oxide/${VERSION}/download" -o "$crate_file"; then break; fi
+    if curl -fsSL --proto =https --proto-redir =https "https://crates.io/api/v1/crates/kube-oxide/${VERSION}/download" -o "$crate_file"; then break; fi
     sleep 10
   done
   crate_sha="$(sha256 "$crate_file")"

@@ -169,7 +169,12 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
             watch_objects(&client, opts, &def).await?;
         }
     }
-    if multiple_types && !any_objects && opts.output.is_none() && !opts.watch {
+    if multiple_types
+        && !any_objects
+        && opts.output.is_none()
+        && !opts.watch
+        && !opts.has("--ignore-not-found")
+    {
         eprintln!("No resources found");
     }
     Ok(())
@@ -185,7 +190,7 @@ pub(crate) fn print_server_table(
     multiple_types: bool,
 ) {
     let (headers, rows) = server_table_rows(opts, def, table, multiple_types);
-    if rows.is_empty() && !opts.no_headers {
+    if rows.is_empty() && !opts.no_headers && !opts.has("--ignore-not-found") {
         if opts.all_namespaces || !def.namespaced {
             eprintln!("No resources found");
         } else {
@@ -520,7 +525,6 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
 }
 
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
-    let client = connect(opts).await?;
     // Aggregated discovery + disk cache (#54); --cached=false
     // forces a refetch, like kubectl.
     let use_cache = !opts.rest.iter().any(|arg| {
@@ -529,34 +533,25 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
             "--cached=false" | "--cached=0" | "--cached=no"
         )
     });
-    let discovered = client.discover_resources_cached(use_cache).await?;
+    // #75: warm cache must not invoke exec auth plugin
+    let discovered = match use_cache
+        .then(|| crate::client::cached_discovery(&make_cli(opts)))
+        .flatten()
+    {
+        Some(cached) => cached,
+        None => {
+            connect(opts)
+                .await?
+                .discover_resources_cached(use_cache)
+                .await?
+        }
+    };
     let registry_defs = registry();
     // Shortnames come from discovery (core events -> ev, CRD
     // shortNames, ...). The built-in registry is only a fallback
     // for servers that omit shortNames.
-    let shortnames_for = |gvr: &Gvr, discovered: &[String]| -> String {
-        let mut shortnames: Vec<String> = discovered.to_vec();
-        if shortnames.is_empty()
-            && let Some(def) = registry_defs
-                .iter()
-                .find(|def| def.gvr.resource == gvr.resource && def.gvr.group == gvr.group)
-        {
-            shortnames = def
-                .aliases
-                .iter()
-                .filter(|a| {
-                    **a != def.kind.to_lowercase() && gvr.resource.trim_end_matches('s') != **a
-                })
-                .map(|a| a.to_string())
-                .collect();
-        }
-        // The registry's events entry is events.k8s.io, so core
-        // v1 events miss the lookup above on shortName-less servers.
-        if gvr.resource == "events" && !shortnames.iter().any(|a| a == "ev") {
-            shortnames.insert(0, "ev".into());
-        }
-        shortnames.join(",")
-    };
+    // #75: shortnames exactly as server returns; no synthetic fallback
+    let shortnames_for = |_gvr: &Gvr, discovered: &[String]| -> String { discovered.join(",") };
     let mut rows: Vec<Vec<String>> = discovered
         .iter()
         .map(|res| {

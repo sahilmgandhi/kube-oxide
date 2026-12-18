@@ -49,8 +49,7 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
         }
     }
     for source in sources {
-        for doc in serde_yaml_ng::Deserializer::from_str(&source) {
-            let value = Value::deserialize(doc)?;
+        for value in serde_saphyr::from_str_multiple::<Value, Vec<Value>>(&source)? {
             if value.is_null() {
                 continue;
             }
@@ -73,8 +72,6 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
     }
     Ok(docs)
 }
-
-use serde::Deserialize;
 
 pub(crate) async fn def_for_object(client: &KubeClient, obj: &Value) -> Result<ResourceDef> {
     let kind = obj
@@ -124,7 +121,7 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
     match opts.output.as_deref() {
         Some("name") => println!("{}/{}", def.kind.to_lowercase(), obj_name(obj)),
         Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
-        Some("yaml") => print!("{}", serde_yaml_ng::to_string(obj).unwrap_or_default()),
+        Some("yaml") => print!("{}", serde_saphyr::to_string(obj).unwrap_or_default()),
         _ => println!("{}/{} {verb}", def.kind.to_lowercase(), obj_name(obj)),
     }
 }
@@ -540,7 +537,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .patch_typed(
                     &path,
                     "application/apply-patch+yaml",
-                    serde_yaml_ng::to_string(&obj)?.into_bytes(),
+                    serde_saphyr::to_string(&obj)?.into_bytes(),
                 )
                 .await?;
             result_line(&def, &applied, "configured (dry run)", opts);
@@ -568,7 +565,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .patch_typed(
                     &path,
                     "application/apply-patch+yaml",
-                    serde_yaml_ng::to_string(&obj)?.into_bytes(),
+                    serde_saphyr::to_string(&obj)?.into_bytes(),
                 )
                 .await?;
             result_line(
@@ -839,6 +836,11 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         }
     }
     if targets.is_empty() {
+        // #75: delete <type> -l <no-match> prints No resources found, exit 0
+        if opts.selector.is_some() || opts.field_selector.is_some() || opts.has("--all") {
+            println!("No resources found");
+            return Ok(());
+        }
         bail!("error: You must specify the type of resource to delete.");
     }
     for (def, ns, name) in targets {
@@ -1028,7 +1030,15 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     };
     for name in names {
         if is_client_dry(opts) {
-            println!("{}/{name} patched (dry run)", def.kind.to_lowercase());
+            if matches!(opts.output.as_deref(), Some("yaml" | "json")) {
+                let mut obj = client.get(&def.gvr, ns.as_deref(), &name).await?;
+                if let Ok(patch) = serde_json::from_str::<Value>(&patch_text) {
+                    crate::kubectl::kustomize::strategic_merge(&mut obj, &patch);
+                }
+                print_objects(opts, &def, &[obj], true)?;
+            } else {
+                println!("{}/{name} patched (dry run)", def.kind.to_lowercase());
+            }
             continue;
         }
         // Server dry-run must reach the apiserver so invalid patches
@@ -1144,7 +1154,12 @@ pub(crate) fn parse_timeout_flag(
             None => return Ok(None),
         },
     };
-    Ok((secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs)))
+    if secs <= 0.0 {
+        return Ok(None);
+    }
+    std::time::Duration::try_from_secs_f64(secs)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("error: invalid --timeout value"))
 }
 
 /// Await `fut`, but never past `deadline`: the kube-rs retry layer
@@ -1653,7 +1668,7 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     for name in &names {
         let hpa = json!({
             "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
-            "metadata": {"name": name},
+            "metadata": {"name": opts.flag("--name").unwrap_or_else(|| name.clone())},
             "spec": {
                 "scaleTargetRef": {"apiVersion": format!("{}/{}", def.gvr.group, def.gvr.version).trim_start_matches('/').to_string(),
                                    "kind": def.kind, "name": name},
@@ -1784,13 +1799,13 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         let live = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         let live_yaml = live
             .as_ref()
-            .map(|v| serde_yaml_ng::to_string(&normalize(v)).unwrap_or_default())
+            .map(|v| serde_saphyr::to_string(&normalize(v)).unwrap_or_default())
             .unwrap_or_default();
         let mut desired = normalize(&obj);
         if let Some(ns) = &ns {
             desired["metadata"]["namespace"] = Value::String(ns.clone());
         }
-        let desired_yaml = serde_yaml_ng::to_string(&desired)?;
+        let desired_yaml = serde_saphyr::to_string(&desired)?;
         if live_yaml == desired_yaml {
             continue;
         }
@@ -1843,7 +1858,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         // edited YAML may be a Secret, no world-readable window (#65).
         let dir_guard = crate::fsutil::private_temp_dir("kubectl-oxide-edit")?;
         let file = dir_guard.path().join("edit.yaml");
-        crate::fsutil::write_private_file(&file, serde_yaml_ng::to_string(&clean)?.as_bytes())?;
+        crate::fsutil::write_private_file(&file, serde_saphyr::to_string(&clean)?.as_bytes())?;
         let mut editor_parts = editor.split_whitespace();
         let editor_bin = editor_parts.next().unwrap_or("vi");
         let editor_args: Vec<&str> = editor_parts.collect();
@@ -1858,7 +1873,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         if !status.success() {
             bail!("error: editor exited with {status}");
         }
-        let edited: Value = serde_yaml_ng::from_str(&edited_text?)?;
+        let edited: Value = serde_saphyr::from_str(&edited_text?)?;
         if edited == clean {
             println!("Edit cancelled, no changes made.");
             continue;

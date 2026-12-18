@@ -425,7 +425,7 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                 } else {
                     std::fs::read_to_string(file)?
                 };
-                let value: Value = serde_yaml_ng::from_str(&text)?;
+                let value: Value = serde_saphyr::from_str(&text)?;
                 if !value.is_object() {
                     bail!("error: {file} is not a kubeconfig mapping");
                 }
@@ -486,7 +486,7 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                     merged["current-context"] = Value::String(current);
                 }
             }
-            let yaml = serde_yaml_ng::to_string(&merged)?;
+            let yaml = serde_saphyr::to_string(&merged)?;
             if let Some(path) = output {
                 // Credentials: write 0600, atomically via temp + rename.
                 let tmp = format!("{path}.tmp-{}", std::process::id());

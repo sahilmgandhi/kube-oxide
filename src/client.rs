@@ -346,9 +346,10 @@ impl KubeClient {
         }
         if let Some(timeout) = &cli.request_timeout
             && let Some(secs) = parse_duration_secs(timeout)
+            && let Ok(duration) = std::time::Duration::try_from_secs_f64(secs)
         {
-            config.read_timeout = Some(std::time::Duration::from_secs_f64(secs));
-            config.connect_timeout = Some(std::time::Duration::from_secs_f64(secs));
+            config.read_timeout = Some(duration);
+            config.connect_timeout = Some(duration);
         }
         if let Some(path) = &cli.certificate_authority {
             config.root_cert_file = Some(std::path::PathBuf::from(path));
@@ -1260,16 +1261,42 @@ impl KubeClient {
         if let Some(groups) = groups.get("groups").and_then(Value::as_array) {
             for group in groups {
                 let name = group.get("name").and_then(Value::as_str).unwrap_or("");
-                let version = group
-                    .pointer("/preferredVersion/version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if name.is_empty() || version.is_empty() {
+                if name.is_empty() {
                     continue;
                 }
-                let path = format!("/apis/{name}/{version}");
-                if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
-                    collect_discovery(&doc, name, version, &mut out);
+                // #75: all versions, preferred first, dedupe by resource
+                let mut versions: Vec<String> = Vec::new();
+                if let Some(pref) = group
+                    .pointer("/preferredVersion/version")
+                    .and_then(Value::as_str)
+                {
+                    versions.push(pref.to_string());
+                }
+                if let Some(vs) = group.get("versions").and_then(Value::as_array) {
+                    for v in vs {
+                        if let Some(ver) = v.get("version").and_then(Value::as_str)
+                            && !versions.iter().any(|x| x == ver)
+                        {
+                            versions.push(ver.to_string());
+                        }
+                    }
+                }
+                let mut seen_res: std::collections::HashSet<String> = out
+                    .iter()
+                    .filter(|r| r.gvr.group == name)
+                    .map(|r| r.gvr.resource.clone())
+                    .collect();
+                for version in versions {
+                    let path = format!("/apis/{name}/{version}");
+                    if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
+                        let mut tmp = Vec::new();
+                        collect_discovery(&doc, name, &version, &mut tmp);
+                        for r in tmp {
+                            if seen_res.insert(r.gvr.resource.clone()) {
+                                out.push(r);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1329,7 +1356,11 @@ fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
                 // Skip subresources (pods/log, deployments/scale, ...)
                 // and resources an earlier (preferred) version of
                 // this group already defined.
-                if name.is_empty() || name.contains('/') || !seen.insert(name) {
+                if name.is_empty()
+                    || name.contains('/')
+                    || str_vec(res.get("verbs")).is_empty()
+                    || !seen.insert(name)
+                {
                     continue;
                 }
                 out.push(DiscoveredResource {
@@ -1357,7 +1388,7 @@ fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<Disc
         let name = res.get("name").and_then(Value::as_str).unwrap_or("");
         // Skip subresources (pods/log, deployments/scale, ...).
         // Non-listable resources stay: api-resources shows them.
-        if name.is_empty() || name.contains('/') {
+        if name.is_empty() || name.contains('/') || str_vec(res.get("verbs")).is_empty() {
             continue;
         }
         out.push(DiscoveredResource {
@@ -1501,6 +1532,39 @@ fn parse_table_page(text: &str) -> Result<(TableResult, Option<String>)> {
 }
 
 // ---- discovery disk cache ----
+
+/// Fresh cached discovery without connecting / exec auth (#75).
+pub fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
+    if std::env::var("KUBE_OXIDE_DISCOVERY_CACHE")
+        .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let contexts = list_contexts(cli);
+    let ctx_name = cli
+        .context
+        .clone()
+        .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))?;
+    let ctx = contexts.iter().find(|c| c.name == ctx_name)?;
+    // cluster server from kubeconfig files (no exec)
+    let mut server = None;
+    for path in kubeconfig_paths(cli) {
+        for file in path.split(':').filter(|f| !f.is_empty()) {
+            if let Ok(kc) = Kubeconfig::read_from(file) {
+                for cl in &kc.clusters {
+                    if cl.name == ctx.cluster {
+                        server = cl.cluster.as_ref().and_then(|c| c.server.clone());
+                    }
+                }
+            }
+        }
+    }
+    let server = server?;
+    let path = discovery_cache_path(&server, &ctx_name)?;
+    let (fetched_at, resources) = read_discovery_cache(&path, &server, &ctx_name)?;
+    discovery_cache_fresh(fetched_at, now_unix_secs()).then_some(resources)
+}
 
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -1850,7 +1914,7 @@ pub fn parse_duration_secs(text: &str) -> Option<f64> {
         return None;
     }
     if let Ok(secs) = text.parse::<f64>() {
-        return (secs >= 0.0).then_some(secs);
+        return valid_duration_secs(secs).then_some(secs);
     }
     let mut rest = text;
     let mut total = 0.0;
@@ -1880,8 +1944,18 @@ pub fn parse_duration_secs(text: &str) -> Option<f64> {
             secs
         };
         total += value * unit_secs;
+        if !valid_duration_secs(total) {
+            return None;
+        }
     }
-    Some(total)
+    valid_duration_secs(total).then_some(total)
+}
+
+/// A duration must be finite, non-negative, and representable as a
+/// `std::time::Duration` (#71: `inf`/`1e20` used to panic in
+/// `Duration::from_secs_f64`).
+fn valid_duration_secs(secs: f64) -> bool {
+    secs.is_finite() && secs >= 0.0 && std::time::Duration::try_from_secs_f64(secs).is_ok()
 }
 
 #[cfg(test)]
@@ -1900,6 +1974,18 @@ mod tests {
         assert_eq!(parse_duration_secs("banana"), None);
         assert_eq!(parse_duration_secs("-5s"), None);
         assert_eq!(parse_duration_secs(""), None);
+        // #71: non-finite / unrepresentable durations must not parse.
+        for bad in [
+            "inf",
+            "infinity",
+            "-inf",
+            "NaN",
+            "1e20",
+            "1e308s",
+            "999999999999999999h",
+        ] {
+            assert_eq!(parse_duration_secs(bad), None, "{bad}");
+        }
         assert_eq!(url_encode("a/b+c="), "a%2Fb%2Bc%3D");
     }
 }

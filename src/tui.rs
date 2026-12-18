@@ -193,7 +193,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
 fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
     match output {
         "json" => println!("{}", serde_json::to_string_pretty(value)?),
-        "yaml" => print!("{}", serde_yaml_ng::to_string(value)?),
+        "yaml" => print!("{}", serde_saphyr::to_string(value)?),
         "table" => print_table(value),
         other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
     }
@@ -1098,11 +1098,14 @@ async fn handle_action(
         }
         Action::SaveLogs => {
             if let Mode::Logs { title, lines, .. } = &app.mode {
-                // Per-user private dir + 0o600 create_new file (#65).
-                let user = crate::fsutil::safe_file_stem(
-                    &std::env::var("USER").unwrap_or_else(|_| "user".into()),
-                );
-                let dir = std::env::temp_dir().join(format!("kube-oxide-logs-{user}"));
+                // Private dir under the per-user data dir, not a
+                // predictable /tmp path another user can pre-create
+                // to DoS the feature (#76); 0o600 create_new file.
+                let dir = crate::config::data_dirs()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("logs");
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
@@ -1546,7 +1549,7 @@ async fn edit_selected(
     };
     let ns = obj_namespace(&obj).to_string();
     let name = obj_name(&obj).to_string();
-    let yaml = serde_yaml_ng::to_string(&crate::app::clean_for_display(&obj))
+    let yaml = serde_saphyr::to_string(&crate::app::clean_for_display(&obj))
         .context("serializing object to YAML")?;
 
     // 0o700 random dir + 0o600 create_new file from the start, and a
@@ -1598,7 +1601,7 @@ async fn edit_selected(
         return Ok(());
     }
     let value: serde_json::Value =
-        serde_yaml_ng::from_str(&edited).context("parsing edited YAML")?;
+        serde_saphyr::from_str(&edited).context("parsing edited YAML")?;
     if runtime.demo {
         app.status = format!("edited {name} (demo, not applied)");
         return Ok(());
@@ -2072,18 +2075,20 @@ fn copy_osc52(text: &str) {
     let _ = out.flush();
 }
 
-/// Default dump dir is per-user under /tmp and forced 0o700 on use:
-/// dumps may contain decoded Secrets, so no shared predictable
-/// world-readable directory (#65).
+/// Default dump dir is under the per-user data dir and forced
+/// 0o700 on use: dumps may contain decoded Secrets, and a
+/// predictable /tmp path could be pre-created by another local
+/// user to DoS the feature (#65/#76).
 fn screen_dump_dir(cli: &Cli) -> std::path::PathBuf {
     cli.screen_dump_dir
         .clone()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            let user = crate::fsutil::safe_file_stem(
-                &std::env::var("USER").unwrap_or_else(|_| "user".into()),
-            );
-            std::env::temp_dir().join(format!("kube-oxide-dumps-{user}"))
+            crate::config::data_dirs()
+                .into_iter()
+                .next()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("screendumps")
         })
 }
 
@@ -3536,7 +3541,7 @@ async fn helm_values(app: &mut App, runtime: &mut Runtime) {
                 .get("config")
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
-            let yaml = serde_yaml_ng::to_string(&values).unwrap_or_default();
+            let yaml = serde_saphyr::to_string(&values).unwrap_or_default();
             app.show_text(format!("Helm values {ns}/{name}"), &yaml);
         }
         None => app.error = Some("helm release not found/decodable".into()),
@@ -3601,7 +3606,7 @@ async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
         .await;
         for candidate in roles {
             if obj_name(&candidate) == role {
-                body = serde_yaml_ng::to_string(&candidate).unwrap_or_default();
+                body = serde_saphyr::to_string(&candidate).unwrap_or_default();
             }
         }
     }

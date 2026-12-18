@@ -244,7 +244,7 @@ impl AppConfig {
     /// full k9s config loads even where kube-oxide doesn't implement a knob
     /// yet (those are tracked in PARITY.md).
     pub fn apply_yaml(&mut self, text: &str) {
-        let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
             return;
         };
         let k9s = doc.get("k9s").unwrap_or(&doc);
@@ -262,13 +262,13 @@ impl AppConfig {
         if let Some(v) = k9s.get("defaultView").and_then(|v| v.as_str()) {
             self.default_view = v.to_string();
         }
-        if let Some(list) = k9s.get("favoriteNamespaces").and_then(|v| v.as_sequence()) {
+        if let Some(list) = k9s.get("favoriteNamespaces").and_then(|v| v.as_array()) {
             self.favorite_namespaces = list
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
         }
-        if let Some(list) = k9s.get("workloads").and_then(|v| v.as_sequence()) {
+        if let Some(list) = k9s.get("workloads").and_then(|v| v.as_array()) {
             self.workload_resources = list
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -306,20 +306,20 @@ impl AppConfig {
 ///   dp: deployments
 /// ```
 pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
         .get("aliases")
-        .and_then(|v| v.as_mapping())
-        .or_else(|| doc.as_mapping())
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.as_object())
     else {
         return Vec::new();
     };
     let mut out: Vec<(String, String)> = map
         .iter()
         .filter_map(|(k, v)| {
-            let (k, v) = (k.as_str()?, v.as_str()?);
+            let (k, v) = (k.as_str(), v.as_str()?);
             // `quit: Q` is action -> key; invert to pressed -> canonical.
             if let Some(canonical) = canonical_key_for_action(k) {
                 Some((normalize_key_name(v), canonical.to_string()))
@@ -551,7 +551,7 @@ fn parse_color(text: &str) -> Option<(u8, u8, u8)> {
     })
 }
 
-fn yaml_color(doc: &serde_yaml_ng::Value, path: &[&str]) -> Option<(u8, u8, u8)> {
+fn yaml_color(doc: &serde_json::Value, path: &[&str]) -> Option<(u8, u8, u8)> {
     let mut cur = doc;
     for key in path {
         cur = cur.get(key)?;
@@ -562,7 +562,7 @@ fn yaml_color(doc: &serde_yaml_ng::Value, path: &[&str]) -> Option<(u8, u8, u8)>
 /// Parse a k9s skin YAML into a palette (unknown keys ignored).
 pub fn parse_skin(text: &str) -> Palette {
     let mut palette = Palette::default();
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return palette;
     };
     let k9s = doc.get("k9s").unwrap_or(&doc);
@@ -779,19 +779,19 @@ pub struct Plugin {
 
 /// Parse k9s `plugins.yaml`.
 pub fn parse_plugins(text: &str) -> Vec<Plugin> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
         .get("plugins")
-        .and_then(|v| v.as_mapping())
-        .or_else(|| doc.as_mapping())
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.as_object())
     else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for (name, spec) in map {
-        let Some(name) = name.as_str() else { continue };
+        let name = name.as_str();
         let get_str = |key: &str| {
             spec.get(key)
                 .and_then(|v| v.as_str())
@@ -800,7 +800,7 @@ pub fn parse_plugins(text: &str) -> Vec<Plugin> {
         };
         let get_list = |key: &str| -> Vec<String> {
             spec.get(key)
-                .and_then(|v| v.as_sequence())
+                .and_then(|v| v.as_array())
                 .map(|list| {
                     list.iter()
                         .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -838,20 +838,20 @@ pub struct Hotkey {
 
 /// Parse k9s `hotkeys.yaml`.
 pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
         .get("hotKeys")
-        .and_then(|v| v.as_mapping())
-        .or_else(|| doc.get("hotkeys").and_then(|v| v.as_mapping()))
-        .or_else(|| doc.as_mapping())
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.get("hotkeys").and_then(|v| v.as_object()))
+        .or_else(|| doc.as_object())
     else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for (key, spec) in map {
-        let Some(key) = key.as_str() else { continue };
+        let key = key.as_str();
         // k9s hotkeys.yaml: map key is a name, binding is shortCut
         // (e.g. view-secrets: {shortCut: Shift-Y, ...}); legacy
         // entries keyed by the shortcut itself still work (#52).
@@ -889,22 +889,22 @@ pub struct CustomView {
 
 /// Parse k9s `views.yaml` (custom columns, sort, jumps).
 pub fn parse_views(text: &str) -> Vec<CustomView> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
         .get("views")
-        .and_then(|v| v.as_mapping())
-        .or_else(|| doc.as_mapping())
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.as_object())
     else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for (key, spec) in map {
-        let Some(key) = key.as_str() else { continue };
+        let key = key.as_str();
         let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
             .get("columns")
-            .and_then(|v| v.as_sequence())
+            .and_then(|v| v.as_array())
             .map(|list| {
                 list.iter()
                     .filter_map(|v| v.as_str())
@@ -924,7 +924,7 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
             .unwrap_or_default();
         let jumps = spec
             .get("jumps")
-            .and_then(|v| v.as_mapping())
+            .and_then(|v| v.as_object())
             .map(|jumps| {
                 jumps
                     .iter()
@@ -934,7 +934,7 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
                             .and_then(|r| r.as_str())
                             .or_else(|| v.get("command").and_then(|r| r.as_str()))
                             .or_else(|| v.as_str())?;
-                        Some((k.as_str()?.to_string(), target.to_string()))
+                        Some((k.to_string(), target.to_string()))
                     })
                     .collect()
             })
@@ -963,13 +963,13 @@ pub struct FastForward {
 
 /// Parse `fastforwards.yaml`: list of {namespace, pod|service, local, remote}.
 pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let list = doc
         .get("fastForwards")
-        .and_then(|v| v.as_sequence())
-        .or_else(|| doc.as_sequence());
+        .and_then(|v| v.as_array())
+        .or_else(|| doc.as_array());
     let Some(list) = list else { return Vec::new() };
     list.iter()
         .filter_map(|item| {
@@ -994,21 +994,21 @@ pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
 
 /// Parse flat `keybindings.yaml`: map of pressed key -> action key.
 pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };
     // k9s format: views: {all: {keyBindings: {quit: {key: ctrl-c}}}}
-    if let Some(views) = doc.get("views").and_then(|v| v.as_mapping()) {
+    if let Some(views) = doc.get("views").and_then(|v| v.as_object()) {
         let mut out = Vec::new();
         for (_, view) in views {
-            if let Some(bindings) = view.get("keyBindings").and_then(|v| v.as_mapping()) {
+            if let Some(bindings) = view.get("keyBindings").and_then(|v| v.as_object()) {
                 for (action, spec) in bindings {
                     let key = spec
                         .get("key")
                         .or_else(|| spec.get("shortCut"))
                         .and_then(|v| v.as_str())
                         .or_else(|| spec.as_str());
-                    let (Some(action), Some(key)) = (action.as_str(), key) else {
+                    let (action, Some(key)) = (action.as_str(), key) else {
                         continue;
                     };
                     if let Some(canonical) = canonical_key_for_action(action) {
@@ -1022,13 +1022,13 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
     }
     let map = doc
         .get("keyBindings")
-        .and_then(|v| v.as_mapping())
-        .or_else(|| doc.as_mapping());
+        .and_then(|v| v.as_object())
+        .or_else(|| doc.as_object());
     let Some(map) = map else { return Vec::new() };
     let mut out: Vec<(String, String)> = map
         .iter()
         .filter_map(|(k, v)| {
-            let (k, v) = (k.as_str()?, v.as_str()?);
+            let (k, v) = (k.as_str(), v.as_str()?);
             // `quit: Q` is action -> key; invert to pressed -> canonical.
             if let Some(canonical) = canonical_key_for_action(k) {
                 Some((normalize_key_name(v), canonical.to_string()))

@@ -13,8 +13,9 @@ pub(crate) fn set_color_enabled(enabled: bool) {
 }
 
 pub(crate) fn color_enabled() -> bool {
-    std::env::var_os("NO_COLOR").is_none()
-        && COLOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    // no-color.org: empty NO_COLOR does not disable; explicit
+    // --color=always (COLOR_ENABLED) wins over NO_COLOR (#75)
+    COLOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
@@ -597,7 +598,7 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            print!("{}", serde_yaml_ng::to_string(&value)?);
+            print!("{}", serde_saphyr::to_string(&value)?);
         }
         "name" => {
             for obj in objects {

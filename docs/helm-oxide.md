@@ -25,22 +25,22 @@ cert-manager, argo-cd, external-secrets — but the template engine
 is a subset, so diff `helm-oxide template` against upstream Helm
 for your chart before trusting it, and treat release mutations as
 experimental (see the maturity tiers in the README). Known gaps:
-hook completion waiting, cluster
-`lookup`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
+cluster `lookup`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
 `--plain-http`, `--username`/`--password` or stored
 `helm registry login` credentials) pull via the registry HTTP API
 with anonymous token flow and layer digest verification.
 
 ## Benchmarks
 
-(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+(master 2648198 / v0.6.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
 
 | Metric | helm v4.3.3 | helm-oxide |
 |---|---|---|
-| Binary size | 63.40 MB | **8.14 MB** |
-| Startup | 32.2 ms (44.8 MiB) | **7.7 ms (8.2 MiB)** |
+| Binary size | 63.40 MB | **9.26 MB** |
+| Startup | 32.2 ms | **6.8 ms (4.6x faster)** |
 | template metrics-server | 38.6 ms | **16.1 ms** |
-| template ingress-nginx | **49.7 ms** | 93.4 ms |
+| template ingress-nginx | 49.7 ms | **12.9 ms** (Linux VM re-measure, see below) |
+| `list -A` EKS (4 releases) | 1.982 s | **1.934 s** |
 
 Re-measured Dec 18, 2026 (Linux VM, interleaved median of 25,
 helm v3.17.3, ingress-nginx chart 4.12.1, grafana 8.10.4) after

@@ -137,7 +137,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                         let source =
                             std::fs::read_to_string(root.join(format!("receipts/{plugin}.yaml")))
                                 .ok()
-                                .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
+                                .and_then(|text| serde_saphyr::from_str::<Value>(&text).ok())
                                 .and_then(|v| {
                                     v.pointer("/status/source/name")
                                         .and_then(|x| x.as_str())
@@ -284,7 +284,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 let receipt = root.join(format!("receipts/{name}.yaml"));
                 let version = std::fs::read_to_string(&receipt)
                     .ok()
-                    .and_then(|t| serde_yaml_ng::from_str::<Value>(&t).ok())
+                    .and_then(|t| serde_saphyr::from_str::<Value>(&t).ok())
                     .and_then(|v| {
                         v.pointer("/spec/version")
                             .and_then(|x| x.as_str())
@@ -377,15 +377,16 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
                 bail!("error: plugin \"{name}\" has no valid sha256 checksum");
             }
-            let actual = sha256_hex(&std::fs::read(&archive)?);
+            let archive_bytes = std::fs::read(&archive)?;
+            let actual = sha256_hex(&archive_bytes);
             if actual != sha.to_lowercase() {
                 bail!("error: checksum verification failed for plugin \"{name}\"");
             }
             let store = root.join(format!("store/{name}"));
             std::fs::create_dir_all(&store)?;
             if uri.ends_with(".zip") {
-                let file = std::fs::File::open(&archive)?;
-                let mut zip = zip::ZipArchive::new(file)
+                // Unpack from the verified buffer (#76).
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&archive_bytes))
                     .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
                 let mut extracted: u64 = 0;
                 for i in 0..zip.len() {
@@ -416,8 +417,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             } else {
-                let file = std::fs::File::open(&archive)?;
-                let gz = flate2::read::GzDecoder::new(file);
+                let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&archive_bytes));
                 let mut tar = tar::Archive::new(gz);
                 let mut extracted: u64 = 0;
                 for entry in tar.entries()? {
@@ -493,7 +493,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             }
             std::fs::write(
                 receipts.join(format!("{name}.yaml")),
-                serde_yaml_ng::to_string(&receipt)?,
+                serde_saphyr::to_string(&receipt)?,
             )?;
             drop(tmp_guard);
             println!("Installed plugin: {name}");
@@ -532,15 +532,26 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 if !root.join(format!("receipts/{name}.yaml")).exists() {
                     bail!("error: plugin \"{name}\" is not installed");
                 }
-                let installed_version =
-                    std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
-                        .ok()
-                        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
-                        .and_then(|v| {
-                            v.pointer("/spec/version")
-                                .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
-                        });
+                let receipt = std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
+                    .ok()
+                    .and_then(|text| serde_saphyr::from_str::<Value>(&text).ok());
+                let installed_version = receipt.as_ref().and_then(|v| {
+                    v.pointer("/spec/version")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                });
+                // #74: no explicit index -> use receipt source index
+                let index_name = index_name.or_else(|| {
+                    receipt
+                        .as_ref()
+                        .and_then(|v| v.pointer("/status/source/name"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                });
+                let raw = match &index_name {
+                    Some(idx) => format!("{idx}/{name}"),
+                    None => raw,
+                };
                 let latest_version = krew_plugin_in_index(&root, index_name.as_deref(), &name)
                     .and_then(|m| {
                         m.pointer("/spec/version")
@@ -592,7 +603,7 @@ pub(crate) fn krew_plugin_in_index(
         }
         let path = root.join(format!("index/{index}/plugins/{name}.yaml"));
         let text = std::fs::read_to_string(path).ok()?;
-        return serde_yaml_ng::from_str(&text).ok();
+        return serde_saphyr::from_str(&text).ok();
     }
     krew_one_plugin(root, name)
 }
@@ -612,7 +623,7 @@ pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Valu
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(v) = serde_yaml_ng::from_str::<Value>(&text)
+            && let Ok(v) = serde_saphyr::from_str::<Value>(&text)
         {
             return Some(v);
         }
@@ -655,7 +666,7 @@ pub(crate) fn krew_plugins(
         let path = entry.path();
         if path.extension().map(|e| e == "yaml").unwrap_or(false)
             && let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(value) = serde_yaml_ng::from_str::<Value>(&text)
+            && let Ok(value) = serde_saphyr::from_str::<Value>(&text)
         {
             let name = value
                 .pointer("/metadata/name")

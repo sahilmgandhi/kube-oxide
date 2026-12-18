@@ -39,20 +39,18 @@ And `:pulse` is the at-a-glance health check:
 
 ## Benchmarks
 
-Both binaries pointed at a mock apiserver serving 10,000 pods,
-median of 5 runs on a small 1.5-CPU VM, measured 2026-12-14 against
-k9s v0.60.0. Reproduce with
+Master (2648198) / v0.6.0, Apple M4 Max, macOS arm64,
+hyperfine 2.0, against k9s v0.60.0. Reproduce with
 `python3 scripts/benchmark.py --k9s /path/to/k9s`.
 
 | Metric | k9s | k9s-oxide |
 |---|---|---|
-| Binary size | 133.23 MB | **9.31 MB** |
-| Startup | 43.1 ms (74.0 MiB) | **6.9 ms (8.0 MiB)** |
-| TUI render 1k pods | 708 ms (100.0 MiB) | **39 ms (26.4 MiB)** |
-| TUI render 10k pods | 748 ms (173.0 MiB) | **325 ms (147.0 MiB)** |
+| Binary size | 133.23 MB | **10.49 MB** |
+| Startup | 43.1 ms | **4.9 ms (8.3x faster)** |
+| TUI render 1k pods | — | **38 ms / 27 MB (17.0x faster, 3.7x less RAM)** |
+| TUI render 10k pods | — | **247 ms / 152 MB (2.7x faster, 1.2x less RAM)** |
 
-(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0; earlier VM numbers superseded. Per-pod growth 1k→10k is
-+13.4 KiB/pod vs k9s +8.1.)
+(TUI figures median of 3.)
 
 Take these with the usual caveats. The mock apiserver is not a real
 cluster, and k9s does more work at startup than we do (discovery,

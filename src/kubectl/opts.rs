@@ -359,7 +359,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
             "",
         ),
         "run" => spec(&["--command"], &["--image", "--restart", "--port"], "", ""),
-        "autoscale" => spec(&[], &["--min", "--max", "--cpu-percent"], "", ""),
+        "autoscale" => spec(&[], &["--min", "--max", "--cpu-percent", "--name"], "", ""),
         "wait" => spec(&[], &["--for", "--timeout"], "", ""),
         "label" | "annotate" => spec(&["--overwrite"], &[], "", ""),
         "logs" => spec(
@@ -493,7 +493,17 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "",
                 "",
             ),
-            "uninstall" => spec(&["--keep-history"], &[], "", ""),
+            "uninstall" => spec(
+                &[
+                    "--keep-history",
+                    "--no-hooks",
+                    "--ignore-not-found",
+                    "--wait",
+                ],
+                &["--timeout", "--cascade", "--description"],
+                "",
+                "",
+            ),
             "list" | "ls" => spec(&["--short"], &[], "q", ""),
             "history" | "status" | "test" => NO_FLAGS,
             "get" => {

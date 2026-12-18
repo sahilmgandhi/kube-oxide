@@ -29,14 +29,14 @@ pub struct Chart {
     pub temp_dir: Option<std::sync::Arc<crate::fsutil::TempDir>>,
 }
 
-pub fn load_chart(path: &Path) -> Result<Chart> {
-    if path.extension().map(|e| e == "tgz").unwrap_or(false)
-        || path.to_string_lossy().ends_with(".tar.gz")
+/// Load a chart from verified in-memory .tgz bytes (#76: unpack
+/// directly from the buffer whose digest was checked, never
+/// re-opening a path that could have been swapped).
+pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
     {
         let tmp_guard = crate::fsutil::private_temp_dir("helm-chart")?;
         let tmp = tmp_guard.path().to_path_buf();
-        let file = std::fs::File::open(path)?;
-        let gz = flate2::read::GzDecoder::new(file);
+        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries()? {
             let mut entry = entry?;
@@ -64,10 +64,18 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         }
         bail!("error: no chart found in archive");
     }
+}
+
+pub fn load_chart(path: &Path) -> Result<Chart> {
+    if path.extension().map(|e| e == "tgz").unwrap_or(false)
+        || path.to_string_lossy().ends_with(".tar.gz")
+    {
+        return load_chart_bytes(&std::fs::read(path)?);
+    }
     let chart_yaml = path.join("Chart.yaml");
     let text = std::fs::read_to_string(&chart_yaml)
         .map_err(|e| anyhow::anyhow!("error: loading chart {}: {e}", path.display()))?;
-    let meta: Value = serde_yaml_ng::from_str(&text)?;
+    let meta: Value = serde_saphyr::from_str(&text)?;
     let get = |k: &str| {
         meta.get(k)
             .map(|v| match v {
@@ -77,7 +85,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
             .unwrap_or_default()
     };
     let values = match std::fs::read_to_string(path.join("values.yaml")) {
-        Ok(text) => serde_yaml_ng::from_str(&text).unwrap_or(json!({})),
+        Ok(text) => serde_saphyr::from_str(&text).unwrap_or(json!({})),
         Err(_) => json!({}),
     };
     let mut templates = Vec::new();
@@ -191,7 +199,7 @@ pub fn merge_values(base: &Value, overlay: &Value) -> Value {
 }
 
 pub fn set_value(values: &mut Value, path: &str, raw: &str) {
-    let parsed: Value = serde_yaml_ng::from_str(raw).unwrap_or(Value::String(raw.into()));
+    let parsed: Value = serde_saphyr::from_str(raw).unwrap_or(Value::String(raw.into()));
     set_value_parsed(values, path, parsed);
 }
 
@@ -1127,10 +1135,68 @@ pub struct Renderer {
     root_override: std::cell::RefCell<Option<Rc<Value>>>,
 }
 
+/// Is `subchart_name` disabled by a `condition:` (or `tags:`) entry
+/// in the parent chart's dependencies, given parent values (#72)?
+/// `condition` is a comma-separated list of value paths; the first
+/// path that resolves to a boolean decides, paths that do not exist
+/// are skipped (`condition: nonexistent.flag,sub.enabled`).
+pub fn dependency_disabled(chart: &Chart, subchart_name: &str, values: &Value) -> bool {
+    let meta: Value = serde_saphyr::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let Some(deps) = meta.get("dependencies").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for dep in deps {
+        let name = dep.get("name").and_then(|v| v.as_str());
+        let alias = dep.get("alias").and_then(|v| v.as_str());
+        if name != Some(subchart_name) && alias != Some(subchart_name) {
+            continue;
+        }
+        if let Some(condition) = dep.get("condition").and_then(|v| v.as_str()) {
+            for path in condition.split(',') {
+                let mut cur = values;
+                let mut found = true;
+                for part in path.trim().split('.') {
+                    match cur.get(part) {
+                        Some(next) => cur = next,
+                        None => {
+                            found = false;
+                            break;
+                        }
+                    }
+                }
+                if found && let Some(enabled) = cur.as_bool() {
+                    return !enabled;
+                }
+            }
+        }
+        if let Some(tags) = dep.get("tags").and_then(|v| v.as_array()) {
+            // Helm tags: a dependency runs when any of its tags is
+            // true, and is disabled when every named tag is false.
+            let states: Vec<bool> = tags
+                .iter()
+                .filter_map(|tag| tag.as_str())
+                .filter_map(|tag| {
+                    values
+                        .pointer(&format!("/tags/{tag}"))
+                        .and_then(|v| v.as_bool())
+                })
+                .collect();
+            if !states.is_empty() && states.iter().all(|enabled| !enabled) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Renderer {
     pub fn new(chart: &Chart) -> Self {
+        Self::new_with_values(chart, &chart.values)
+    }
+
+    pub fn new_with_values(chart: &Chart, values: &Value) -> Self {
         let mut files = BTreeMap::new();
-        Self::collect_files(chart, &mut files, 0);
+        Self::collect_files(chart, values, &mut files, 0);
         // Parse each unique template body once: collect_files keys
         // every file twice (bare + chart-prefixed) for include lookup.
         let mut by_content: std::collections::HashMap<u64, Rc<Vec<Node>>> =
@@ -1155,12 +1221,8 @@ impl Renderer {
         let mut defines: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
         let mut paths: Vec<&String> = parsed_files.keys().collect();
         paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
-        let mut seen_bodies: std::collections::HashSet<usize> = Default::default();
         for path in paths {
             let nodes = &parsed_files[path];
-            if !seen_bodies.insert(Rc::as_ptr(nodes) as usize) {
-                continue;
-            }
             for node in nodes.iter() {
                 if let Node::Define { name, body } = node {
                     defines.insert(name.clone(), Rc::new(body.clone()));
@@ -1175,23 +1237,42 @@ impl Renderer {
         }
     }
 
-    fn collect_files(chart: &Chart, files: &mut BTreeMap<String, String>, depth: usize) {
+    fn collect_files(
+        chart: &Chart,
+        values: &Value,
+        files: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) {
         if depth > 10 {
             return;
         }
         for (path, content) in &chart.templates {
             files.insert(format!("{}/{}", chart.name, path), content.clone());
-            files.insert(path.clone(), content.clone());
+            // Bare paths belong to the outermost chart that has them:
+            // a subchart's templates/deployment.yaml (or _helpers.tpl)
+            // must not overwrite the parent's (#72).
+            files.entry(path.clone()).or_insert_with(|| content.clone());
         }
         let charts_dir = chart.dir.join("charts");
         if let Ok(entries) = std::fs::read_dir(&charts_dir) {
-            for entry in entries.flatten() {
-                let subdir = entry.path();
-                if subdir.is_dir()
-                    && subdir.join("Chart.yaml").exists()
-                    && let Ok(subchart) = load_chart(&subdir)
-                {
-                    Self::collect_files(&subchart, files, depth + 1);
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("Chart.yaml").exists())
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                if let Ok(subchart) = load_chart(&subdir) {
+                    // Disabled subcharts contribute no defines either:
+                    // their _helpers.tpl must not shadow the parent's.
+                    if dependency_disabled(chart, &subchart.name, values) {
+                        continue;
+                    }
+                    let sub_values = merge_values(
+                        &subchart.values,
+                        values.get(&subchart.name).unwrap_or(&json!({})),
+                    );
+                    Self::collect_files(&subchart, &sub_values, files, depth + 1);
                 }
             }
         }
@@ -1435,8 +1516,13 @@ impl Renderer {
                                 register_alias(&range_vars[1], abs);
                             }
                         } else if range_vars.len() == 1 {
+                            // Go templates: one variable is the element
+                            // value, not the index/key (#72).
                             break_var_aliases(&range_vars[0]);
-                            declare_var(&range_vars[0], key.clone());
+                            declare_var(&range_vars[0], item.clone());
+                            if let Some(abs) = item_abs {
+                                register_alias(&range_vars[0], abs);
+                            }
                         }
                         CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
                         result = self.render_nodes(body, &item, root, out);
@@ -1659,6 +1745,10 @@ impl Renderer {
                 | ".Capabilities.APIVersions.Has"
                 | ".Files.Glob"
                 | ".Files.Lines"
+                | "print"
+                | "println"
+                | "cat"
+                | "printf"
         );
         let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
         if needs_eff && let Some(piped_value) = &piped {
@@ -1737,10 +1827,14 @@ impl Renderer {
             }
             "printf" => Ok(Value::String(printf(
                 &value_to_string(&arg(0)),
-                if args.len() > 1 { &args[1..] } else { &[] },
+                if eff_args.len() > 1 {
+                    &eff_args[1..]
+                } else {
+                    &[]
+                },
             ))),
             "toYaml" | "mustToYaml" => Ok(Value::String(
-                serde_yaml_ng::to_string(&last)
+                serde_saphyr::to_string(&last)
                     .unwrap_or_default()
                     .trim_end()
                     .to_string(),
@@ -1963,23 +2057,28 @@ impl Renderer {
             "lookup" => Ok(json!({})), // offline template: Helm returns empty dict
             "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
             "fromYaml" | "mustFromYaml" => {
-                Ok(serde_yaml_ng::from_str(&value_to_string(&last)).unwrap_or(json!({})))
+                Ok(serde_saphyr::from_str(&value_to_string(&last)).unwrap_or(json!({})))
             }
+            // Piped value is the last argument (#72):
+            // `{{ .Values.foo | print | quote }}`.
             "print" => Ok(Value::String(
-                args.iter()
+                eff_args
+                    .iter()
                     .map(value_to_string)
                     .collect::<Vec<_>>()
                     .join(""),
             )),
             "println" => Ok(Value::String(format!(
                 "{}\n",
-                args.iter()
+                eff_args
+                    .iter()
                     .map(value_to_string)
                     .collect::<Vec<_>>()
                     .join(" ")
             ))),
             "cat" => Ok(Value::String(
-                args.iter()
+                eff_args
+                    .iter()
                     .map(value_to_string)
                     .collect::<Vec<_>>()
                     .join(" "),
@@ -2320,7 +2419,7 @@ impl Renderer {
                 Ok(serde_json::from_str(&value_to_string(&last)).unwrap_or(json!({})))
             }
             "fromYamlArray" | "mustFromYamlArray" => {
-                Ok(serde_yaml_ng::from_str(&value_to_string(&last)).unwrap_or(json!([])))
+                Ok(serde_saphyr::from_str(&value_to_string(&last)).unwrap_or(json!([])))
             }
             "typeIs" | "typeIsLike" => Ok(Value::Bool({
                 let want = value_to_string(&arg(0));
@@ -3952,7 +4051,7 @@ fn api_versions_json() -> Value {
 /// OPENSSL_FIPS on `.Chart.Annotations.fips == "true"`; omitting
 /// Annotations silently dropped that env var.
 fn chart_metadata_json(chart: &Chart) -> Value {
-    let meta: Value = serde_yaml_ng::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let meta: Value = serde_saphyr::from_str(&chart.chart_yaml).unwrap_or(json!({}));
     let string = |key: &str| match meta.get(key) {
         Some(Value::String(s)) => Value::String(s.clone()),
         Some(Value::Null) | None => Value::String(String::new()),
@@ -4023,6 +4122,27 @@ fn chart_metadata_json(chart: &Chart) -> Value {
         "Annotations": annotations,
         "Deprecated": meta.get("deprecated").cloned().unwrap_or(json!(false)),
     })
+}
+
+/// `---` glued to a following comment (`---# Source: ...`, from
+/// `---` + `{{- /* ... */ -}}` + `# comment`) is not a YAML document
+/// separator and breaks downstream parsers; split it (#72).
+pub fn fix_doc_separators(rendered: &str) -> String {
+    if !rendered.contains("---#") {
+        return rendered.to_string();
+    }
+    let mut out = rendered
+        .lines()
+        .map(|line| match line.strip_prefix("---#") {
+            Some(rest) => format!("---\n#{rest}"),
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if rendered.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 pub fn render_chart(
@@ -4097,7 +4217,7 @@ pub fn render_chart_opts(
         "Files": chart.files.iter().map(|(p, c)| (p.clone(), Value::String(c.clone()))).collect::<serde_json::Map<_, _>>(),
         "Template": {"Name": "", "BasePath": format!("{}/templates", chart.name)},
     });
-    let renderer = Renderer::new(chart);
+    let renderer = Renderer::new_with_values(chart, values);
     let mut out = Vec::new();
     // subcharts under charts/ (depth-capped against symlink cycles)
     thread_local! {
@@ -4125,30 +4245,8 @@ pub fn render_chart_opts(
             for subdir in subdirs {
                 if subdir.join("Chart.yaml").exists() {
                     let subchart = load_chart(&subdir)?;
-                    // dependencies condition: redis-ha.enabled etc.
-                    let chart_yaml: Value = std::fs::read_to_string(chart.dir.join("Chart.yaml"))
-                        .ok()
-                        .and_then(|text| serde_yaml_ng::from_str(&text).ok())
-                        .unwrap_or(json!({}));
-                    let mut skip = false;
-                    if let Some(deps) = chart_yaml.get("dependencies").and_then(|v| v.as_array()) {
-                        for dep in deps {
-                            if dep.get("name").and_then(|v| v.as_str())
-                                == Some(subchart.name.as_str())
-                                && let Some(condition) =
-                                    dep.get("condition").and_then(|v| v.as_str())
-                            {
-                                let mut cur = values.clone();
-                                for part in condition.split(',').next().unwrap_or("").split('.') {
-                                    cur = cur.get(part).cloned().unwrap_or(Value::Null);
-                                }
-                                if cur == Value::Bool(false) {
-                                    skip = true;
-                                }
-                            }
-                        }
-                    }
-                    if skip {
+                    // dependencies condition/tags: redis-ha.enabled etc.
+                    if dependency_disabled(chart, &subchart.name, values) {
                         continue;
                     }
                     let mut sub_values = merge_values(
@@ -4195,7 +4293,7 @@ pub fn render_chart_opts(
         if rendered.trim().is_empty() {
             continue;
         }
-        out.push((path.clone(), rendered));
+        out.push((path.clone(), fix_doc_separators(&rendered)));
     }
     Ok(out)
 }
@@ -4317,37 +4415,129 @@ impl HttpResponse {
 /// One HTTP GET via curl (same transport as chart/repo downloads).
 /// Redirects are NOT followed; callers handle 3xx so credentials are
 /// never forwarded to a redirect target (e.g. S3 blob storage).
-fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
-    let ok = if plain_http {
-        url.starts_with("https://") || url.starts_with("http://")
+/// Normalized host from a URL authority or bare `host[:port]`:
+/// lowercased, brackets/port/trailing dot stripped. `None` for
+/// userinfo (`@`), percent-encoding, or malformed authorities —
+/// all classic SSRF-filter bypass shapes (#70).
+fn oci_normalize_host(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.contains(['@', '%', '\\', ' ', '\t', '\r', '\n', '\0']) {
+        return None;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1] or [::1]:5000
+        let (inside, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        inside
     } else {
-        url.starts_with("https://")
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn oci_url_host(url: &str) -> Option<String> {
+    let authority = url.split("://").nth(1)?;
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    oci_normalize_host(authority)
+}
+
+/// Loopback / link-local / cloud-metadata hosts that must never be
+/// reached via a server-supplied OCI URL (realm, redirect) (#70).
+fn oci_host_is_internal(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    // Unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1).
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()          // 127.0.0.0/8
+                || v4.is_unspecified() // 0.0.0.0
+                || v4.octets()[0] == 0 // 0.0.0.0/8 "this host"
+                || v4.is_link_local() // 169.254.0.0/16 incl. IMDS/ECS
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
+                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+        }
+    }
+}
+
+fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
+    if url.contains(['\r', '\n', '\0', ' ', '\t', '\\']) {
+        bail!("Error: refusing malformed OCI URL");
+    }
+    let lower = url.to_ascii_lowercase();
+    let ok = if plain_http {
+        lower.starts_with("https://") || lower.starts_with("http://")
+    } else {
+        lower.starts_with("https://")
     };
     if !ok {
         bail!("Error: refusing non-HTTPS OCI URL: {url}");
     }
+    let Some(host) = oci_url_host(url) else {
+        bail!("Error: refusing OCI URL with malformed/userinfo host: {url}");
+    };
     // Block obvious SSRF targets unless plain_http (local registry).
-    if !plain_http {
-        let host = url
-            .split("://")
-            .nth(1)
-            .unwrap_or("")
-            .split(['/', ':', '?'])
-            .next()
-            .unwrap_or("");
-        if matches!(
-            host,
-            "localhost"
-                | "127.0.0.1"
-                | "::1"
-                | "[::1]"
-                | "169.254.169.254"
-                | "metadata.google.internal"
-        ) {
-            bail!("Error: refusing OCI URL to internal host: {host}");
-        }
+    if !plain_http && oci_host_is_internal(&host) {
+        bail!("Error: refusing OCI URL to internal host: {host}");
     }
     Ok(())
+}
+
+/// May registry Basic credentials be sent to this token realm?
+/// Only the registry host itself or a sibling under the same
+/// registrable domain (registry-1.docker.io -> auth.docker.io).
+/// Anything else gets an anonymous token request (#70).
+fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
+    let (Some(registry), Some(realm)) =
+        (oci_normalize_host(registry_host), oci_url_host(realm_url))
+    else {
+        return false;
+    };
+    if registry == realm {
+        return true;
+    }
+    // IP literals have no registrable domain.
+    if registry.parse::<std::net::IpAddr>().is_ok() || realm.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    fn registrable(host: &str) -> Option<String> {
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() < 2 {
+            return None;
+        }
+        // Common two-level public suffixes: registrable is 3 labels.
+        const TWO_LEVEL: &[&str] = &[
+            "co.uk", "org.uk", "com.au", "net.au", "co.jp", "com.br", "com.cn", "co.in", "com.mx",
+            "co.nz", "co.za", "com.sg",
+        ];
+        let last2 = labels[labels.len() - 2..].join(".");
+        let take = if TWO_LEVEL.contains(&last2.as_str()) {
+            3
+        } else {
+            2
+        };
+        (labels.len() >= take).then(|| labels[labels.len() - take..].join("."))
+    }
+    match (registrable(&registry), registrable(&realm)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn oci_http_get_proto(
@@ -4357,6 +4547,16 @@ fn oci_http_get_proto(
     plain_http: bool,
 ) -> Result<HttpResponse> {
     oci_validate_url(url, plain_http)?;
+    // #70: curl -K reads newline-delimited directives; a header
+    // name/value with CR/LF/NUL would inject arbitrary config.
+    for (name, value) in headers {
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || value.contains(['\r', '\n', '\0'])
+        {
+            bail!("Error: refusing OCI request with malformed header");
+        }
+    }
     // Private random dir: header/body files can carry auth material
     // and must not be predictable or shared (#65).
     let dir_guard = crate::fsutil::private_temp_dir("helm-oci")?;
@@ -4458,6 +4658,7 @@ fn oci_stored_auth(host: &str) -> Option<String> {
 }
 
 struct OciClient {
+    host: String,
     base: String,
     repository: String,
     bearer: Option<String>,
@@ -4503,7 +4704,11 @@ impl OciClient {
         token_url.push_str(&params.join("&"));
         let mut token_headers: Vec<(&str, &str)> = Vec::new();
         let basic_header;
-        if let Some(basic) = &self.basic {
+        // #70: never send registry credentials to an arbitrary
+        // server-supplied realm host.
+        if let Some(basic) = &self.basic
+            && oci_realm_trusted(&self.host, &token_url)
+        {
             basic_header = format!("Basic {basic}");
             token_headers.push(("Authorization", &basic_header));
         }
@@ -4561,14 +4766,23 @@ const OCI_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
 /// Pull a chart from an OCI registry and load it.
 pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     let parsed = parse_oci_ref(chart_ref)?;
-    let host_only = parsed.host.split(':').next().unwrap_or("");
-    let plain = opts.plain_http || matches!(host_only, "localhost" | "127.0.0.1" | "::1" | "[::1]");
+    let plain = opts.plain_http
+        || oci_normalize_host(&parsed.host)
+            .map(|h| {
+                h == "localhost"
+                    || h.ends_with(".localhost")
+                    || h.parse::<std::net::IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
     let scheme = if plain { "http" } else { "https" };
     let basic = match (&opts.username, &opts.password) {
         (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
         _ => oci_stored_auth(&parsed.host),
     };
     let mut client = OciClient {
+        host: parsed.host.clone(),
         base: format!("{scheme}://{}/v2/{}", parsed.host, parsed.repository),
         repository: parsed.repository.clone(),
         bearer: None,
@@ -4617,7 +4831,12 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     };
     // Fetch manifest; resolve an index/manifest-list to its first entry.
     let mut manifest_ref = reference.clone();
+    let mut visited_manifests = std::collections::HashSet::new();
     let manifest = loop {
+        // #70: bound index resolution; a cycle A->B->A must not loop.
+        if !visited_manifests.insert(manifest_ref.clone()) || visited_manifests.len() > 4 {
+            bail!("Error: OCI manifest index cycle or too deep for {chart_ref}");
+        }
         let url = format!("{}/manifests/{manifest_ref}", client.base);
         let resp = client.get(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)?;
         if resp.status != 200 {
@@ -4635,8 +4854,12 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
                 .and_then(|m| m.get("digest"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Error: OCI index has no manifests"))?;
-            if manifest_ref == digest {
-                bail!("Error: OCI index references itself");
+            let valid_digest = digest
+                .strip_prefix("sha256:")
+                .map(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or(false);
+            if !valid_digest {
+                bail!("Error: OCI index has invalid manifest digest {digest}");
             }
             manifest_ref = digest.to_string();
             continue;
@@ -4696,14 +4919,8 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             bail!("Error: chart layer digest verification failed for {chart_ref}");
         }
     }
-    let dir_guard = crate::fsutil::private_temp_dir("helm-oci-chart")?;
-    let tmp = dir_guard.path().join("chart.tgz");
-    crate::fsutil::write_private_file(&tmp, &resp.body)?;
-    // load_chart unpacks into its own Chart-owned private dir, so
-    // this .tgz can go as soon as it returns.
-    let chart = load_chart(&tmp);
-    drop(dir_guard);
-    chart
+    // Unpack from the verified in-memory layer bytes (#76).
+    load_chart_bytes(&resp.body)
 }
 
 #[cfg(test)]
@@ -4979,6 +5196,44 @@ mod tests {
         assert!(oci_validate_url("file:///etc/passwd", false).is_err());
         assert!(oci_validate_url("https://169.254.169.254/latest/", false).is_err());
         assert!(oci_validate_url("http://localhost:5000/v2/", true).is_ok());
+        // #70 SSRF bypass shapes.
+        for bad in [
+            "https://[::1]/v2/",
+            "https://[::1]:5000/v2/",
+            "https://LOCALHOST/v2/",
+            "https://Metadata.Google.Internal/v2/",
+            "https://x@169.254.169.254/v2/",
+            "https://127.0.0.1#x",
+            "https://localhost./v2/",
+            "https://0.0.0.0/v2/",
+            "https://127.0.0.2/v2/",
+            "https://169.254.170.2/v2/",
+            "https://[fd00:ec2::254]/v2/",
+            "https://[::ffff:127.0.0.1]/v2/",
+            "https://[fe80::1]/v2/",
+            "https://%31%32%37.0.0.1/v2/",
+        ] {
+            assert!(oci_validate_url(bad, false).is_err(), "{bad}");
+        }
+        assert!(oci_validate_url("https://auth.docker.io/token", false).is_ok());
+        // #70 realm trust.
+        assert!(oci_realm_trusted(
+            "registry-1.docker.io",
+            "https://auth.docker.io/token"
+        ));
+        assert!(oci_realm_trusted("ghcr.io", "https://ghcr.io/token"));
+        assert!(!oci_realm_trusted(
+            "ghcr.io",
+            "https://evil.example.com/token"
+        ));
+        assert!(!oci_realm_trusted(
+            "registry.foo.co.uk",
+            "https://auth.evil.co.uk/token"
+        ));
+        assert!(!oci_realm_trusted(
+            "10.0.0.1:5000",
+            "https://10.0.0.2/token"
+        ));
     }
 
     #[test]
@@ -5050,6 +5305,124 @@ mod tests {
             render(r#"{{- block "greeting" . }}hello{{- end }}"#).unwrap(),
             "hello"
         );
+    }
+
+    #[test]
+    fn issue72_range_print_condition_and_doc_separator() {
+        // Single-variable range binds the value, not index/key.
+        assert_eq!(
+            render(r#"{{- range $v := .Values.items }}{{ $v.name }}{{ end }}"#).unwrap(),
+            "ab"
+        );
+        assert_eq!(
+            render(r#"{{- range $v := list "x" "y" }}{{ $v }}{{ end }}"#).unwrap(),
+            "xy"
+        );
+        assert_eq!(
+            render(r#"{{- range $v := dict "k1" "v1" "k2" "v2" }}{{ $v }}{{ end }}"#).unwrap(),
+            "v1v2"
+        );
+        // Two-variable range still binds key then value.
+        assert_eq!(
+            render(r#"{{- range $i, $v := list "x" "y" }}{{ $i }}={{ $v }};{{ end }}"#).unwrap(),
+            "0=x;1=y;"
+        );
+        // Piped print/println/cat/printf take the pipe as last arg.
+        assert_eq!(
+            render(r#"{{ "hello" | print | quote }}"#).unwrap(),
+            "\"hello\""
+        );
+        assert_eq!(render(r#"{{ print "a" "b" }}"#).unwrap(), "ab");
+        assert_eq!(render(r#"{{ "b" | print "a" }}"#).unwrap(), "ab");
+        assert_eq!(render(r#"{{ "b" | cat "a" }}"#).unwrap(), "a b");
+        assert_eq!(render(r#"{{ "x" | printf "%s-%s" "y" }}"#).unwrap(), "y-x");
+        // ---# glued separator is split.
+        assert_eq!(
+            fix_doc_separators("---# Source: x\nkind: ConfigMap\n"),
+            "---\n# Source: x\nkind: ConfigMap\n"
+        );
+        assert_eq!(fix_doc_separators("kind: Pod\n"), "kind: Pod\n");
+
+        // Disabled subchart: comma condition with a nonexistent first
+        // path, _helpers.tpl collision, deployment.yaml collision.
+        let root = std::env::temp_dir().join(format!("kube-oxide-issue72-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Chart.yaml",
+            "apiVersion: v2\nname: parent\nversion: 1.0.0\ndependencies:\n  - name: sub\n    version: 1.0.0\n    condition: nonexistent.flag,sub.enabled\n",
+        );
+        write("values.yaml", "sub:\n  enabled: false\n");
+        write(
+            "templates/_helpers.tpl",
+            "{{- define \"who\" -}}parent{{- end -}}",
+        );
+        write(
+            "templates/deployment.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {{ include \"who\" . }}\n---\n{{- /* note */ -}}\n# Source: x\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n",
+        );
+        write(
+            "charts/sub/Chart.yaml",
+            "apiVersion: v2\nname: sub\nversion: 1.0.0\n",
+        );
+        write("charts/sub/values.yaml", "enabled: true\n");
+        write(
+            "charts/sub/templates/_helpers.tpl",
+            "{{- define \"who\" -}}sub{{- end -}}",
+        );
+        write(
+            "charts/sub/templates/deployment.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: sub-deployment\n",
+        );
+        write(
+            "charts/sub/templates/service.yaml",
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: sub-service\n",
+        );
+        let chart = load_chart(&root).unwrap();
+        assert!(dependency_disabled(
+            &chart,
+            "sub",
+            &json!({"sub": {"enabled": false}})
+        ));
+        assert!(!dependency_disabled(
+            &chart,
+            "sub",
+            &json!({"sub": {"enabled": true}})
+        ));
+        let rendered = render_chart(
+            &chart,
+            "rel",
+            "ns",
+            &json!({"sub": {"enabled": false}}),
+            1,
+            false,
+        )
+        .unwrap();
+        let all: String = rendered.iter().map(|(_, c)| c.as_str()).collect();
+        assert!(all.contains("name: parent"), "{all}");
+        assert!(!all.contains("sub-deployment"), "{all}");
+        assert!(!all.contains("sub-service"), "{all}");
+        assert!(all.contains("---\n# Source: x"), "{all}");
+        assert!(!all.contains("---#"), "{all}");
+        // Enabled: subchart renders, parent file still wins bare path.
+        let rendered = render_chart(
+            &chart,
+            "rel",
+            "ns",
+            &json!({"sub": {"enabled": true}}),
+            1,
+            false,
+        )
+        .unwrap();
+        let all: String = rendered.iter().map(|(_, c)| c.as_str()).collect();
+        assert!(all.contains("name: parent"), "{all}");
+        assert!(all.contains("sub-deployment"), "{all}");
+        assert!(all.contains("sub-service"), "{all}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -303,7 +303,7 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                 let attempt = await_before_deadline(
                     deadline,
                     &format!(
-                        "error: timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
                     ),
                     client.evict_pod(ns, name),
                 )
@@ -319,7 +319,7 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                                     deadline.saturating_duration_since(std::time::Instant::now());
                                 if remaining.is_zero() {
                                     bail!(
-                                        "error: timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}: {e}"
+                                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
                                     );
                                 }
                                 remaining.min(std::time::Duration::from_secs(5))
