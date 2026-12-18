@@ -11,12 +11,16 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
 
-use kube_oxide::client::KubeClient;
+use kube_oxide::client::{KubeClient, TableResult};
 use kube_oxide::resource::Gvr;
 
 /// Start a mock apiserver on an ephemeral port. Returns its base URL and a
 /// receiver that yields "METHOD path" for every request it handled.
 fn mock_apiserver() -> (String, mpsc::Receiver<String>) {
+    mock_apiserver_agg(true)
+}
+
+fn mock_apiserver_agg(aggregated: bool) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -31,11 +35,20 @@ fn mock_apiserver() -> (String, mpsc::Receiver<String>) {
                 let mut parts = request.split_whitespace();
                 let method = parts.next().unwrap_or("").to_string();
                 let path = parts.next().unwrap_or("").to_string();
-                let _ = tx.send(format!("{method} {path}"));
+                let accept = request
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("accept")
+                                .then(|| value.trim().to_string())
+                        })
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send(format!("{method} {path} accept={accept}"));
 
-                let (content_type, body) = route(&method, &path);
+                let (status, content_type, body) = route(&method, &path, &accept, aggregated);
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -46,9 +59,15 @@ fn mock_apiserver() -> (String, mpsc::Receiver<String>) {
     (format!("http://{addr}"), rx)
 }
 
-fn route(method: &str, path: &str) -> (&'static str, String) {
+fn route(
+    method: &str,
+    path: &str,
+    accept: &str,
+    aggregated: bool,
+) -> (&'static str, &'static str, String) {
     if path.contains("watch=true") {
         return (
+            "200 OK",
             "application/json",
             concat!(
                 "{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"new-pod\",\"namespace\":\"default\",\"uid\":\"u9\"}}}\n",
@@ -59,21 +78,84 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
     }
     if path.contains("/configmaps") && path.contains("continue=page2") {
         return (
+            "200 OK",
             "application/json",
             r#"{"kind":"ConfigMapList","metadata":{},"items":[{"metadata":{"name":"cm-2"}}]}"#
                 .into(),
         );
     }
     if path.contains("/configmaps") {
-        return ("application/json", r#"{"kind":"ConfigMapList","metadata":{"continue":"page2","resourceVersion":"7"},"items":[{"metadata":{"name":"cm-1"}}]}"#.into());
+        return ("200 OK", "application/json", r#"{"kind":"ConfigMapList","metadata":{"continue":"page2","resourceVersion":"7"},"items":[{"metadata":{"name":"cm-1"}}]}"#.into());
+    }
+    let path_only_pre = path.split('?').next().unwrap_or(path);
+    if accept.contains("as=Table")
+        && matches!(
+            path_only_pre,
+            "/api/v1/namespaces/default/pods" | "/api/v1/namespaces/default/pods/web-abc"
+        )
+    {
+        return (
+            "200 OK",
+            "application/json",
+            r#"{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"7"},
+                "columnDefinitions":[
+                 {"name":"Name","type":"string","priority":0},
+                 {"name":"Ready","type":"string","priority":0},
+                 {"name":"Status","type":"string","priority":0},
+                 {"name":"Restarts","type":"integer","priority":0},
+                 {"name":"Age","type":"string","priority":0},
+                 {"name":"IP","type":"string","priority":1},
+                 {"name":"Node","type":"string","priority":1}],
+                "rows":[{"cells":["web-abc","1/1","Running",0,"5m","10.0.0.1","node-1"],
+                         "object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",
+                                   "metadata":{"name":"web-abc","namespace":"default",
+                                               "labels":{"app":"web"}}}}]}"#
+                .into(),
+        );
+    }
+    if path_only_pre == "/api/v1/namespaces/default/secrets" {
+        if accept.contains("as=Table") {
+            return (
+                "406 Not Acceptable",
+                "application/json",
+                r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotAcceptable","code":406,"message":"table not supported"}"#
+                    .into(),
+            );
+        }
+        return (
+            "200 OK",
+            "application/json",
+            r#"{"apiVersion":"v1","kind":"SecretList","items":[{"metadata":{"name":"s-1","namespace":"default"}}]}"#
+                .into(),
+        );
+    }
+    if aggregated && path_only_pre == "/apis" && accept.contains("APIGroupDiscoveryList") {
+        return (
+            "200 OK",
+            "application/json",
+            r#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","items":[
+              {"metadata":{"name":""},"versions":[{"version":"v1","freshness":"Current","resources":[
+                {"resource":"pods","responseKind":{"group":"","version":"v1","kind":"Pod"},"scope":"Namespaced","singularResource":"pod","verbs":["get","list","watch"],"shortNames":["po"]},
+                {"resource":"pods/log","responseKind":{"group":"","version":"v1","kind":"Pod"},"scope":"Namespaced","verbs":["get"]},
+                {"resource":"events","responseKind":{"group":"","version":"v1","kind":"Event"},"scope":"Namespaced","singularResource":"event","verbs":["get","list","watch","create"],"shortNames":["ev"]},
+                {"resource":"bindings","responseKind":{"group":"","version":"v1","kind":"Binding"},"scope":"Namespaced","singularResource":"binding","verbs":["create"]}]}]},
+              {"metadata":{"name":"authentication.k8s.io"},"versions":[{"version":"v1","freshness":"Current","resources":[
+                {"resource":"tokenreviews","responseKind":{"group":"authentication.k8s.io","version":"v1","kind":"TokenReview"},"scope":"Cluster","singularResource":"tokenreview","verbs":["create"]}]}]},
+              {"metadata":{"name":"example.com"},"versions":[{"version":"v1","freshness":"Current","resources":[
+                {"resource":"widgets","responseKind":{"group":"example.com","version":"v1","kind":"Widget"},"scope":"Namespaced","singularResource":"widget","verbs":["get","list","watch"]}]}]}
+            ]}"#
+                .into(),
+        );
     }
     let path_only = path.split('?').next().unwrap_or(path);
     match (method, path_only) {
         ("GET", "/version") => (
+            "200 OK",
             "application/json",
             r#"{"gitVersion":"v1.34.0-mock"}"#.into(),
         ),
         ("GET", "/api/v1/namespaces/default/pods") => (
+            "200 OK",
             "application/json",
             r#"{"apiVersion":"v1","kind":"PodList","items":[
                 {"apiVersion":"v1","kind":"Pod",
@@ -85,13 +167,15 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
             .into(),
         ),
         ("GET", "/api/v1/namespaces/default/pods/web-abc/log") => {
-            ("text/plain", "hello from web-abc\n".into())
+            ("200 OK", "text/plain", "hello from web-abc\n".into())
         }
         ("DELETE", "/api/v1/namespaces/default/pods/web-abc") => (
+            "200 OK",
             "application/json",
             r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.into(),
         ),
         ("PATCH", "/apis/apps/v1/namespaces/default/deployments/web") => (
+            "200 OK",
             "application/json",
             r#"{"apiVersion":"apps/v1","kind":"Deployment",
                 "metadata":{"name":"web","namespace":"default"},
@@ -99,16 +183,22 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
                 .into(),
         ),
         ("GET", "/api/v1") => (
+            "200 OK",
             "application/json",
             r#"{"kind":"APIResourceList","groupVersion":"v1","resources":[
                 {"name":"pods","namespaced":true,"kind":"Pod",
                  "verbs":["get","list","watch","delete"]},
                 {"name":"pods/log","namespaced":true,"kind":"Pod",
-                 "verbs":["get"]}
+                 "verbs":["get"]},
+                {"name":"events","namespaced":true,"kind":"Event",
+                 "verbs":["get","list","watch","create"],"shortNames":["ev"]},
+                {"name":"bindings","namespaced":true,"kind":"Binding",
+                 "verbs":["create"]}
             ]}"#
             .into(),
         ),
         ("GET", "/apis") => (
+            "200 OK",
             "application/json",
             r#"{"kind":"APIGroupList","groups":[
                 {"name":"example.com",
@@ -118,6 +208,7 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
             .into(),
         ),
         ("GET", "/apis/example.com/v1") => (
+            "200 OK",
             "application/json",
             r#"{"kind":"APIResourceList","groupVersion":"example.com/v1","resources":[
                 {"name":"widgets","namespaced":true,"kind":"Widget",
@@ -126,6 +217,7 @@ fn route(method: &str, path: &str) -> (&'static str, String) {
             .into(),
         ),
         _ => (
+            "200 OK",
             "application/json",
             r#"{"kind":"Status","apiVersion":"v1","status":"Success"}"#.into(),
         ),
@@ -257,7 +349,7 @@ async fn kill_evict_create_and_field_selector() {
     );
     assert!(
         seen.iter()
-            .any(|r| r == "POST /apis/batch/v1/namespaces/default/jobs"),
+            .any(|r| r.starts_with("POST /apis/batch/v1/namespaces/default/jobs")),
         "{seen:?}"
     );
     assert!(seen.iter().any(|r| r.contains("/eviction")), "{seen:?}");
@@ -275,4 +367,151 @@ async fn list_pagination_follows_continue() {
         .map(|i| i["metadata"]["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["cm-1", "cm-2"]);
+}
+
+#[tokio::test]
+async fn table_list_and_get_send_accept_and_parse_rows() {
+    let (url, requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let pods = Gvr::new("", "v1", "pods");
+    let TableResult::Table(table) = client
+        .list_table(&pods, Some("default"), Some("app=web"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected server-side Table");
+    };
+    assert_eq!(table.columns[0].name, "Name");
+    assert_eq!(table.columns[5].priority, 1);
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(
+        table.rows[0].cells,
+        vec!["web-abc", "1/1", "Running", "0", "5m", "10.0.0.1", "node-1"]
+    );
+    assert_eq!(table.rows[0].name, "web-abc");
+    assert_eq!(table.rows[0].namespace, "default");
+    assert_eq!(table.rows[0].labels, vec![("app".into(), "web".into())]);
+    let TableResult::Table(single) = client
+        .get_table(&pods, Some("default"), "web-abc")
+        .await
+        .unwrap()
+    else {
+        panic!("expected server-side Table for single get");
+    };
+    assert_eq!(single.rows[0].cells[0], "web-abc");
+    let seen: Vec<String> = requests.try_iter().collect();
+    assert!(
+        seen.iter()
+            .all(|r| r.contains("as=Table") && r.contains("g=meta.k8s.io") && r.contains("v=v1")),
+        "every table request must send as=Table Accept: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|r| r.contains("labelSelector=app%3Dweb")),
+        "selector must go to the server: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn table_falls_back_to_json_list() {
+    let (url, _requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    // Server ignores Accept and returns a plain list (with pagination).
+    let cms = Gvr::new("", "v1", "configmaps");
+    let TableResult::Objects(items) = client
+        .list_table(&cms, Some("default"), None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected JSON fallback objects");
+    };
+    let names: Vec<&str> = items
+        .iter()
+        .map(|i| i["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["cm-1", "cm-2"]);
+    // Server rejects Table with 406: retry as plain JSON.
+    let secrets = Gvr::new("", "v1", "secrets");
+    let TableResult::Objects(items) = client
+        .list_table(&secrets, Some("default"), None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected JSON fallback objects after 406");
+    };
+    assert_eq!(items[0]["metadata"]["name"], "s-1");
+}
+
+#[tokio::test]
+async fn aggregated_discovery_includes_non_listable_and_shortnames() {
+    let (url, requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let resources = client.discover_resources().await.unwrap();
+    let find = |name: &str| {
+        resources
+            .iter()
+            .find(|r| r.gvr.resource == name)
+            .unwrap_or_else(|| panic!("{name} missing from {resources:?}"))
+    };
+    assert_eq!(find("events").shortnames, vec!["ev".to_string()]);
+    assert_eq!(find("events").gvr.group, "");
+    assert_eq!(find("bindings").kind, "Binding");
+    assert_eq!(find("tokenreviews").verbs, vec!["create".to_string()]);
+    assert!(!find("tokenreviews").namespaced);
+    assert!(resources.iter().all(|r| !r.gvr.resource.contains('/')));
+    // One aggregated request, no per-group round trips.
+    let seen: Vec<String> = requests.try_iter().collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("APIGroupDiscoveryList"), "{seen:?}");
+    // discover() stays listable-only for resolve/tree/TUI callers.
+    let listable = client.discover().await.unwrap();
+    assert!(listable.iter().any(|(g, _, _)| g.resource == "widgets"));
+    assert!(
+        listable
+            .iter()
+            .all(|(g, _, _)| g.resource != "bindings" && g.resource != "tokenreviews")
+    );
+}
+
+#[tokio::test]
+async fn legacy_discovery_fallback_includes_non_listable_and_ev() {
+    let (url, _requests) = mock_apiserver_agg(false);
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let resources = client.discover_resources().await.unwrap();
+    let events = resources
+        .iter()
+        .find(|r| r.gvr.resource == "events")
+        .expect("core events via legacy discovery");
+    assert_eq!(events.shortnames, vec!["ev".to_string()]);
+    assert!(resources.iter().any(|r| r.gvr.resource == "bindings"));
+    assert!(resources.iter().any(|r| r.gvr.resource == "widgets"));
+}
+
+#[tokio::test]
+async fn discovery_disk_cache_avoids_second_fetch() {
+    let dir = std::env::temp_dir().join(format!(
+        "kube-oxide-discovery-cache-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: only this test reads KUBE_OXIDE_CACHE_DIR, and it
+    // removes it before returning.
+    unsafe { std::env::set_var("KUBE_OXIDE_CACHE_DIR", &dir) };
+    let (url, requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let first = client.discover_resources_cached(true).await.unwrap();
+    let fetched: Vec<String> = requests.try_iter().collect();
+    assert_eq!(fetched.len(), 1, "{fetched:?}");
+    let second = client.discover_resources_cached(true).await.unwrap();
+    let refetched: Vec<String> = requests.try_iter().collect();
+    assert!(
+        refetched.is_empty(),
+        "cache hit must not fetch: {refetched:?}"
+    );
+    assert_eq!(first.len(), second.len());
+    assert!(second.iter().any(|r| r.gvr.resource == "tokenreviews"));
+    // --cached=false bypasses the disk cache.
+    let _ = client.discover_resources_cached(false).await.unwrap();
+    assert_eq!(requests.try_iter().count(), 1);
+    unsafe { std::env::remove_var("KUBE_OXIDE_CACHE_DIR") };
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,8 +4,115 @@
 use super::*;
 use serde::Deserialize;
 
-/// Minimal kustomize: resources, namePrefix/Suffix, commonLabels,
-/// namespace, images. Full kustomize is tracked in KUBECTL_PARITY.md.
+/// Split a kustomize fieldPath: dots separate segments except inside
+/// [key=value] list selectors.
+pub(crate) fn parse_field_path(field: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for c in field.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            '.' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn selector_match(segment: &str) -> Option<(&str, &str)> {
+    segment
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split_once('=')
+}
+
+pub(crate) fn get_field_path<'a>(doc: &'a Value, field: &str) -> Option<&'a Value> {
+    let mut current = doc;
+    for segment in parse_field_path(field) {
+        current = match current {
+            Value::Array(arr) => {
+                if let Some((k, v)) = selector_match(&segment) {
+                    arr.iter().find(|item| {
+                        item.get(k).and_then(|x| x.as_str()) == Some(v)
+                            || item
+                                .pointer(&format!("/{}", k.replace('.', "/")))
+                                .and_then(|x| x.as_str())
+                                == Some(v)
+                    })?
+                } else {
+                    arr.get(segment.parse::<usize>().ok()?)?
+                }
+            }
+            Value::Object(map) => map.get(&segment)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+pub(crate) fn set_field_path(doc: &mut Value, field: &str, value: Value) {
+    let segments = parse_field_path(field);
+    if segments.is_empty() {
+        return;
+    }
+    fn descend<'a>(current: &'a mut Value, segment: &str) -> Option<&'a mut Value> {
+        match current {
+            Value::Array(arr) => {
+                if let Some((k, v)) = selector_match(segment) {
+                    arr.iter_mut()
+                        .find(|item| item.get(k).and_then(|x| x.as_str()) == Some(v))
+                } else {
+                    segment
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(move |i| arr.get_mut(i))
+                }
+            }
+            Value::Object(map) => Some(map.entry(segment.to_string()).or_insert_with(|| json!({}))),
+            _ => None,
+        }
+    }
+    let mut current = doc;
+    for segment in &segments[..segments.len() - 1] {
+        match descend(current, segment) {
+            Some(next) => current = next,
+            None => return,
+        }
+    }
+    let last = &segments[segments.len() - 1];
+    match current {
+        Value::Array(arr) => {
+            if let Some((k, v)) = selector_match(last) {
+                if let Some(item) = arr
+                    .iter_mut()
+                    .find(|item| item.get(k).and_then(|x| x.as_str()) == Some(v))
+                {
+                    *item = value;
+                }
+            } else if let Ok(i) = last.parse::<usize>()
+                && let Some(item) = arr.get_mut(i)
+            {
+                *item = value;
+            }
+        }
+        Value::Object(map) => {
+            map.insert(last.clone(), value);
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let mut visited = std::collections::HashSet::new();
@@ -78,7 +185,7 @@ pub(crate) fn kustomize_build_inner(
                     }
                     if let Some(labels) = comp_kust.get("commonLabels").and_then(|v| v.as_object())
                     {
-                        component_labels.push(json!({"pairs": labels, "includeSelectors": true}));
+                        component_labels.push(json!({"pairs": labels, "includeSelectors": true, "includeTemplates": true}));
                     }
                     if let Some(labels) = comp_kust.get("labels").and_then(|v| v.as_array()) {
                         component_labels.extend(labels.iter().cloned());
@@ -119,6 +226,18 @@ pub(crate) fn kustomize_build_inner(
     let namespace = kust.get("namespace").and_then(|v| v.as_str());
     let common_labels = kust.get("commonLabels").and_then(|v| v.as_object());
     let images = kust.get("images").and_then(|v| v.as_array());
+    // Name mapping for reference rewriting after prefix/suffix.
+    let name_mapping: Vec<(String, String)> = if prefix.is_empty() && suffix.is_empty() {
+        Vec::new()
+    } else {
+        docs.iter()
+            .filter_map(|doc| {
+                doc.pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| (n.to_string(), format!("{prefix}{n}{suffix}")))
+            })
+            .collect()
+    };
     for doc in &mut docs {
         if let Some(name) = doc
             .pointer("/metadata/name")
@@ -154,7 +273,7 @@ pub(crate) fn kustomize_build_inner(
             let include_templates = label_set
                 .get("includeTemplates")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             if let Some(pairs) = label_set.get("pairs").and_then(|v| v.as_object()) {
                 for (k, v) in pairs {
                     doc["metadata"]["labels"][k] = v.clone();
@@ -205,7 +324,10 @@ pub(crate) fn kustomize_build_inner(
                                     map.insert(
                                         "image".into(),
                                         Value::String(match (digest, new_tag) {
-                                            (Some(digest), _) => {
+                                            (Some(digest), Some(tag)) => {
+                                                format!("{new_name}:{tag}@{digest}")
+                                            }
+                                            (Some(digest), None) => {
                                                 format!("{new_name}@{digest}")
                                             }
                                             (None, Some(tag)) => format!("{new_name}:{tag}"),
@@ -224,6 +346,51 @@ pub(crate) fn kustomize_build_inner(
                 }
             }
             rewrite_images(doc, images);
+        }
+    }
+    if !name_mapping.is_empty() {
+        fn rewrite_name_refs(value: &mut Value, mapping: &[(String, String)]) {
+            match value {
+                Value::Object(map) => {
+                    for (key, v) in map.iter_mut() {
+                        match key.as_str() {
+                            "configMap" | "secret" | "configMapRef" | "secretRef"
+                            | "configMapKeyRef" | "secretKeyRef" => {
+                                if let Some(Value::String(name)) = v.get_mut("name") {
+                                    for (old, new) in mapping {
+                                        if name == old {
+                                            *name = new.clone();
+                                        }
+                                    }
+                                }
+                                if let Some(Value::String(name)) = v.get_mut("secretName") {
+                                    for (old, new) in mapping {
+                                        if name == old {
+                                            *name = new.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            "secretName" | "configMapName" | "serviceAccountName" | "claimName" => {
+                                if let Value::String(name) = v {
+                                    for (old, new) in mapping {
+                                        if name == old {
+                                            *name = new.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        rewrite_name_refs(v, mapping);
+                    }
+                }
+                Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_name_refs(v, mapping)),
+                _ => {}
+            }
+        }
+        for doc in &mut docs {
+            rewrite_name_refs(doc, &name_mapping);
         }
     }
     let mut generated_names: Vec<(String, String)> = Vec::new();
@@ -403,10 +570,7 @@ pub(crate) fn kustomize_build_inner(
                             .unwrap_or(true)
                             && name.map(|n| obj_name(doc).contains(n)).unwrap_or(true)
                     })
-                    .and_then(|doc| {
-                        let pointer = format!("/{}", field.replace('.', "/"));
-                        doc.pointer(&pointer).cloned()
-                    })
+                    .and_then(|doc| get_field_path(doc, field).cloned())
             });
             if let (Some(value), Some(targets)) = (
                 source_value,
@@ -434,12 +598,7 @@ pub(crate) fn kustomize_build_inner(
                                 if field.trim().is_empty() {
                                     continue;
                                 }
-                                let segments: Vec<&str> = field.split('.').collect();
-                                let mut current: &mut Value = doc;
-                                for segment in &segments[..segments.len() - 1] {
-                                    current = &mut current[segment.to_string()];
-                                }
-                                current[segments[segments.len() - 1].to_string()] = value.clone();
+                                set_field_path(doc, field, value.clone());
                             }
                         }
                     }
@@ -527,7 +686,16 @@ pub(crate) fn kustomize_build_inner(
                             .map(|n| obj_name(doc).contains(n))
                             .unwrap_or(true));
                 if matches(doc) && identity_ok {
+                    let saved_name = doc
+                        .pointer("/metadata/name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
                     strategic_merge(doc, &patch_doc);
+                    // A strategic-merge patch names its target; it must
+                    // not clobber a namePrefix/nameSuffix already applied.
+                    if let Some(saved) = saved_name {
+                        doc["metadata"]["name"] = Value::String(saved);
+                    }
                 }
             }
         }
@@ -842,6 +1010,40 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
     if matches!(kind, "job" | "cronjob" | "cj") && !opts.after_dashdash.is_empty() {
         container["command"] = json!(opts.after_dashdash);
     }
+    // create job NAME --from=cronjob/CJ: copy the CronJob's jobTemplate.
+    if kind == "job"
+        && let Some(from) = opts.flag("--from")
+    {
+        let cj_name = from
+            .strip_prefix("cronjob/")
+            .or_else(|| from.strip_prefix("cj/"))
+            .ok_or_else(|| anyhow::anyhow!("error: --from must be cronjob/<name>"))?;
+        let def = resolve_def(&client, "cronjobs").await?;
+        let ns = scope_ns(opts, &def).map(|s| s.to_string());
+        let cj = client.get(&def.gvr, ns.as_deref(), cj_name).await?;
+        let spec = cj
+            .pointer("/spec/jobTemplate/spec")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("error: cronjob {cj_name} has no jobTemplate"))?;
+        let obj = json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": name, "annotations": {"cronjob.kubernetes.io/instantiate": "manual"}},
+            "spec": spec
+        });
+        let job_def = resolve_def(&client, "jobs").await?;
+        let created = create_maybe_dry(opts, &client, &job_def, ns.as_deref(), obj).await?;
+        result_line(
+            &job_def,
+            &created,
+            if opts.dry_run.is_some() {
+                "created (dry run)"
+            } else {
+                "created"
+            },
+            opts,
+        );
+        return Ok(());
+    }
     let (resource, obj) = match kind {
         "deployment" | "deploy" => (
             "deployments",
@@ -887,8 +1089,15 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
                 };
                 ports.push(json!({"port": p, "targetPort": target, "protocol": "TCP"}));
             }
-            if ports.is_empty() {
+            if ports.is_empty() && svc_subtype != "externalname" {
                 ports.push(json!({"port": port, "targetPort": port}));
+            }
+            if let Some(node_port) = opts.flag("--node-port").and_then(|v| v.parse::<i64>().ok()) {
+                if let Some(first) = ports.first_mut() {
+                    first["nodePort"] = json!(node_port);
+                } else {
+                    ports.push(json!({"port": port, "targetPort": port, "nodePort": node_port}));
+                }
             }
             let svc_type = match svc_subtype.as_str() {
                 "nodeport" => "NodePort",
@@ -896,7 +1105,10 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
                 "externalname" => "ExternalName",
                 _ => "ClusterIP",
             };
-            let mut spec = json!({"type": svc_type, "selector": {"app": name}, "ports": ports});
+            let mut spec = json!({"type": svc_type, "selector": {"app": name}});
+            if !ports.is_empty() {
+                spec["ports"] = json!(ports);
+            }
             if svc_subtype == "externalname" {
                 spec["externalName"] = json!(opts.flag("--external-name").unwrap_or_default());
                 if let Some(map) = spec.as_object_mut() {

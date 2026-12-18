@@ -10,8 +10,7 @@ pub(crate) async fn helm_releases(
     let def = resolve_def(client, "secrets").await?;
     let secrets = client
         .list_label_selector(&def.gvr, namespace, "owner=helm")
-        .await
-        .unwrap_or_default();
+        .await?;
     let mut releases = Vec::new();
     for secret in secrets {
         let data = secret
@@ -150,12 +149,16 @@ pub(crate) fn parse_set_value(raw: &str) -> Value {
 
 pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
     let mut values = json!({});
-    // -f is parsed into opts.filename by the global parser.
-    for file in opts
-        .flag_all("--values")
-        .into_iter()
-        .chain(opts.filename.iter().cloned())
-    {
+    // -f/--values in CLI order (later files win).
+    let files = if opts.ordered_values.is_empty() {
+        opts.flag_all("--values")
+            .into_iter()
+            .chain(opts.filename.iter().cloned())
+            .collect::<Vec<_>>()
+    } else {
+        opts.ordered_values.clone()
+    };
+    for file in files {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
         let overlay: Value = serde_yaml_ng::from_str(&text)?;
@@ -281,6 +284,119 @@ pub(crate) fn resource_policy_keep(object: &Value) -> bool {
         == Some("keep")
 }
 
+/// Stamp Helm ownership metadata on a regular (non-hook) resource,
+/// matching upstream Helm: hooks are created without it, since they
+/// are not tracked as part of the release. Existing labels and
+/// annotations are preserved; the ownership keys are overwritten.
+pub(crate) fn stamp_ownership(object: &mut Value, release_name: &str, release_namespace: &str) {
+    if !hook_events(object).is_empty() {
+        return;
+    }
+    if !object["metadata"].is_object() {
+        object["metadata"] = json!({});
+    }
+    if !object["metadata"]["labels"].is_object() {
+        object["metadata"]["labels"] = json!({});
+    }
+    if !object["metadata"]["annotations"].is_object() {
+        object["metadata"]["annotations"] = json!({});
+    }
+    object["metadata"]["labels"]["app.kubernetes.io/managed-by"] = json!("Helm");
+    object["metadata"]["annotations"]["meta.helm.sh/release-name"] = json!(release_name);
+    object["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = json!(release_namespace);
+}
+
+/// Namespace to address an object in: its own metadata.namespace,
+/// falling back to the release namespace for namespaced resources
+/// that do not carry one (the common case in rendered manifests).
+/// Cluster-scoped resources have no namespace.
+pub(crate) fn object_namespace(
+    object: &Value,
+    namespaced: bool,
+    release_namespace: &str,
+) -> Option<String> {
+    if !namespaced {
+        return None;
+    }
+    Some(
+        object
+            .pointer("/metadata/namespace")
+            .and_then(|v| v.as_str())
+            .unwrap_or(release_namespace)
+            .to_string(),
+    )
+}
+
+/// `--atomic` implies `--wait` in Helm.
+pub(crate) fn wait_enabled(wait: bool, atomic: bool) -> bool {
+    wait || atomic
+}
+
+/// Parse a Helm `--timeout` value (plain seconds, or an s/m/h
+/// suffix) into seconds; anything unparsable keeps Helm's 5m default.
+pub(crate) fn parse_timeout_secs(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 300;
+    };
+    let (digits, multiplier) = match raw.chars().last() {
+        Some('s') => (&raw[..raw.len() - 1], 1),
+        Some('m') => (&raw[..raw.len() - 1], 60),
+        Some('h') => (&raw[..raw.len() - 1], 3600),
+        _ => (raw, 1),
+    };
+    digits
+        .parse::<u64>()
+        .map(|v| v.saturating_mul(multiplier))
+        .unwrap_or(300)
+}
+
+/// Identity of a manifest object for rollback bookkeeping. The
+/// namespace falls back to the release namespace so a rendered
+/// object without metadata.namespace matches its stored-manifest
+/// counterpart.
+pub(crate) fn object_key(object: &Value, release_namespace: &str) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        object
+            .get("apiVersion")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        object.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+        object
+            .pointer("/metadata/namespace")
+            .and_then(|v| v.as_str())
+            .unwrap_or(release_namespace),
+        object
+            .pointer("/metadata/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    )
+}
+
+/// Objects an atomic rollback must delete: everything created by a
+/// failed install, or — on a failed upgrade — only the created
+/// objects that were not part of the previous revision (the rest
+/// are restored by re-applying the previous manifest).
+/// `helm.sh/resource-policy: keep` objects always survive.
+pub(crate) fn rollback_deletions(
+    created: &[Value],
+    previous: Option<&[Value]>,
+    release_namespace: &str,
+) -> Vec<Value> {
+    let previous_keys: std::collections::HashSet<String> = previous
+        .unwrap_or_default()
+        .iter()
+        .map(|object| object_key(object, release_namespace))
+        .collect();
+    created
+        .iter()
+        .rev()
+        .filter(|object| !resource_policy_keep(object))
+        .filter(|object| !previous_keys.contains(&object_key(object, release_namespace)))
+        .cloned()
+        .collect()
+}
+
 /// Phase ordering for install/upgrade apply: pre-hooks, regular
 /// resources, post-hooks. Other hooks (test/delete/rollback) are
 /// filtered out by `hook_runs_for` before sorting matters.
@@ -354,11 +470,10 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
             if doc.is_empty() {
                 continue;
             }
-            if let Ok(value) = serde_yaml_ng::from_str::<Value>(doc) {
-                if value.is_object() && value.get("kind").is_some() {
+            if let Ok(value) = serde_yaml_ng::from_str::<Value>(doc)
+                && value.is_object() && value.get("kind").is_some() {
                     objects.push(value);
                 }
-            }
         }
     }
     objects
@@ -384,8 +499,8 @@ pub(crate) async fn helm_load_chart_ref(
         return crate::helm::load_chart(path);
     }
     // repo/chart form: resolve from cached index, download tgz
-    if let Some((repo, chart_name)) = chart_ref.split_once('/') {
-        if valid_name(repo) && valid_name(chart_name) {
+    if let Some((repo, chart_name)) = chart_ref.split_once('/')
+        && valid_name(repo) && valid_name(chart_name) {
             let cache = helm_cache_dir();
             let index_text = std::fs::read_to_string(cache.join(format!("{repo}-index.yaml")))
                 .map_err(|_| {
@@ -454,7 +569,6 @@ pub(crate) async fn helm_load_chart_ref(
             }
             return crate::helm::load_chart(&tmp);
         }
-    }
     crate::helm::load_chart(path)
 }
 
@@ -524,6 +638,93 @@ pub(crate) async fn helm_prune(
                 });
             let _ = client.delete(&def.gvr, obj_ns, name).await;
         }
+    }
+}
+
+/// Undo a failed `--atomic` install/upgrade. With no previous
+/// revision (install), the objects created by this run are deleted.
+/// With a previous revision (upgrade), its manifest is re-applied
+/// to restore the prior state and created objects that were not in
+/// it are deleted. Best effort: every step is attempted and the
+/// first error is returned.
+pub(crate) async fn helm_atomic_rollback(
+    client: &crate::client::KubeClient,
+    created: &[Value],
+    previous: Option<&Value>,
+    release_name: &str,
+    namespace: &str,
+) -> Result<()> {
+    let previous_objects = previous.map(|prev| {
+        helm_apply_manifests(&[(
+            "manifest".into(),
+            prev.get("manifest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )])
+    });
+    let mut first_error: Option<anyhow::Error> = None;
+    if let Some(objects) = &previous_objects {
+        for mut object in objects.iter().cloned() {
+            if !hook_events(&object).is_empty() {
+                continue;
+            }
+            let result = async {
+                let def = def_for_object(client, &object).await?;
+                if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+                    object["metadata"]["namespace"] = json!(namespace);
+                }
+                stamp_ownership(&mut object, release_name, namespace);
+                let name = object
+                    .pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let obj_ns = object_namespace(&object, def.namespaced, namespace);
+                match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+                    Ok(existing_obj) => {
+                        object["metadata"]["resourceVersion"] = existing_obj
+                            .pointer("/metadata/resourceVersion")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        client
+                            .replace(&def.gvr, obj_ns.as_deref(), &name, object)
+                            .await?;
+                    }
+                    Err(_) => {
+                        client.create(&def.gvr, obj_ns.as_deref(), object).await?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+    }
+    for object in rollback_deletions(created, previous_objects.as_deref(), namespace) {
+        let result = async {
+            let def = def_for_object(client, &object).await?;
+            let name = object
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let obj_ns = object_namespace(&object, def.namespaced, namespace);
+            client.delete(&def.gvr, obj_ns.as_deref(), name).await
+        }
+        .await;
+        if let Err(error) = result
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -807,53 +1008,118 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             }
-            let mut apply_objects = helm_apply_manifests(&manifests);
-            sort_apply_objects(&mut apply_objects);
-            for mut object in apply_objects {
-                // test/delete/rollback hooks do not run on install/upgrade
-                if !hook_runs_for(&object, &sub) {
-                    continue;
-                }
-                let def = def_for_object(&client, &object).await?;
-                if hook_delete_policies(&object)
-                    .iter()
-                    .any(|p| p == "before-hook-creation")
-                {
+            // --atomic implies --wait; on apply failure or wait
+            // timeout the release is rolled back (install: delete
+            // what was created; upgrade: restore the previous
+            // revision) instead of being left half-applied.
+            let atomic = opts.has("--atomic");
+            let mut created: Vec<Value> = Vec::new();
+            let apply_and_wait = async {
+                let mut apply_objects = helm_apply_manifests(&manifests);
+                sort_apply_objects(&mut apply_objects);
+                for mut object in apply_objects {
+                    // test/delete/rollback hooks do not run on install/upgrade
+                    if !hook_runs_for(&object, &sub) {
+                        continue;
+                    }
+                    let def = def_for_object(&client, &object).await?;
+                    if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+                        object["metadata"]["namespace"] = json!(namespace);
+                    }
+                    stamp_ownership(&mut object, &release_name, &namespace);
                     let name = object
                         .pointer("/metadata/name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let _ = client.delete(&def.gvr, Some(&namespace), name).await;
-                }
-                if def.namespaced && object.pointer("/metadata/namespace").is_none() {
-                    object["metadata"]["namespace"] = json!(namespace);
-                }
-                let name = object
-                    .pointer("/metadata/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let obj_ns = object
-                    .pointer("/metadata/namespace")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-                    Ok(existing_obj) => {
-                        let mut updated = object.clone();
-                        updated["metadata"]["resourceVersion"] = existing_obj
-                            .pointer("/metadata/resourceVersion")
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        client
-                            .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
-                            .await?;
+                        .unwrap_or("")
+                        .to_string();
+                    let obj_ns = object_namespace(&object, def.namespaced, &namespace);
+                    if hook_delete_policies(&object)
+                        .iter()
+                        .any(|p| p == "before-hook-creation")
+                    {
+                        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
                     }
-                    Err(_) => {
-                        client
-                            .create(&def.gvr, obj_ns.as_deref(), object.clone())
-                            .await?;
+                    match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+                        Ok(existing_obj) => {
+                            let mut updated = object.clone();
+                            updated["metadata"]["resourceVersion"] = existing_obj
+                                .pointer("/metadata/resourceVersion")
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            client
+                                .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
+                                .await?;
+                        }
+                        Err(_) => {
+                            client
+                                .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                                .await?;
+                            // Hooks are not tracked as part of the
+                            // release, so atomic rollback leaves
+                            // them to their delete policy.
+                            if hook_events(&object).is_empty() {
+                                created.push(object.clone());
+                            }
+                        }
                     }
                 }
+                if wait_enabled(opts.has("--wait"), atomic) {
+                    let timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                    loop {
+                        let mut ready = true;
+                        for object in helm_apply_manifests(&manifests) {
+                            if object.get("kind").and_then(|v| v.as_str()) != Some("Deployment")
+                                || !hook_events(&object).is_empty()
+                            {
+                                continue;
+                            }
+                            let name = object
+                                .pointer("/metadata/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let def = def_for_object(&client, &object).await?;
+                            let obj_ns = object_namespace(&object, def.namespaced, &namespace);
+                            let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
+                            let want = live
+                                .pointer("/spec/replicas")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1);
+                            let have = live
+                                .pointer("/status/readyReplicas")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            if have < want {
+                                ready = false;
+                            }
+                        }
+                        if ready {
+                            break;
+                        }
+                        if std::time::Instant::now() > deadline {
+                            bail!("Error: timed out waiting for the condition");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            if let Err(error) = apply_and_wait.await {
+                if atomic {
+                    let previous = if sub == "upgrade" {
+                        latest.as_ref()
+                    } else {
+                        None
+                    };
+                    if let Err(rollback_error) =
+                        helm_atomic_rollback(&client, &created, previous, &release_name, &namespace)
+                            .await
+                    {
+                        bail!("{error} (atomic rollback also failed: {rollback_error})");
+                    }
+                }
+                return Err(error);
             }
             // prune resources removed since the previous revision
             if let Some(prev) = &latest {
@@ -889,56 +1155,6 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 "notes": notes,
                 "hooks": hook_entries,
             });
-            if opts.has("--wait") {
-                let timeout = opts
-                    .flag("--timeout")
-                    .and_then(|v| v.trim_end_matches('s').parse::<u64>().ok())
-                    .unwrap_or(300);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-                loop {
-                    let mut ready = true;
-                    for object in helm_apply_manifests(&manifests) {
-                        if object.get("kind").and_then(|v| v.as_str()) != Some("Deployment") {
-                            continue;
-                        }
-                        let name = object
-                            .pointer("/metadata/name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let def = def_for_object(&client, &object).await?;
-                        let live = client.get(&def.gvr, Some(&namespace), name).await?;
-                        let want = live
-                            .pointer("/spec/replicas")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(1);
-                        let have = live
-                            .pointer("/status/readyReplicas")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        if have < want {
-                            ready = false;
-                        }
-                    }
-                    if ready {
-                        break;
-                    }
-                    if std::time::Instant::now() > deadline {
-                        if opts.has("--atomic") {
-                            for object in helm_apply_manifests(&manifests).iter().rev() {
-                                if let Ok(def) = def_for_object(&client, object).await {
-                                    let name = object
-                                        .pointer("/metadata/name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    let _ = client.delete(&def.gvr, Some(&namespace), name).await;
-                                }
-                            }
-                        }
-                        bail!("Error: timed out waiting for the condition");
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-            }
             helm_store_release(&client, &release).await?;
             println!("NAME: {release_name}");
             println!("LAST DEPLOYED: {}", chrono_now());
@@ -967,6 +1183,14 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 println!("release \"{release_name}\" uninstalled (dry run)");
                 return Ok(());
             }
+            // Rendered manifests usually carry no
+            // metadata.namespace; namespaced resources live in the
+            // release namespace.
+            let release_namespace = latest
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&namespace)
+                .to_string();
             for object in objects.iter().rev() {
                 if resource_policy_keep(object) {
                     continue;
@@ -976,10 +1200,8 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         .pointer("/metadata/name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let obj_ns = object
-                        .pointer("/metadata/namespace")
-                        .and_then(|v| v.as_str());
-                    let _ = client.delete(&def.gvr, obj_ns, name).await;
+                    let obj_ns = object_namespace(object, def.namespaced, &release_namespace);
+                    let _ = client.delete(&def.gvr, obj_ns.as_deref(), name).await;
                 }
             }
             if opts.has("--keep-history") {
@@ -997,7 +1219,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     let _ = client
                         .delete(
                             &def.gvr,
-                            Some(&namespace),
+                            Some(&release_namespace),
                             &format!("sh.helm.release.v1.{release_name}.v{version}"),
                         )
                         .await;
@@ -1027,6 +1249,12 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 .collect();
             names.sort();
             names.dedup();
+            if opts.has("--short") || opts.rest.iter().any(|a| a == "-q") {
+                for name in &names {
+                    println!("{name}");
+                }
+                return Ok(());
+            }
             let mut rows = Vec::new();
             for name in names {
                 if let Some(release) = helm_latest(&releases, &name) {
@@ -1287,15 +1515,13 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 if def.namespaced && object.pointer("/metadata/namespace").is_none() {
                     object["metadata"]["namespace"] = json!(namespace);
                 }
+                stamp_ownership(&mut object, &release_name, &namespace);
                 let name = object
                     .pointer("/metadata/name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let obj_ns = object
-                    .pointer("/metadata/namespace")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                let obj_ns = object_namespace(&object, def.namespaced, &namespace);
                 match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
                     Ok(existing_obj) => {
                         object["metadata"]["resourceVersion"] = existing_obj
@@ -1599,9 +1825,15 @@ pub(crate) fn helm_config_dir() -> std::path::PathBuf {
 }
 
 pub(crate) fn helm_cache_dir() -> std::path::PathBuf {
-    std::env::var("HELM_CACHE_HOME")
-        .map(|d| std::path::PathBuf::from(d).join("repository"))
-        .unwrap_or_else(|_| helm_config_dir().join("repository"))
+    if let Ok(dir) = std::env::var("HELM_CACHE_HOME") {
+        return std::path::PathBuf::from(dir).join("repository");
+    }
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
+        });
+    base.join("helm/repository")
 }
 
 pub(crate) fn helm_data_dir() -> std::path::PathBuf {
@@ -1657,7 +1889,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             let _: Value = serde_yaml_ng::from_str(&index).map_err(|_| {
                 anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
             })?;
-            let cache = dir.join("repository");
+            let cache = helm_cache_dir();
             std::fs::create_dir_all(&cache)?;
             std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
             let list = repos["repositories"].as_array_mut().unwrap();
@@ -1700,7 +1932,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         "update" => {
-            let cache = dir.join("repository");
+            let cache = helm_cache_dir();
             std::fs::create_dir_all(&cache)?;
             println!("Hang tight while we grab the latest from your chart repositories...");
             if let Some(list) = repos["repositories"].as_array() {
@@ -1938,5 +2170,116 @@ mod hook_tests {
     fn crd_install_only() {
         assert_eq!(crd_action(false), "create");
         assert_eq!(crd_action(true), "skip-existing");
+    }
+
+    #[test]
+    fn ownership_stamp_regular_not_hook() {
+        let mut regular = json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "cm", "labels": {"app": "x"},
+                         "annotations": {"note": "y"}}
+        });
+        stamp_ownership(&mut regular, "rel", "team-a");
+        assert_eq!(
+            regular.pointer("/metadata/labels/app.kubernetes.io~1managed-by"),
+            Some(&json!("Helm"))
+        );
+        assert_eq!(
+            regular.pointer("/metadata/labels/app"),
+            Some(&json!("x")),
+            "existing labels preserved"
+        );
+        assert_eq!(
+            regular.pointer("/metadata/annotations/meta.helm.sh~1release-name"),
+            Some(&json!("rel"))
+        );
+        assert_eq!(
+            regular.pointer("/metadata/annotations/meta.helm.sh~1release-namespace"),
+            Some(&json!("team-a"))
+        );
+        assert_eq!(
+            regular.pointer("/metadata/annotations/note"),
+            Some(&json!("y")),
+            "existing annotations preserved"
+        );
+        // No metadata/labels/annotations at all yet.
+        let mut bare = json!({"kind": "Secret", "metadata": {"name": "s"}});
+        stamp_ownership(&mut bare, "rel", "team-a");
+        assert_eq!(
+            bare.pointer("/metadata/annotations/meta.helm.sh~1release-name"),
+            Some(&json!("rel"))
+        );
+        // Hooks are not stamped, matching upstream Helm.
+        let mut hook = obj("job", json!({"helm.sh/hook": "pre-install"}));
+        stamp_ownership(&mut hook, "rel", "team-a");
+        assert!(hook.pointer("/metadata/labels").is_none());
+        assert!(
+            hook.pointer("/metadata/annotations/meta.helm.sh~1release-name")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn object_namespace_falls_back_to_release() {
+        let no_ns = json!({"kind": "ConfigMap", "metadata": {"name": "cm"}});
+        assert_eq!(
+            object_namespace(&no_ns, true, "team-a"),
+            Some("team-a".into())
+        );
+        let own_ns = json!({"kind": "ConfigMap",
+                            "metadata": {"name": "cm", "namespace": "other"}});
+        assert_eq!(
+            object_namespace(&own_ns, true, "team-a"),
+            Some("other".into())
+        );
+        let cluster = json!({"kind": "ClusterRole", "metadata": {"name": "cr"}});
+        assert_eq!(object_namespace(&cluster, false, "team-a"), None);
+    }
+
+    #[test]
+    fn atomic_implies_wait_and_timeout_parsing() {
+        assert!(wait_enabled(false, true));
+        assert!(wait_enabled(true, false));
+        assert!(!wait_enabled(false, false));
+        assert_eq!(parse_timeout_secs(None), 300);
+        assert_eq!(parse_timeout_secs(Some("45")), 45);
+        assert_eq!(parse_timeout_secs(Some("45s")), 45);
+        assert_eq!(parse_timeout_secs(Some("5m")), 300);
+        assert_eq!(parse_timeout_secs(Some("1h")), 3600);
+        assert_eq!(parse_timeout_secs(Some("bogus")), 300);
+    }
+
+    #[test]
+    fn rollback_deletions_install_vs_upgrade() {
+        let cm = |name: &str| {
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                   "metadata": {"name": name}})
+        };
+        let created = vec![cm("a"), cm("b")];
+        // Install: everything created is deleted, newest first.
+        let names: Vec<String> = rollback_deletions(&created, None, "team-a")
+            .iter()
+            .map(|o| {
+                o.pointer("/metadata/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, vec!["b", "a"]);
+        // Upgrade: objects that were in the previous revision are
+        // restored by re-applying it, not deleted — even when the
+        // previous manifest carries an explicit namespace and the
+        // created object relied on the release-namespace fallback.
+        let previous = vec![json!({"apiVersion": "v1", "kind": "ConfigMap",
+                                   "metadata": {"name": "a", "namespace": "team-a"}})];
+        let deletions = rollback_deletions(&created, Some(&previous), "team-a");
+        assert_eq!(deletions.len(), 1);
+        assert_eq!(deletions[0].pointer("/metadata/name"), Some(&json!("b")));
+        // resource-policy: keep survives either way.
+        let kept = vec![json!({"apiVersion": "v1", "kind": "ConfigMap",
+                               "metadata": {"name": "keep",
+                                            "annotations": {"helm.sh/resource-policy": "keep"}}})];
+        assert!(rollback_deletions(&kept, None, "team-a").is_empty());
     }
 }

@@ -21,6 +21,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 pub async fn run() -> Result<()> {
+    // Before anything can open a TLS connection; in a `fips` build
+    // this installs the aws-lc-rs provider and asserts FIPS mode.
+    crate::crypto::install_crypto_provider()?;
     let cli = Cli::parse();
     match cli.subcommand {
         Some(Sub::Kubectl { ref args }) => {
@@ -84,12 +87,25 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
     } else {
         Some(KubeClient::connect(cli).await?)
     };
+    // Effective read-only: --write overrides config, --readonly or
+    // config readOnly otherwise (#45).
+    let readonly = if cli.write {
+        false
+    } else if cli.readonly {
+        true
+    } else {
+        cfg.read_only
+    };
+    let is_mcp = matches!(cli.subcommand, Some(Sub::Mcp));
     let agent = crate::agent::Agent {
         client,
         demo: cli.demo,
         write: cli.write,
+        readonly,
         aliases: cfg.aliases.clone(),
-        show_secrets: cli.show_secrets && !cli.readonly,
+        // CLI --show-secrets is explicit; MCP additionally needs
+        // --write, and read-only always redacts (#45).
+        show_secrets: cli.show_secrets && !readonly && (!is_mcp || cli.write),
     };
     let ns = if cli.all_namespaces {
         None
@@ -257,6 +273,40 @@ fn print_table(value: &serde_json::Value) {
             })
             .collect();
         render(headers, rows);
+    } else if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
+        // Describe carries an events array too; checking events
+        // first dropped the description text (#52).
+        // Clean per line: clean_text strips newlines too.
+        for line in text.lines() {
+            println!("{}", crate::ui::clean_text(line));
+        }
+        if let Some(events) = arr("events").filter(|e| !e.is_empty()) {
+            println!();
+            println!("Events:");
+            let headers = ["TYPE", "REASON", "COUNT", "LAST SEEN", "MESSAGE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let rows = events
+                .iter()
+                .map(|e| {
+                    vec![
+                        cell(e.get("type")),
+                        cell(e.get("reason")),
+                        crate::resource::event_count(e)
+                            .map(|c| c.to_string())
+                            .unwrap_or_default(),
+                        crate::resource::event_last_seen(e)
+                            .unwrap_or_default()
+                            .to_string(),
+                        crate::resource::event_message(e)
+                            .map(crate::ui::clean_text)
+                            .unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            render(headers, rows);
+        }
     } else if let Some(events) = arr("events") {
         let headers = [
             "NAMESPACE",
@@ -336,8 +386,6 @@ fn print_table(value: &serde_json::Value) {
         for line in lines {
             println!("{}", cell(Some(line)));
         }
-    } else if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
-        println!("{}", crate::ui::clean_text(text));
     } else if let Some(obj) = value.as_object() {
         // pulse / get / misc: key-value table, nested flattened one level.
         let mut rows = Vec::new();

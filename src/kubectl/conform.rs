@@ -23,11 +23,10 @@ pub(crate) fn validate_schema_depth(
     if depth > 100 {
         return errors;
     }
-    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array()) {
-        if !allowed.contains(value) {
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array())
+        && !allowed.contains(value) {
             errors.push(format!("{path}: value not in enum"));
         }
-    }
     if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
         let key = reference.trim_start_matches("#/definitions/");
         if let Some(def) = definitions.get(key) {
@@ -231,21 +230,19 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             }
-            if let Some(meta) = manifest.get("metadata") {
-                if !meta.is_object() {
+            if let Some(meta) = manifest.get("metadata")
+                && !meta.is_object() {
                     schema_errors.push("metadata must be object".into());
                 }
-            }
             match kind {
                 "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
                     if manifest.pointer("/spec/template").is_none() {
                         schema_errors.push("spec.template required".into());
                     }
-                    if let Some(r) = manifest.pointer("/spec/replicas") {
-                        if !r.is_u64() {
+                    if let Some(r) = manifest.pointer("/spec/replicas")
+                        && !r.is_u64() {
                             schema_errors.push("spec.replicas must be non-negative integer".into());
                         }
-                    }
                 }
                 "Pod" => {
                     if manifest
@@ -267,11 +264,10 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
                 }
                 "ConfigMap" | "Secret" => {
                     for f in ["data", "stringData", "binaryData"] {
-                        if let Some(d) = manifest.get(f) {
-                            if !d.is_object() {
+                        if let Some(d) = manifest.get(f)
+                            && !d.is_object() {
                                 schema_errors.push(format!("{f} must be object"));
                             }
-                        }
                     }
                 }
                 _ => {}
@@ -364,6 +360,7 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                     _ if arg.starts_with("--filename=") => {
                         files.push(arg["--filename=".len()..].to_string());
                     }
+                    "-" => files.push("-".into()),
                     _ if arg.starts_with('-') => {
                         bail!("error: unknown flag {arg} for kubecm merge");
                     }
@@ -416,7 +413,14 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                 name
             }
             for file in &files {
-                let text = std::fs::read_to_string(file)?;
+                let text = if file == "-" {
+                    use std::io::Read;
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(file)?
+                };
                 let value: Value = serde_yaml_ng::from_str(&text)?;
                 if !value.is_object() {
                     bail!("error: {file} is not a kubeconfig mapping");

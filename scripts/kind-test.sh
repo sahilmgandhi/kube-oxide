@@ -2,6 +2,7 @@
 # Manual integration test against a kind cluster (no GitHub Actions).
 # Requires: docker, kind, kubectl, cargo.
 set -euo pipefail
+cd "$(dirname "$0")/.."
 CLUSTER="${CLUSTER:-kube-oxide-test}"
 CTX="kind-$CLUSTER"
 kind create cluster --name "$CLUSTER" --wait 120s

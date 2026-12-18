@@ -267,7 +267,7 @@ pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: 
             }
         }
     }
-    let render = |cells: &[String]| {
+    let render = |cells: &[String], is_header: bool| {
         let color = std::env::var_os("NO_COLOR").is_none()
             && std::env::var("KUBECTL_OXIDE_COLOR")
                 .map(|v| !v.is_empty() && v != "0" && v != "false")
@@ -279,13 +279,17 @@ pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: 
                 if !color {
                     return clean;
                 }
+                if is_header {
+                    return format!("\x1b[1;36m{clean}\x1b[0m");
+                }
                 match clean.as_str() {
-                    "Running" | "Ready" | "Active" | "Bound" | "Available" => {
+                    "Running" | "Ready" | "Active" | "Bound" | "Available" | "deployed" => {
                         format!("\x1b[32m{clean}\x1b[0m")
                     }
-                    "Pending" | "Terminating" | "ContainerCreating" => {
+                    "Pending" | "Terminating" | "ContainerCreating" | "WARN" => {
                         format!("\x1b[33m{clean}\x1b[0m")
                     }
+                    "INFO" => format!("\x1b[36m{clean}\x1b[0m"),
                     s if s.contains("CrashLoop")
                         || s.contains("Error")
                         || s.contains("Failed")
@@ -329,10 +333,10 @@ pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: 
         println!("{}", line.trim_end());
     };
     if !no_headers {
-        render(headers);
+        render(headers, true);
     }
     for row in rows {
-        render(row);
+        render(row, false);
     }
 }
 
@@ -492,8 +496,8 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     }
     let expr = expr.trim();
     // {range <path>}...{end}
-    if let Some(rest) = expr.strip_prefix("{range ") {
-        if let Some((path, body)) = rest.split_once('}') {
+    if let Some(rest) = expr.strip_prefix("{range ")
+        && let Some((path, body)) = rest.split_once('}') {
             let body = body.strip_suffix("{end}").unwrap_or(body);
             let mut out = Vec::new();
             for item in eval_path(path.trim().trim_start_matches('.'), value) {
@@ -501,7 +505,6 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
             }
             return out;
         }
-    }
     // Multiple {..} blocks with literal text between them.
     if expr.matches('{').count() > 1 || (expr.starts_with('{') && !expr.ends_with('}')) {
         let mut out = String::new();
@@ -806,7 +809,13 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            print!("{}", jsonpath(expr, &value).join(" "));
+            let parts = jsonpath(expr, &value);
+            // Range output already carries its own separators/newlines.
+            if parts.iter().any(|p| p.contains('\n')) {
+                print!("{}", parts.join(""));
+            } else {
+                print!("{}", parts.join(" "));
+            }
         }
         other if other.starts_with("jsonpath-as-json=") => {
             let expr = &other["jsonpath-as-json=".len()..];

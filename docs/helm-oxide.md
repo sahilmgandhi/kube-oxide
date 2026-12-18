@@ -33,7 +33,7 @@ with anonymous token flow and layer digest verification.
 
 ## Benchmarks
 
-(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
 
 | Metric | helm v4.3.3 | helm-oxide |
 |---|---|---|

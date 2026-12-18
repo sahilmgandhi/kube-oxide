@@ -63,7 +63,11 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         }
         None => None,
     };
-    let timestamps = opts.has("--timestamps");
+    let timestamps = opts.has("--timestamps")
+        || opts
+            .rest
+            .iter()
+            .any(|a| a == "-t" || a == "-ft" || a == "-tf");
     let client = connect(opts).await?;
     let ns = if opts.all_namespaces {
         None
@@ -83,7 +87,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     };
     let follow = !opts.has("--no-follow");
     let use_color = std::env::var_os("NO_COLOR").is_none()
-        && std::io::IsTerminal::is_terminal(&std::io::stdout());
+        && (opts.color || std::io::IsTerminal::is_terminal(&std::io::stdout()));
     let colors: [&str; 6] = if use_color {
         [
             "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[35m", "\x1b[34m", "\x1b[31m",
@@ -181,7 +185,15 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     for (i, (pod_ns, name, container)) in matched.iter().enumerate() {
         let color = colors[i % colors.len()];
         let text = match client
-            .pod_logs(pod_ns, name, Some(container), tail, false, since)
+            .pod_logs_ts(
+                pod_ns,
+                name,
+                Some(container),
+                tail,
+                false,
+                since,
+                timestamps,
+            )
             .await
         {
             Ok(text) => text,
@@ -263,11 +275,22 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             .and_then(|v| v.as_str())
             .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
             .unwrap_or("");
-        println!(
-            "{line_prefix}{}/{}",
-            crate::ui::clean_text(kind),
-            crate::ui::clean_text(obj_name(obj))
-        );
+        if std::env::var("KUBECTL_OXIDE_COLOR")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            println!(
+                "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
+                crate::ui::clean_text(kind),
+                crate::ui::clean_text(obj_name(obj))
+            );
+        } else {
+            println!(
+                "{line_prefix}{}/{}",
+                crate::ui::clean_text(kind),
+                crate::ui::clean_text(obj_name(obj))
+            );
+        }
         if depth > 8 {
             return;
         }
@@ -630,9 +653,8 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 .get(&Gvr::new("", "v1", "namespaces"), None, &ns)
                 .await
                 .map_err(|_| anyhow::anyhow!("error: namespace \"{ns}\" not found"))?;
-            if let Some(prev) = &current_ns
-                && prev != &ns
-            {
+            let prev = current_ns.as_deref().unwrap_or("default");
+            if prev != ns {
                 write_previous(opts, "namespace", prev);
             }
             set_namespace(Some(&ns))?;
@@ -764,7 +786,11 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
     for entry in &contexts {
         let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if Some(name) == current.as_deref() {
-            println!("* {name}");
+            if opts.color {
+                println!("\x1b[32m* {name}\x1b[0m");
+            } else {
+                println!("* {name}");
+            }
         } else {
             println!("  {name}");
         }

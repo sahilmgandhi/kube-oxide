@@ -2,7 +2,7 @@
 name = "kube-oxide"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, small fast binaries, plus an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
@@ -10,7 +10,7 @@ homepage = "https://www.sahilmgandhi.com/kube-oxide/"
 readme = "README.md"
 keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["dist/", "docs/images/*.png", "docs/images/*.gif", "docs/images/*.svg", "docs/*.md", "docs/index.html", "scripts/", "Dockerfile", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "PARITY.md", "KUBECTL_PARITY.md", "AGENTS.md", "packaging/", ".github/"]
+exclude = ["dist/", "docs/", "scripts/", "Dockerfile", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "PARITY.md", "KUBECTL_PARITY.md", "AGENTS.md", "packaging/", ".github/"]
 
 [[bin]]
 name = "k9s-oxide"
@@ -64,13 +64,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["full"] }
+# Sprig certificate generation (genCA/genSignedCert/... in helm.rs).
+# Backend follows the TLS provider features below so a FIPS build
+# never links ring for cert signing either.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-parser"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
 
 [features]
 default = ["ring"]
-ring = ["kube/ring"]
-# FIPS 140-3 validated crypto via aws-lc-rs. Build with:
+ring = ["kube/ring", "rcgen/ring"]
+# FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
+# with `ring` (compile_error! in src/lib.rs if both/neither).
+# Build with:
 #   cargo build --no-default-features --features fips
-fips = ["kube/aws-lc-rs", "dep:rustls"]
+fips = ["kube/aws-lc-rs", "dep:rustls", "rcgen/aws_lc_rs", "rcgen/fips"]
 
 [profile.release]
 lto = true

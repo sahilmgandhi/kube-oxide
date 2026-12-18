@@ -6,8 +6,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "== fmt"; cargo fmt --check
-echo "== clippy"; cargo clippy --all-targets -- -D warnings
-echo "== test"; cargo test
+echo "== clippy"; cargo clippy --locked --all-targets -- -D warnings
+echo "== test"; cargo test --locked
+# FIPS variant must at least compile (#55): `ring`/`fips` are
+# mutually exclusive and startup asserts the aws-lc-rs provider
+# reports FIPS mode. Needs Go, CMake, and a C compiler
+# (aws-lc-fips-sys builds AWS-LC from source); gate not skipped.
+echo "== fips build check"
+cargo check --locked --no-default-features --features fips
 echo "== audit"
 if command -v cargo-audit >/dev/null; then
   cargo audit

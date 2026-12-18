@@ -424,8 +424,11 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         }
         let name = obj_name(&obj).to_string();
         if opts.dry_run.as_deref() == Some("server") {
+            let fm = opts
+                .flag("--field-manager")
+                .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
-                "{}?fieldManager=kubectl-oxide&dryRun=All",
+                "{}?fieldManager={fm}&dryRun=All",
                 def.gvr.object_path(ns.as_deref(), &name)
             );
             let applied = client
@@ -449,8 +452,11 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
             } else {
                 ""
             };
+            let fm = opts
+                .flag("--field-manager")
+                .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
-                "{}?fieldManager=kubectl-oxide{force}",
+                "{}?fieldManager={fm}{force}",
                 def.gvr.object_path(ns.as_deref(), &name)
             );
             let applied = client
@@ -1492,12 +1498,20 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         let desired_lines: Vec<&str> = desired_yaml.lines().collect();
         for line in &live_lines {
             if !desired_lines.contains(line) {
-                println!("-{line}");
+                if opts.color {
+                    println!("\x1b[31m-{line}\x1b[0m");
+                } else {
+                    println!("-{line}");
+                }
             }
         }
         for line in &desired_lines {
             if !live_lines.contains(line) {
-                println!("+{line}");
+                if opts.color {
+                    println!("\x1b[32m+{line}\x1b[0m");
+                } else {
+                    println!("+{line}");
+                }
             }
         }
     }

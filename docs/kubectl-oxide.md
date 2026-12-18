@@ -24,7 +24,7 @@ medians of 7 runs, 2026-12-15):
 | `get -o json` 10k pods | 493.5 ms | **150.7 ms** |
 | `kustomize` 50 resources | 45.4 ms | **9.0 ms** |
 
-(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0, localhost mock; 10k table crossover is the missing
+(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0, localhost mock; 10k table crossover is the missing
 server-side Table/gzip path, tracked as #9.)
 
 Most of the gap is startup: kubectl loads its full command tree,

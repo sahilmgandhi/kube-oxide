@@ -47,7 +47,7 @@ def main():
                     time.sleep(0.3)
             time.sleep(0.8)
             out = tmux("capture-pane", "-t", "ko-fuzz", "-p").stdout
-            if "EXITED" in out or "panic" in out:
+            if "EXITED:0" not in out and ("EXITED:" in out or "panic" in out):
                 crashes.append((seed, seq, out[-1500:]))
                 print("CRASH seed", seed, flush=True)
             else:

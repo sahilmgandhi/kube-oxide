@@ -43,8 +43,10 @@ in reports.
 
 Only the latest release / `master` is supported.
 
-Helm and Krew downloads are HTTPS-only with checksum verification
-(chart digests, plugin sha256). Chart `.Files` access is confined
+Helm chart and Krew plugin downloads are HTTPS-only with checksum
+verification (chart digests, plugin sha256); see the TLS section
+below for the exceptions (chart-repo index fetch, OCI
+`--plain-http`/localhost). Chart `.Files` access is confined
 to the chart directory. Krew plugins are executables installed
 under your Krew root; only install plugins you trust.
 
@@ -59,9 +61,55 @@ FIPS feature (AWS-LC FIPS 140-3 validated module):
 
     cargo build --release --no-default-features --features fips
 
+`ring` and `fips` are mutually exclusive: enabling both (or
+neither) is a compile-time error, so `--features fips` without
+`--no-default-features`, and `--all-features`, do not build.
+At startup every binary installs the aws-lc-rs provider as the
+rustls process default and refuses to start unless it reports
+FIPS mode. `scripts/pre-release.sh` compile-checks this variant.
+
 Building the FIPS variant requires Go, CMake, and a C compiler
 (aws-lc-fips-sys builds AWS-LC from source); verified with
 `cargo check --no-default-features --features fips` on Linux.
+
+### What the `fips` feature does not cover
+
+The `fips` feature covers the in-process `rustls` TLS to the
+Kubernetes API server (and Helm template certificate generation
+via `rcgen`, which is tied to the same provider feature). Even
+in a FIPS build, these paths bypass `rustls` and are **not**
+covered by the AWS-LC FIPS
+module; evaluate them separately for regulated use:
+
+- **System `curl`** does the TLS for Helm chart-repo index
+  fetches and chart downloads, Helm OCI registry pulls, and
+  Krew plugin archive downloads. That TLS is whatever your
+  system `curl`/libcurl was built against (typically OpenSSL),
+  not the validated module. Repo index fetches also accept
+  plain `http://` repo URLs, and OCI pulls accept
+  `--plain-http` (and default to HTTP for localhost
+  registries); chart and plugin downloads themselves require
+  HTTPS.
+- **System `git`** clones/pulls Krew plugin indexes (default
+  and custom), so index-fetch TLS is `git`'s, not `rustls`'.
+- **Kubeconfig exec credential plugins** are external programs;
+  any network or crypto they do (e.g. cloud auth) is theirs.
+- **Checksum/hash verification uses pure-Rust `sha2`**
+  (SHA-256/SHA-512), which is not a FIPS validated module:
+  Helm chart digests, OCI blob digests, Krew plugin sha256,
+  Helm template `sha256sum`-style functions, and kustomize
+  generated-name hash suffixes. The algorithms are approved;
+  the implementation is not validated.
+- **`aws-lc-sys` (non-FIPS) still appears in `Cargo.lock` and
+  the dependency graph** of a FIPS build, because upstream
+  `rustls`'s `aws-lc-rs` feature enables it alongside
+  `aws-lc-fips-sys`. With the `fips` feature on, `aws-lc-rs`
+  selects `aws-lc-fips-sys` for its implementation and the
+  startup check above verifies the installed provider reports
+  FIPS mode, but the non-FIPS crate is present in the build
+  graph and may be compiled as a dependency. If your policy
+  forbids that, audit the build output (e.g. `cargo tree
+  --no-default-features --features fips`) before deploying.
 
 FIPS builds are not currently published as release artifacts;
 build from source and validate against your compliance

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use http::{Method, Request};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cli::Cli;
@@ -22,6 +23,69 @@ pub fn user_agent() -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     )
+}
+
+/// Accept header for server-side table printing (`meta.k8s.io/v1`
+/// Table, #54): the apiserver renders READY/STATUS/AGE/... itself,
+/// so plain `get` downloads a fraction of the full object list.
+/// Trailing `application/json` lets servers without Table support
+/// answer with the plain list instead of 406.
+pub const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,\
+    application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
+
+/// Accept header for aggregated discovery (KEP-3352): every group in
+/// one `/apis` response instead of a round trip per group (#54).
+/// Trailing `application/json` lets older servers answer with the
+/// legacy APIGroupList, which we detect and fall back from.
+pub const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,\
+     application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,\
+     application/json";
+
+/// How long a disk-cached discovery document stays fresh, matching
+/// kubectl's cached-discovery TTL.
+const DISCOVERY_CACHE_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableColumn {
+    pub name: String,
+    /// 0 = always shown; >0 = wide-only (`-o wide`).
+    pub priority: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableRow {
+    pub cells: Vec<String>,
+    /// From the row's PartialObjectMetadata, when the server sent it.
+    pub name: String,
+    pub namespace: String,
+    pub labels: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableData {
+    pub columns: Vec<TableColumn>,
+    pub rows: Vec<TableRow>,
+}
+
+/// Result of a table request: the server-rendered Table, or the
+/// plain JSON objects when the server ignored/rejected `as=Table`
+/// (fallback rendering client-side, as before #54).
+#[derive(Clone, Debug)]
+pub enum TableResult {
+    Table(TableData),
+    Objects(Vec<Value>),
+}
+
+/// One discovered API resource, including non-listable create-only
+/// resources (`bindings`, `tokenreviews`, ...) that
+/// `kubectl api-resources` shows but list-based callers must skip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveredResource {
+    pub gvr: Gvr,
+    pub namespaced: bool,
+    pub kind: String,
+    pub shortnames: Vec<String>,
+    pub verbs: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -100,9 +164,11 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
     let mut cmd = std::process::Command::new(&command);
     cmd.args(exec.args.clone().unwrap_or_default());
     if let Some(env) = &exec.env {
+        // kubeconfig exec.env is a list of {name, value} maps, not
+        // arbitrary key/value pairs (#44).
         for pair in env {
-            for (k, v) in pair {
-                cmd.env(k, v);
+            if let (Some(name), Some(value)) = (pair.get("name"), pair.get("value")) {
+                cmd.env(name, value);
             }
         }
     }
@@ -323,10 +389,21 @@ impl KubeClient {
     }
 
     async fn request_json(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        self.request_json_accept(method, path, body, "application/json")
+            .await
+    }
+
+    async fn request_json_accept(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        accept: &str,
+    ) -> Result<Value> {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("accept", "application/json")
+            .header("accept", accept)
             .header("user-agent", user_agent());
         let req = match body {
             Some(body) => {
@@ -341,6 +418,144 @@ impl KubeClient {
             .await
             .map_err(|e| anyhow!("{path}: {e}"))?;
         Ok(value)
+    }
+
+    async fn request_text_accept(&self, path: &str, accept: &str) -> Result<String> {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("accept", accept)
+            .header("user-agent", user_agent())
+            .body(Vec::new())?;
+        self.client
+            .request_text(req)
+            .await
+            .map_err(|e| anyhow!("{path}: {e}"))
+    }
+
+    fn list_path(
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+        cont: Option<&str>,
+    ) -> String {
+        let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
+        if let Some(sel) = selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&labelSelector={}", url_encode(sel)));
+        }
+        if let Some(sel) = field_selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&fieldSelector={}", url_encode(sel)));
+        }
+        if let Some(token) = cont {
+            path.push_str(&format!("&continue={}", url_encode(token)));
+        }
+        path
+    }
+
+    /// Paginated plain-JSON list with selectors (Table fallback).
+    async fn list_json(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+        loop {
+            let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            if let Some(page) = doc.get("items").and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            cont = doc
+                .pointer("/metadata/continue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// List as a server-rendered `meta.k8s.io/v1` Table (#54).
+    /// Selectors go to the server, like kubectl. Falls back to the
+    /// plain JSON list when the server ignores `as=Table` (answers
+    /// with a list) or rejects it (406, e.g. some aggregated APIs).
+    pub async fn list_table(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<TableResult> {
+        let mut table: Option<TableData> = None;
+        let mut objects: Option<Vec<Value>> = None;
+        let mut cont: Option<String> = None;
+        loop {
+            let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
+            let text = match self.request_text_accept(&path, TABLE_ACCEPT).await {
+                Ok(text) => text,
+                Err(e) if is_table_unsupported(&e) => {
+                    return Ok(TableResult::Objects(
+                        self.list_json(gvr, namespace, selector, field_selector)
+                            .await?,
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let (page, next) = parse_table_page(&text)?;
+            match page {
+                TableResult::Table(page) if objects.is_none() => match &mut table {
+                    Some(acc) => acc.rows.extend(page.rows),
+                    None => table = Some(page),
+                },
+                TableResult::Objects(page) if table.is_none() => match &mut objects {
+                    Some(acc) => acc.extend(page),
+                    None => objects = Some(page),
+                },
+                // Mixed Table/JSON pages: restart as plain JSON.
+                _ => {
+                    return Ok(TableResult::Objects(
+                        self.list_json(gvr, namespace, selector, field_selector)
+                            .await?,
+                    ));
+                }
+            }
+            cont = next;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(match (table, objects) {
+            (Some(table), _) => TableResult::Table(table),
+            (_, Some(objects)) => TableResult::Objects(objects),
+            _ => TableResult::Objects(Vec::new()),
+        })
+    }
+
+    /// Single-object `get` as a server-rendered Table (#54), with
+    /// the same JSON fallback as `list_table`. A 404 stays a 404.
+    pub async fn get_table(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<TableResult> {
+        let path = gvr.object_path(namespace, name);
+        let text = match self.request_text_accept(&path, TABLE_ACCEPT).await {
+            Ok(text) => text,
+            Err(e) if is_table_unsupported(&e) => {
+                return Ok(TableResult::Objects(vec![
+                    self.get(gvr, namespace, name).await?,
+                ]));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(parse_table_page(&text)?.0)
     }
 
     /// List a collection. `namespace: None` = cluster scope / all namespaces.
@@ -549,8 +764,31 @@ impl KubeClient {
         previous: bool,
         since_seconds: Option<u64>,
     ) -> Result<String> {
+        self.pod_logs_ts(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pod_logs_ts(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+    ) -> Result<String> {
         let mut path = format!(
-            "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={tail_lines}&timestamps=false"
+            "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={tail_lines}&timestamps={timestamps}"
         );
         if let Some(c) = container {
             path.push_str(&format!("&container={c}"));
@@ -713,6 +951,52 @@ impl KubeClient {
 
     /// Pod/node metrics from metrics-server, keyed by "namespace/name"
     /// (pods) or "name" (nodes) -> (cpu, memory) display strings.
+    /// Per-container pod metrics: (ns, pod, container, cpu, mem).
+    pub async fn metrics_containers(
+        &self,
+        namespace: Option<&str>,
+    ) -> Vec<(String, String, String, String, String)> {
+        let gvr = Gvr::new("metrics.k8s.io", "v1beta1", "pods");
+        let mut out = Vec::new();
+        let Ok(items) = self.list(&gvr, namespace).await else {
+            return out;
+        };
+        for item in items {
+            let pod = item
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ns = item
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(containers) = item.get("containers").and_then(Value::as_array) {
+                for c in containers {
+                    out.push((
+                        ns.to_string(),
+                        pod.to_string(),
+                        c.get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        format_cpu(parse_cpu_millis(
+                            c.pointer("/usage/cpu")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0"),
+                        )),
+                        format_memory(parse_memory_bytes(
+                            c.pointer("/usage/memory")
+                                .and_then(Value::as_str)
+                                .unwrap_or("0"),
+                        )),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub async fn metrics(
         &self,
         kind: &str,
@@ -808,7 +1092,102 @@ impl KubeClient {
         Ok(out)
     }
 
+    /// Listable resources only, as (gvr, namespaced, kind): what
+    /// resolve/tree/TUI callers can actually list. Non-listable
+    /// create-only resources are in `discover_resources`.
     pub async fn discover(&self) -> Result<Vec<(Gvr, bool, String)>> {
+        Ok(self
+            .discover_resources()
+            .await?
+            .into_iter()
+            .filter(|r| r.verbs.iter().any(|v| v == "list"))
+            .map(|r| (r.gvr, r.namespaced, r.kind))
+            .collect())
+    }
+
+    /// Every served resource at each group's preferred version,
+    /// including non-listable create-only ones (`bindings`,
+    /// `tokenreviews`, ...) with their shortnames (#54).
+    ///
+    /// One aggregated-discovery request when the server supports
+    /// it; otherwise the legacy per-group walk. No disk cache —
+    /// see `discover_resources_cached`.
+    pub async fn discover_resources(&self) -> Result<Vec<DiscoveredResource>> {
+        if let Ok(doc) = self
+            .request_json_accept(Method::GET, "/apis", None, AGGREGATED_DISCOVERY_ACCEPT)
+            .await
+        {
+            let mut out = parse_aggregated_discovery(&doc);
+            if !out.is_empty() {
+                if !out.iter().any(|r| r.gvr.group.is_empty()) {
+                    // Some servers serve core only at /api.
+                    if let Ok(core) = self
+                        .request_json_accept(Method::GET, "/api", None, AGGREGATED_DISCOVERY_ACCEPT)
+                        .await
+                    {
+                        out.extend(parse_aggregated_discovery(&core));
+                    }
+                }
+                if !out.iter().any(|r| r.gvr.group.is_empty())
+                    && let Ok(doc) = self.request_json(Method::GET, "/api/v1", None).await
+                {
+                    collect_discovery(&doc, "", "v1", &mut out);
+                }
+                dedupe_discovered(&mut out);
+                return Ok(out);
+            }
+        }
+        self.discover_legacy().await
+    }
+
+    /// `discover_resources` behind the on-disk discovery cache
+    /// (`~/.kube/cache/discovery/`, 10-minute TTL like kubectl).
+    /// `use_cache=false` (`api-resources --cached=false`) always
+    /// refetches. A stale cache entry is served when the refetch
+    /// fails, so `api-resources` still works against a dead cluster.
+    /// `KUBE_OXIDE_CACHE_DIR` overrides the cache directory;
+    /// `KUBE_OXIDE_DISCOVERY_CACHE=off` disables the cache.
+    pub async fn discover_resources_cached(
+        &self,
+        use_cache: bool,
+    ) -> Result<Vec<DiscoveredResource>> {
+        let disabled = std::env::var("KUBE_OXIDE_DISCOVERY_CACHE")
+            .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
+            .unwrap_or(false);
+        if !use_cache || disabled {
+            return self.discover_resources().await;
+        }
+        let Some(path) = discovery_cache_path(&self.cluster_url, &self.context_name) else {
+            return self.discover_resources().await;
+        };
+        let cached = read_discovery_cache(&path, &self.cluster_url, &self.context_name);
+        if let Some((fetched_at, resources)) = &cached
+            && discovery_cache_fresh(*fetched_at, now_unix_secs())
+        {
+            return Ok(resources.clone());
+        }
+        match self.discover_resources().await {
+            Ok(resources) => {
+                let _ = write_discovery_cache(
+                    &path,
+                    &self.cluster_url,
+                    &self.context_name,
+                    now_unix_secs(),
+                    &resources,
+                );
+                Ok(resources)
+            }
+            Err(e) => match cached {
+                Some((_, resources)) => Ok(resources),
+                None => Err(e),
+            },
+        }
+    }
+
+    /// Legacy discovery: `/api/v1` plus one request per group at
+    /// its preferred version. Kept for servers without aggregated
+    /// discovery; includes non-listable resources and shortnames.
+    async fn discover_legacy(&self) -> Result<Vec<DiscoveredResource>> {
         let mut out = Vec::new();
         // Core group.
         if let Ok(doc) = self.request_json(Method::GET, "/api/v1", None).await {
@@ -832,38 +1211,472 @@ impl KubeClient {
                 }
             }
         }
+        dedupe_discovered(&mut out);
         Ok(out)
     }
 }
 
-fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<(Gvr, bool, String)>) {
+fn str_vec(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|v| {
+            v.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse an `apidiscovery.k8s.io/v2` APIGroupDiscoveryList.
+/// Versions are in preference order; take the first version that
+/// actually serves resources (the preferred one, normally).
+/// Returns empty for any other document kind (legacy fallback).
+fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
+    let mut out = Vec::new();
+    if doc.get("kind").and_then(Value::as_str) != Some("APIGroupDiscoveryList") {
+        return out;
+    }
+    let Some(items) = doc.get("items").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let group = item
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(versions) = item.get("versions").and_then(Value::as_array) else {
+            continue;
+        };
+        for version in versions {
+            let Some(resources) = version.get("resources").and_then(Value::as_array) else {
+                continue;
+            };
+            if resources.is_empty() {
+                continue;
+            }
+            let version_name = version.get("version").and_then(Value::as_str).unwrap_or("");
+            if version_name.is_empty() {
+                continue;
+            }
+            for res in resources {
+                let name = res.get("resource").and_then(Value::as_str).unwrap_or("");
+                // Skip subresources (pods/log, deployments/scale, ...).
+                if name.is_empty() || name.contains('/') {
+                    continue;
+                }
+                out.push(DiscoveredResource {
+                    gvr: Gvr::new(group, version_name, name),
+                    namespaced: res.get("scope").and_then(Value::as_str) == Some("Namespaced"),
+                    kind: res
+                        .pointer("/responseKind/kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    shortnames: str_vec(res.get("shortNames")),
+                    verbs: str_vec(res.get("verbs")),
+                });
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<DiscoveredResource>) {
     let Some(resources) = doc.get("resources").and_then(Value::as_array) else {
         return;
     };
     for res in resources {
         let name = res.get("name").and_then(Value::as_str).unwrap_or("");
         // Skip subresources (pods/log, deployments/scale, ...).
+        // Non-listable resources stay: api-resources shows them.
         if name.is_empty() || name.contains('/') {
             continue;
         }
-        let verbs: Vec<&str> = res
-            .get("verbs")
-            .and_then(Value::as_array)
-            .map(|v| v.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if !verbs.contains(&"list") {
-            continue;
+        out.push(DiscoveredResource {
+            gvr: Gvr::new(group, version, name),
+            namespaced: res
+                .get("namespaced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            kind: res
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            shortnames: str_vec(res.get("shortNames")),
+            verbs: str_vec(res.get("verbs")),
+        });
+    }
+}
+
+fn dedupe_discovered(out: &mut Vec<DiscoveredResource>) {
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|r| {
+        seen.insert((
+            r.gvr.group.clone(),
+            r.gvr.version.clone(),
+            r.gvr.resource.clone(),
+        ))
+    });
+}
+
+// ---- server-side Table parsing ----
+
+#[derive(Deserialize, Default)]
+struct TableDoc {
+    #[serde(default)]
+    kind: String,
+    #[serde(default, rename = "columnDefinitions")]
+    columns: Vec<TableColumnDoc>,
+    #[serde(default)]
+    rows: Vec<TableRowDoc>,
+    #[serde(default)]
+    metadata: TableMetaDoc,
+}
+
+#[derive(Deserialize)]
+struct TableColumnDoc {
+    name: String,
+    #[serde(default)]
+    priority: i64,
+}
+
+#[derive(Deserialize, Default)]
+struct TableRowDoc {
+    #[serde(default)]
+    cells: Vec<Value>,
+    #[serde(default)]
+    object: Option<PartialObjectDoc>,
+}
+
+#[derive(Deserialize, Default)]
+struct PartialObjectDoc {
+    #[serde(default)]
+    metadata: ObjectMetaDoc,
+}
+
+#[derive(Deserialize, Default)]
+struct ObjectMetaDoc {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TableMetaDoc {
+    #[serde(default, rename = "continue")]
+    cont: Option<String>,
+}
+
+fn is_table_unsupported(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("406") || msg.contains("notacceptable") || msg.contains("not acceptable")
+}
+
+fn table_cell_string(cell: &Value) -> String {
+    match cell {
+        Value::String(s) => s.clone(),
+        Value::Null => "<none>".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Parse one Table (or plain-list/object fallback) response page.
+/// Typed deserialization keeps only columns, cells, and row
+/// metadata — the memory win over full objects is the point (#54).
+fn parse_table_page(text: &str) -> Result<(TableResult, Option<String>)> {
+    let doc: TableDoc =
+        serde_json::from_str(text).map_err(|e| anyhow!("parsing table response: {e}"))?;
+    if doc.kind == "Table" && !doc.columns.is_empty() {
+        let cont = doc.metadata.cont.filter(|s| !s.is_empty());
+        let table = TableData {
+            columns: doc
+                .columns
+                .into_iter()
+                .map(|c| TableColumn {
+                    name: c.name,
+                    priority: c.priority,
+                })
+                .collect(),
+            rows: doc
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let meta = row.object.map(|o| o.metadata).unwrap_or_default();
+                    TableRow {
+                        cells: row.cells.iter().map(table_cell_string).collect(),
+                        name: meta.name,
+                        namespace: meta.namespace,
+                        labels: meta.labels.into_iter().collect(),
+                    }
+                })
+                .collect(),
+        };
+        return Ok((TableResult::Table(table), cont));
+    }
+    // Server ignored as=Table: plain list or single object.
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| anyhow!("parsing list response: {e}"))?;
+    let cont = value
+        .pointer("/metadata/continue")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let objects = match value.get("items").and_then(Value::as_array) {
+        Some(items) => items.clone(),
+        None => vec![value],
+    };
+    Ok((TableResult::Objects(objects), cont))
+}
+
+// ---- discovery disk cache ----
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn discovery_cache_fresh(fetched_at: u64, now: u64) -> bool {
+    fetched_at <= now && now - fetched_at < DISCOVERY_CACHE_TTL_SECS
+}
+
+fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::PathBuf> {
+    let base = match std::env::var_os("KUBE_OXIDE_CACHE_DIR") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("HOME")?;
+            std::path::PathBuf::from(home).join(".kube/cache/discovery")
         }
-        let namespaced = res
-            .get("namespaced")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let kind = res
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        out.push((Gvr::new(group, version, name), namespaced, kind));
+    };
+    Some(base.join(discovery_cache_filename(cluster_url, context)))
+}
+
+fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
+    let host: String = cluster_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    // Hash the full identity: sanitized hosts can collide, and the
+    // same server under another context/user may serve different
+    // (RBAC-filtered) discovery.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in cluster_url.bytes().chain([0]).chain(context.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{host}-{hash:016x}.json")
+}
+
+fn write_discovery_cache(
+    path: &std::path::Path,
+    cluster_url: &str,
+    context: &str,
+    fetched_at: u64,
+    resources: &[DiscoveredResource],
+) -> Result<()> {
+    let doc = serde_json::json!({
+        "version": 1,
+        "cluster": cluster_url,
+        "context": context,
+        "fetched_at": fetched_at,
+        "resources": resources.iter().map(|r| serde_json::json!({
+            "group": r.gvr.group,
+            "version": r.gvr.version,
+            "resource": r.gvr.resource,
+            "namespaced": r.namespaced,
+            "kind": r.kind,
+            "shortnames": r.shortnames,
+            "verbs": r.verbs,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Write-then-rename so a concurrent reader never sees a torn file.
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(&doc)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_discovery_cache(
+    path: &std::path::Path,
+    cluster_url: &str,
+    context: &str,
+) -> Option<(u64, Vec<DiscoveredResource>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    if doc.get("version").and_then(Value::as_u64) != Some(1)
+        || doc.get("cluster").and_then(Value::as_str) != Some(cluster_url)
+        || doc.get("context").and_then(Value::as_str) != Some(context)
+    {
+        return None;
+    }
+    let fetched_at = doc.get("fetched_at").and_then(Value::as_u64)?;
+    let resources = doc
+        .get("resources")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|r| {
+            Some(DiscoveredResource {
+                gvr: Gvr::new(
+                    r.get("group")?.as_str()?,
+                    r.get("version")?.as_str()?,
+                    r.get("resource")?.as_str()?,
+                ),
+                namespaced: r
+                    .get("namespaced")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                kind: r
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                shortnames: str_vec(r.get("shortnames")),
+                verbs: str_vec(r.get("verbs")),
+            })
+        })
+        .collect::<Vec<_>>();
+    if resources.is_empty() {
+        return None;
+    }
+    Some((fetched_at, resources))
+}
+
+#[cfg(test)]
+mod table_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn aggregated_discovery_preferred_version_and_non_listable() {
+        let doc = serde_json::json!({
+            "kind": "APIGroupDiscoveryList",
+            "items": [
+                {"metadata": {"name": ""}, "versions": [
+                    {"version": "v1", "resources": [
+                        {"resource": "events", "scope": "Namespaced",
+                         "responseKind": {"kind": "Event"},
+                         "verbs": ["get", "list"], "shortNames": ["ev"]},
+                        {"resource": "bindings", "scope": "Namespaced",
+                         "responseKind": {"kind": "Binding"},
+                         "verbs": ["create"]}
+                    ]}
+                ]},
+                {"metadata": {"name": "example.com"}, "versions": [
+                    {"version": "v2", "resources": [
+                        {"resource": "widgets", "scope": "Namespaced",
+                         "responseKind": {"kind": "Widget"},
+                         "verbs": ["get", "list"]}
+                    ]},
+                    {"version": "v1", "resources": [
+                        {"resource": "gadgets", "scope": "Cluster",
+                         "responseKind": {"kind": "Gadget"},
+                         "verbs": ["get", "list"]}
+                    ]}
+                ]}
+            ]
+        });
+        let out = parse_aggregated_discovery(&doc);
+        assert_eq!(out.len(), 3, "preferred version only: {out:?}");
+        let events = out.iter().find(|r| r.gvr.resource == "events").unwrap();
+        assert_eq!(events.gvr.group, "");
+        assert_eq!(events.shortnames, vec!["ev".to_string()]);
+        assert!(
+            out.iter()
+                .any(|r| r.gvr.resource == "bindings" && r.verbs == vec!["create".to_string()])
+        );
+        assert!(
+            out.iter()
+                .any(|r| r.gvr.resource == "widgets" && r.gvr.version == "v2")
+        );
+        // Legacy documents parse as empty -> caller falls back.
+        assert!(
+            parse_aggregated_discovery(&serde_json::json!({"kind": "APIGroupList", "groups": []}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn table_page_cells_and_fallback() {
+        let (result, cont) = parse_table_page(
+            r#"{"kind":"Table","apiVersion":"meta.k8s.io/v1",
+                "metadata":{"continue":"next"},
+                "columnDefinitions":[
+                    {"name":"Name","priority":0},
+                    {"name":"IP","priority":1}],
+                "rows":[{"cells":["web",null],
+                         "object":{"metadata":{"name":"web","namespace":"default",
+                                               "labels":{"app":"web"}}}},
+                        {"cells":[3,true]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cont.as_deref(), Some("next"));
+        let TableResult::Table(table) = result else {
+            panic!("expected Table");
+        };
+        assert_eq!(table.columns[1].priority, 1);
+        assert_eq!(table.rows[0].cells, vec!["web", "<none>"]);
+        assert_eq!(table.rows[0].labels, vec![("app".into(), "web".into())]);
+        assert_eq!(table.rows[1].cells, vec!["3", "true"]);
+        assert_eq!(table.rows[1].name, "");
+
+        let (result, _) =
+            parse_table_page(r#"{"kind":"PodList","items":[{"metadata":{"name":"web"}}]}"#)
+                .unwrap();
+        let TableResult::Objects(objects) = result else {
+            panic!("expected JSON fallback");
+        };
+        assert_eq!(objects[0]["metadata"]["name"], "web");
+    }
+
+    #[test]
+    fn discovery_cache_roundtrip_and_freshness() {
+        let dir =
+            std::env::temp_dir().join(format!("kube-oxide-cache-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(discovery_cache_filename("https://example.com:6443", "ctx"));
+        let resources = vec![DiscoveredResource {
+            gvr: Gvr::new("", "v1", "events"),
+            namespaced: true,
+            kind: "Event".into(),
+            shortnames: vec!["ev".into()],
+            verbs: vec!["get".into(), "list".into()],
+        }];
+        write_discovery_cache(&path, "https://example.com:6443", "ctx", 1000, &resources).unwrap();
+        let (fetched_at, back) =
+            read_discovery_cache(&path, "https://example.com:6443", "ctx").unwrap();
+        assert_eq!(fetched_at, 1000);
+        assert_eq!(back, resources);
+        // Another context/cluster must not read this entry.
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "other").is_none());
+        assert!(read_discovery_cache(&path, "https://other.example.com", "ctx").is_none());
+        assert!(discovery_cache_fresh(
+            1000,
+            1000 + DISCOVERY_CACHE_TTL_SECS - 1
+        ));
+        assert!(!discovery_cache_fresh(
+            1000,
+            1000 + DISCOVERY_CACHE_TTL_SECS
+        ));
+        assert!(!discovery_cache_fresh(2000, 1000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1029,6 +1842,26 @@ mod auth_tests {
             "case \"$KUBERNETES_EXEC_INFO\" in *127.0.0.1:6443*) printf '{\"status\":{\"token\":\"t\"}}';; *) exit 3;; esac",
         );
         resolve_exec_auth_once(&mut config).unwrap();
+    }
+
+    #[test]
+    fn exec_plugin_env_name_value_pairs() {
+        // #44: exec.env [{name: TEST_PROFILE, value: expected-val}]
+        // must reach the plugin as TEST_PROFILE=expected-val, not as
+        // literal `name`/`value` variables.
+        let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+        config.auth_info = serde_json::from_value(serde_json::json!({
+            "exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": "sh",
+                "args": ["-c", "test \"$TEST_PROFILE\" = expected-val && test -z \"$name\" && printf '{\"status\":{\"token\":\"t\"}}'"],
+                "env": [{"name": "TEST_PROFILE", "value": "expected-val"}],
+                "interactiveMode": "Never"
+            }
+        }))
+        .unwrap();
+        resolve_exec_auth_once(&mut config).unwrap();
+        assert!(config.auth_info.token.is_some());
     }
 
     #[test]

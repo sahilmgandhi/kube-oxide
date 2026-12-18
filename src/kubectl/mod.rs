@@ -10,7 +10,7 @@ pub(crate) use clap::Parser;
 pub(crate) use serde_json::{Value, json};
 
 pub(crate) use crate::cli::Cli;
-pub(crate) use crate::client::KubeClient;
+pub(crate) use crate::client::{KubeClient, TableData, TableResult};
 pub(crate) use crate::resource::{
     Gvr, Resolved, ResourceDef, columns_for, now_unix, obj_name, obj_namespace, registry, resolve,
     row_for,
@@ -72,9 +72,17 @@ pub(crate) fn print_help() {
 pub(crate) fn print_help_for(topic: &[String]) -> bool {
     let usage = match topic {
         [] => {
-            println!(
-                "kubectl-oxide controls the Kubernetes cluster manager (Rust port of kubectl).\n"
-            );
+            let prog = std::env::args()
+                .next()
+                .as_deref()
+                .map(|a| {
+                    std::path::Path::new(a)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "kubectl-oxide".into())
+                })
+                .unwrap_or_else(|| "kubectl-oxide".into());
+            println!("{prog} controls the Kubernetes cluster manager (Rust port of kubectl).\n");
             println!("Commands:");
             for cmd in KUBECTL_COMMANDS {
                 println!("  {cmd}");
@@ -83,7 +91,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             println!(
                 "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
             );
-            println!("Run `kubectl-oxide help <command>` for command usage.");
+            println!("Run `{prog} help <command>` for command usage.");
             println!("Parity and gaps: KUBECTL_PARITY.md");
             return true;
         }
@@ -145,7 +153,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             "top" => "top pods|nodes [-A]",
             "events" => "events [-A] [-w]",
             "explain" => "explain TYPE[.FIELD...] [--recursive]",
-            "api-resources" => "api-resources",
+            "api-resources" => "api-resources [--cached=false]",
             "api-versions" => "api-versions",
             "cluster-info" => "cluster-info",
             "version" => "version [--client]",
@@ -163,10 +171,58 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             "completion" => "completion bash|zsh|fish",
             "kustomize" => "kustomize DIR",
             "helm" => {
-                "helm template|lint|show|install|upgrade|uninstall|list|history|status|get|rollback|repo|search|package|pull|create|env|dependency|test|version|completion ... (helm help <subcommand>)"
+                return {
+                    println!("helm-oxide: the Kubernetes package manager (Rust port of Helm).\n");
+                    println!("Commands:");
+                    for c in [
+                        "template",
+                        "lint",
+                        "show",
+                        "install",
+                        "upgrade",
+                        "uninstall",
+                        "list",
+                        "history",
+                        "status",
+                        "get",
+                        "rollback",
+                        "repo",
+                        "search",
+                        "package",
+                        "pull",
+                        "create",
+                        "env",
+                        "dependency",
+                        "test",
+                        "version",
+                        "completion",
+                    ] {
+                        println!("  {c}");
+                    }
+                    println!("\nRun `helm-oxide help <command>` for command usage.");
+                    true
+                };
             }
             "krew" => {
-                "krew index|update|search|info|list|install|uninstall|upgrade|version ... (krew help <subcommand>)"
+                return {
+                    println!("krew-oxide: kubectl plugin manager (Rust port of Krew).\n");
+                    println!("Commands:");
+                    for c in [
+                        "index",
+                        "update",
+                        "search",
+                        "info",
+                        "list",
+                        "install",
+                        "uninstall",
+                        "upgrade",
+                        "version",
+                    ] {
+                        println!("  {c}");
+                    }
+                    println!("\nRun `krew-oxide help <command>` for command usage.");
+                    true
+                };
             }
             "plugin" => "plugin list",
             _ => return false,
@@ -237,6 +293,13 @@ pub async fn run_krew(args: Vec<String>) -> i32 {
 }
 
 pub async fn run(args: Vec<String>) -> i32 {
+    // Before anything can open a TLS connection; in a `fips` build
+    // this installs the aws-lc-rs provider and asserts FIPS mode.
+    // Covers kubectl/helm/krew binaries (all route through here).
+    if let Err(e) = crate::crypto::install_crypto_provider() {
+        eprintln!("error: {e}");
+        return 1;
+    }
     // Die quietly on broken pipe like kubectl (head, grep -q, ...).
     unsafe {
         libc_signal_pipe();
@@ -283,7 +346,62 @@ pub async fn run(args: Vec<String>) -> i32 {
                 2
             };
         }
-        if help_flag {
+        const KNOWN: &[&str] = &[
+            "get",
+            "describe",
+            "create",
+            "apply",
+            "delete",
+            "edit",
+            "patch",
+            "replace",
+            "scale",
+            "rollout",
+            "set",
+            "expose",
+            "run",
+            "autoscale",
+            "wait",
+            "diff",
+            "label",
+            "annotate",
+            "logs",
+            "exec",
+            "attach",
+            "port-forward",
+            "cp",
+            "stern",
+            "tree",
+            "capacity",
+            "ctx",
+            "ns",
+            "popeye",
+            "conform",
+            "validate",
+            "kubecm",
+            "debug",
+            "proxy",
+            "top",
+            "events",
+            "explain",
+            "api-resources",
+            "api-versions",
+            "cluster-info",
+            "version",
+            "auth",
+            "cordon",
+            "uncordon",
+            "drain",
+            "taint",
+            "certificate",
+            "config",
+            "completion",
+            "kustomize",
+            "helm",
+            "krew",
+            "plugin",
+        ];
+        if help_flag && (args[0].starts_with('-') || KNOWN.contains(&args[0].as_str())) {
             let mut topic: Vec<String> = Vec::new();
             for arg in &args {
                 if arg.starts_with('-') {
@@ -676,6 +794,91 @@ mod tests {
         assert!(print_help_for(&["krew".into(), "search".into()]));
         assert!(!print_help_for(&["bogus".into()]));
         assert!(!print_help_for(&["helm".into(), "bogus".into()]));
+    }
+
+    #[test]
+    fn issues_49_50_51_53() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // #49: -s show-only, -q short, values order
+        let opts = parse(
+            "helm",
+            &["template", "rel", "./c", "-s", "templates/a.yaml"],
+        )
+        .unwrap();
+        assert_eq!(opts.flag_all("--show-only"), vec!["templates/a.yaml"]);
+        assert!(parse("helm", &["list", "-q"]).is_ok());
+        assert!(parse("helm", &["list", "--short"]).is_ok());
+        let opts = parse(
+            "helm",
+            &[
+                "template", "rel", "./c", "-f", "v1.yaml", "--values", "v2.yaml", "-f", "v3.yaml",
+            ],
+        )
+        .unwrap();
+        assert_eq!(opts.ordered_values, vec!["v1.yaml", "v2.yaml", "v3.yaml"]);
+        // #51 flags
+        assert!(parse("create", &["job", "x", "--from=cronjob/cj"]).is_ok());
+        assert!(
+            parse(
+                "create",
+                &[
+                    "service",
+                    "nodeport",
+                    "x",
+                    "--tcp=80:8080",
+                    "--node-port=30080"
+                ]
+            )
+            .is_ok()
+        );
+        assert!(
+            parse(
+                "apply",
+                &["-f", "x.yaml", "--server-side", "--field-manager=mgr"]
+            )
+            .is_ok()
+        );
+        assert!(parse("top", &["pods", "--containers"]).is_ok());
+        assert!(parse("conform", &["-strict", "f.yaml"]).is_ok());
+        assert!(parse("conform", &["--strict", "f.yaml"]).is_ok());
+        assert!(parse("stern", &["app", "-t", "--no-follow"]).is_ok());
+        // #50 replacements array paths
+        let mut doc = json!({"spec": {"template": {"spec": {"containers": [
+            {"name": "app", "env": [{"name": "REPLACED_VAL", "value": "old"}]}
+        ]}}}});
+        set_field_path(
+            &mut doc,
+            "spec.template.spec.containers.0.env.0.value",
+            json!("new"),
+        );
+        assert_eq!(
+            get_field_path(
+                &doc,
+                "spec.template.spec.containers.[name=app].env.[name=REPLACED_VAL].value"
+            ),
+            Some(&json!("new"))
+        );
+        set_field_path(
+            &mut doc,
+            "spec.template.spec.containers.[name=app].env.[name=REPLACED_VAL].value",
+            json!("newer"),
+        );
+        assert_eq!(
+            get_field_path(&doc, "spec.template.spec.containers.0.env.0.value"),
+            Some(&json!("newer"))
+        );
+        // #51 jsonpath range no leading space via join logic parts
+        let value = json!({"items": [
+            {"metadata": {"name": "a"}, "status": {"phase": "Running"}},
+            {"metadata": {"name": "b"}, "status": {"phase": "Pending"}}
+        ]});
+        let parts = jsonpath(
+            "{range .items[*]}{.metadata.name}={.status.phase}{\"\\n\"}{end}",
+            &value,
+        );
+        assert_eq!(parts.join(""), "a=Running\nb=Pending\n");
     }
 
     #[test]

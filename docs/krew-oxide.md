@@ -18,7 +18,7 @@ Installed plugins are executables — only install ones you trust.
 
 ## Benchmarks
 
-(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0, ~280-plugin index)
+(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0, ~280-plugin index)
 
 | Command | Mean | RSS |
 |---|---|---|

@@ -411,6 +411,13 @@ k9s:
         let hotkeys =
             parse_hotkeys("hotKeys:\n  shift-1:\n    description: Pods\n    command: pods\n");
         assert_eq!(hotkeys[0].command, "pods");
+        assert_eq!(hotkeys[0].key, "shift-1");
+        // Standard k9s form: name key + shortCut field (#52).
+        let hotkeys = parse_hotkeys(
+            "hotKeys:\n  view-secrets:\n    shortCut: Shift-Y\n    description: Secrets\n    command: secrets\n",
+        );
+        assert_eq!(hotkeys[0].key, "Shift-Y");
+        assert_eq!(hotkeys[0].command, "secrets");
     }
 
     #[test]
@@ -845,8 +852,12 @@ pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
     let mut out = Vec::new();
     for (key, spec) in map {
         let Some(key) = key.as_str() else { continue };
+        // k9s hotkeys.yaml: map key is a name, binding is shortCut
+        // (e.g. view-secrets: {shortCut: Shift-Y, ...}); legacy
+        // entries keyed by the shortcut itself still work (#52).
+        let shortcut = spec.get("shortCut").and_then(|v| v.as_str()).unwrap_or(key);
         out.push(Hotkey {
-            key: key.to_string(),
+            key: shortcut.to_string(),
             description: spec
                 .get("description")
                 .and_then(|v| v.as_str())

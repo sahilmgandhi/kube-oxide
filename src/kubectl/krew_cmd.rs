@@ -96,8 +96,16 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 "add" => {
                     let name = args.get(1).cloned().unwrap_or_default();
                     let url = args.get(2).cloned().unwrap_or_default();
-                    if !valid_name(&name) || name == "default" || !url.starts_with("https://") {
-                        bail!("error: usage: krew index add <name> <https-url>");
+                    let local = std::path::Path::new(&url).exists();
+                    if !valid_name(&name)
+                        || name == "default"
+                        || !(url.starts_with("https://")
+                            || url.starts_with("file://")
+                            || url.starts_with("git@")
+                            || url.starts_with("ssh://")
+                            || local)
+                    {
+                        bail!("error: usage: krew index add <name> <https-url|local-path>");
                     }
                     let dir = root.join("index").join(&name);
                     if dir.exists() {
@@ -213,15 +221,12 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         "info" => {
-            let name = args
-                .first()
-                .cloned()
-                .unwrap_or_default()
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let Some(manifest) = krew_one_plugin(&root, &name) else {
+            let raw = args.first().cloned().unwrap_or_default();
+            let (index_name, name) = match raw.split_once('/') {
+                Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
+                None => (None, raw),
+            };
+            let Some(manifest) = krew_plugin_in_index(&root, index_name.as_deref(), &name) else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
             let manifest = &manifest;
@@ -275,11 +280,21 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         "install" => {
-            let name = args.first().cloned().unwrap_or_default();
-            if !valid_name(&name) {
+            let raw = args.first().cloned().unwrap_or_default();
+            let (index_name, name) = match raw.split_once('/') {
+                Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
+                None => (None, raw),
+            };
+            if !valid_name(&name)
+                || index_name
+                    .as_deref()
+                    .map(|i| !valid_name(i))
+                    .unwrap_or(false)
+            {
                 bail!("error: invalid plugin name");
             }
-            let Some(manifest_owned) = krew_one_plugin(&root, &name) else {
+            let Some(manifest_owned) = krew_plugin_in_index(&root, index_name.as_deref(), &name)
+            else {
                 bail!("error: plugin \"{name}\" does not exist in the plugin index");
             };
             let manifest = &manifest_owned;
@@ -493,9 +508,32 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             } else {
                 args.clone()
             };
-            for name in names {
+            for raw in names {
+                let name = raw.rsplit('/').next().unwrap_or(&raw).to_string();
+                let installed_version =
+                    std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
+                        .ok()
+                        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
+                        .and_then(|v| {
+                            v.pointer("/spec/version")
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string())
+                        });
+                let latest_version = krew_one_plugin(&root, &name).and_then(|m| {
+                    m.pointer("/spec/version")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                });
+                if let (Some(installed), Some(latest)) = (&installed_version, &latest_version)
+                    && installed == latest
+                {
+                    println!(
+                        "Skipping plugin {name}, it is already at the latest version ({latest})."
+                    );
+                    continue;
+                }
                 let mut upgrade_opts = opts.clone();
-                upgrade_opts.rest = vec!["install".into(), name];
+                upgrade_opts.rest = vec!["install".into(), raw];
                 Box::pin(cmd_krew(&upgrade_opts)).await?;
             }
             Ok(())
@@ -517,6 +555,25 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
+pub(crate) fn krew_plugin_in_index(
+    root: &std::path::Path,
+    index: Option<&str>,
+    name: &str,
+) -> Option<Value> {
+    if !valid_name(name) {
+        return None;
+    }
+    if let Some(index) = index {
+        if !valid_name(index) {
+            return None;
+        }
+        let path = root.join(format!("index/{index}/plugins/{name}.yaml"));
+        let text = std::fs::read_to_string(path).ok()?;
+        return serde_yaml_ng::from_str(&text).ok();
+    }
+    krew_one_plugin(root, name)
+}
+
 pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Value> {
     if !valid_name(name) {
         return None;
@@ -531,11 +588,10 @@ pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Valu
     dirs.sort_by_key(|p| p.file_name().map(|n| n != "default").unwrap_or(true));
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_yaml_ng::from_str::<Value>(&text) {
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(v) = serde_yaml_ng::from_str::<Value>(&text) {
                 return Some(v);
             }
-        }
     }
     None
 }
@@ -573,9 +629,9 @@ pub(crate) fn krew_plugins(
     let mut out = std::collections::BTreeMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().map(|e| e == "yaml").unwrap_or(false) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) {
+        if path.extension().map(|e| e == "yaml").unwrap_or(false)
+            && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(value) = serde_yaml_ng::from_str::<Value>(&text) {
                     let name = value
                         .pointer("/metadata/name")
                         .and_then(|v| v.as_str())
@@ -585,8 +641,6 @@ pub(crate) fn krew_plugins(
                         out.insert(name, value);
                     }
                 }
-            }
-        }
     }
     Ok(out)
 }

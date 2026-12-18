@@ -672,29 +672,39 @@ pub fn obj_namespace(obj: &Value) -> &str {
 /// `events.k8s.io/v1` (`note`/`regarding`/`deprecatedCount` or
 /// `series.count`/`deprecatedLastTimestamp`/`eventTime`) — #21.
 pub fn event_message(e: &Value) -> Option<&str> {
-    e.get("message")
-        .or_else(|| e.get("note"))
-        .and_then(Value::as_str)
+    // Filter by type, not presence: events.k8s.io/v1 objects always
+    // serialize deprecated fields as explicit null (#52).
+    ["message", "note"]
+        .iter()
+        .find_map(|k| e.get(k).and_then(Value::as_str))
 }
 pub fn event_object(e: &Value) -> (Option<&str>, Option<&str>) {
-    let obj = e.get("involvedObject").or_else(|| e.get("regarding"));
+    let obj = ["involvedObject", "regarding"]
+        .iter()
+        .find_map(|k| e.get(k).filter(|v| v.is_object()));
     (
         obj.and_then(|o| o.get("kind")).and_then(Value::as_str),
         obj.and_then(|o| o.get("name")).and_then(Value::as_str),
     )
 }
 pub fn event_count(e: &Value) -> Option<u64> {
+    // Single-occurrence events.k8s.io/v1 events set neither
+    // deprecatedCount nor series; they happened once (#52).
     e.get("count")
-        .or_else(|| e.get("deprecatedCount"))
-        .or_else(|| e.pointer("/series/count"))
         .and_then(Value::as_u64)
+        .or_else(|| e.get("deprecatedCount").and_then(Value::as_u64))
+        .or_else(|| e.pointer("/series/count").and_then(Value::as_u64))
+        .or(Some(1))
 }
 pub fn event_last_seen(e: &Value) -> Option<&str> {
     e.get("lastTimestamp")
-        .or_else(|| e.get("deprecatedLastTimestamp"))
-        .or_else(|| e.pointer("/series/lastObservedTime"))
-        .or_else(|| e.get("eventTime"))
         .and_then(Value::as_str)
+        .or_else(|| e.get("deprecatedLastTimestamp").and_then(Value::as_str))
+        .or_else(|| {
+            e.pointer("/series/lastObservedTime")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| e.get("eventTime").and_then(Value::as_str))
 }
 
 pub fn obj_age(obj: &Value, now_unix: i64) -> String {
@@ -1606,6 +1616,20 @@ mod tests {
         assert_eq!(event_object(&e), (Some("Pod"), Some("web-1")));
         assert_eq!(event_count(&e), Some(3));
         assert_eq!(event_last_seen(&e), Some("2026-01-01T00:00:00Z"));
+        // #52: pure events.k8s.io/v1 serializes deprecated* as null;
+        // that must not short-circuit series/eventTime fallbacks.
+        let e = json!({"note":"Scheduled","regarding":{"kind":"Pod","name":"web-1"},
+            "deprecatedCount":null,"deprecatedLastTimestamp":null,
+            "series":{"count":4,"lastObservedTime":"2026-01-02T00:00:00Z"},
+            "eventTime":"2026-01-01T12:00:00Z"});
+        assert_eq!(event_count(&e), Some(4));
+        assert_eq!(event_last_seen(&e), Some("2026-01-02T00:00:00Z"));
+        // Single occurrence: no series/deprecatedCount -> count 1,
+        // last_seen from eventTime.
+        let e = json!({"note":"Started","deprecatedCount":null,
+            "deprecatedLastTimestamp":null,"eventTime":"2026-01-03T00:00:00Z"});
+        assert_eq!(event_count(&e), Some(1));
+        assert_eq!(event_last_seen(&e), Some("2026-01-03T00:00:00Z"));
         assert!(validate_filter("re:[unclosed").is_err());
         assert!(validate_filter("re:^web").is_ok());
         // Custom alias to GVR keeps registry kind/title (not "podses").

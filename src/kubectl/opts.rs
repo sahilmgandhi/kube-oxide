@@ -30,6 +30,8 @@ pub struct GlobalOpts {
     pub insecure: bool,
     pub server: Option<String>,
     pub rest: Vec<String>,
+    /// Helm values files in CLI order (-f/--values interleaved).
+    pub ordered_values: Vec<String>,
     /// Verbatim argv after `--` (exec/run/debug command).
     pub after_dashdash: Vec<String>,
 }
@@ -124,7 +126,13 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 opts.watch_only = value;
             }
             "-f" if command == "logs" || command == "stern" => opts.rest.push("--follow".into()),
-            "-f" | "--filename" => opts.filename.push(take(&opts)?),
+            "-f" | "--filename" => {
+                let v = take(&opts)?;
+                if command == "helm" {
+                    opts.ordered_values.push(v.clone());
+                }
+                opts.filename.push(v);
+            }
             "--dry-run" => {
                 let value = inline_val.clone().unwrap_or_else(|| "client".into());
                 match value.as_str() {
@@ -142,6 +150,17 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--as" => opts.impersonate = Some(take(&opts)?),
             "--as-group" => opts.impersonate_groups.push(take(&opts)?),
             "--token" => opts.token = Some(take(&opts)?),
+            "-s" if command == "helm" && args.first().map(|s| s.as_str()) == Some("template") => {
+                let v = take(&opts)?;
+                opts.rest.push("--show-only".into());
+                opts.rest.push(v);
+            }
+            "--values" if command == "helm" => {
+                let v = take(&opts)?;
+                opts.ordered_values.push(v.clone());
+                opts.rest.push("--values".into());
+                opts.rest.push(v);
+            }
             "--server" | "-s" => opts.server = Some(take(&opts)?),
             "--insecure-skip-tls-verify" => {
                 opts.insecure = parse_bool(&flag, inline_val.as_deref())?
@@ -151,11 +170,22 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 break;
             }
             "-output" => opts.output = Some(take(&opts)?),
+            _ if flag.starts_with("-s")
+                && flag.len() > 2
+                && command == "helm"
+                && args.first().map(|s| s.as_str()) == Some("template") =>
+            {
+                opts.rest.push("--show-only".into());
+                opts.rest.push(flag[2..].to_string());
+            }
             _ if flag.starts_with("-f")
                 && flag.len() > 2
                 && command != "logs"
                 && command != "stern" =>
             {
+                if command == "helm" {
+                    opts.ordered_values.push(flag[2..].to_string());
+                }
                 opts.filename.push(flag[2..].to_string())
             }
             _ if flag.starts_with("-o") && flag.len() > 2 => {
@@ -238,10 +268,11 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
     let sub2 = rest.get(1).map(|s| s.as_str()).unwrap_or("");
     Ok(match command {
         // Read commands: globals only, plus their own switches.
-        "get" | "describe" | "events" | "top" | "api-resources" | "api-versions"
-        | "cluster-info" | "cordon" | "uncordon" | "completion" | "kustomize" | "edit" | "diff"
-        | "tree" | "plugin" => NO_FLAGS,
+        "get" | "describe" | "events" | "api-versions" | "cluster-info" | "cordon" | "uncordon"
+        | "completion" | "kustomize" | "edit" | "diff" | "tree" | "plugin" => NO_FLAGS,
+        "api-resources" => spec(&["--cached"], &[], "", ""),
         "version" => spec(&["--client"], &[], "", ""),
+        "top" => spec(&["--containers"], &[], "", ""),
         "explain" => spec(&["--recursive"], &[], "", ""),
         "auth" => {
             if !matches!(sub, "can-i" | "whoami") {
@@ -275,6 +306,8 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "--tcp",
                 "--external-name",
                 "--clusterip",
+                "--from",
+                "--node-port",
             ],
             "",
             "",
@@ -286,7 +319,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "--force-conflicts",
                 "--recursive",
             ],
-            &["--kustomize"],
+            &["--kustomize", "--field-manager"],
             "R",
             "k",
         ),
@@ -367,7 +400,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
         "stern" => spec(
             &["--timestamps", "--no-follow", "--follow"],
             &["--container", "--since", "--tail", "--include", "--exclude"],
-            "f",
+            "ft",
             "c",
         ),
         "capacity" => spec(&["--util", "--pods"], &[], "", ""),
@@ -451,7 +484,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "",
             ),
             "uninstall" => spec(&["--keep-history"], &[], "", ""),
-            "list" | "ls" => NO_FLAGS,
+            "list" | "ls" => spec(&["--short"], &[], "q", ""),
             "history" | "status" | "test" => NO_FLAGS,
             "get" => {
                 if !matches!(

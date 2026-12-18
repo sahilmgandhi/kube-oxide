@@ -51,7 +51,7 @@ k9s v0.60.0. Reproduce with
 | TUI render 1k pods | 708 ms (100.0 MiB) | **39 ms (26.4 MiB)** |
 | TUI render 10k pods | 748 ms (173.0 MiB) | **325 ms (147.0 MiB)** |
 
-(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0; earlier VM numbers superseded. Per-pod growth 1k→10k is
+(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0; earlier VM numbers superseded. Per-pod growth 1k→10k is
 +13.4 KiB/pod vs k9s +8.1.)
 
 Take these with the usual caveats. The mock apiserver is not a real
@@ -108,7 +108,7 @@ A few k9s-oxide-specific bits:
 ## How is this different from k9s?
 
 Same idea, same keys, same `~/.config/k9s` files. The differences:
-11 MB binaries instead of 139 MB, startup in milliseconds, and a
+~9 MB binaries instead of 139 MB, startup in milliseconds, and a
 scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
 server, read-only by default). What's missing or partial is tracked
 honestly in [PARITY.md](../PARITY.md).

@@ -324,7 +324,31 @@ fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
         }
         let after = &rest[start + 2..];
         let trim_left = after.starts_with('-');
-        let after = after.trim_start_matches('-');
+        let after = after.strip_prefix('-').unwrap_or(after);
+        // Comment action: {{/* ... */}}, {{- /* ... {{- if }} ... */ -}}.
+        // The body may contain whole actions (bitnami helpers document
+        // usage inside comments), so it ends at the first `*/`
+        // followed by an optional trim marker and `}}`, not at the
+        // first `}}`.
+        let probe = after.trim_start_matches([' ', '\t']);
+        if let Some(comment) = probe.strip_prefix("/*")
+            && let Some(close) = comment.find("*/")
+        {
+            let tail = comment[close + 2..].trim_start_matches([' ', '\t', '\r', '\n']);
+            let (trim_right, tail) = match tail.strip_prefix('-') {
+                Some(tail) => (true, tail),
+                None => (false, tail),
+            };
+            if let Some(tail) = tail.strip_prefix("}}") {
+                out.push((true, "/* */".to_string(), trim_left, trim_right));
+                rest = if trim_right {
+                    tail.trim_start_matches([' ', '\t', '\r', '\n'])
+                } else {
+                    tail
+                };
+                continue;
+            }
+        }
         let Some(end) = find_action_end(after) else {
             out.push((false, rest[start..].to_string(), false, false));
             return out;
@@ -353,23 +377,39 @@ fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
     out
 }
 
+/// Split a leading Go-template keyword from its argument. The
+/// keyword need not be followed by whitespace: `{{with.Values.x}}`,
+/// `{{if.Values.x}}` and `{{else if.Values.x}}` are valid, while a
+/// function whose name merely starts with a keyword (`withValue`)
+/// is not one.
+fn keyword_split<'a>(content: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = content.strip_prefix(keyword)?;
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => None,
+        Some(_) => Some(rest.trim_start()),
+    }
+}
+
 fn parse_else(
     tokens: &[(bool, String, bool, bool)],
     pos: &mut usize,
     terminator: Option<String>,
 ) -> Vec<Node> {
-    match terminator.as_deref() {
-        Some(term) if term.starts_with("else if") => {
-            let cond = term["else if".len()..].trim().to_string();
-            let (then, term2) = parse_nodes(tokens, pos);
-            let els = parse_else(tokens, pos, term2);
-            vec![Node::If { cond, then, els }]
-        }
-        Some(term) if term.starts_with("else") => {
-            let (els, _) = parse_nodes(tokens, pos);
-            els
-        }
-        _ => Vec::new(),
+    let Some(term) = terminator.as_deref() else {
+        return Vec::new();
+    };
+    let Some(rest) = keyword_split(term, "else") else {
+        return Vec::new();
+    };
+    if let Some(cond) = keyword_split(rest, "if") {
+        let cond = cond.to_string();
+        let (then, term2) = parse_nodes(tokens, pos);
+        let els = parse_else(tokens, pos, term2);
+        vec![Node::If { cond, then, els }]
+    } else {
+        let (els, _) = parse_nodes(tokens, pos);
+        els
     }
 }
 
@@ -385,37 +425,54 @@ fn parse_nodes(
             *pos += 1;
             continue;
         }
-        let first = content.split_whitespace().next().unwrap_or("");
-        match first {
-            "end" | "else" => {
-                *pos += 1;
-                return (nodes, Some(content.clone()));
-            }
-            "if" | "range" | "with" => {
-                let expr = content[first.len()..].trim().to_string();
-                *pos += 1;
-                let (body, terminator) = parse_nodes(tokens, pos);
-                let els = parse_else(tokens, pos, terminator);
-                nodes.push(match first {
-                    "if" => Node::If {
-                        cond: expr,
-                        then: body,
-                        els,
-                    },
-                    "range" => Node::Range { expr, body, els },
-                    _ => Node::With { expr, body, els },
-                });
-            }
-            "define" => {
-                let name = content[first.len()..].trim().trim_matches('"').to_string();
-                *pos += 1;
-                let (body, _) = parse_nodes(tokens, pos);
-                nodes.push(Node::Define { name, body });
-            }
-            _ => {
-                nodes.push(Node::Action(content.clone()));
-                *pos += 1;
-            }
+        if keyword_split(content, "end").is_some() || keyword_split(content, "else").is_some() {
+            *pos += 1;
+            return (nodes, Some(content.clone()));
+        }
+        let block = ["if", "range", "with"]
+            .into_iter()
+            .find_map(|keyword| keyword_split(content, keyword).map(|rest| (keyword, rest)));
+        if let Some((keyword, expr)) = block {
+            let expr = expr.to_string();
+            *pos += 1;
+            let (body, terminator) = parse_nodes(tokens, pos);
+            let els = parse_else(tokens, pos, terminator);
+            nodes.push(match keyword {
+                "if" => Node::If {
+                    cond: expr,
+                    then: body,
+                    els,
+                },
+                "range" => Node::Range { expr, body, els },
+                _ => Node::With { expr, body, els },
+            });
+        } else if let Some(rest) = keyword_split(content, "define") {
+            let name = rest.trim().trim_matches('"').to_string();
+            *pos += 1;
+            let (body, _) = parse_nodes(tokens, pos);
+            nodes.push(Node::Define { name, body });
+        } else if let Some(rest) = keyword_split(content, "block") {
+            // {{block "name" pipeline}}body{{end}}: define + execute.
+            let parts = split_args(rest);
+            let name = parts
+                .first()
+                .map(|part| part.trim_matches('"').to_string())
+                .unwrap_or_default();
+            let pipeline = parts.get(1).copied().unwrap_or(".");
+            *pos += 1;
+            let (body, _) = parse_nodes(tokens, pos);
+            nodes.push(Node::Define {
+                name: name.clone(),
+                body,
+            });
+            nodes.push(Node::Action(format!("include \"{name}\" {pipeline}")));
+        } else if let Some(rest) = keyword_split(content, "template") {
+            // Normalize {{template"name" .}} for split_args.
+            nodes.push(Node::Action(format!("template {rest}")));
+            *pos += 1;
+        } else {
+            nodes.push(Node::Action(content.clone()));
+            *pos += 1;
         }
     }
     (nodes, None)
@@ -533,6 +590,31 @@ fn strip_outer_parens(expr: &str) -> &str {
     expr
 }
 
+/// Index of the `)` matching the `(` at the start of `expr`,
+/// ignoring parentheses inside quoted/raw strings.
+fn matching_paren(expr: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut in_raw = false;
+    let mut prev_backslash = false;
+    for (i, c) in expr.char_indices() {
+        match c {
+            '`' if !in_string => in_raw = !in_raw,
+            '"' if !in_raw && !prev_backslash => in_string = !in_string,
+            '(' if !in_string && !in_raw => depth += 1,
+            ')' if !in_string && !in_raw => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        prev_backslash = c == '\\' && !prev_backslash;
+    }
+    None
+}
+
 fn canonical_path(expr: &str) -> Option<String> {
     let expr = strip_outer_parens(expr);
     if expr == "$" {
@@ -565,11 +647,10 @@ fn canonical_path(expr: &str) -> Option<String> {
     if expr == "." {
         return ctx_path();
     }
-    if let Some(rest) = expr.strip_prefix('.') {
-        if valid_field_path(rest) {
+    if let Some(rest) = expr.strip_prefix('.')
+        && valid_field_path(rest) {
             return ctx_path().map(|base| format!("{base}.{rest}"));
         }
-    }
     None
 }
 
@@ -893,11 +974,10 @@ fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
     } else {
         set_var(var, value.clone());
     }
-    if let Some(alias) = alias {
-        if alias != var {
+    if let Some(alias) = alias
+        && alias != var {
             register_alias(var, &alias);
         }
-    }
     register_containment(var, expr, &value);
 }
 
@@ -1026,7 +1106,9 @@ fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
 }
 
 pub struct Renderer {
-    defines: BTreeMap<String, Rc<Vec<Node>>>,
+    /// Named templates; RefCell so a `define`/`block` encountered
+    /// while rendering (e.g. inside tpl) registers like Go's.
+    defines: std::cell::RefCell<BTreeMap<String, Rc<Vec<Node>>>>,
     /// Pre-parsed template files (#30): include-by-path used to
     /// re-tokenize/re-parse on every call (ingress-nginx hot path).
     /// Rc so rendering a file / including it never clones the AST;
@@ -1082,7 +1164,7 @@ impl Renderer {
             }
         }
         Self {
-            defines,
+            defines: std::cell::RefCell::new(defines),
             parsed_files,
             ast_cache: Default::default(),
             root_override: Default::default(),
@@ -1101,11 +1183,10 @@ impl Renderer {
         if let Ok(entries) = std::fs::read_dir(&charts_dir) {
             for entry in entries.flatten() {
                 let subdir = entry.path();
-                if subdir.is_dir() && subdir.join("Chart.yaml").exists() {
-                    if let Ok(subchart) = load_chart(&subdir) {
+                if subdir.is_dir() && subdir.join("Chart.yaml").exists()
+                    && let Ok(subchart) = load_chart(&subdir) {
                         Self::collect_files(&subchart, files, depth + 1);
                     }
-                }
             }
         }
     }
@@ -1178,11 +1259,10 @@ impl Renderer {
         let (saved, mark) = begin_frame();
         if !top {
             // tpl: $ is the passed context, alias of the caller's path
-            if let Some(abs) = &ctx_abs {
-                if abs != "$" {
+            if let Some(abs) = &ctx_abs
+                && abs != "$" {
                     register_alias("$", abs);
                 }
-            }
         }
         CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
@@ -1222,7 +1302,11 @@ impl Renderer {
             }
             match node {
                 Node::Text(text) => out.push_str(text),
-                Node::Define { .. } => {}
+                Node::Define { name, body } => {
+                    self.defines
+                        .borrow_mut()
+                        .insert(name.clone(), Rc::new(body.clone()));
+                }
                 Node::Action(action) => {
                     if action == "break" {
                         FLOW.with(|f| f.set(1));
@@ -1408,25 +1492,38 @@ impl Renderer {
     fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
         let expr = expr.trim();
         if expr.starts_with('(') {
-            // (expr).field.subfield
-            let mut depth = 0i32;
-            for (i, c) in expr.char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            let inner = self.eval(&expr[1..i], ctx, root)?;
-                            let rest = expr[i + 1..].trim_start_matches('.');
-                            let mut cur = inner;
-                            for part in rest.split('.').filter(|p| !p.is_empty()) {
-                                cur = cur.get(part).cloned().unwrap_or(Value::Null);
-                            }
-                            return Ok(cur);
+            // (expr), (expr).field.subfield, and either form as the
+            // head of a pipeline: (randAlphaNum 8)|b64enc|quote,
+            // (tpl .Values.x .)|default "fallback",
+            // (include "labels" .)|nindent 10 (bitnami affinities;
+            // dropping the stages rendered matchLabels: null).
+            if let Some(close) = matching_paren(expr) {
+                let mut cur = self.eval(&expr[1..close], ctx, root)?;
+                let mut rest = expr[close + 1..].trim_start();
+                // Optional .field chain directly after the paren.
+                while let Some(field) = rest.strip_prefix('.') {
+                    let len = field
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(field.len());
+                    if len == 0 {
+                        break;
+                    }
+                    cur = cur.get(&field[..len]).cloned().unwrap_or(Value::Null);
+                    rest = field[len..].trim_start();
+                }
+                if rest.is_empty() {
+                    return Ok(cur);
+                }
+                if let Some(stages) = rest.strip_prefix('|') {
+                    for stage in split_pipeline(stages) {
+                        let stage = stage.trim();
+                        if !stage.is_empty() {
+                            cur = self.eval_call(stage, ctx, root, Some(cur))?;
                         }
                     }
-                    _ => {}
+                    return Ok(cur);
                 }
+                bail!("error: unexpected {rest:?} after parenthesized pipeline");
             }
         }
         // pipeline: a | b | c (left to right)
@@ -1451,7 +1548,7 @@ impl Renderer {
         ctx_expr: &str,
         root: &Value,
     ) -> Result<String> {
-        let body = match self.defines.get(name) {
+        let body = match self.defines.borrow().get(name) {
             Some(body) => Rc::clone(body),
             None => match self.parsed_files.get(name) {
                 Some(body) => Rc::clone(body),
@@ -1557,11 +1654,10 @@ impl Renderer {
                 | ".Files.Lines"
         );
         let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
-        if needs_eff {
-            if let Some(piped_value) = &piped {
+        if needs_eff
+            && let Some(piped_value) = &piped {
                 eff_args.push(piped_value.clone());
             }
-        }
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
@@ -2540,10 +2636,66 @@ impl Renderer {
             }
             "durationRound" => Ok(Value::String(value_to_string(&last))),
             "ago" | "unixEpoch" => Ok(json!(0)),
-            "genPrivateKey" | "genCA" | "genSelfSignedCert" | "genSignedCert" => {
-                bail!("error: certificate generation not supported")
+            "genPrivateKey" => Ok(Value::String(gen_private_key(&value_to_string(&arg(0)))?)),
+            "genCA" => gen_self_signed(
+                &value_to_string(&arg(0)),
+                &Value::Null,
+                &Value::Null,
+                &arg(1),
+                true,
+                None,
+            ),
+            "genCAWithKey" => gen_self_signed(
+                &value_to_string(&arg(0)),
+                &Value::Null,
+                &Value::Null,
+                &arg(1),
+                true,
+                Some(&value_to_string(&arg(2))),
+            ),
+            "genSelfSignedCert" => gen_self_signed(
+                &value_to_string(&arg(0)),
+                &arg(1),
+                &arg(2),
+                &arg(3),
+                false,
+                None,
+            ),
+            "genSelfSignedCertWithKey" => gen_self_signed(
+                &value_to_string(&arg(0)),
+                &arg(1),
+                &arg(2),
+                &arg(3),
+                false,
+                Some(&value_to_string(&arg(4))),
+            ),
+            "genSignedCert" => gen_signed(
+                &value_to_string(&arg(0)),
+                &arg(1),
+                &arg(2),
+                &arg(3),
+                &arg(4),
+                None,
+            ),
+            "genSignedCertWithKey" => gen_signed(
+                &value_to_string(&arg(0)),
+                &arg(1),
+                &arg(2),
+                &arg(3),
+                &arg(4),
+                Some(&value_to_string(&arg(5))),
+            ),
+            "buildCustomCert" => {
+                let cert =
+                    String::from_utf8_lossy(&b64_decode(&value_to_string(&arg(0)))).to_string();
+                let key =
+                    String::from_utf8_lossy(&b64_decode(&value_to_string(&arg(1)))).to_string();
+                if cert.is_empty() || key.is_empty() {
+                    bail!("error: buildCustomCert requires base64-encoded cert and key PEM");
+                }
+                Ok(cert_dict(cert, key))
             }
-            "derivePassword" | "buildCustomCert" => {
+            "derivePassword" => {
                 bail!("error: function not supported")
             }
             "until" => Ok(Value::Array(
@@ -2583,8 +2735,21 @@ impl Renderer {
             "eq" => Ok(Value::Bool(arg(0) == last)),
             "ne" => Ok(Value::Bool(arg(0) != last)),
             "not" => Ok(Value::Bool(!truthy(&last))),
-            "and" => Ok(Value::Bool(args.iter().all(truthy))),
-            "or" => Ok(Value::Bool(args.iter().any(truthy))),
+            // Go: `and` returns its first empty argument (or the
+            // last), `or` its first non-empty argument (or the
+            // last); the piped value is the final argument.
+            "and" => Ok(args
+                .iter()
+                .chain(piped.iter())
+                .find(|a| !truthy(a))
+                .cloned()
+                .unwrap_or_else(|| last.clone())),
+            "or" => Ok(args
+                .iter()
+                .chain(piped.iter())
+                .find(|a| truthy(a))
+                .cloned()
+                .unwrap_or_else(|| last.clone())),
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
@@ -2668,9 +2833,9 @@ impl Renderer {
         if matches!(
             head,
             "set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
-        ) {
-            if let (Some(dest_text), Ok(value)) = (parts.get(1), &result) {
-                if let Some(dest) = resolve_alias_expr(dest_text) {
+        )
+            && let (Some(dest_text), Ok(value)) = (parts.get(1), &result)
+                && let Some(dest) = resolve_alias_expr(dest_text) {
                     match head {
                         "set" | "unset" => {
                             if eff_args.len() >= 2 {
@@ -2695,15 +2860,16 @@ impl Renderer {
                     }
                     propagate_write(&dest, value);
                 }
-            }
-        }
         result
     }
 
     fn eval_atom(&self, atom: &str, ctx: &Value, root: &Value) -> Result<Value> {
         let atom = atom.trim();
-        if atom.starts_with('(') && atom.ends_with(')') && atom.len() >= 2 {
-            return self.eval(&atom[1..atom.len() - 1], ctx, root);
+        if atom.starts_with('(') {
+            // (expr), (expr).field, (pipeline | stage): eval handles
+            // all three; bitnami fips uses `get (.fips) .tech` and
+            // `(.global).defaultFips` as arguments.
+            return self.eval(atom, ctx, root);
         }
         if atom.len() >= 2 && atom.starts_with('"') && atom.ends_with('"') {
             return Ok(Value::String(unescape_go_string(&atom[1..atom.len() - 1])));
@@ -3205,6 +3371,313 @@ fn b32_decode(text: &str) -> Vec<u8> {
     out
 }
 
+// ---- Sprig certificate generation (genCA, genSignedCert, ...) ----
+//
+// Real X.509 via rcgen. Sprig generates 2048-bit RSA keys; the ring
+// backend cannot generate RSA keys, so generated keys are ECDSA
+// P-256 (PKCS#8 PEM) in ring builds and RSA in aws-lc/FIPS builds
+// only for genPrivateKey "rsa". Signing with an existing RSA/EC CA
+// key (buildCustomCert, gen*WithKey) works in both: PKCS#1/SEC1 PEM
+// is wrapped into PKCS#8 below for rcgen's parser.
+
+fn cert_dict(cert_pem: String, key_pem: String) -> Value {
+    json!({"Cert": cert_pem, "Key": key_pem})
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    match value {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items
+            .iter()
+            .map(value_to_string)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) if s.is_empty() => Vec::new(),
+        other => vec![value_to_string(other)],
+    }
+}
+
+fn cert_days(value: &Value) -> Result<i64> {
+    let days = value
+        .as_i64()
+        .or_else(|| value_to_string(value).parse().ok())
+        .unwrap_or(0);
+    if days <= 0 {
+        bail!("error: certificate validity must be a positive number of days");
+    }
+    Ok(days.min(36500))
+}
+
+fn cert_params(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: i64,
+    is_ca: bool,
+) -> Result<rcgen::CertificateParams> {
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    if !cn.is_empty() {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+    }
+    let mut sans: Vec<rcgen::SanType> = Vec::new();
+    for ip in string_list(ips) {
+        let ip: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| anyhow::anyhow!("error: invalid IP address {ip:?} in certificate"))?;
+        sans.push(rcgen::SanType::IpAddress(ip));
+    }
+    let dns_names = string_list(dns_names);
+    for name in &dns_names {
+        sans.push(rcgen::SanType::DnsName(name.clone().try_into().map_err(
+            |_| anyhow::anyhow!("error: invalid DNS name {name:?} in certificate"),
+        )?));
+    }
+    // Modern verifiers ignore CN; add it as a SAN for leaf certs so
+    // `genSelfSignedCert "web" nil nil 365` is usable for "web".
+    if !is_ca && !cn.is_empty() && !dns_names.iter().any(|name| name == cn) {
+        if let Ok(ip) = cn.parse::<std::net::IpAddr>() {
+            sans.push(rcgen::SanType::IpAddress(ip));
+        } else if cn.len() <= 253
+            && cn
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+            && !cn.starts_with(['-', '.'])
+            && !cn.ends_with(['-', '.'])
+            && let Ok(name) = cn.to_string().try_into()
+        {
+            sans.push(rcgen::SanType::DnsName(name));
+        }
+    }
+    params.subject_alt_names = sans;
+    let now = time::OffsetDateTime::now_utc();
+    // Backdate slightly for clock skew between renderer and verifier.
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = now + time::Duration::days(days);
+    params.is_ca = if is_ca {
+        rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained)
+    } else {
+        rcgen::IsCa::ExplicitNoCa
+    };
+    params.key_usages = if is_ca {
+        vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ]
+    } else {
+        vec![rcgen::KeyUsagePurpose::DigitalSignature]
+    };
+    params.extended_key_usages = vec![
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    params.use_authority_key_identifier_extension = true;
+    Ok(params)
+}
+
+fn generate_cert_key() -> Result<rcgen::KeyPair> {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| anyhow::anyhow!("error: generating certificate key: {e}"))
+}
+
+/// A leaf/CA key: freshly generated, or the PEM the template gave
+/// (returned verbatim in the cert dict, like sprig).
+fn cert_key(given_pem: Option<&str>) -> Result<(rcgen::KeyPair, String)> {
+    match given_pem {
+        Some(pem) if !pem.trim().is_empty() => Ok((key_pair_from_pem(pem)?, pem.to_string())),
+        _ => {
+            let key = generate_cert_key()?;
+            let pem = key.serialize_pem();
+            Ok((key, pem))
+        }
+    }
+}
+
+fn gen_self_signed(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: &Value,
+    is_ca: bool,
+    given_key_pem: Option<&str>,
+) -> Result<Value> {
+    let params = cert_params(cn, ips, dns_names, cert_days(days)?, is_ca)?;
+    let (key, key_pem) = cert_key(given_key_pem)?;
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| anyhow::anyhow!("error: generating certificate: {e}"))?;
+    Ok(cert_dict(cert.pem(), key_pem))
+}
+
+fn gen_signed(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: &Value,
+    ca: &Value,
+    given_key_pem: Option<&str>,
+) -> Result<Value> {
+    let ca_cert = ca.get("Cert").and_then(Value::as_str).unwrap_or("");
+    let ca_key = ca.get("Key").and_then(Value::as_str).unwrap_or("");
+    if ca_cert.is_empty() || ca_key.is_empty() {
+        bail!(
+            "error: genSignedCert requires a CA with Cert and Key (from genCA or buildCustomCert)"
+        );
+    }
+    let issuer = rcgen::Issuer::from_ca_cert_pem(ca_cert, key_pair_from_pem(ca_key)?)
+        .map_err(|e| anyhow::anyhow!("error: parsing CA certificate: {e}"))?;
+    let params = cert_params(cn, ips, dns_names, cert_days(days)?, false)?;
+    let (key, key_pem) = cert_key(given_key_pem)?;
+    let cert = params
+        .signed_by(&key, &issuer)
+        .map_err(|e| anyhow::anyhow!("error: signing certificate: {e}"))?;
+    Ok(cert_dict(cert.pem(), key_pem))
+}
+
+fn gen_private_key(kind: &str) -> Result<String> {
+    let key = match kind {
+        "ecdsa" => generate_cert_key()?,
+        "ed25519" => rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
+            .map_err(|e| anyhow::anyhow!("error: generating ed25519 key: {e}"))?,
+        "rsa" => {
+            #[cfg(feature = "fips")]
+            {
+                rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096)
+                    .map_err(|e| anyhow::anyhow!("error: generating RSA key: {e}"))?
+            }
+            #[cfg(not(feature = "fips"))]
+            bail!(
+                "error: genPrivateKey \"rsa\" is not supported in this build \
+                 (ring cannot generate RSA keys); use \"ecdsa\"/\"ed25519\" \
+                 or a FIPS (aws-lc-rs) build"
+            )
+        }
+        "dsa" => bail!("error: genPrivateKey \"dsa\" is not supported"),
+        other => bail!("error: genPrivateKey: unknown key type {other:?}"),
+    };
+    Ok(key.serialize_pem())
+}
+
+fn key_pair_from_pem(pem: &str) -> Result<rcgen::KeyPair> {
+    let normalized = normalize_private_key_pem(pem)?;
+    rcgen::KeyPair::from_pem(&normalized)
+        .map_err(|e| anyhow::anyhow!("error: parsing private key PEM: {e}"))
+}
+
+/// Wrap PKCS#1 (`RSA PRIVATE KEY`, what sprig/openssl emit) and SEC1
+/// (`EC PRIVATE KEY`) keys into PKCS#8, the only form rcgen's ring
+/// backend parses. PKCS#8 input passes through unchanged.
+fn normalize_private_key_pem(pem: &str) -> Result<String> {
+    let mut label = "";
+    let mut body = String::new();
+    for line in pem.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            label = rest.trim_end_matches('-').trim();
+        } else if !line.starts_with("-----") && !line.contains(':') {
+            body.push_str(line);
+        }
+    }
+    if label.is_empty() || body.is_empty() {
+        bail!("error: no PEM private key found");
+    }
+    if label == "PRIVATE KEY" {
+        return Ok(pem.to_string());
+    }
+    let der = b64_decode(&body);
+    // AlgorithmIdentifier contents for the PKCS#8 wrapper.
+    let algorithm = match label {
+        // rsaEncryption OID + NULL parameters
+        "RSA PRIVATE KEY" => vec![
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+        "EC PRIVATE KEY" => {
+            // id-ecPublicKey OID + the curve OID from SEC1 [0].
+            let curve_oid = sec1_curve_oid(&der)
+                .ok_or_else(|| anyhow::anyhow!("error: EC private key has no curve OID"))?;
+            let mut algorithm = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+            algorithm.extend_from_slice(curve_oid);
+            algorithm
+        }
+        other => bail!("error: unsupported private key PEM type {other:?}"),
+    };
+    let mut pkcs8 = der_tlv(0x02, &[0]); // version 0
+    pkcs8.extend(der_tlv(0x30, &algorithm));
+    pkcs8.extend(der_tlv(0x04, &der));
+    Ok(pem_encode("PRIVATE KEY", &der_tlv(0x30, &pkcs8)))
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else {
+        let len = content.len().to_be_bytes();
+        let len = &len[len.iter().position(|b| *b != 0).unwrap_or(len.len() - 1)..];
+        out.push(0x80 | len.len() as u8);
+        out.extend_from_slice(len);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// (tag, header length, content length) of the DER TLV at `offset`.
+fn der_read_tlv(data: &[u8], offset: usize) -> Option<(u8, usize, usize)> {
+    let tag = *data.get(offset)?;
+    let first_len = *data.get(offset + 1)?;
+    if first_len < 128 {
+        Some((tag, 2, first_len as usize))
+    } else {
+        let len_bytes = (first_len & 0x7f) as usize;
+        if len_bytes == 0 || len_bytes > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..len_bytes {
+            len = (len << 8) | *data.get(offset + 2 + i)? as usize;
+        }
+        Some((tag, 2 + len_bytes, len))
+    }
+}
+
+/// The curve OID TLV inside a SEC1 ECPrivateKey's [0] parameters.
+fn sec1_curve_oid(der: &[u8]) -> Option<&[u8]> {
+    let (tag, header, len) = der_read_tlv(der, 0)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut offset = header;
+    let end = header + len;
+    while offset < end {
+        let (tag, header, len) = der_read_tlv(der, offset)?;
+        if tag == 0xa0 {
+            // [0] wraps the OID TLV directly.
+            let inner = offset + header;
+            let (oid_tag, oid_header, oid_len) = der_read_tlv(der, inner)?;
+            if oid_tag == 0x06 {
+                return der.get(inner..inner + oid_header + oid_len);
+            }
+            return None;
+        }
+        offset += header + len;
+    }
+    None
+}
+
+fn pem_encode(label: &str, der: &[u8]) -> String {
+    let encoded = b64_encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
 fn md5_hex(input: &[u8]) -> String {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
@@ -3446,6 +3919,85 @@ fn api_versions_json() -> Value {
     Value::Array(versions)
 }
 
+/// `.Chart` template context: Helm exposes chart.Metadata with Go
+/// field names, so Chart.yaml `annotations:` is
+/// `.Chart.Annotations`. Bitnami's common.fips.enabled gates
+/// OPENSSL_FIPS on `.Chart.Annotations.fips == "true"`; omitting
+/// Annotations silently dropped that env var.
+fn chart_metadata_json(chart: &Chart) -> Value {
+    let meta: Value = serde_yaml_ng::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let string = |key: &str| match meta.get(key) {
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Null) | None => Value::String(String::new()),
+        Some(other) => Value::String(value_to_string(other)),
+    };
+    let annotations = meta
+        .get("annotations")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), Value::String(value_to_string(v))))
+                .collect::<serde_json::Map<_, _>>()
+        })
+        .unwrap_or_default();
+    let maintainers = meta
+        .get("maintainers")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let field = |key: &str| {
+                        m.get(key)
+                            .map(|v| Value::String(value_to_string(v)))
+                            .unwrap_or(Value::String(String::new()))
+                    };
+                    json!({"Name": field("name"), "Email": field("email"), "Url": field("url")})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let dependencies = meta
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|d| {
+                    let field = |key: &str| {
+                        d.get(key)
+                            .map(|v| Value::String(value_to_string(v)))
+                            .unwrap_or(Value::String(String::new()))
+                    };
+                    json!({
+                        "Name": field("name"),
+                        "Version": field("version"),
+                        "Repository": field("repository"),
+                        "Condition": field("condition"),
+                        "Alias": field("alias"),
+                        "Tags": d.get("tags").cloned().unwrap_or(json!([])),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "Name": chart.name,
+        "Version": chart.version,
+        "AppVersion": chart.app_version,
+        "Description": chart.description,
+        "Type": string("type"),
+        "ApiVersion": string("apiVersion"),
+        "KubeVersion": string("kubeVersion"),
+        "Icon": string("icon"),
+        "Home": string("home"),
+        "Sources": meta.get("sources").cloned().unwrap_or(json!([])),
+        "Keywords": meta.get("keywords").cloned().unwrap_or(json!([])),
+        "Maintainers": maintainers,
+        "Dependencies": dependencies,
+        "Annotations": annotations,
+        "Deprecated": meta.get("deprecated").cloned().unwrap_or(json!(false)),
+    })
+}
+
 pub fn render_chart(
     chart: &Chart,
     release_name: &str,
@@ -3509,12 +4061,7 @@ pub fn render_chart_opts(
             "IsInstall": !is_upgrade,
             "Service": "Helm",
         },
-        "Chart": {
-            "Name": chart.name,
-            "Version": chart.version,
-            "AppVersion": chart.app_version,
-            "Description": chart.description,
-        },
+        "Chart": chart_metadata_json(chart),
         "Capabilities": {
             "KubeVersion": kube_version_json(),
             "APIVersions": api_versions_json(),
@@ -3561,8 +4108,7 @@ pub fn render_chart_opts(
                         for dep in deps {
                             if dep.get("name").and_then(|v| v.as_str())
                                 == Some(subchart.name.as_str())
-                            {
-                                if let Some(condition) =
+                                && let Some(condition) =
                                     dep.get("condition").and_then(|v| v.as_str())
                                 {
                                     let mut cur = values.clone();
@@ -3574,7 +4120,6 @@ pub fn render_chart_opts(
                                         skip = true;
                                     }
                                 }
-                            }
                         }
                     }
                     if skip {
@@ -4081,7 +4626,7 @@ mod tests {
             map.insert(name.to_string(), Rc::new(parse_nodes(&tokens, &mut pos).0));
         }
         let renderer = Renderer {
-            defines: map,
+            defines: std::cell::RefCell::new(map),
             parsed_files: BTreeMap::new(),
             ast_cache: Default::default(),
             root_override: Default::default(),
@@ -4345,6 +4890,132 @@ mod tests {
         assert_eq!(r.reference.as_deref(), Some("sha256:abc123"));
         assert!(parse_oci_ref("oci://ghcr.io/Foo/Bar").is_err());
         assert!(parse_oci_ref("oci://ghcr.io").is_err());
+    }
+
+    #[test]
+    fn issue48_comments_parens_and_keyword_dot() {
+        // Comment containing a whole action must be stripped whole,
+        // including its trim markers.
+        assert_eq!(
+            render("a  \n{{- /* note {{- if }} still comment */ -}}  \nb").unwrap(),
+            "ab"
+        );
+        assert_eq!(render("a\n{{/* note {{- if }} */}}\nb").unwrap(), "a\n\nb");
+        assert_eq!(render("a{{/* {{ .Values.d }} */}}b").unwrap(), "ab");
+        assert_eq!(render("a {{- /* x */}}b").unwrap(), "ab");
+        // Parenthesized pipeline head: stages after `)` must run.
+        let out = render(r#"{{ (randAlphaNum 8)|b64enc|quote }}"#).unwrap();
+        assert_eq!(out.len(), 14, "{out}"); // quoted 12-char b64 of 8 bytes
+        assert!(out.starts_with('"') && out.ends_with('"'), "{out}");
+        assert_eq!(
+            render(r#"{{ (tpl .Values.missing .) | default "fallback" }}"#).unwrap(),
+            "fallback"
+        );
+        assert_eq!(render(r#"{{ ("hi") | upper }}"#).unwrap(), "HI");
+        // Parenthesized include piped to nindent (bitnami affinities:
+        // matchLabels rendered null before this).
+        assert_eq!(
+            render_with_defines(
+                r#"matchLabels: {{- (include "labels" (dict "context" .)) | nindent 2 }}"#,
+                &[("labels", "app: web")],
+            )
+            .unwrap(),
+            "matchLabels:\n  app: web"
+        );
+        // Keyword directly followed by a field: no space required.
+        assert_eq!(
+            render(r#"{{- with.Values.d }}{{ .a }}{{- end }}"#).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            render(r#"{{- if.Values.d }}yes{{- else }}no{{- end }}"#).unwrap(),
+            "yes"
+        );
+        assert_eq!(
+            render(r#"{{- range.Values.items }}{{ .name }}{{- end }}"#).unwrap(),
+            "ab"
+        );
+        assert_eq!(render(r#"{{ (dict "a" "x").a | upper }}"#).unwrap(), "X");
+        assert_eq!(
+            render(r#"{{- if.Values.missing }}a{{- else if.Values.d }}b{{- else }}c{{- end }}"#)
+                .unwrap(),
+            "b"
+        );
+        assert_eq!(
+            render(r#"{{- block "greeting" . }}hello{{- end }}"#).unwrap(),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn issue48_cert_generation() {
+        let out = render(
+            r#"{{- $ca := genCA "my-ca" 365 -}}
+{{- $leaf := genSignedCert "web" (list "127.0.0.1") (list "web.local") 365 $ca -}}
+{{- $self := genSelfSignedCert "solo" (list) (list "solo.local") 30 -}}
+ca-cert:{{ $ca.Cert | trunc 27 }}
+ca-key:{{ $ca.Key | trunc 31 }}
+leaf-cert:{{ $leaf.Cert | trunc 27 }}
+leaf-key:{{ $leaf.Key | trunc 31 }}
+self-cert:{{ $self.Cert | trunc 27 }}
+ecdsa:{{ genPrivateKey "ecdsa" | trunc 31 }}
+ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
+        )
+        .unwrap();
+        assert!(out.contains("ca-cert:-----BEGIN CERTIFICATE-----"), "{out}");
+        assert!(out.contains("ca-key:-----BEGIN PRIVATE KEY-----"), "{out}");
+        assert!(
+            out.contains("leaf-cert:-----BEGIN CERTIFICATE-----"),
+            "{out}"
+        );
+        assert!(
+            out.contains("leaf-key:-----BEGIN PRIVATE KEY-----"),
+            "{out}"
+        );
+        assert!(
+            out.contains("self-cert:-----BEGIN CERTIFICATE-----"),
+            "{out}"
+        );
+        assert!(out.contains("ecdsa:-----BEGIN PRIVATE KEY-----"), "{out}");
+        assert!(out.contains("ed25519:-----BEGIN PRIVATE KEY-----"), "{out}");
+        // Ring cannot generate RSA/DSA keys: clear error, not a
+        // silently wrong key type. (FIPS/aws-lc builds do RSA.)
+        #[cfg(not(feature = "fips"))]
+        assert!(render(r#"{{ genPrivateKey "rsa" }}"#).is_err());
+        assert!(render(r#"{{ genPrivateKey "dsa" }}"#).is_err());
+        assert!(render(r#"{{ genCA "ca" 0 }}"#).is_err());
+        // buildCustomCert round-trips base64 PEM like sprig.
+        assert_eq!(
+            render(r#"{{- $c := buildCustomCert "Y2VydA==" "a2V5" -}}{{ $c.Cert }}/{{ $c.Key }}"#)
+                .unwrap(),
+            "cert/key"
+        );
+    }
+
+    #[test]
+    fn chart_metadata_annotations_for_bitnami_fips() {
+        // common.fips.enabled: eq "true" .Chart.Annotations.fips.
+        // Missing Annotations dropped OPENSSL_FIPS from bitnami
+        // deployments.
+        let chart = Chart {
+            name: "scratchapp".into(),
+            version: "1.2.3".into(),
+            app_version: "4.5.6".into(),
+            chart_yaml: "apiVersion: v2\nname: scratchapp\nversion: 1.2.3\n\
+                         annotations:\n  fips: \"true\"\n  category: Database\n"
+                .into(),
+            templates: vec![(
+                "templates/cm.yaml".into(),
+                "{{ .Chart.Annotations.fips }} {{ .Chart.Annotations.category }} \
+                 {{ .Chart.ApiVersion }} {{ .Chart.Name }}"
+                    .into(),
+            )],
+            dir: PathBuf::from("/tmp/nonexistent-chart-issue48"),
+            ..Default::default()
+        };
+        let rendered = render_chart(&chart, "rel", "ns", &json!({}), 1, false).unwrap();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0].1, "true Database v2 scratchapp");
     }
 
     #[test]

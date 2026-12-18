@@ -184,7 +184,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 }
                 flatten(&mut view);
             }
-            if !opts.has("--raw") {
+            if !opts.has("--raw") && !opts.has("--flatten") {
                 // Redact secrets like kubectl config view.
                 fn redact(value: &mut Value) {
                     match value {
@@ -470,11 +470,10 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 if let Some(map) = config.as_object_mut() {
                     map.remove("current-context");
                 }
-            } else if let Some((section, name)) = key.split_once('.') {
-                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+            } else if let Some((section, name)) = key.split_once('.')
+                && let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
                     arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
                 }
-            }
             save_config(&config)?;
             println!("Property \"{key}\" unset.");
         }
@@ -598,6 +597,19 @@ pub(crate) fn load_kubeconfig(path: &str) -> Result<Value> {
 }
 
 pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
+    let mut owned;
+    let config = if config.get("apiVersion").is_none() || config.get("kind").is_none() {
+        owned = config.clone();
+        if owned.get("apiVersion").is_none() {
+            owned["apiVersion"] = json!("v1");
+        }
+        if owned.get("kind").is_none() {
+            owned["kind"] = json!("Config");
+        }
+        &owned
+    } else {
+        config
+    };
     let tmp = format!(
         "{path}.tmp-{}-{}",
         std::process::id(),

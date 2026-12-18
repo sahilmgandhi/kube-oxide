@@ -3,7 +3,10 @@
 capture panes with escape sequences, render to SVG (for the repo)
 and PNG (for eyeballing)."""
 import os, re, shutil, subprocess, sys, time
-from PIL import Image, ImageDraw, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = ImageDraw = ImageFont = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "docs", "images")

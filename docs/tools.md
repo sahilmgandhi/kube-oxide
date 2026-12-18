@@ -22,7 +22,7 @@ Known gaps are tracked in [../KUBECTL_PARITY.md](../KUBECTL_PARITY.md).
 
 ## Benchmarks
 
-(v0.2.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
 
 | Command | Mean | RSS |
 |---|---|---|

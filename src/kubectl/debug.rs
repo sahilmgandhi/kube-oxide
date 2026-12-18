@@ -119,6 +119,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         let prefix = opts.has("--prefix");
         let container = opts.flag("-c").or_else(|| opts.flag("--container"));
         let previous = opts.has("-p") || opts.has("--previous");
+        let timestamps = opts.has("--timestamps");
         let since = opts
             .flag("--since")
             .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
@@ -140,7 +141,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             };
             for c in containers {
                 let text = client
-                    .pod_logs(&ns, &name, Some(&c), tail, previous, since)
+                    .pod_logs_ts(&ns, &name, Some(&c), tail, previous, since, timestamps)
                     .await
                     .unwrap_or_default();
                 for line in text.lines() {
@@ -197,7 +198,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             .unwrap_or_default();
         for c in containers {
             let text = client
-                .pod_logs(&ns, &pod, Some(&c), tail, previous, since)
+                .pod_logs_ts(&ns, &pod, Some(&c), tail, previous, since, timestamps)
                 .await?;
             for line in text.lines() {
                 if prefix {
@@ -224,7 +225,15 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     }
     let container = default_container(&client, &ns, &pod, container).await?;
     let text = client
-        .pod_logs(&ns, &pod, container.as_deref(), tail, previous, since)
+        .pod_logs_ts(
+            &ns,
+            &pod,
+            container.as_deref(),
+            tail,
+            previous,
+            since,
+            timestamps,
+        )
         .await?;
     print!("{text}");
     if !text.ends_with('\n') && !text.is_empty() {
@@ -732,6 +741,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".into());
         let output = std::process::Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
             .args(["cf", "-", "-C", &parent, &base])
             .output()?;
         if !output.status.success() {

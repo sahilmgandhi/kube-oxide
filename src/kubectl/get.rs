@@ -45,10 +45,88 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     let multiple_types = targets.len() > 1;
     let mut first_type = true;
     let mut any_objects = false;
+    // Plain/wide table output goes through server-side `as=Table`
+    // (#54) unless the request needs full objects client-side:
+    // --sort-by (arbitrary fields), --watch (event objects), or
+    // selectors applied to named gets. Non-table output formats
+    // (json/yaml/name/jsonpath/...) always fetch objects.
+    let table_output = matches!(opts.output.as_deref(), None | Some("wide"))
+        && !opts.watch
+        && opts.sort_by.is_none();
     for (ty, names) in &targets {
         let def = resolve_def(&client, ty).await?;
         let ns = scope_ns(opts, &def);
-        let mut objects = if names.is_empty() {
+        let mut prefetched: Option<Vec<Value>> = None;
+        if table_output
+            && (names.is_empty() || (opts.selector.is_none() && opts.field_selector.is_none()))
+        {
+            let outcome = if names.is_empty() {
+                client
+                    .list_table(
+                        &def.gvr,
+                        ns,
+                        opts.selector.as_deref(),
+                        opts.field_selector.as_deref(),
+                    )
+                    .await?
+            } else {
+                let mut combined: Option<TableData> = None;
+                let mut fallback = false;
+                for name in names {
+                    match client.get_table(&def.gvr, ns, name).await {
+                        Ok(TableResult::Table(table)) if !fallback => match &mut combined {
+                            Some(acc) => acc.rows.extend(table.rows),
+                            None => combined = Some(table),
+                        },
+                        // Server answered plain JSON for some name:
+                        // refetch all names as objects below.
+                        Ok(_) => fallback = true,
+                        Err(e)
+                            if opts.ignore_not_found
+                                && (e.to_string().contains("NotFound")
+                                    || e.to_string().contains("404")) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if fallback {
+                    let mut found = Vec::new();
+                    for name in names {
+                        match client.get(&def.gvr, ns, name).await {
+                            Ok(obj) => found.push(obj),
+                            Err(e)
+                                if opts.ignore_not_found
+                                    && (e.to_string().contains("NotFound")
+                                        || e.to_string().contains("404")) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    TableResult::Objects(found)
+                } else {
+                    TableResult::Table(combined.unwrap_or(TableData {
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                    }))
+                }
+            };
+            match outcome {
+                TableResult::Table(table) => {
+                    any_objects |= !table.rows.is_empty();
+                    if multiple_types && opts.output.is_none() && !first_type {
+                        println!();
+                    }
+                    first_type = false;
+                    if !(multiple_types && table.rows.is_empty() && opts.output.is_none()) {
+                        print_server_table(opts, &def, &table, multiple_types);
+                    }
+                    continue;
+                }
+                // JSON fallback: render client-side below, as before.
+                TableResult::Objects(objects) => prefetched = Some(objects),
+            }
+        }
+        let mut objects = if let Some(objects) = prefetched {
+            objects
+        } else if names.is_empty() {
             client.list(&def.gvr, ns).await?
         } else {
             let mut found = Vec::new();
@@ -95,6 +173,82 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
         eprintln!("No resources found");
     }
     Ok(())
+}
+
+/// Render a server-side Table (#54): priority-0 columns, plus
+/// priority>0 columns for `-o wide`, headers uppercased like
+/// kubectl. `--show-labels` appends LABELS from row metadata.
+pub(crate) fn print_server_table(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    table: &TableData,
+    multiple_types: bool,
+) {
+    let wide = opts.output.as_deref() == Some("wide");
+    let mut indexes: Vec<usize> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| wide || col.priority == 0)
+        .map(|(i, _)| i)
+        .collect();
+    if indexes.is_empty() {
+        indexes = (0..table.columns.len()).collect();
+    }
+    let mut headers: Vec<String> = indexes
+        .iter()
+        .map(|&i| table.columns[i].name.to_uppercase())
+        .collect();
+    let mut rows: Vec<Vec<String>> = table
+        .rows
+        .iter()
+        .map(|row| {
+            indexes
+                .iter()
+                .map(|&i| row.cells.get(i).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    if multiple_types && opts.output.is_none() {
+        // kubectl prefixes NAME with kind/ when several types.
+        let name_idx = headers.iter().position(|h| h == "NAME").unwrap_or(0);
+        for (row, cells) in table.rows.iter().zip(rows.iter_mut()) {
+            if let Some(cell) = cells.get_mut(name_idx) {
+                let name = if cell.is_empty() {
+                    row.name.clone()
+                } else {
+                    cell.clone()
+                };
+                *cell = format!("{}/{name}", def.kind.to_lowercase());
+            }
+        }
+    }
+    if opts.show_labels {
+        headers.push("LABELS".into());
+        for (row, cells) in table.rows.iter().zip(rows.iter_mut()) {
+            cells.push(if row.labels.is_empty() {
+                "<none>".into()
+            } else {
+                row.labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+        }
+    }
+    if rows.is_empty() && !opts.no_headers {
+        if opts.all_namespaces || !def.namespaced {
+            eprintln!("No resources found");
+        } else {
+            eprintln!(
+                "No resources found in {} namespace.",
+                opts.namespace.as_deref().unwrap_or("default")
+            );
+        }
+        return;
+    }
+    print_table(&headers, &rows, opts.no_headers);
 }
 
 pub(crate) async fn watch_objects(
@@ -210,6 +364,94 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
                 }
             );
         }
+        if def.gvr.resource == "nodes" {
+            let pods = client
+                .list_field_selector(
+                    &Gvr::new("", "v1", "pods"),
+                    None,
+                    &format!("spec.nodeName={}", obj_name(obj)),
+                )
+                .await
+                .unwrap_or_default();
+            let live: Vec<&Value> = pods
+                .iter()
+                .filter(|p| {
+                    !matches!(
+                        p.pointer("/status/phase").and_then(|v| v.as_str()),
+                        Some("Succeeded" | "Failed")
+                    )
+                })
+                .collect();
+            println!("Non-terminated Pods:          ({})", live.len());
+            println!(
+                "  Namespace                   Name                                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age"
+            );
+            let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
+            for pod in &live {
+                let (mut pc_r, mut pc_l, mut pm_r, mut pm_l) = (0.0, 0.0, 0.0, 0.0);
+                if let Some(cs) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
+                    for c in cs {
+                        let q = |ptr: &str| {
+                            c.pointer(ptr)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0")
+                                .to_string()
+                        };
+                        pc_r += crate::client::parse_cpu_millis(&q("/resources/requests/cpu"));
+                        pc_l += crate::client::parse_cpu_millis(&q("/resources/limits/cpu"));
+                        pm_r += crate::client::parse_memory_bytes(&q("/resources/requests/memory"));
+                        pm_l += crate::client::parse_memory_bytes(&q("/resources/limits/memory"));
+                    }
+                }
+                cpu_req += pc_r;
+                cpu_lim += pc_l;
+                mem_req += pm_r;
+                mem_lim += pm_l;
+                println!(
+                    "  {:<28}{:<36}{:<14}{:<12}{:<17}{:<15}{}",
+                    obj_namespace(pod),
+                    obj_name(pod),
+                    crate::client::format_cpu(pc_r),
+                    crate::client::format_cpu(pc_l),
+                    crate::client::format_memory(pm_r),
+                    crate::client::format_memory(pm_l),
+                    crate::resource::obj_age(pod, now_unix())
+                );
+            }
+            let alloc = |ptr: &str| {
+                obj.pointer(ptr)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0")
+                    .to_string()
+            };
+            let cpu_cap = crate::client::parse_cpu_millis(&alloc("/status/allocatable/cpu"));
+            let mem_cap = crate::client::parse_memory_bytes(&alloc("/status/allocatable/memory"));
+            let pct = |used: f64, cap: f64| {
+                if cap > 0.0 {
+                    format!("{}%", (used / cap * 100.0).round() as i64)
+                } else {
+                    "0%".into()
+                }
+            };
+            println!("Allocated resources:");
+            println!("  (Total limits may be over 100 percent, i.e., overcommitted.)");
+            println!("  Resource           Requests          Limits");
+            println!("  --------           --------          ------");
+            println!(
+                "  cpu                {} ({})   {} ({})",
+                crate::client::format_cpu(cpu_req),
+                pct(cpu_req, cpu_cap),
+                crate::client::format_cpu(cpu_lim),
+                pct(cpu_lim, cpu_cap)
+            );
+            println!(
+                "  memory             {} ({})   {} ({})",
+                crate::client::format_memory(mem_req),
+                pct(mem_req, mem_cap),
+                crate::client::format_memory(mem_lim),
+                pct(mem_lim, mem_cap)
+            );
+        }
         // Events for this object.
         let events_gvr = Gvr::new("", "v1", "events");
         if let Ok(events) = client
@@ -258,45 +500,65 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
 
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let discovered = client.discover().await?;
-    let mut rows: Vec<Vec<String>> = discovered
-        .iter()
-        .map(|(gvr, namespaced, kind)| {
-            let shortnames = registry()
+    // Aggregated discovery + disk cache (#54); --cached=false
+    // forces a refetch, like kubectl.
+    let use_cache = !opts.rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--cached=false" | "--cached=0" | "--cached=no"
+        )
+    });
+    let discovered = client.discover_resources_cached(use_cache).await?;
+    let registry_defs = registry();
+    // Shortnames come from discovery (core events -> ev, CRD
+    // shortNames, ...). The built-in registry is only a fallback
+    // for servers that omit shortNames.
+    let shortnames_for = |gvr: &Gvr, discovered: &[String]| -> String {
+        let mut shortnames: Vec<String> = discovered.to_vec();
+        if shortnames.is_empty()
+            && let Some(def) = registry_defs
                 .iter()
                 .find(|def| def.gvr.resource == gvr.resource && def.gvr.group == gvr.group)
-                .map(|def| {
-                    def.aliases
-                        .iter()
-                        .filter(|a| {
-                            **a != def.kind.to_lowercase()
-                                && gvr.resource.trim_end_matches('s') != **a
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(",")
+        {
+            shortnames = def
+                .aliases
+                .iter()
+                .filter(|a| {
+                    **a != def.kind.to_lowercase() && gvr.resource.trim_end_matches('s') != **a
                 })
-                .unwrap_or_default();
+                .map(|a| a.to_string())
+                .collect();
+        }
+        // The registry's events entry is events.k8s.io, so core
+        // v1 events miss the lookup above on shortName-less servers.
+        if gvr.resource == "events" && !shortnames.iter().any(|a| a == "ev") {
+            shortnames.insert(0, "ev".into());
+        }
+        shortnames.join(",")
+    };
+    let mut rows: Vec<Vec<String>> = discovered
+        .iter()
+        .map(|res| {
             vec![
-                gvr.resource.clone(),
-                shortnames,
-                if gvr.group.is_empty() {
-                    gvr.version.clone()
+                res.gvr.resource.clone(),
+                shortnames_for(&res.gvr, &res.shortnames),
+                if res.gvr.group.is_empty() {
+                    res.gvr.version.clone()
                 } else {
-                    format!("{}/{}", gvr.group, gvr.version)
+                    format!("{}/{}", res.gvr.group, res.gvr.version)
                 },
-                if *namespaced { "true" } else { "false" }.into(),
-                kind.clone(),
+                if res.namespaced { "true" } else { "false" }.into(),
+                res.kind.clone(),
             ]
         })
         .collect();
     if rows.is_empty() {
-        rows = registry()
+        rows = registry_defs
             .iter()
             .map(|def| {
                 vec![
                     def.gvr.resource.clone(),
-                    def.aliases.join(","),
+                    shortnames_for(&def.gvr, &[]),
                     if def.gvr.group.is_empty() {
                         def.gvr.version.clone()
                     } else {
@@ -466,6 +728,40 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
     };
     match what {
         "pods" | "pod" | "po" => {
+            if opts.has("--containers") {
+                let rows = client.metrics_containers(ns).await;
+                if rows.is_empty() {
+                    bail!("error: Metrics API not available");
+                }
+                let (headers, rows): (Vec<String>, Vec<Vec<String>>) = if opts.all_namespaces {
+                    (
+                        vec![
+                            "NAMESPACE".into(),
+                            "POD".into(),
+                            "NAME".into(),
+                            "CPU(cores)".into(),
+                            "MEMORY(bytes)".into(),
+                        ],
+                        rows.into_iter()
+                            .map(|(ns, pod, c, cpu, mem)| vec![ns, pod, c, cpu, mem])
+                            .collect(),
+                    )
+                } else {
+                    (
+                        vec![
+                            "POD".into(),
+                            "NAME".into(),
+                            "CPU(cores)".into(),
+                            "MEMORY(bytes)".into(),
+                        ],
+                        rows.into_iter()
+                            .map(|(_, pod, c, cpu, mem)| vec![pod, c, cpu, mem])
+                            .collect(),
+                    )
+                };
+                print_table(&headers, &rows, opts.no_headers);
+                return Ok(());
+            }
             let metrics = client.metrics("pods", ns).await;
             if metrics.is_empty() {
                 bail!("error: Metrics API not available");

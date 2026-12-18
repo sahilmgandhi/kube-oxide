@@ -135,11 +135,10 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
         let status = statuses
             .iter()
             .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
-        if let Some(status) = status {
-            if let Some(id) = status.get("containerID").and_then(|v| v.as_str()) {
+        if let Some(status) = status
+            && let Some(id) = status.get("containerID").and_then(|v| v.as_str()) {
                 lines.push(format!("    Container ID:  {id}"));
             }
-        }
         lines.push(format!(
             "    Image:         {}",
             container
@@ -418,10 +417,10 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
             lines.extend(container_lines(&containers, &statuses));
             if let Some(conditions) = obj.pointer("/status/conditions").and_then(|v| v.as_array()) {
                 lines.push("Conditions:".into());
-                lines.push("  Type              Status".into());
+                lines.push("  Type                        Status".into());
                 for cond in conditions {
                     lines.push(format!(
-                        "  {:<18}{}",
+                        "  {:<28}{}",
                         cond.get("type").and_then(|v| v.as_str()).unwrap_or(""),
                         cond.get("status").and_then(|v| v.as_str()).unwrap_or("")
                     ));
@@ -467,6 +466,14 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
                         addr.get("address").and_then(|v| v.as_str()).unwrap_or("")
                     ));
                 }
+            }
+            if obj
+                .pointer("/spec/taints")
+                .and_then(|v| v.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+            {
+                lines.push("Taints:         <none>".into());
             }
             if let Some(taints) = obj.pointer("/spec/taints").and_then(|v| v.as_array()) {
                 let rendered: Vec<String> = taints
@@ -711,10 +718,14 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
                     } else {
                         value.as_str().unwrap_or("").to_string()
                     };
-                    lines.push(format!("{key}:"));
-                    lines.push("----".into());
-                    lines.push(rendered);
-                    lines.push(String::new());
+                    if def.gvr.resource == "secrets" {
+                        lines.push(format!("{key}:  {rendered}"));
+                    } else {
+                        lines.push(format!("{key}:"));
+                        lines.push("----".into());
+                        lines.push(rendered);
+                        lines.push(String::new());
+                    }
                 }
             }
             lines
