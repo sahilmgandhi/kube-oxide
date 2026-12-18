@@ -6687,6 +6687,45 @@ async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 "config": values,
                 "manifest": manifest_text,
             });
+            if opts.has("--wait") {
+                let timeout = opts
+                    .flag("--timeout")
+                    .and_then(|v| v.trim_end_matches('s').parse::<u64>().ok())
+                    .unwrap_or(300);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                loop {
+                    let mut ready = true;
+                    for object in helm_apply_manifests(&manifests) {
+                        if object.get("kind").and_then(|v| v.as_str()) != Some("Deployment") {
+                            continue;
+                        }
+                        let name = object
+                            .pointer("/metadata/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let def = def_for_object(&client, &object).await?;
+                        let live = client.get(&def.gvr, Some(&namespace), name).await?;
+                        let want = live
+                            .pointer("/spec/replicas")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1);
+                        let have = live
+                            .pointer("/status/readyReplicas")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if have < want {
+                            ready = false;
+                        }
+                    }
+                    if ready {
+                        break;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        bail!("Error: timed out waiting for the condition");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
             helm_store_release(&client, &release).await?;
             println!("NAME: {release_name}");
             println!("LAST DEPLOYED: {}", chrono_now());
