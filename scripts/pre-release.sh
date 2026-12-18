@@ -5,6 +5,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Fail fast: list every missing prerequisite before long builds.
+missing=""
+for tool in cargo rustfmt go cmake cc python3; do
+  command -v "$tool" >/dev/null || missing="$missing $tool"
+done
+command -v cargo-audit >/dev/null || command -v cargo-deny >/dev/null || missing="$missing cargo-audit-or-cargo-deny"
+if [ -n "$missing" ]; then
+  echo "ERROR: missing prerequisites:$missing" >&2
+  echo "Install: go/cmake/cc via brew, cargo-audit via cargo install cargo-audit" >&2
+  exit 1
+fi
+
 echo "== fmt"; cargo fmt --check
 echo "== clippy"; cargo clippy --locked --all-targets -- -D warnings
 echo "== test"; cargo test --locked
