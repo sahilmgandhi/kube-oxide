@@ -193,7 +193,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
 fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
     match output {
         "json" => println!("{}", serde_json::to_string_pretty(value)?),
-        "yaml" => print!("{}", serde_saphyr::to_string(value)?),
+        "yaml" => print!("{}", crate::yaml::to_string(value)?),
         "table" => print_table(value),
         other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
     }
@@ -534,7 +534,15 @@ async fn run_tui(cli: Cli) -> Result<()> {
         }
     }
     let cfg = AppConfig::load();
-    let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs).max(0.5);
+    let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs);
+    // #79: -r inf/1e20 panicked in Duration::from_secs_f64.
+    if !refresh_secs.is_finite()
+        || refresh_secs < 0.0
+        || refresh_secs > crate::client::MAX_DURATION_SECS
+    {
+        anyhow::bail!("error: invalid --refresh value \"{refresh_secs}\"");
+    }
+    let refresh_secs = refresh_secs.max(0.5);
 
     let (client, context_name, cluster_url, default_ns) = if cli.demo {
         (
@@ -1549,7 +1557,7 @@ async fn edit_selected(
     };
     let ns = obj_namespace(&obj).to_string();
     let name = obj_name(&obj).to_string();
-    let yaml = serde_saphyr::to_string(&crate::app::clean_for_display(&obj))
+    let yaml = crate::yaml::to_string(&crate::app::clean_for_display(&obj))
         .context("serializing object to YAML")?;
 
     // 0o700 random dir + 0o600 create_new file from the start, and a
@@ -1600,8 +1608,7 @@ async fn edit_selected(
         app.status = "no changes".into();
         return Ok(());
     }
-    let value: serde_json::Value =
-        serde_saphyr::from_str(&edited).context("parsing edited YAML")?;
+    let value: serde_json::Value = crate::yaml::from_str(&edited).context("parsing edited YAML")?;
     if runtime.demo {
         app.status = format!("edited {name} (demo, not applied)");
         return Ok(());
@@ -3541,7 +3548,7 @@ async fn helm_values(app: &mut App, runtime: &mut Runtime) {
                 .get("config")
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
-            let yaml = serde_saphyr::to_string(&values).unwrap_or_default();
+            let yaml = crate::yaml::to_string(&values).unwrap_or_default();
             app.show_text(format!("Helm values {ns}/{name}"), &yaml);
         }
         None => app.error = Some("helm release not found/decodable".into()),
@@ -3606,7 +3613,7 @@ async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
         .await;
         for candidate in roles {
             if obj_name(&candidate) == role {
-                body = serde_saphyr::to_string(&candidate).unwrap_or_default();
+                body = crate::yaml::to_string(&candidate).unwrap_or_default();
             }
         }
     }

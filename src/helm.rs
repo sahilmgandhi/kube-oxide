@@ -75,7 +75,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     let chart_yaml = path.join("Chart.yaml");
     let text = std::fs::read_to_string(&chart_yaml)
         .map_err(|e| anyhow::anyhow!("error: loading chart {}: {e}", path.display()))?;
-    let meta: Value = serde_saphyr::from_str(&text)?;
+    let meta: Value = crate::yaml::from_str(&text)?;
     let get = |k: &str| {
         meta.get(k)
             .map(|v| match v {
@@ -85,7 +85,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
             .unwrap_or_default()
     };
     let values = match std::fs::read_to_string(path.join("values.yaml")) {
-        Ok(text) => serde_saphyr::from_str(&text).unwrap_or(json!({})),
+        Ok(text) => crate::yaml::from_str(&text).unwrap_or(json!({})),
         Err(_) => json!({}),
     };
     let mut templates = Vec::new();
@@ -199,7 +199,7 @@ pub fn merge_values(base: &Value, overlay: &Value) -> Value {
 }
 
 pub fn set_value(values: &mut Value, path: &str, raw: &str) {
-    let parsed: Value = serde_saphyr::from_str(raw).unwrap_or(Value::String(raw.into()));
+    let parsed: Value = crate::yaml::from_str(raw).unwrap_or(Value::String(raw.into()));
     set_value_parsed(values, path, parsed);
 }
 
@@ -1141,7 +1141,7 @@ pub struct Renderer {
 /// path that resolves to a boolean decides, paths that do not exist
 /// are skipped (`condition: nonexistent.flag,sub.enabled`).
 pub fn dependency_disabled(chart: &Chart, subchart_name: &str, values: &Value) -> bool {
-    let meta: Value = serde_saphyr::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let meta: Value = crate::yaml::from_str(&chart.chart_yaml).unwrap_or(json!({}));
     let Some(deps) = meta.get("dependencies").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -1834,7 +1834,7 @@ impl Renderer {
                 },
             ))),
             "toYaml" | "mustToYaml" => Ok(Value::String(
-                serde_saphyr::to_string(&last)
+                crate::yaml::to_string(&last)
                     .unwrap_or_default()
                     .trim_end()
                     .to_string(),
@@ -2057,7 +2057,7 @@ impl Renderer {
             "lookup" => Ok(json!({})), // offline template: Helm returns empty dict
             "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
             "fromYaml" | "mustFromYaml" => {
-                Ok(serde_saphyr::from_str(&value_to_string(&last)).unwrap_or(json!({})))
+                Ok(crate::yaml::from_str(&value_to_string(&last)).unwrap_or(json!({})))
             }
             // Piped value is the last argument (#72):
             // `{{ .Values.foo | print | quote }}`.
@@ -2151,7 +2151,7 @@ impl Renderer {
                 Ok(Value::Array(out))
             }
             "regexMatch" | "mustRegexMatch" => Ok(Value::Bool(
-                regex::Regex::new(&value_to_string(&arg(0)))
+                regex::Regex::new(&re2_to_rust(&value_to_string(&arg(0))))
                     .map(|r| r.is_match(&value_to_string(&last)))
                     .unwrap_or(false),
             )),
@@ -2419,7 +2419,7 @@ impl Renderer {
                 Ok(serde_json::from_str(&value_to_string(&last)).unwrap_or(json!({})))
             }
             "fromYamlArray" | "mustFromYamlArray" => {
-                Ok(serde_saphyr::from_str(&value_to_string(&last)).unwrap_or(json!([])))
+                Ok(crate::yaml::from_str(&value_to_string(&last)).unwrap_or(json!([])))
             }
             "typeIs" | "typeIsLike" => Ok(Value::Bool({
                 let want = value_to_string(&arg(0));
@@ -3343,6 +3343,12 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
+pub fn re2_to_rust(pat: &str) -> String {
+    // RE2 allows unescaped '-' after class escapes like [\w-\.]; Rust rejects.
+    pat.replace(r"\w-", r"\w\-")
+        .replace(r"\d-", r"\d\-")
+        .replace(r"\s-", r"\s\-")
+}
 pub fn value_to_string(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -4051,7 +4057,7 @@ fn api_versions_json() -> Value {
 /// OPENSSL_FIPS on `.Chart.Annotations.fips == "true"`; omitting
 /// Annotations silently dropped that env var.
 fn chart_metadata_json(chart: &Chart) -> Value {
-    let meta: Value = serde_saphyr::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let meta: Value = crate::yaml::from_str(&chart.chart_yaml).unwrap_or(json!({}));
     let string = |key: &str| match meta.get(key) {
         Some(Value::String(s)) => Value::String(s.clone()),
         Some(Value::Null) | None => Value::String(String::new()),
@@ -4443,22 +4449,93 @@ fn oci_url_host(url: &str) -> Option<String> {
     oci_normalize_host(authority)
 }
 
+/// Parse a host as an IP the way curl/inet_aton would, including
+/// non-dotted-decimal IPv4 forms: single integer (`2130706433`),
+/// hex (`0x7f000001`), octal (`0177.0.0.1`), shorthand (`127.1`,
+/// `0`) (#80). `None` for ordinary hostnames.
+fn oci_host_ip(host: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => ip,
+            },
+            v4 => v4,
+        });
+    }
+    // inet_aton forms: 1-4 dot-separated numeric parts, each decimal,
+    // octal (leading 0), or hex (0x). All parts must be numeric, so
+    // `123.example.com` is a hostname, not an address.
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for part in &parts {
+        let value = if let Some(hex) = part.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            u64::from_str_radix(part, 8).ok()?
+        } else {
+            if !part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        values.push(value);
+    }
+    let n = values.len();
+    // Leading parts are single octets; the last part fills the rest.
+    if values[..n - 1].iter().any(|v| *v > 0xff) {
+        return None;
+    }
+    let last_bits = 8 * (5 - n) as u32;
+    if values[n - 1] >= (1u64 << last_bits) {
+        return None;
+    }
+    let mut addr: u32 = values[n - 1] as u32;
+    for (i, v) in values[..n - 1].iter().enumerate() {
+        addr |= (*v as u32) << (24 - 8 * i);
+    }
+    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(addr)))
+}
+
+/// True for inet_aton IPv4 forms that are not strict dotted-decimal
+/// (`2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`, `0`): curl
+/// connects to the address while naive parsers see a hostname (#80).
+fn oci_host_is_nonstandard_numeric(host: &str) -> bool {
+    host.parse::<std::net::Ipv4Addr>().is_err()
+        && matches!(oci_host_ip(host), Some(std::net::IpAddr::V4(_)))
+}
+
+/// Link-local / cloud-metadata hosts: blocked even under
+/// `plain_http`, so a server-supplied realm/redirect cannot reach
+/// IMDS from a local-registry session (#80).
+fn oci_host_is_metadata(host: &str) -> bool {
+    if host == "metadata.google.internal" {
+        return true;
+    }
+    match oci_host_ip(host) {
+        Some(std::net::IpAddr::V4(v4)) => v4.is_link_local(), // 169.254.0.0/16
+        Some(std::net::IpAddr::V6(v6)) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
+                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+        }
+        None => false,
+    }
+}
+
 /// Loopback / link-local / cloud-metadata hosts that must never be
 /// reached via a server-supplied OCI URL (realm, redirect) (#70).
 fn oci_host_is_internal(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
         return true;
     }
-    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+    let Some(ip) = oci_host_ip(host) else {
         return false;
-    };
-    // Unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1).
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => ip,
-        },
-        v4 => v4,
     };
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -4492,6 +4569,14 @@ fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
     let Some(host) = oci_url_host(url) else {
         bail!("Error: refusing OCI URL with malformed/userinfo host: {url}");
     };
+    // #80: reject inet_aton shorthand/hex/octal IPv4 outright.
+    if oci_host_is_nonstandard_numeric(&host) {
+        bail!("Error: refusing OCI URL with nonstandard numeric host: {host}");
+    }
+    // #80: IMDS/link-local blocked even under plain_http.
+    if oci_host_is_metadata(&host) {
+        bail!("Error: refusing OCI URL to metadata host: {host}");
+    }
     // Block obvious SSRF targets unless plain_http (local registry).
     if !plain_http && oci_host_is_internal(&host) {
         bail!("Error: refusing OCI URL to internal host: {host}");
@@ -4511,6 +4596,38 @@ fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
     };
     if registry == realm {
         return true;
+    }
+    // #80: multi-tenant public suffixes — a sibling subdomain is a
+    // different tenant, so only the exact host (above) is trusted.
+    const MULTI_TENANT: &[&str] = &[
+        "azurecr.io",
+        "gcr.io",
+        "pkg.dev",
+        "ocir.io",
+        "amazonaws.com",
+        "googleapis.com",
+        "cloudfront.net",
+        "digitaloceanspaces.com",
+        "linodeobjects.com",
+        "blob.core.windows.net",
+        "cloudapp.azure.com",
+        "azurewebsites.net",
+        "herokuapp.com",
+        "github.io",
+        "gitlab.io",
+        "netlify.app",
+        "vercel.app",
+        "fly.dev",
+        "workers.dev",
+        "r2.dev",
+    ];
+    let multi_tenant = |host: &str| {
+        MULTI_TENANT
+            .iter()
+            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+    };
+    if multi_tenant(&registry) || multi_tenant(&realm) {
+        return false;
     }
     // IP literals have no registrable domain.
     if registry.parse::<std::net::IpAddr>().is_ok() || realm.parse::<std::net::IpAddr>().is_ok() {
@@ -4657,6 +4774,35 @@ fn oci_stored_auth(host: &str) -> Option<String> {
     None
 }
 
+/// Extract `name="value"` from a WWW-Authenticate challenge,
+/// matching `name` only at a parameter boundary (start, or after
+/// whitespace/comma/semicolon) so `xrealm=` cannot spoof `realm=`
+/// (#80).
+fn oci_challenge_field(challenge: &str, name: &str) -> Option<String> {
+    let bytes = challenge.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip to a parameter boundary.
+        if i > 0 && !matches!(bytes[i - 1], b' ' | b'\t' | b',' | b';') {
+            i += 1;
+            continue;
+        }
+        let rest = &challenge[i..];
+        if let Some(after_name) = rest.strip_prefix(name) {
+            let after_name = after_name.trim_start_matches([' ', '\t']);
+            if let Some(quoted) = after_name.strip_prefix('=') {
+                let quoted = quoted.trim_start_matches([' ', '\t']);
+                if let Some(value) = quoted.strip_prefix('"') {
+                    let end = value.find('"')?;
+                    return Some(value[..end].to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 struct OciClient {
     host: String,
     base: String,
@@ -4683,12 +4829,7 @@ impl OciClient {
         }
         // Anonymous (or basic-auth) token flow: parse WWW-Authenticate.
         let challenge = resp.header("www-authenticate").unwrap_or_default();
-        let field = |name: &str| -> Option<String> {
-            let needle = format!("{name}=\"");
-            let start = challenge.find(&needle)? + needle.len();
-            let end = challenge[start..].find('"')? + start;
-            Some(challenge[start..end].to_string())
-        };
+        let field = |name: &str| oci_challenge_field(&challenge, name);
         let Some(realm) = field("realm") else {
             return Ok(resp);
         };
@@ -4895,6 +5036,15 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Error: OCI chart layer has no digest"))?
         .to_string();
+    // #80: validate digest format BEFORE fetching with credentials,
+    // so a hostile manifest cannot steer the request path.
+    let expected = digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("Error: unsupported OCI layer digest {digest} for {chart_ref}")
+        })?
+        .to_ascii_lowercase();
     let url = format!("{}/blobs/{digest}", client.base);
     let resp = client.get_follow(&url, "application/octet-stream", 100 * 1024 * 1024)?;
     if resp.status != 200 {
@@ -4904,18 +5054,12 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         );
     }
     {
-        let expected = digest
-            .strip_prefix("sha256:")
-            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("Error: unsupported OCI layer digest {digest} for {chart_ref}")
-            })?;
         use sha2::Digest;
         let actual: String = sha2::Sha256::digest(&resp.body)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        if actual != expected.to_lowercase() {
+        if actual != expected {
             bail!("Error: chart layer digest verification failed for {chart_ref}");
         }
     }
@@ -5216,6 +5360,33 @@ mod tests {
             assert!(oci_validate_url(bad, false).is_err(), "{bad}");
         }
         assert!(oci_validate_url("https://auth.docker.io/token", false).is_ok());
+        // #80 non-dotted-decimal IPv4 (inet_aton) bypasses.
+        for bad in [
+            "https://2130706433/v2/",
+            "https://0x7f000001/v2/",
+            "https://0177.0.0.1/v2/",
+            "https://127.1/v2/",
+            "https://0/v2/",
+            "https://0xa9fea9fe/latest/",
+            "https://2852039166/latest/",
+            "https://169.254.43518/latest/",
+        ] {
+            assert!(oci_validate_url(bad, false).is_err(), "{bad}");
+            assert!(oci_validate_url(bad, true).is_err(), "plain {bad}");
+        }
+        // #80 plain_http still blocks IMDS/link-local/metadata, but
+        // allows a local registry.
+        for bad in [
+            "http://169.254.169.254/latest/",
+            "http://169.254.170.2/",
+            "http://[fd00:ec2::254]/",
+            "http://[fe80::1]/",
+            "http://metadata.google.internal/",
+        ] {
+            assert!(oci_validate_url(bad, true).is_err(), "plain {bad}");
+        }
+        assert!(oci_validate_url("http://127.0.0.1:5000/v2/", true).is_ok());
+        assert!(oci_validate_url("https://8.8.8.8/v2/", false).is_ok());
         // #70 realm trust.
         assert!(oci_realm_trusted(
             "registry-1.docker.io",
@@ -5234,6 +5405,37 @@ mod tests {
             "10.0.0.1:5000",
             "https://10.0.0.2/token"
         ));
+        // #80 multi-tenant suffixes: sibling tenant is not trusted,
+        // exact host is.
+        for (registry, realm) in [
+            ("myreg.azurecr.io", "https://evil.azurecr.io/token"),
+            (
+                "1234.dkr.ecr.us-east-1.amazonaws.com",
+                "https://evil.amazonaws.com/token",
+            ),
+            ("us-docker.pkg.dev", "https://evil.pkg.dev/token"),
+            ("gcr.io", "https://evil.gcr.io/token"),
+            ("iad.ocir.io", "https://evil.ocir.io/token"),
+        ] {
+            assert!(!oci_realm_trusted(registry, realm), "{registry} {realm}");
+        }
+        assert!(oci_realm_trusted(
+            "myreg.azurecr.io",
+            "https://myreg.azurecr.io/token"
+        ));
+        // #80 challenge fields match only at parameter boundaries.
+        assert_eq!(
+            oci_challenge_field(
+                "Bearer xrealm=\"https://evil.example.com\", realm=\"https://auth.example.com\"",
+                "realm"
+            )
+            .as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(
+            oci_challenge_field("Bearer realm = \"https://a.example.com\"", "realm").as_deref(),
+            Some("https://a.example.com")
+        );
     }
 
     #[test]

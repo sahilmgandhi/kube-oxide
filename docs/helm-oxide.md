@@ -18,7 +18,8 @@ Values merge from chart defaults, `--values` files, and `--set` /
 `--set-string`. Releases are stored as Helm v3 Secrets, so
 `helm-oxide list` sees releases installed by real Helm and vice
 versa. CRDs install first; test hooks are skipped on install,
-pre/post hooks run in order. `.Files.Get` reads chart files.
+pre/post hooks run in order and wait
+(install/upgrade/uninstall/rollback; `--no-hooks` skips them). `.Files.Get` reads chart files.
 
 Rendered in testing: ingress-nginx, prometheus, grafana,
 cert-manager, argo-cd, external-secrets — but the template engine
@@ -32,14 +33,15 @@ with anonymous token flow and layer digest verification.
 
 ## Benchmarks
 
-(master 2648198 / v0.6.0, Apple M4 Max, macOS arm64, hyperfine 2.0)
+(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0)
 
 | Metric | helm v4.3.3 | helm-oxide |
 |---|---|---|
 | Binary size | 63.40 MB | **9.26 MB** |
-| Startup | 32.2 ms | **6.8 ms (4.6x faster)** |
+| Startup | 32.2 ms | **6.8 ms (4.7x faster)** |
 | template metrics-server | 38.6 ms | **16.1 ms** |
-| template ingress-nginx | 49.7 ms | **12.9 ms** (Linux VM re-measure, see below) |
+| template ingress-nginx | 51.3 ms | **18.1 ms (2.8x faster)** |
+| template argo-cd | 107.2 ms | **87.0 ms (1.23x faster)** |
 | `list -A` EKS (4 releases) | 1.982 s | **1.934 s** |
 
 Re-measured Dec 18, 2026 (Linux VM, interleaved median of 25,

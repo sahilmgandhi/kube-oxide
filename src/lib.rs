@@ -38,3 +38,4 @@ pub mod kubectl;
 pub mod resource;
 pub mod tui;
 pub mod ui;
+pub mod yaml;

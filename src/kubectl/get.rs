@@ -115,7 +115,13 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
                         println!();
                     }
                     first_type = false;
-                    if !(multiple_types && table.rows.is_empty() && opts.output.is_none()) {
+                    // Named get, all missing, --ignore-not-found:
+                    // upstream prints nothing at all (#81).
+                    let suppress =
+                        !names.is_empty() && table.rows.is_empty() && opts.ignore_not_found;
+                    if !suppress
+                        && !(multiple_types && table.rows.is_empty() && opts.output.is_none())
+                    {
                         print_server_table(opts, &def, &table, multiple_types);
                     }
                     continue;
@@ -162,7 +168,11 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
             }
         }
         first_type = false;
-        if !opts.watch_only && !(multiple_types && objects.is_empty() && opts.output.is_none()) {
+        let suppress = !names.is_empty() && objects.is_empty() && opts.ignore_not_found;
+        if !suppress
+            && !opts.watch_only
+            && !(multiple_types && objects.is_empty() && opts.output.is_none())
+        {
             print_objects(opts, &def, &objects, names.len() == 1)?;
         }
         if opts.watch {
@@ -173,7 +183,7 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
         && !any_objects
         && opts.output.is_none()
         && !opts.watch
-        && !opts.has("--ignore-not-found")
+        && !opts.ignore_not_found
     {
         eprintln!("No resources found");
     }
@@ -190,7 +200,7 @@ pub(crate) fn print_server_table(
     multiple_types: bool,
 ) {
     let (headers, rows) = server_table_rows(opts, def, table, multiple_types);
-    if rows.is_empty() && !opts.no_headers && !opts.has("--ignore-not-found") {
+    if rows.is_empty() && !opts.no_headers {
         if opts.all_namespaces || !def.namespaced {
             eprintln!("No resources found");
         } else {

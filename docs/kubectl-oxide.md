@@ -11,13 +11,13 @@ It is differential-tested against real kubectl on a real apiserver.
 
 ### kubectl benchmarks
 
-Master (2648198) / v0.6.0, Apple M4 Max, macOS arm64,
+Master (2648198), Apple M4 Max, macOS arm64,
 hyperfine 2.0, against kubectl v1.32.2:
 
 | Metric | kubectl | kubectl-oxide |
 |---|---|---|
 | Binary size | 56.98 MB | **9.26 MB** |
-| Startup | 29.5 ms | **8.8 ms (3.7x faster)** |
+| Startup | 29.5 ms | **8.8 ms (3.4x faster)** |
 | `get po -A` 100 pods | 23.1 ms | **5.6 ms** |
 | `get po -A` 1k pods | 23.3 ms | **19.3 ms** |
 | `get po -A` 10k pods (localhost, as=Table + gzip) | 403.1 ms / 97.7 MiB | **45.8 ms / 43.0 MiB (8.8x faster, 2.3x less RAM)** |

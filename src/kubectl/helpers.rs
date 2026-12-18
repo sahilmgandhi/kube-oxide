@@ -566,6 +566,11 @@ pub(crate) fn print_objects(
     objects: &[Value],
     single: bool,
 ) -> Result<()> {
+    // Named get of a missing object with --ignore-not-found prints
+    // nothing in any format, not even an empty List (#81).
+    if single && objects.is_empty() && opts.ignore_not_found {
+        return Ok(());
+    }
     let output = opts.output.as_deref().unwrap_or("");
     let stripped: Vec<Value>;
     let objects: &[Value] = if opts.show_managed_fields || !matches!(output, "json" | "yaml") {
@@ -598,7 +603,7 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            print!("{}", serde_saphyr::to_string(&value)?);
+            print!("{}", crate::yaml::to_string(&value)?);
         }
         "name" => {
             for obj in objects {

@@ -901,8 +901,8 @@ impl App {
                     self.status = "read-only mode: secret decode disabled".into();
                 } else if let Some(obj) = self.selected_obj().cloned() {
                     let decoded = decode_secret_data(&obj);
-                    let yaml = serde_saphyr::to_string(&decoded)
-                        .unwrap_or_else(|_| format!("{decoded:#}"));
+                    let yaml =
+                        crate::yaml::to_string(&decoded).unwrap_or_else(|_| format!("{decoded:#}"));
                     self.mode = Mode::Text {
                         title: format!(
                             "Secret {}/{} (decoded)",
@@ -1451,7 +1451,7 @@ impl App {
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let yaml = serde_saphyr::to_string(&clean_for_display(&obj))
+            let yaml = crate::yaml::to_string(&clean_for_display(&obj))
                 .unwrap_or_else(|_| format!("{obj:#}"));
             self.mode = Mode::Text {
                 title,
@@ -2220,7 +2220,7 @@ impl App {
                 } else {
                     clean_for_display(source)
                 };
-                let yaml = serde_saphyr::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+                let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();
                 self.status = if *managed {
                     "managedFields shown (m to hide)".into()
@@ -2255,7 +2255,7 @@ impl App {
                 } else {
                     clean_for_display(source)
                 };
-                let yaml = serde_saphyr::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+                let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();
                 self.status = if *decoded {
                     "secret data decoded (x to re-encode)".into()
@@ -2470,7 +2470,7 @@ pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
     lines.push(String::new());
     lines.push("Status:".into());
     if let Some(status) = obj.get("status") {
-        let yaml = serde_saphyr::to_string(status).unwrap_or_default();
+        let yaml = crate::yaml::to_string(status).unwrap_or_default();
         for line in yaml.lines() {
             lines.push(format!("  {line}"));
         }
@@ -2480,7 +2480,7 @@ pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
     lines.push(String::new());
     lines.push("Spec:".into());
     if let Some(spec) = obj.get("spec") {
-        let yaml = serde_saphyr::to_string(spec).unwrap_or_default();
+        let yaml = crate::yaml::to_string(spec).unwrap_or_default();
         for line in yaml.lines() {
             lines.push(format!("  {line}"));
         }
@@ -2538,7 +2538,7 @@ fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&Value>) {
     if let Some(value) = value {
         lines.push(String::new());
         lines.push(format!("{title}:"));
-        let yaml = serde_saphyr::to_string(value).unwrap_or_default();
+        let yaml = crate::yaml::to_string(value).unwrap_or_default();
         for line in yaml.lines() {
             lines.push(format!("  {line}"));
         }

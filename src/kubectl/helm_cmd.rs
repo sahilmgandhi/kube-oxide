@@ -144,7 +144,7 @@ pub(crate) fn parse_set_value(raw: &str) -> Value {
                 .collect(),
         );
     }
-    serde_saphyr::from_str(raw).unwrap_or(Value::String(raw.into()))
+    crate::yaml::from_str(raw).unwrap_or(Value::String(raw.into()))
 }
 
 pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
@@ -161,8 +161,10 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
     for file in files {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
-        let overlay: Value = serde_saphyr::from_str(&text)?;
-        values = crate::helm::merge_values(&values, &overlay);
+        let overlay: Value = crate::yaml::from_str(&text)?;
+        if !overlay.is_null() {
+            values = crate::helm::merge_values(&values, &overlay);
+        }
     }
     for pair in opts.flag_all("--set") {
         for item in split_set_pairs(&pair) {
@@ -346,7 +348,10 @@ pub(crate) fn parse_timeout_secs(raw: Option<&str>) -> u64 {
     };
     digits
         .parse::<u64>()
-        .map(|v| v.saturating_mul(multiplier))
+        .map(|v| {
+            v.saturating_mul(multiplier)
+                .min(crate::client::MAX_DURATION_SECS as u64)
+        })
         .unwrap_or(300)
 }
 
@@ -533,7 +538,7 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
             if doc.is_empty() {
                 continue;
             }
-            if let Ok(value) = serde_saphyr::from_str::<Value>(doc)
+            if let Ok(value) = crate::yaml::from_str::<Value>(doc)
                 && value.is_object()
                 && value.get("kind").is_some()
             {
@@ -573,7 +578,7 @@ pub(crate) async fn helm_load_chart_ref(
             .map_err(|_| {
                 anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
             })?;
-        let index: Value = serde_saphyr::from_str(&index_text)?;
+        let index: Value = crate::yaml::from_str(&index_text)?;
         let entry = index
             .pointer(&format!("/entries/{chart_name}"))
             .and_then(|v| v.as_array())
@@ -591,7 +596,7 @@ pub(crate) async fn helm_load_chart_ref(
             // relative to repo URL from repositories.yaml
             let repos_text = std::fs::read_to_string(helm_config_dir().join("repositories.yaml"))
                 .unwrap_or_default();
-            let repos: Value = serde_saphyr::from_str(&repos_text).unwrap_or(json!({}));
+            let repos: Value = crate::yaml::from_str(&repos_text).unwrap_or(json!({}));
             let base = repos["repositories"]
                 .as_array()
                 .and_then(|list| {
@@ -661,7 +666,7 @@ pub(crate) fn context_namespace(opts: &GlobalOpts) -> Option<String> {
         .next()
         .unwrap_or_default();
     let text = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_saphyr::from_str(&text).ok()?;
+    let config: Value = crate::yaml::from_str(&text).ok()?;
     let current = opts.context.clone().or_else(|| {
         config
             .get("current-context")
@@ -824,7 +829,9 @@ pub(crate) async fn helm_wait_hook(
     if kind != "Job" && kind != "Pod" {
         return Ok(true);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(timeout_secs.max(1)))
+        .unwrap_or_else(std::time::Instant::now);
     loop {
         let live = client.get(&def.gvr, ns, name).await?;
         let done = if kind == "Job" {
@@ -956,11 +963,7 @@ pub(crate) async fn helm_run_stored_hooks(
                     .collect()
             })
             .unwrap_or_default();
-        let wanted = match operation {
-            "pre-delete" => events.iter().any(|e| e == "pre-delete"),
-            "post-delete" => events.iter().any(|e| e == "post-delete"),
-            _ => false,
-        };
+        let wanted = events.iter().any(|e| e == operation);
         if !wanted {
             continue;
         }
@@ -1033,7 +1036,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     "chart" => print!("{}", chart.chart_yaml),
                     "values" => print!(
                         "{}",
-                        serde_saphyr::to_string(&chart.values).unwrap_or_default()
+                        crate::yaml::to_string(&chart.values).unwrap_or_default()
                     ),
                     "readme" => print!("{}", chart.readme),
                     "crds" => {
@@ -1050,7 +1053,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         println!("---");
                         print!(
                             "{}",
-                            serde_saphyr::to_string(&chart.values).unwrap_or_default()
+                            crate::yaml::to_string(&chart.values).unwrap_or_default()
                         );
                         if !chart.readme.is_empty() {
                             println!("---");
@@ -1119,7 +1122,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         if doc.is_empty() {
                             continue;
                         }
-                        if let Err(e) = serde_saphyr::from_str::<Value>(doc) {
+                        if let Err(e) = crate::yaml::from_str::<Value>(doc) {
                             errors.push(format!("[ERROR] {path}: {e}"));
                         }
                     }
@@ -1359,8 +1362,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 }
                 if wait_enabled(opts.has("--wait"), atomic) {
                     let timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                    let deadline = std::time::Instant::now()
+                        .checked_add(std::time::Duration::from_secs(timeout))
+                        .unwrap_or_else(std::time::Instant::now);
                     loop {
                         let mut ready = true;
                         for object in helm_apply_manifests(&manifests) {
@@ -1466,7 +1470,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             let client = connect(opts).await?;
             let releases = helm_releases(&client, Some(&namespace)).await?;
             let Some(latest) = helm_latest(&releases, &release_name) else {
-                if opts.has("--ignore-not-found") {
+                if opts.ignore_not_found {
                     println!("release \"{release_name}\" uninstalled");
                     return Ok(());
                 }
@@ -1628,7 +1632,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 if opts.output.as_deref() == Some("json") {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else {
-                    print!("{}", serde_saphyr::to_string(&Value::Array(items))?);
+                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
                 }
                 return Ok(());
             }
@@ -1758,7 +1762,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     } else {
                         config
                     };
-                    print!("{}", serde_saphyr::to_string(&shown)?);
+                    print!("{}", crate::yaml::to_string(&shown)?);
                 }
                 "notes" => print!(
                     "{}",
@@ -1788,10 +1792,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         "chartVersion": release.pointer("/chart/metadata/version"),
                         "appVersion": release.pointer("/chart/metadata/appVersion"),
                     });
-                    print!("{}", serde_saphyr::to_string(&metadata)?);
+                    print!("{}", crate::yaml::to_string(&metadata)?);
                 }
                 "all" => {
-                    print!("{}", serde_saphyr::to_string(&release)?);
+                    print!("{}", crate::yaml::to_string(&release)?);
                 }
                 _ => bail!("error: helm get manifest|values|notes|hooks|metadata|all RELEASE"),
             }
@@ -1821,6 +1825,12 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             else {
                 bail!("Error: release: not found");
             };
+            // pre/post-rollback hooks from the target revision (#82).
+            let hook_timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(&client, &rolled, "pre-rollback", &namespace, hook_timeout)
+                    .await?;
+            }
             let manifest = rolled
                 .get("manifest")
                 .and_then(|v| v.as_str())
@@ -1875,6 +1885,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             rolled["info"]["description"] = json!(format!("Rollback to {target}"));
             rolled["info"]["last_deployed"] = json!(chrono_now());
             helm_store_release(&client, &rolled).await?;
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(&client, &rolled, "post-rollback", &namespace, hook_timeout)
+                    .await?;
+            }
             println!("Rollback was a success! Happy Helming!");
             Ok(())
         }
@@ -1975,7 +1989,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 std::fs::write(out.join("Chart.yaml"), &chart.chart_yaml)?;
                 std::fs::write(
                     out.join("values.yaml"),
-                    serde_saphyr::to_string(&chart.values).unwrap_or_default(),
+                    crate::yaml::to_string(&chart.values).unwrap_or_default(),
                 )?;
                 for (path, content) in &chart.templates {
                     let target = out.join(path);
@@ -2001,7 +2015,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             let action = args.first().map(|s| s.as_str()).unwrap_or("list");
             let chart_path = args.get(1).cloned().unwrap_or_else(|| ".".into());
             let chart = helm_load_chart_ref(&chart_path, opts).await?;
-            let chart_yaml: Value = serde_saphyr::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+            let chart_yaml: Value = crate::yaml::from_str(&chart.chart_yaml).unwrap_or(json!({}));
             let deps = chart_yaml
                 .get("dependencies")
                 .and_then(|v| v.as_array())
@@ -2172,7 +2186,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
     let file = dir.join("repositories.yaml");
     let mut repos: Value = std::fs::read_to_string(&file)
         .ok()
-        .and_then(|t| serde_saphyr::from_str(&t).ok())
+        .and_then(|t| crate::yaml::from_str(&t).ok())
         .unwrap_or(json!({"apiVersion": "", "generated": "", "repositories": []}));
     match sub.as_str() {
         "add" => {
@@ -2202,7 +2216,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             let index = fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await?;
-            let _: Value = serde_saphyr::from_str(&index).map_err(|_| {
+            let _: Value = crate::yaml::from_str(&index).map_err(|_| {
                 anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
             })?;
             let cache = helm_cache_dir();
@@ -2218,7 +2232,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 .expect("just ensured array");
             list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
             list.push(json!({"name": name, "url": url}));
-            std::fs::write(&file, serde_saphyr::to_string(&repos)?)?;
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
             println!("\"{name}\" has been added to your repositories");
             Ok(())
         }
@@ -2247,7 +2261,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 if opts.output.as_deref() == Some("json") {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else {
-                    print!("{}", serde_saphyr::to_string(&Value::Array(items))?);
+                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
                 }
                 return Ok(());
             }
@@ -2293,7 +2307,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             if let Some(list) = repos["repositories"].as_array_mut() {
                 list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
             }
-            std::fs::write(&file, serde_saphyr::to_string(&repos)?)?;
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
             println!("\"{name}\" has been removed from your repositories");
             Ok(())
         }
@@ -2353,7 +2367,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
             let Ok(text) = std::fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Ok(index) = serde_saphyr::from_str::<Value>(&text) else {
+            let Ok(index) = crate::yaml::from_str::<Value>(&text) else {
                 continue;
             };
             if let Some(entries) = index.get("entries").and_then(|v| v.as_object()) {
@@ -2398,7 +2412,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         if opts.output.as_deref() == Some("json") {
             println!("{}", serde_json::to_string_pretty(&items)?);
         } else {
-            print!("{}", serde_saphyr::to_string(&Value::Array(items))?);
+            print!("{}", crate::yaml::to_string(&Value::Array(items))?);
         }
         return Ok(());
     }
@@ -2580,6 +2594,11 @@ mod hook_tests {
         assert_eq!(parse_timeout_secs(Some("5m")), 300);
         assert_eq!(parse_timeout_secs(Some("1h")), 3600);
         assert_eq!(parse_timeout_secs(Some("bogus")), 300);
+        // #79: saturating values are capped, never overflow Instant.
+        assert_eq!(
+            parse_timeout_secs(Some("999999999999999999h")),
+            crate::client::MAX_DURATION_SECS as u64
+        );
     }
 
     #[test]

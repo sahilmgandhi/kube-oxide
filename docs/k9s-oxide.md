@@ -39,16 +39,16 @@ And `:pulse` is the at-a-glance health check:
 
 ## Benchmarks
 
-Master (2648198) / v0.6.0, Apple M4 Max, macOS arm64,
+Master (2648198), Apple M4 Max, macOS arm64,
 hyperfine 2.0, against k9s v0.60.0. Reproduce with
 `python3 scripts/benchmark.py --k9s /path/to/k9s`.
 
 | Metric | k9s | k9s-oxide |
 |---|---|---|
 | Binary size | 133.23 MB | **10.49 MB** |
-| Startup | 43.1 ms | **4.9 ms (8.3x faster)** |
-| TUI render 1k pods | — | **38 ms / 27 MB (17.0x faster, 3.7x less RAM)** |
-| TUI render 10k pods | — | **247 ms / 152 MB (2.7x faster, 1.2x less RAM)** |
+| Startup | 43.1 ms | **4.9 ms (8.8x faster)** |
+| TUI render 1k pods | — | **38 ms / 27 MB** |
+| TUI render 10k pods | — | **247 ms / 152 MB** |
 
 (TUI figures median of 3.)
 
@@ -106,7 +106,7 @@ A few k9s-oxide-specific bits:
 ## How is this different from k9s?
 
 Same idea, same keys, same `~/.config/k9s` files. The differences:
-~9 MB binaries instead of 139 MB, startup in milliseconds, and a
+~10 MB binaries instead of 133 MB, startup in milliseconds, and a
 scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
 server, read-only by default). What's missing or partial is tracked
 honestly in [PARITY.md](../PARITY.md).

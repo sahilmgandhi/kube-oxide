@@ -244,12 +244,14 @@ impl AppConfig {
     /// full k9s config loads even where kube-oxide doesn't implement a knob
     /// yet (those are tracked in PARITY.md).
     pub fn apply_yaml(&mut self, text: &str) {
-        let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+        let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
             return;
         };
         let k9s = doc.get("k9s").unwrap_or(&doc);
         if let Some(v) = k9s.get("refreshRate").and_then(|v| v.as_f64())
+            && v.is_finite()
             && v > 0.0
+            && v <= crate::client::MAX_DURATION_SECS
         {
             self.refresh_rate_secs = v;
         }
@@ -306,7 +308,7 @@ impl AppConfig {
 ///   dp: deployments
 /// ```
 pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
@@ -562,7 +564,7 @@ fn yaml_color(doc: &serde_json::Value, path: &[&str]) -> Option<(u8, u8, u8)> {
 /// Parse a k9s skin YAML into a palette (unknown keys ignored).
 pub fn parse_skin(text: &str) -> Palette {
     let mut palette = Palette::default();
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return palette;
     };
     let k9s = doc.get("k9s").unwrap_or(&doc);
@@ -779,7 +781,7 @@ pub struct Plugin {
 
 /// Parse k9s `plugins.yaml`.
 pub fn parse_plugins(text: &str) -> Vec<Plugin> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
@@ -838,7 +840,7 @@ pub struct Hotkey {
 
 /// Parse k9s `hotkeys.yaml`.
 pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
@@ -889,7 +891,7 @@ pub struct CustomView {
 
 /// Parse k9s `views.yaml` (custom columns, sort, jumps).
 pub fn parse_views(text: &str) -> Vec<CustomView> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let Some(map) = doc
@@ -963,7 +965,7 @@ pub struct FastForward {
 
 /// Parse `fastforwards.yaml`: list of {namespace, pod|service, local, remote}.
 pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     let list = doc
@@ -994,7 +996,7 @@ pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
 
 /// Parse flat `keybindings.yaml`: map of pressed key -> action key.
 pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = serde_saphyr::from_str::<serde_json::Value>(text) else {
+    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
         return Vec::new();
     };
     // k9s format: views: {all: {keyBindings: {quit: {key: ctrl-c}}}}

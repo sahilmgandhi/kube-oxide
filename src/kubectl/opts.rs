@@ -515,7 +515,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 }
                 spec(&["--all"], &[], "", "")
             }
-            "rollback" => NO_FLAGS,
+            "rollback" => spec(&["--no-hooks"], &["--timeout"], "", ""),
             "repo" => match sub2 {
                 "add" => spec(
                     &["--force-update", "--plain-http"],
@@ -600,6 +600,7 @@ fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     let allowed: &[&str] = match command {
         "krew" => &[],
         "helm" => &[
+            "--ignore-not-found",
             "-n/--namespace",
             "-A/--all-namespaces",
             "-o/--output",

@@ -215,7 +215,7 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
     // (#61); explicit 0 means no timeout. One deadline is shared
     // by every pod/node below, not reset per pod.
     let timeout = parse_timeout_flag(opts, Some(120.0))?;
-    let deadline = timeout.map(|d| std::time::Instant::now() + d);
+    let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     let client = connect(opts).await?;
     let node_def = resolve_def(&client, "nodes").await?;
     for node in positionals(&opts.rest) {

@@ -278,6 +278,19 @@ fn load_kubeconfig_files(path: &str) -> Result<Kubeconfig, kube::config::Kubecon
 
 impl KubeClient {
     pub async fn connect(cli: &Cli) -> Result<Self> {
+        // #79: validate --request-timeout before anything else so an
+        // invalid value errors instead of being silently ignored.
+        let request_timeout = match &cli.request_timeout {
+            Some(timeout) => {
+                let secs = parse_duration_secs(timeout).ok_or_else(|| {
+                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
+                })?;
+                Some(std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
+                })?)
+            }
+            None => None,
+        };
         let options = KubeConfigOptions {
             context: cli.context.clone(),
             cluster: cli.cluster.clone(),
@@ -344,10 +357,7 @@ impl KubeClient {
         if !cli.impersonate_group.is_empty() {
             config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
         }
-        if let Some(timeout) = &cli.request_timeout
-            && let Some(secs) = parse_duration_secs(timeout)
-            && let Ok(duration) = std::time::Duration::try_from_secs_f64(secs)
-        {
+        if let Some(duration) = request_timeout {
             config.read_timeout = Some(duration);
             config.connect_timeout = Some(duration);
         }
@@ -1588,7 +1598,15 @@ fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::P
     Some(base.join(discovery_cache_filename(cluster_url, context)))
 }
 
+/// `http::Uri` formats cluster URLs with a trailing `/`, raw
+/// kubeconfig `server:` usually has none (#81) — normalize so the
+/// warm-cache lookup and the writer agree on one identity.
+fn normalize_cluster_url(cluster_url: &str) -> &str {
+    cluster_url.trim_end_matches('/')
+}
+
 fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
+    let cluster_url = normalize_cluster_url(cluster_url);
     let host: String = cluster_url
         .trim_start_matches("https://")
         .trim_start_matches("http://")
@@ -1622,7 +1640,7 @@ fn write_discovery_cache(
 ) -> Result<()> {
     let doc = serde_json::json!({
         "version": 1,
-        "cluster": cluster_url,
+        "cluster": normalize_cluster_url(cluster_url),
         "context": context,
         "fetched_at": fetched_at,
         "resources": resources.iter().map(|r| serde_json::json!({
@@ -1653,7 +1671,11 @@ fn read_discovery_cache(
     let text = std::fs::read_to_string(path).ok()?;
     let doc: Value = serde_json::from_str(&text).ok()?;
     if doc.get("version").and_then(Value::as_u64) != Some(1)
-        || doc.get("cluster").and_then(Value::as_str) != Some(cluster_url)
+        || doc
+            .get("cluster")
+            .and_then(Value::as_str)
+            .map(normalize_cluster_url)
+            != Some(normalize_cluster_url(cluster_url))
         || doc.get("context").and_then(Value::as_str) != Some(context)
     {
         return None;
@@ -1807,6 +1829,13 @@ mod table_discovery_tests {
             read_discovery_cache(&path, "https://example.com:6443", "ctx").unwrap();
         assert_eq!(fetched_at, 1000);
         assert_eq!(back, resources);
+        // Trailing-slash mismatch (#81): writer stores the Uri form
+        // with `/`, warm lookup hashes raw kubeconfig without it.
+        assert_eq!(
+            discovery_cache_filename("https://example.com:6443/", "ctx"),
+            discovery_cache_filename("https://example.com:6443", "ctx")
+        );
+        assert!(read_discovery_cache(&path, "https://example.com:6443/", "ctx").is_some());
         // Another context/cluster must not read this entry.
         assert!(read_discovery_cache(&path, "https://example.com:6443", "other").is_none());
         assert!(read_discovery_cache(&path, "https://other.example.com", "ctx").is_none());
@@ -1954,8 +1983,14 @@ pub fn parse_duration_secs(text: &str) -> Option<f64> {
 /// A duration must be finite, non-negative, and representable as a
 /// `std::time::Duration` (#71: `inf`/`1e20` used to panic in
 /// `Duration::from_secs_f64`).
+/// Upper bound for any user-supplied duration (#79): finite values
+/// like 1e19 fit in a `Duration` but overflow `Instant::now() + d`.
+pub const MAX_DURATION_SECS: f64 = 1_000_000_000.0; // ~31 years
+
 fn valid_duration_secs(secs: f64) -> bool {
-    secs.is_finite() && secs >= 0.0 && std::time::Duration::try_from_secs_f64(secs).is_ok()
+    secs.is_finite()
+        && (0.0..=MAX_DURATION_SECS).contains(&secs)
+        && std::time::Duration::try_from_secs_f64(secs).is_ok()
 }
 
 #[cfg(test)]
@@ -1983,6 +2018,9 @@ mod tests {
             "1e20",
             "1e308s",
             "999999999999999999h",
+            "1e19",
+            "1000000001",
+            "277778h",
         ] {
             assert_eq!(parse_duration_secs(bad), None, "{bad}");
         }

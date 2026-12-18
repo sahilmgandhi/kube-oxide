@@ -137,7 +137,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                         let source =
                             std::fs::read_to_string(root.join(format!("receipts/{plugin}.yaml")))
                                 .ok()
-                                .and_then(|text| serde_saphyr::from_str::<Value>(&text).ok())
+                                .and_then(|text| crate::yaml::from_str::<Value>(&text).ok())
                                 .and_then(|v| {
                                     v.pointer("/status/source/name")
                                         .and_then(|x| x.as_str())
@@ -284,7 +284,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 let receipt = root.join(format!("receipts/{name}.yaml"));
                 let version = std::fs::read_to_string(&receipt)
                     .ok()
-                    .and_then(|t| serde_saphyr::from_str::<Value>(&t).ok())
+                    .and_then(|t| crate::yaml::from_str::<Value>(&t).ok())
                     .and_then(|v| {
                         v.pointer("/spec/version")
                             .and_then(|x| x.as_str())
@@ -493,7 +493,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             }
             std::fs::write(
                 receipts.join(format!("{name}.yaml")),
-                serde_saphyr::to_string(&receipt)?,
+                crate::yaml::to_string(&receipt)?,
             )?;
             drop(tmp_guard);
             println!("Installed plugin: {name}");
@@ -534,7 +534,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 }
                 let receipt = std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
                     .ok()
-                    .and_then(|text| serde_saphyr::from_str::<Value>(&text).ok());
+                    .and_then(|text| crate::yaml::from_str::<Value>(&text).ok());
                 let installed_version = receipt.as_ref().and_then(|v| {
                     v.pointer("/spec/version")
                         .and_then(|x| x.as_str())
@@ -603,7 +603,7 @@ pub(crate) fn krew_plugin_in_index(
         }
         let path = root.join(format!("index/{index}/plugins/{name}.yaml"));
         let text = std::fs::read_to_string(path).ok()?;
-        return serde_saphyr::from_str(&text).ok();
+        return crate::yaml::from_str(&text).ok();
     }
     krew_one_plugin(root, name)
 }
@@ -623,7 +623,7 @@ pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Valu
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(v) = serde_saphyr::from_str::<Value>(&text)
+            && let Ok(v) = crate::yaml::from_str::<Value>(&text)
         {
             return Some(v);
         }
@@ -666,7 +666,7 @@ pub(crate) fn krew_plugins(
         let path = entry.path();
         if path.extension().map(|e| e == "yaml").unwrap_or(false)
             && let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(value) = serde_saphyr::from_str::<Value>(&text)
+            && let Ok(value) = crate::yaml::from_str::<Value>(&text)
         {
             let name = value
                 .pointer("/metadata/name")

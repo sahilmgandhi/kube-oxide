@@ -1061,7 +1061,7 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
                     json!({"level": level, "object": object, "issue": issue})
                 })
                 .collect();
-            print!("{}", serde_saphyr::to_string(&value)?);
+            print!("{}", crate::yaml::to_string(&value)?);
         }
         _ => {
             if issues.is_empty() {

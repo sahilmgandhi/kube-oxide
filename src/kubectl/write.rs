@@ -49,7 +49,7 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
         }
     }
     for source in sources {
-        for value in serde_saphyr::from_str_multiple::<Value, Vec<Value>>(&source)? {
+        for value in crate::yaml::from_str_multiple::<Value>(&source)? {
             if value.is_null() {
                 continue;
             }
@@ -121,7 +121,14 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
     match opts.output.as_deref() {
         Some("name") => println!("{}/{}", def.kind.to_lowercase(), obj_name(obj)),
         Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
-        Some("yaml") => print!("{}", serde_saphyr::to_string(obj).unwrap_or_default()),
+        Some("yaml") => {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static PRINTED: AtomicBool = AtomicBool::new(false);
+            if PRINTED.swap(true, Ordering::Relaxed) {
+                println!("---");
+            }
+            print!("{}", crate::yaml::to_string(obj).unwrap_or_default())
+        }
         _ => println!("{}/{} {verb}", def.kind.to_lowercase(), obj_name(obj)),
     }
 }
@@ -537,7 +544,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .patch_typed(
                     &path,
                     "application/apply-patch+yaml",
-                    serde_saphyr::to_string(&obj)?.into_bytes(),
+                    crate::yaml::to_string(&obj)?.into_bytes(),
                 )
                 .await?;
             result_line(&def, &applied, "configured (dry run)", opts);
@@ -565,7 +572,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .patch_typed(
                     &path,
                     "application/apply-patch+yaml",
-                    serde_saphyr::to_string(&obj)?.into_bytes(),
+                    crate::yaml::to_string(&obj)?.into_bytes(),
                 )
                 .await?;
             result_line(
@@ -1264,7 +1271,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                 // kubectl defaults --watch=true for rollout status;
                 // only an explicit --watch=false prints once (#60).
                 let watch = !opts.watch_set || opts.watch;
-                let deadline = timeout.map(|d| std::time::Instant::now() + d);
+                let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
                 let mut last_reason: Option<String> = None;
                 loop {
                     let obj = await_before_deadline(
@@ -1685,6 +1692,8 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
+    // #79: invalid --timeout errors (was silently 30s); 0 = no timeout.
+    let timeout = parse_timeout_flag(opts, Some(30.0))?;
     let client = connect(opts).await?;
     let positional = positionals(&opts.rest);
     let (ty, names) = parse_type_names(&positional);
@@ -1696,12 +1705,7 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
     let condition = opts
         .flag("--for")
         .unwrap_or_else(|| "condition=Ready".into());
-    let timeout_secs: u64 = opts
-        .flag("--timeout")
-        .and_then(|v| crate::client::parse_duration_secs(&v))
-        .map(|s| s as u64)
-        .unwrap_or(30);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     loop {
         let mut all_met = true;
         for name in &names {
@@ -1745,7 +1749,7 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
             }
             return Ok(());
         }
-        if std::time::Instant::now() > deadline {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
             bail!(
                 "error: timed out waiting for the condition on {}/{:?}",
                 def.kind.to_lowercase(),
@@ -1799,13 +1803,13 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         let live = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         let live_yaml = live
             .as_ref()
-            .map(|v| serde_saphyr::to_string(&normalize(v)).unwrap_or_default())
+            .map(|v| crate::yaml::to_string(&normalize(v)).unwrap_or_default())
             .unwrap_or_default();
         let mut desired = normalize(&obj);
         if let Some(ns) = &ns {
             desired["metadata"]["namespace"] = Value::String(ns.clone());
         }
-        let desired_yaml = serde_saphyr::to_string(&desired)?;
+        let desired_yaml = crate::yaml::to_string(&desired)?;
         if live_yaml == desired_yaml {
             continue;
         }
@@ -1858,7 +1862,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         // edited YAML may be a Secret, no world-readable window (#65).
         let dir_guard = crate::fsutil::private_temp_dir("kubectl-oxide-edit")?;
         let file = dir_guard.path().join("edit.yaml");
-        crate::fsutil::write_private_file(&file, serde_saphyr::to_string(&clean)?.as_bytes())?;
+        crate::fsutil::write_private_file(&file, crate::yaml::to_string(&clean)?.as_bytes())?;
         let mut editor_parts = editor.split_whitespace();
         let editor_bin = editor_parts.next().unwrap_or("vi");
         let editor_args: Vec<&str> = editor_parts.collect();
@@ -1873,7 +1877,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         if !status.success() {
             bail!("error: editor exited with {status}");
         }
-        let edited: Value = serde_saphyr::from_str(&edited_text?)?;
+        let edited: Value = crate::yaml::from_str(&edited_text?)?;
         if edited == clean {
             println!("Edit cancelled, no changes made.");
             continue;

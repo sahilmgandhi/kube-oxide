@@ -154,7 +154,7 @@ pub(crate) fn kustomize_build_inner(
         .map(|n| dir.join(n))
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("error: no kustomization file in {}", dir.display()))?;
-    let kust: Value = serde_saphyr::from_str(&std::fs::read_to_string(kust_path)?)?;
+    let kust: Value = crate::yaml::from_str(&std::fs::read_to_string(kust_path)?)?;
     let mut docs = Vec::new();
     let mut component_annotations = serde_json::Map::new();
     let mut component_labels: Vec<Value> = Vec::new();
@@ -172,7 +172,7 @@ pub(crate) fn kustomize_build_inner(
                         .map(|n| path.join(n))
                         .find(|p| p.exists())
                         .and_then(|p| std::fs::read_to_string(p).ok())
-                        .and_then(|text| serde_saphyr::from_str::<Value>(&text).ok())
+                        .and_then(|text| crate::yaml::from_str::<Value>(&text).ok())
                 {
                     if let Some(ann) = comp_kust
                         .get("commonAnnotations")
@@ -205,7 +205,7 @@ pub(crate) fn kustomize_build_inner(
             } else {
                 check_contained(&path)?;
                 let text = std::fs::read_to_string(&path)?;
-                for value in serde_saphyr::from_str_multiple::<Value, Vec<Value>>(&text)? {
+                for value in crate::yaml::from_str_multiple::<Value>(&text)? {
                     if !value.is_null() {
                         docs.push(value);
                     }
@@ -664,7 +664,7 @@ pub(crate) fn kustomize_build_inner(
             kind_ok && name_ok
         };
         // JSON6902 patch is a list of ops.
-        if let Ok(ops) = serde_saphyr::from_str::<Value>(&patch_text)
+        if let Ok(ops) = crate::yaml::from_str::<Value>(&patch_text)
             && ops.is_array()
         {
             for doc in &mut docs {
@@ -674,7 +674,7 @@ pub(crate) fn kustomize_build_inner(
             }
             continue;
         }
-        if let Ok(patch_doc) = serde_saphyr::from_str::<Value>(&patch_text) {
+        if let Ok(patch_doc) = crate::yaml::from_str::<Value>(&patch_text) {
             for doc in &mut docs {
                 let patch_kind = patch_doc.get("kind").and_then(|v| v.as_str());
                 let patch_name = patch_doc.pointer("/metadata/name").and_then(|v| v.as_str());
@@ -826,7 +826,7 @@ pub(crate) async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
         if i > 0 {
             println!("---");
         }
-        print!("{}", serde_saphyr::to_string(doc)?);
+        print!("{}", crate::yaml::to_string(doc)?);
     }
     Ok(())
 }
