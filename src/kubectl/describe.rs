@@ -136,9 +136,10 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
             .iter()
             .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
         if let Some(status) = status
-            && let Some(id) = status.get("containerID").and_then(|v| v.as_str()) {
-                lines.push(format!("    Container ID:  {id}"));
-            }
+            && let Some(id) = status.get("containerID").and_then(|v| v.as_str())
+        {
+            lines.push(format!("    Container ID:  {id}"));
+        }
         lines.push(format!(
             "    Image:         {}",
             container

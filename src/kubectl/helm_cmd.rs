@@ -471,9 +471,11 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
                 continue;
             }
             if let Ok(value) = serde_yaml_ng::from_str::<Value>(doc)
-                && value.is_object() && value.get("kind").is_some() {
-                    objects.push(value);
-                }
+                && value.is_object()
+                && value.get("kind").is_some()
+            {
+                objects.push(value);
+            }
         }
     }
     objects
@@ -500,75 +502,76 @@ pub(crate) async fn helm_load_chart_ref(
     }
     // repo/chart form: resolve from cached index, download tgz
     if let Some((repo, chart_name)) = chart_ref.split_once('/')
-        && valid_name(repo) && valid_name(chart_name) {
-            let cache = helm_cache_dir();
-            let index_text = std::fs::read_to_string(cache.join(format!("{repo}-index.yaml")))
-                .map_err(|_| {
-                    anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
-                })?;
-            let index: Value = serde_yaml_ng::from_str(&index_text)?;
-            let entry = index
-                .pointer(&format!("/entries/{chart_name}"))
-                .and_then(|v| v.as_array())
-                .and_then(|v| v.first())
-                .ok_or_else(|| anyhow::anyhow!("Error: chart \"{chart_ref}\" not found"))?;
-            let url = entry
-                .get("urls")
-                .and_then(|v| v.as_array())
-                .and_then(|v| v.first())
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("Error: chart has no download URL"))?;
-            let full_url = if url.starts_with("http") {
-                url.to_string()
-            } else {
-                // relative to repo URL from repositories.yaml
-                let repos_text =
-                    std::fs::read_to_string(helm_config_dir().join("repositories.yaml"))
-                        .unwrap_or_default();
-                let repos: Value = serde_yaml_ng::from_str(&repos_text).unwrap_or(json!({}));
-                let base = repos["repositories"]
-                    .as_array()
-                    .and_then(|list| {
-                        list.iter()
-                            .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(repo))
-                    })
-                    .and_then(|r| r.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                    .unwrap_or_default();
-                format!(
-                    "{}/{}",
-                    base.trim_end_matches('/'),
-                    url.trim_start_matches('/')
-                )
-            };
-            if !full_url.starts_with("https://") {
-                bail!("Error: chart URL must be https");
-            }
-            let tmp =
-                std::env::temp_dir().join(format!("helm-{chart_name}-{}.tgz", std::process::id()));
-            let status = tokio::process::Command::new("curl")
-                .args([
-                    "-fsSL",
-                    "--max-time",
-                    "120",
-                    "-o",
-                    &tmp.to_string_lossy(),
-                    "--",
-                    &full_url,
-                ])
-                .env_remove("KUBE_OXIDE_TOKEN")
-                .status()
-                .await?;
-            if !status.success() {
-                bail!("Error: downloading chart {chart_ref} failed");
-            }
-            if let Some(digest) = entry.get("digest").and_then(|v| v.as_str()) {
-                let actual = sha256_hex(&std::fs::read(&tmp)?);
-                if actual != digest.to_lowercase() {
-                    bail!("Error: chart digest verification failed for {chart_ref}");
-                }
-            }
-            return crate::helm::load_chart(&tmp);
+        && valid_name(repo)
+        && valid_name(chart_name)
+    {
+        let cache = helm_cache_dir();
+        let index_text = std::fs::read_to_string(cache.join(format!("{repo}-index.yaml")))
+            .map_err(|_| {
+                anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
+            })?;
+        let index: Value = serde_yaml_ng::from_str(&index_text)?;
+        let entry = index
+            .pointer(&format!("/entries/{chart_name}"))
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .ok_or_else(|| anyhow::anyhow!("Error: chart \"{chart_ref}\" not found"))?;
+        let url = entry
+            .get("urls")
+            .and_then(|v| v.as_array())
+            .and_then(|v| v.first())
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Error: chart has no download URL"))?;
+        let full_url = if url.starts_with("http") {
+            url.to_string()
+        } else {
+            // relative to repo URL from repositories.yaml
+            let repos_text = std::fs::read_to_string(helm_config_dir().join("repositories.yaml"))
+                .unwrap_or_default();
+            let repos: Value = serde_yaml_ng::from_str(&repos_text).unwrap_or(json!({}));
+            let base = repos["repositories"]
+                .as_array()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(repo))
+                })
+                .and_then(|r| r.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            format!(
+                "{}/{}",
+                base.trim_end_matches('/'),
+                url.trim_start_matches('/')
+            )
+        };
+        if !full_url.starts_with("https://") {
+            bail!("Error: chart URL must be https");
         }
+        let tmp =
+            std::env::temp_dir().join(format!("helm-{chart_name}-{}.tgz", std::process::id()));
+        let status = tokio::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "120",
+                "-o",
+                &tmp.to_string_lossy(),
+                "--",
+                &full_url,
+            ])
+            .env_remove("KUBE_OXIDE_TOKEN")
+            .status()
+            .await?;
+        if !status.success() {
+            bail!("Error: downloading chart {chart_ref} failed");
+        }
+        if let Some(digest) = entry.get("digest").and_then(|v| v.as_str()) {
+            let actual = sha256_hex(&std::fs::read(&tmp)?);
+            if actual != digest.to_lowercase() {
+                bail!("Error: chart digest verification failed for {chart_ref}");
+            }
+        }
+        return crate::helm::load_chart(&tmp);
+    }
     crate::helm::load_chart(path)
 }
 

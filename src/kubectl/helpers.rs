@@ -497,14 +497,15 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     let expr = expr.trim();
     // {range <path>}...{end}
     if let Some(rest) = expr.strip_prefix("{range ")
-        && let Some((path, body)) = rest.split_once('}') {
-            let body = body.strip_suffix("{end}").unwrap_or(body);
-            let mut out = Vec::new();
-            for item in eval_path(path.trim().trim_start_matches('.'), value) {
-                out.extend(jsonpath(body, &item));
-            }
-            return out;
+        && let Some((path, body)) = rest.split_once('}')
+    {
+        let body = body.strip_suffix("{end}").unwrap_or(body);
+        let mut out = Vec::new();
+        for item in eval_path(path.trim().trim_start_matches('.'), value) {
+            out.extend(jsonpath(body, &item));
         }
+        return out;
+    }
     // Multiple {..} blocks with literal text between them.
     if expr.matches('{').count() > 1 || (expr.starts_with('{') && !expr.ends_with('}')) {
         let mut out = String::new();

@@ -648,9 +648,10 @@ fn canonical_path(expr: &str) -> Option<String> {
         return ctx_path();
     }
     if let Some(rest) = expr.strip_prefix('.')
-        && valid_field_path(rest) {
-            return ctx_path().map(|base| format!("{base}.{rest}"));
-        }
+        && valid_field_path(rest)
+    {
+        return ctx_path().map(|base| format!("{base}.{rest}"));
+    }
     None
 }
 
@@ -975,9 +976,10 @@ fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
         set_var(var, value.clone());
     }
     if let Some(alias) = alias
-        && alias != var {
-            register_alias(var, &alias);
-        }
+        && alias != var
+    {
+        register_alias(var, &alias);
+    }
     register_containment(var, expr, &value);
 }
 
@@ -1183,10 +1185,12 @@ impl Renderer {
         if let Ok(entries) = std::fs::read_dir(&charts_dir) {
             for entry in entries.flatten() {
                 let subdir = entry.path();
-                if subdir.is_dir() && subdir.join("Chart.yaml").exists()
-                    && let Ok(subchart) = load_chart(&subdir) {
-                        Self::collect_files(&subchart, files, depth + 1);
-                    }
+                if subdir.is_dir()
+                    && subdir.join("Chart.yaml").exists()
+                    && let Ok(subchart) = load_chart(&subdir)
+                {
+                    Self::collect_files(&subchart, files, depth + 1);
+                }
             }
         }
     }
@@ -1260,9 +1264,10 @@ impl Renderer {
         if !top {
             // tpl: $ is the passed context, alias of the caller's path
             if let Some(abs) = &ctx_abs
-                && abs != "$" {
-                    register_alias("$", abs);
-                }
+                && abs != "$"
+            {
+                register_alias("$", abs);
+            }
         }
         CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
@@ -1654,10 +1659,9 @@ impl Renderer {
                 | ".Files.Lines"
         );
         let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
-        if needs_eff
-            && let Some(piped_value) = &piped {
-                eff_args.push(piped_value.clone());
-            }
+        if needs_eff && let Some(piped_value) = &piped {
+            eff_args.push(piped_value.clone());
+        }
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
@@ -2833,33 +2837,33 @@ impl Renderer {
         if matches!(
             head,
             "set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
-        )
-            && let (Some(dest_text), Ok(value)) = (parts.get(1), &result)
-                && let Some(dest) = resolve_alias_expr(dest_text) {
-                    match head {
-                        "set" | "unset" => {
-                            if eff_args.len() >= 2 {
-                                detach_child(&dest, &value_to_string(&eff_args[1]));
-                            }
-                        }
-                        _ => {
-                            // merge: replaced child keys detach their
-                            // aliases (dest-wins merge keeps existing)
-                            let dest_wins = !head.contains("Overwrite");
-                            for source in eff_args.iter().skip(1) {
-                                if let Some(obj) = source.as_object() {
-                                    for key in obj.keys() {
-                                        if dest_wins && eff_args[0].get(key).is_some() {
-                                            continue;
-                                        }
-                                        detach_child(&dest, key);
-                                    }
+        ) && let (Some(dest_text), Ok(value)) = (parts.get(1), &result)
+            && let Some(dest) = resolve_alias_expr(dest_text)
+        {
+            match head {
+                "set" | "unset" => {
+                    if eff_args.len() >= 2 {
+                        detach_child(&dest, &value_to_string(&eff_args[1]));
+                    }
+                }
+                _ => {
+                    // merge: replaced child keys detach their
+                    // aliases (dest-wins merge keeps existing)
+                    let dest_wins = !head.contains("Overwrite");
+                    for source in eff_args.iter().skip(1) {
+                        if let Some(obj) = source.as_object() {
+                            for key in obj.keys() {
+                                if dest_wins && eff_args[0].get(key).is_some() {
+                                    continue;
                                 }
+                                detach_child(&dest, key);
                             }
                         }
                     }
-                    propagate_write(&dest, value);
                 }
+            }
+            propagate_write(&dest, value);
+        }
         result
     }
 
@@ -4110,16 +4114,15 @@ pub fn render_chart_opts(
                                 == Some(subchart.name.as_str())
                                 && let Some(condition) =
                                     dep.get("condition").and_then(|v| v.as_str())
-                                {
-                                    let mut cur = values.clone();
-                                    for part in condition.split(',').next().unwrap_or("").split('.')
-                                    {
-                                        cur = cur.get(part).cloned().unwrap_or(Value::Null);
-                                    }
-                                    if cur == Value::Bool(false) {
-                                        skip = true;
-                                    }
+                            {
+                                let mut cur = values.clone();
+                                for part in condition.split(',').next().unwrap_or("").split('.') {
+                                    cur = cur.get(part).cloned().unwrap_or(Value::Null);
                                 }
+                                if cur == Value::Bool(false) {
+                                    skip = true;
+                                }
+                            }
                         }
                     }
                     if skip {
