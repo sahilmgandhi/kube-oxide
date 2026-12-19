@@ -144,7 +144,7 @@ pub(crate) fn parse_set_value(raw: &str) -> Value {
                 .collect(),
         );
     }
-    serde_yaml_ng::from_str(raw).unwrap_or(Value::String(raw.into()))
+    crate::yaml::from_str(raw).unwrap_or(Value::String(raw.into()))
 }
 
 pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
@@ -161,8 +161,10 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
     for file in files {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
-        let overlay: Value = serde_yaml_ng::from_str(&text)?;
-        values = crate::helm::merge_values(&values, &overlay);
+        let overlay: Value = crate::yaml::from_str(&text)?;
+        if !overlay.is_null() {
+            values = crate::helm::merge_values(&values, &overlay);
+        }
     }
     for pair in opts.flag_all("--set") {
         for item in split_set_pairs(&pair) {
@@ -346,7 +348,10 @@ pub(crate) fn parse_timeout_secs(raw: Option<&str>) -> u64 {
     };
     digits
         .parse::<u64>()
-        .map(|v| v.saturating_mul(multiplier))
+        .map(|v| {
+            v.saturating_mul(multiplier)
+                .min(crate::client::MAX_DURATION_SECS as u64)
+        })
         .unwrap_or(300)
 }
 
@@ -462,6 +467,69 @@ pub(crate) fn crd_action(exists: bool) -> &'static str {
     if exists { "skip-existing" } else { "create" }
 }
 
+/// Split rendered output into YAML documents on `---` separator
+/// lines, preserving each document's text (#73: a file mixing a
+/// regular resource and a hook must be classified per document,
+/// not per file).
+pub(crate) fn split_manifest_docs(rendered: &str) -> Vec<String> {
+    let mut docs = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in rendered.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---#") {
+            if !current.is_empty() {
+                docs.push(current.join("\n"));
+                current = Vec::new();
+            }
+            if let Some(rest) = trimmed.strip_prefix("---#") {
+                current.push(format!("#{rest}"));
+            } else if let Some(rest) = trimmed.strip_prefix("--- ")
+                && !rest.trim().is_empty()
+            {
+                current.push(rest.to_string());
+            }
+        } else {
+            current.push(line.to_string());
+        }
+    }
+    if !current.is_empty() {
+        docs.push(current.join("\n"));
+    }
+    docs
+}
+
+/// Job hook outcome from live status (#73): only the `Failed`
+/// condition means failure — `status.failed >= 1` with
+/// `backoffLimit > 0` may still be retried by the controller.
+pub(crate) fn job_hook_outcome(live: &Value) -> Option<bool> {
+    let conditions = live
+        .pointer("/status/conditions")
+        .and_then(|v| v.as_array());
+    let has_condition = |kind: &str| {
+        conditions
+            .map(|cs| {
+                cs.iter().any(|c| {
+                    c.get("type").and_then(|v| v.as_str()) == Some(kind)
+                        && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                })
+            })
+            .unwrap_or(false)
+    };
+    if has_condition("Complete")
+        || live
+            .pointer("/status/succeeded")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            >= 1
+    {
+        Some(true)
+    } else if has_condition("Failed") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value> {
     let mut objects = Vec::new();
     for (_, rendered) in manifests {
@@ -470,7 +538,7 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
             if doc.is_empty() {
                 continue;
             }
-            if let Ok(value) = serde_yaml_ng::from_str::<Value>(doc)
+            if let Ok(value) = crate::yaml::from_str::<Value>(doc)
                 && value.is_object()
                 && value.get("kind").is_some()
             {
@@ -510,7 +578,7 @@ pub(crate) async fn helm_load_chart_ref(
             .map_err(|_| {
                 anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
             })?;
-        let index: Value = serde_yaml_ng::from_str(&index_text)?;
+        let index: Value = crate::yaml::from_str(&index_text)?;
         let entry = index
             .pointer(&format!("/entries/{chart_name}"))
             .and_then(|v| v.as_array())
@@ -528,7 +596,7 @@ pub(crate) async fn helm_load_chart_ref(
             // relative to repo URL from repositories.yaml
             let repos_text = std::fs::read_to_string(helm_config_dir().join("repositories.yaml"))
                 .unwrap_or_default();
-            let repos: Value = serde_yaml_ng::from_str(&repos_text).unwrap_or(json!({}));
+            let repos: Value = crate::yaml::from_str(&repos_text).unwrap_or(json!({}));
             let base = repos["repositories"]
                 .as_array()
                 .and_then(|list| {
@@ -546,11 +614,17 @@ pub(crate) async fn helm_load_chart_ref(
         if !full_url.starts_with("https://") {
             bail!("Error: chart URL must be https");
         }
-        let tmp =
-            std::env::temp_dir().join(format!("helm-{chart_name}-{}.tgz", std::process::id()));
+        // Private random dir: the verified archive must not be
+        // swappable between digest check and load (#65 TOCTOU).
+        let dir_guard = crate::fsutil::private_temp_dir("helm-chart-dl")?;
+        let tmp = dir_guard.path().join("chart.tgz");
         let status = tokio::process::Command::new("curl")
             .args([
                 "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--max-time",
                 "120",
                 "-o",
@@ -564,13 +638,24 @@ pub(crate) async fn helm_load_chart_ref(
         if !status.success() {
             bail!("Error: downloading chart {chart_ref} failed");
         }
-        if let Some(digest) = entry.get("digest").and_then(|v| v.as_str()) {
-            let actual = sha256_hex(&std::fs::read(&tmp)?);
-            if actual != digest.to_lowercase() {
-                bail!("Error: chart digest verification failed for {chart_ref}");
-            }
+        let digest = entry
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Error: chart index entry for {chart_ref} has no valid sha256 digest"
+                )
+            })?;
+        let bytes = std::fs::read(&tmp)?;
+        let actual = sha256_hex(&bytes);
+        if actual != digest.to_lowercase() {
+            bail!("Error: chart digest verification failed for {chart_ref}");
         }
-        return crate::helm::load_chart(&tmp);
+        // Unpack from the verified buffer, not the path (#76).
+        let chart = crate::helm::load_chart_bytes(&bytes);
+        drop(dir_guard);
+        return chart;
     }
     crate::helm::load_chart(path)
 }
@@ -581,7 +666,7 @@ pub(crate) fn context_namespace(opts: &GlobalOpts) -> Option<String> {
         .next()
         .unwrap_or_default();
     let text = std::fs::read_to_string(path).ok()?;
-    let config: Value = serde_yaml_ng::from_str(&text).ok()?;
+    let config: Value = crate::yaml::from_str(&text).ok()?;
     let current = opts.context.clone().or_else(|| {
         config
             .get("current-context")
@@ -731,14 +816,206 @@ pub(crate) async fn helm_atomic_rollback(
     }
 }
 
+/// Wait for a hook Job/Pod to complete; other kinds succeed on create.
+/// Returns Ok(true)=succeeded, Ok(false)=failed.
+pub(crate) async fn helm_wait_hook(
+    client: &crate::client::KubeClient,
+    def: &crate::resource::ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    kind: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    if kind != "Job" && kind != "Pod" {
+        return Ok(true);
+    }
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(timeout_secs.max(1)))
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        let live = client.get(&def.gvr, ns, name).await?;
+        let done = if kind == "Job" {
+            job_hook_outcome(&live)
+        } else {
+            match live.pointer("/status/phase").and_then(|v| v.as_str()) {
+                Some("Succeeded") => Some(true),
+                Some("Failed") => Some(false),
+                _ => None,
+            }
+        };
+        if let Some(ok) = done {
+            return Ok(ok);
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("Error: timed out waiting for hook {kind}/{name}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Apply one hook object, wait for completion, honor hook-delete-policy.
+pub(crate) async fn helm_run_one_hook(
+    client: &crate::client::KubeClient,
+    mut object: Value,
+    namespace: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let def = def_for_object(client, &object).await?;
+    if def.namespaced && object.pointer("/metadata/namespace").is_none() {
+        object["metadata"]["namespace"] = json!(namespace);
+    }
+    let name = object
+        .pointer("/metadata/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let kind = object
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let obj_ns = object_namespace(&object, def.namespaced, namespace);
+    let policies = hook_delete_policies(&object);
+    if policies.iter().any(|p| p == "before-hook-creation") {
+        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+        // wait briefly for deletion so recreate does not conflict
+        for _ in 0..20 {
+            if client
+                .get(&def.gvr, obj_ns.as_deref(), &name)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+        Ok(existing) => {
+            // Jobs are immutable; delete+recreate existing hook jobs.
+            if kind == "Job" {
+                let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+                for _ in 0..40 {
+                    if client
+                        .get(&def.gvr, obj_ns.as_deref(), &name)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                client
+                    .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                    .await?;
+            } else {
+                let mut updated = object.clone();
+                updated["metadata"]["resourceVersion"] = existing
+                    .pointer("/metadata/resourceVersion")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                client
+                    .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
+                    .await?;
+            }
+        }
+        Err(_) => {
+            client
+                .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                .await?;
+        }
+    }
+    let succeeded =
+        helm_wait_hook(client, &def, obj_ns.as_deref(), &name, &kind, timeout_secs).await?;
+    let should_delete = if succeeded {
+        policies.iter().any(|p| p == "hook-succeeded")
+    } else {
+        policies.iter().any(|p| p == "hook-failed")
+    };
+    if should_delete {
+        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+    }
+    if !succeeded {
+        bail!("Error: hook {kind}/{name} failed");
+    }
+    Ok(())
+}
+
+/// Run stored hooks for an operation (e.g. pre-delete/post-delete).
+pub(crate) async fn helm_run_stored_hooks(
+    client: &crate::client::KubeClient,
+    release: &Value,
+    operation: &str,
+    namespace: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    let Some(hooks) = release.get("hooks").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let mut objects = Vec::new();
+    for hook in hooks {
+        let events: Vec<String> = hook
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wanted = events.iter().any(|e| e == operation);
+        if !wanted {
+            continue;
+        }
+        if let Some(manifest) = hook.get("manifest").and_then(|v| v.as_str()) {
+            objects.extend(helm_apply_manifests(&[(
+                "hook".into(),
+                manifest.to_string(),
+            )]));
+        }
+    }
+    sort_apply_objects(&mut objects);
+    for object in objects {
+        // manifest may contain multiple docs; only run matching hooks
+        if hook_events(&object).iter().any(|e| e == operation) {
+            helm_run_one_hook(client, object, namespace, timeout_secs).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Wait for a CRD to become Established so discovery can serve it.
+pub(crate) async fn helm_wait_crd_established(
+    client: &crate::client::KubeClient,
+    def: &crate::resource::ResourceDef,
+    name: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if let Ok(live) = client.get(&def.gvr, None, name).await {
+            let established = live
+                .pointer("/status/conditions")
+                .and_then(|v| v.as_array())
+                .map(|cs| {
+                    cs.iter().any(|c| {
+                        c.get("type").and_then(|v| v.as_str()) == Some("Established")
+                            && c.get("status").and_then(|v| v.as_str()) == Some("True")
+                    })
+                })
+                .unwrap_or(false);
+            if established {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("Error: timed out waiting for CRD {name} to become Established");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
-    if let Some(version) = opts.flag("--kube-version") {
-        unsafe { std::env::set_var("HELM_OXIDE_KUBE_VERSION", version) };
-    }
-    let api_versions = opts.flag_all("--api-versions");
-    if !api_versions.is_empty() {
-        unsafe { std::env::set_var("HELM_OXIDE_API_VERSIONS", api_versions.join(",")) };
-    }
+    crate::helm::set_capabilities(opts.flag("--kube-version"), opts.flag_all("--api-versions"));
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
     let namespace = opts
@@ -759,7 +1036,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     "chart" => print!("{}", chart.chart_yaml),
                     "values" => print!(
                         "{}",
-                        serde_yaml_ng::to_string(&chart.values).unwrap_or_default()
+                        crate::yaml::to_string(&chart.values).unwrap_or_default()
                     ),
                     "readme" => print!("{}", chart.readme),
                     "crds" => {
@@ -776,7 +1053,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         println!("---");
                         print!(
                             "{}",
-                            serde_yaml_ng::to_string(&chart.values).unwrap_or_default()
+                            crate::yaml::to_string(&chart.values).unwrap_or_default()
                         );
                         if !chart.readme.is_empty() {
                             println!("---");
@@ -845,7 +1122,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         if doc.is_empty() {
                             continue;
                         }
-                        if let Err(e) = serde_yaml_ng::from_str::<Value>(doc) {
+                        if let Err(e) = crate::yaml::from_str::<Value>(doc) {
                             errors.push(format!("[ERROR] {path}: {e}"));
                         }
                     }
@@ -952,12 +1229,22 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 if path.ends_with("NOTES.txt") {
                     continue;
                 }
-                let objects = helm_apply_manifests(&[(path.clone(), rendered.clone())]);
-                let is_hook = objects
-                    .iter()
-                    .any(|o| o.pointer("/metadata/annotations/helm.sh~1hook").is_some());
-                if is_hook {
-                    for object in &objects {
+                // Classify per YAML document, not per file (#73): a
+                // template mixing a regular resource and a hook
+                // keeps the regular resource in the release manifest.
+                for doc in split_manifest_docs(rendered) {
+                    if doc.trim().is_empty()
+                        || doc
+                            .lines()
+                            .all(|line| line.trim().is_empty() || line.trim().starts_with('#'))
+                    {
+                        continue;
+                    }
+                    let objects = helm_apply_manifests(&[(path.clone(), doc.clone())]);
+                    let hook_object = objects
+                        .iter()
+                        .find(|o| o.pointer("/metadata/annotations/helm.sh~1hook").is_some());
+                    if let Some(object) = hook_object {
                         let events: Vec<Value> = object
                             .pointer("/metadata/annotations/helm.sh~1hook")
                             .and_then(|v| v.as_str())
@@ -969,13 +1256,12 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                             "name": object.pointer("/metadata/name").and_then(|v| v.as_str()).unwrap_or(""),
                             "kind": object.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
                             "path": path,
-                            "manifest": rendered,
+                            "manifest": doc,
                             "events": events,
                         }));
+                    } else {
+                        manifest_parts.push(format!("---\n# Source: {}/{path}\n{doc}", chart.name));
                     }
-                } else {
-                    manifest_parts
-                        .push(format!("---\n# Source: {}/{path}\n{rendered}", chart.name));
                 }
             }
             let manifest_text = manifest_parts.join("\n");
@@ -1006,8 +1292,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                             .to_string();
                         let exists = client.get(&def.gvr, None, &name).await.is_ok();
                         if crd_action(exists) == "create" {
-                            let _ = client.create(&def.gvr, None, object).await;
+                            client.create(&def.gvr, None, object).await?;
                         }
+                        helm_wait_crd_established(&client, &def, &name).await?;
                     }
                 }
             }
@@ -1021,8 +1308,15 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 let mut apply_objects = helm_apply_manifests(&manifests);
                 sort_apply_objects(&mut apply_objects);
                 for mut object in apply_objects {
-                    // test/delete/rollback hooks do not run on install/upgrade
-                    if !hook_runs_for(&object, &sub) {
+                    // test/delete/rollback hooks do not run on install/upgrade;
+                    // `upgrade --install` on a new release is an install (#73)
+                    let operation = if latest.is_none() { "install" } else { &sub };
+                    if !hook_runs_for(&object, operation) {
+                        continue;
+                    }
+                    if !hook_events(&object).is_empty() {
+                        let timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+                        helm_run_one_hook(&client, object, &namespace, timeout).await?;
                         continue;
                     }
                     let def = def_for_object(&client, &object).await?;
@@ -1068,8 +1362,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 }
                 if wait_enabled(opts.has("--wait"), atomic) {
                     let timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+                    let deadline = std::time::Instant::now()
+                        .checked_add(std::time::Duration::from_secs(timeout))
+                        .unwrap_or_else(std::time::Instant::now);
                     loop {
                         let mut ready = true;
                         for object in helm_apply_manifests(&manifests) {
@@ -1175,6 +1470,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             let client = connect(opts).await?;
             let releases = helm_releases(&client, Some(&namespace)).await?;
             let Some(latest) = helm_latest(&releases, &release_name) else {
+                if opts.ignore_not_found {
+                    println!("release \"{release_name}\" uninstalled");
+                    return Ok(());
+                }
                 bail!("Error: uninstall: Release not loaded: {release_name}: release: not found");
             };
             let manifest = latest
@@ -1186,14 +1485,22 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 println!("release \"{release_name}\" uninstalled (dry run)");
                 return Ok(());
             }
-            // Rendered manifests usually carry no
-            // metadata.namespace; namespaced resources live in the
-            // release namespace.
             let release_namespace = latest
                 .get("namespace")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&namespace)
                 .to_string();
+            let hook_timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(
+                    &client,
+                    &latest,
+                    "pre-delete",
+                    &release_namespace,
+                    hook_timeout,
+                )
+                .await?;
+            }
             for object in objects.iter().rev() {
                 if resource_policy_keep(object) {
                     continue;
@@ -1227,6 +1534,16 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         )
                         .await;
                 }
+            }
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(
+                    &client,
+                    &latest,
+                    "post-delete",
+                    &release_namespace,
+                    hook_timeout,
+                )
+                .await?;
             }
             println!("release \"{release_name}\" uninstalled");
             Ok(())
@@ -1315,7 +1632,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 if opts.output.as_deref() == Some("json") {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else {
-                    print!("{}", serde_yaml_ng::to_string(&Value::Array(items))?);
+                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
                 }
                 return Ok(());
             }
@@ -1445,7 +1762,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                     } else {
                         config
                     };
-                    print!("{}", serde_yaml_ng::to_string(&shown)?);
+                    print!("{}", crate::yaml::to_string(&shown)?);
                 }
                 "notes" => print!(
                     "{}",
@@ -1475,10 +1792,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                         "chartVersion": release.pointer("/chart/metadata/version"),
                         "appVersion": release.pointer("/chart/metadata/appVersion"),
                     });
-                    print!("{}", serde_yaml_ng::to_string(&metadata)?);
+                    print!("{}", crate::yaml::to_string(&metadata)?);
                 }
                 "all" => {
-                    print!("{}", serde_yaml_ng::to_string(&release)?);
+                    print!("{}", crate::yaml::to_string(&release)?);
                 }
                 _ => bail!("error: helm get manifest|values|notes|hooks|metadata|all RELEASE"),
             }
@@ -1508,6 +1825,12 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             else {
                 bail!("Error: release: not found");
             };
+            // pre/post-rollback hooks from the target revision (#82).
+            let hook_timeout = parse_timeout_secs(opts.flag("--timeout").as_deref());
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(&client, &rolled, "pre-rollback", &namespace, hook_timeout)
+                    .await?;
+            }
             let manifest = rolled
                 .get("manifest")
                 .and_then(|v| v.as_str())
@@ -1562,6 +1885,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             rolled["info"]["description"] = json!(format!("Rollback to {target}"));
             rolled["info"]["last_deployed"] = json!(chrono_now());
             helm_store_release(&client, &rolled).await?;
+            if !opts.has("--no-hooks") {
+                helm_run_stored_hooks(&client, &rolled, "post-rollback", &namespace, hook_timeout)
+                    .await?;
+            }
             println!("Rollback was a success! Happy Helming!");
             Ok(())
         }
@@ -1662,7 +1989,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 std::fs::write(out.join("Chart.yaml"), &chart.chart_yaml)?;
                 std::fs::write(
                     out.join("values.yaml"),
-                    serde_yaml_ng::to_string(&chart.values).unwrap_or_default(),
+                    crate::yaml::to_string(&chart.values).unwrap_or_default(),
                 )?;
                 for (path, content) in &chart.templates {
                     let target = out.join(path);
@@ -1688,7 +2015,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             let action = args.first().map(|s| s.as_str()).unwrap_or("list");
             let chart_path = args.get(1).cloned().unwrap_or_else(|| ".".into());
             let chart = helm_load_chart_ref(&chart_path, opts).await?;
-            let chart_yaml: Value = serde_yaml_ng::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+            let chart_yaml: Value = crate::yaml::from_str(&chart.chart_yaml).unwrap_or(json!({}));
             let deps = chart_yaml
                 .get("dependencies")
                 .and_then(|v| v.as_array())
@@ -1859,7 +2186,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
     let file = dir.join("repositories.yaml");
     let mut repos: Value = std::fs::read_to_string(&file)
         .ok()
-        .and_then(|t| serde_yaml_ng::from_str(&t).ok())
+        .and_then(|t| crate::yaml::from_str(&t).ok())
         .unwrap_or(json!({"apiVersion": "", "generated": "", "repositories": []}));
     match sub.as_str() {
         "add" => {
@@ -1889,16 +2216,23 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             let index = fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await?;
-            let _: Value = serde_yaml_ng::from_str(&index).map_err(|_| {
+            let _: Value = crate::yaml::from_str(&index).map_err(|_| {
                 anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
             })?;
             let cache = helm_cache_dir();
             std::fs::create_dir_all(&cache)?;
             std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
-            let list = repos["repositories"].as_array_mut().unwrap();
+            // repositories: null / {} in an existing file must not
+            // panic; start from an empty list (#66).
+            if !repos["repositories"].is_array() {
+                repos["repositories"] = json!([]);
+            }
+            let list = repos["repositories"]
+                .as_array_mut()
+                .expect("just ensured array");
             list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
             list.push(json!({"name": name, "url": url}));
-            std::fs::write(&file, serde_yaml_ng::to_string(&repos)?)?;
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
             println!("\"{name}\" has been added to your repositories");
             Ok(())
         }
@@ -1927,7 +2261,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 if opts.output.as_deref() == Some("json") {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else {
-                    print!("{}", serde_yaml_ng::to_string(&Value::Array(items))?);
+                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
                 }
                 return Ok(());
             }
@@ -1973,7 +2307,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             if let Some(list) = repos["repositories"].as_array_mut() {
                 list.retain(|r| r.get("name").and_then(|v| v.as_str()) != Some(&name));
             }
-            std::fs::write(&file, serde_yaml_ng::to_string(&repos)?)?;
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
             println!("\"{name}\" has been removed from your repositories");
             Ok(())
         }
@@ -1982,16 +2316,26 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
+    // An https repo must not redirect-downgrade to http (#65); an
+    // explicitly http repo stays http-capable.
+    let proto = if url.starts_with("https://") {
+        "=https"
+    } else {
+        "=https,http"
+    };
     let output = tokio::process::Command::new("curl")
         .args([
             "-fsSL",
             "--proto",
-            "=https,http",
+            proto,
+            "--proto-redir",
+            proto,
             "--max-time",
             "30",
             "--",
             url,
         ])
+        .env_remove("KUBE_OXIDE_TOKEN")
         .output()
         .await?;
     if !output.status.success() {
@@ -2023,7 +2367,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
             let Ok(text) = std::fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Ok(index) = serde_yaml_ng::from_str::<Value>(&text) else {
+            let Ok(index) = crate::yaml::from_str::<Value>(&text) else {
                 continue;
             };
             if let Some(entries) = index.get("entries").and_then(|v| v.as_object()) {
@@ -2068,7 +2412,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         if opts.output.as_deref() == Some("json") {
             println!("{}", serde_json::to_string_pretty(&items)?);
         } else {
-            print!("{}", serde_yaml_ng::to_string(&Value::Array(items))?);
+            print!("{}", crate::yaml::to_string(&Value::Array(items))?);
         }
         return Ok(());
     }
@@ -2250,6 +2594,11 @@ mod hook_tests {
         assert_eq!(parse_timeout_secs(Some("5m")), 300);
         assert_eq!(parse_timeout_secs(Some("1h")), 3600);
         assert_eq!(parse_timeout_secs(Some("bogus")), 300);
+        // #79: saturating values are capped, never overflow Instant.
+        assert_eq!(
+            parse_timeout_secs(Some("999999999999999999h")),
+            crate::client::MAX_DURATION_SECS as u64
+        );
     }
 
     #[test]

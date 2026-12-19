@@ -3,6 +3,21 @@
 
 use super::*;
 
+/// Process-wide --color decision, set once at dispatch. Replaces the
+/// old KUBECTL_OXIDE_COLOR env var: set_var inside the multi-threaded
+/// Tokio runtime is UB (#66).
+static COLOR_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_color_enabled(enabled: bool) {
+    COLOR_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn color_enabled() -> bool {
+    // no-color.org: empty NO_COLOR does not disable; explicit
+    // --color=always (COLOR_ENABLED) wins over NO_COLOR (#75)
+    COLOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
     if resource.is_empty() {
         bail!("error: You must specify the type of resource.");
@@ -268,10 +283,7 @@ pub(crate) fn print_table(headers: &[String], rows: &[Vec<String>], no_headers: 
         }
     }
     let render = |cells: &[String], is_header: bool| {
-        let color = std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("KUBECTL_OXIDE_COLOR")
-                .map(|v| !v.is_empty() && v != "0" && v != "false")
-                .unwrap_or(false);
+        let color = color_enabled();
         let cells: Vec<String> = cells
             .iter()
             .map(|c| {
@@ -554,6 +566,11 @@ pub(crate) fn print_objects(
     objects: &[Value],
     single: bool,
 ) -> Result<()> {
+    // Named get of a missing object with --ignore-not-found prints
+    // nothing in any format, not even an empty List (#81).
+    if single && objects.is_empty() && opts.ignore_not_found {
+        return Ok(());
+    }
     let output = opts.output.as_deref().unwrap_or("");
     let stripped: Vec<Value>;
     let objects: &[Value] = if opts.show_managed_fields || !matches!(output, "json" | "yaml") {
@@ -586,7 +603,7 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            print!("{}", serde_yaml_ng::to_string(&value)?);
+            print!("{}", crate::yaml::to_string(&value)?);
         }
         "name" => {
             for obj in objects {

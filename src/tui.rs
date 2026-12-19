@@ -193,7 +193,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
 fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
     match output {
         "json" => println!("{}", serde_json::to_string_pretty(value)?),
-        "yaml" => print!("{}", serde_yaml_ng::to_string(value)?),
+        "yaml" => print!("{}", crate::yaml::to_string(value)?),
         "table" => print_table(value),
         other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
     }
@@ -466,6 +466,11 @@ struct Runtime {
     watch_rx: Option<tokio::sync::mpsc::Receiver<serde_json::Value>>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     watch_key: String,
+    /// Consecutive watch failures (open error / stream ERROR) since the
+    /// last good event; drives relist backoff (#69).
+    watch_failures: u32,
+    /// When the next relist is due after a watch failure.
+    watch_retry_at: Option<Instant>,
     forwards: Vec<Forward>,
     log_target: Option<(String, String, Vec<String>)>,
     fast_forwards: Vec<crate::config::FastForward>,
@@ -493,6 +498,23 @@ impl Runtime {
         self.watch_rx = None;
         self.watch_key.clear();
     }
+    /// Record a watch failure and schedule the relist: immediate on
+    /// the first failure (e.g. a single 410), then exponential
+    /// backoff 250ms doubling to a 30s cap on repeats.
+    fn schedule_watch_retry(&mut self) {
+        let delay = watch_backoff(self.watch_failures);
+        self.watch_failures = self.watch_failures.saturating_add(1);
+        self.watch_retry_at = Some(Instant::now() + delay);
+    }
+}
+
+/// Relist delay after `failures` consecutive watch failures.
+fn watch_backoff(failures: u32) -> Duration {
+    if failures == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis((250u64 << (failures - 1).min(7)).min(30_000))
+    }
 }
 
 async fn run_tui(cli: Cli) -> Result<()> {
@@ -512,7 +534,15 @@ async fn run_tui(cli: Cli) -> Result<()> {
         }
     }
     let cfg = AppConfig::load();
-    let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs).max(0.5);
+    let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs);
+    // #79: -r inf/1e20 panicked in Duration::from_secs_f64.
+    if !refresh_secs.is_finite()
+        || refresh_secs < 0.0
+        || refresh_secs > crate::client::MAX_DURATION_SECS
+    {
+        anyhow::bail!("error: invalid --refresh value \"{refresh_secs}\"");
+    }
+    let refresh_secs = refresh_secs.max(0.5);
 
     let (client, context_name, cluster_url, default_ns) = if cli.demo {
         (
@@ -624,6 +654,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
         watch_rx: None,
         watch_task: None,
         watch_key: String::new(),
+        watch_failures: 0,
+        watch_retry_at: None,
         forwards: Vec::new(),
         log_target: None,
         fast_forwards: cfg.fast_forwards.clone(),
@@ -855,18 +887,32 @@ async fn event_loop(
         let mut watch_broken = false;
         if let Some(rx) = &mut runtime.watch_rx {
             while let Ok(event) = rx.try_recv() {
-                if !app.apply_watch_event(&event) {
+                if app.apply_watch_event(&event) {
+                    runtime.watch_failures = 0;
+                } else {
                     watch_broken = true;
                 }
             }
         }
         if watch_broken {
             runtime.stop_watch();
+            runtime.schedule_watch_retry();
+        }
+        // Relist when a scheduled watch retry is due (immediate after
+        // a first 410, backed off on repeats), regardless of -r.
+        let retry_due = runtime
+            .watch_retry_at
+            .map(|at| Instant::now() >= at)
+            .unwrap_or(false);
+        if retry_due && matches!(app.mode, Mode::Table) && app.special.is_none() {
+            runtime.watch_retry_at = None;
             load(app, runtime).await;
             last_refresh = Instant::now();
         }
-        // Polling fallback when no watch is running.
+        // Polling fallback when no watch is running (but not while a
+        // backed-off watch retry is pending).
         if runtime.watch_rx.is_none()
+            && runtime.watch_retry_at.is_none()
             && matches!(app.mode, Mode::Table)
             && app.special.is_none()
             && last_refresh.elapsed() >= Duration::from_secs_f64(refresh_secs)
@@ -1060,22 +1106,22 @@ async fn handle_action(
         }
         Action::SaveLogs => {
             if let Mode::Logs { title, lines, .. } = &app.mode {
-                let dir =
-                    std::env::temp_dir().join(format!("kube-oxide-logs-{}", std::process::id()));
-                let _ = std::fs::create_dir_all(&dir);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-                }
-                let path = dir.join(format!(
-                    "logs-{}.log",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                ));
-                match std::fs::write(&path, lines.join("\n")) {
+                // Private dir under the per-user data dir, not a
+                // predictable /tmp path another user can pre-create
+                // to DoS the feature (#76); 0o600 create_new file.
+                let dir = crate::config::data_dirs()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("logs");
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let path = dir.join(format!("logs-{stamp}.log"));
+                match crate::fsutil::ensure_private_dir(&dir).and_then(|()| {
+                    crate::fsutil::write_private_file(&path, lines.join("\n").as_bytes())
+                }) {
                     Ok(()) => app.status = format!("saved {title} to {}", path.display()),
                     Err(e) => app.error = Some(format!("save logs: {e}")),
                 }
@@ -1511,32 +1557,17 @@ async fn edit_selected(
     };
     let ns = obj_namespace(&obj).to_string();
     let name = obj_name(&obj).to_string();
-    let yaml = serde_yaml_ng::to_string(&crate::app::clean_for_display(&obj))
+    let yaml = crate::yaml::to_string(&crate::app::clean_for_display(&obj))
         .context("serializing object to YAML")?;
 
-    // Private temp file: object YAML can contain Secret data, so no
-    // predictable world-readable path in shared /tmp.
-    let dir = std::env::temp_dir().join(format!(
-        "kube-oxide-edit-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let path = dir.join(format!("{name}.yaml"));
-    std::fs::write(&path, &yaml)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    // 0o700 random dir + 0o600 create_new file from the start, and a
+    // sanitized file name: object YAML can contain Secret data, no
+    // world-readable window or path traversal via name (#65).
+    let dir_guard = crate::fsutil::private_temp_dir("kube-oxide-edit")?;
+    let path = dir_guard
+        .path()
+        .join(format!("{}.yaml", crate::fsutil::safe_file_stem(&name)));
+    crate::fsutil::write_private_file(&path, yaml.as_bytes())?;
 
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
@@ -1553,6 +1584,7 @@ async fn edit_selected(
     let status = std::process::Command::new(program)
         .args(parts)
         .arg(&path)
+        .env_remove("KUBE_OXIDE_TOKEN")
         .status();
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
     enable_raw_mode()?;
@@ -1561,25 +1593,22 @@ async fn edit_selected(
     match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
-            let _ = std::fs::remove_dir_all(&dir);
             app.status = format!("editor exited with {s}; no changes applied");
             return Ok(());
         }
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&dir);
             app.error = Some(format!("running editor {editor}: {e}"));
             return Ok(());
         }
     }
 
     let edited = std::fs::read_to_string(&path)?;
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir_guard);
     if edited == yaml {
         app.status = "no changes".into();
         return Ok(());
     }
-    let value: serde_json::Value =
-        serde_yaml_ng::from_str(&edited).context("parsing edited YAML")?;
+    let value: serde_json::Value = crate::yaml::from_str(&edited).context("parsing edited YAML")?;
     if runtime.demo {
         app.status = format!("edited {name} (demo, not applied)");
         return Ok(());
@@ -1620,6 +1649,7 @@ async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option<String>) {
             let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(4096);
             runtime.watch_rx = Some(rx);
             runtime.watch_key = key;
+            runtime.watch_retry_at = None;
             runtime.watch_task = Some(tokio::spawn(async move {
                 use futures::StreamExt;
                 use futures::io::AsyncBufReadExt;
@@ -1642,8 +1672,10 @@ async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option<String>) {
             }));
         }
         Err(_) => {
-            // Polling fallback covers us.
+            // e.g. HTTP 410 Gone on watch open: relist promptly
+            // (backed off on repeats) instead of stalling until -r.
             runtime.watch_key.clear();
+            runtime.schedule_watch_retry();
         }
     }
 }
@@ -2050,6 +2082,23 @@ fn copy_osc52(text: &str) {
     let _ = out.flush();
 }
 
+/// Default dump dir is under the per-user data dir and forced
+/// 0o700 on use: dumps may contain decoded Secrets, and a
+/// predictable /tmp path could be pre-created by another local
+/// user to DoS the feature (#65/#76).
+fn screen_dump_dir(cli: &Cli) -> std::path::PathBuf {
+    cli.screen_dump_dir
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::config::data_dirs()
+                .into_iter()
+                .next()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("screendumps")
+        })
+}
+
 fn screen_dump(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     cli: &Cli,
@@ -2065,18 +2114,14 @@ fn screen_dump(
         text.push_str(line.trim_end());
         text.push('\n');
     }
-    let dir = cli
-        .screen_dump_dir
-        .clone()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("kube-oxide-dumps"));
-    std::fs::create_dir_all(&dir)?;
+    let dir = screen_dump_dir(cli);
+    crate::fsutil::ensure_private_dir(&dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = dir.join(format!("kube-oxide-{stamp}.txt"));
-    std::fs::write(&path, text)?;
+    crate::fsutil::write_private_file(&path, text.as_bytes())?;
     Ok(path)
 }
 
@@ -2482,6 +2527,7 @@ async fn run_plugin(
     if plugin.background {
         let mut cmd = tokio::process::Command::new(&command);
         cmd.args(&args)
+            .env_remove("KUBE_OXIDE_TOKEN")
             .env("NAME", &name)
             .env("NAMESPACE", &namespace)
             .env("CONTEXT", &app.context_name)
@@ -2508,6 +2554,7 @@ async fn run_plugin(
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     let status = std::process::Command::new(&command)
         .args(&args)
+        .env_remove("KUBE_OXIDE_TOKEN")
         .env("NAME", &name)
         .env("NAMESPACE", &namespace)
         .env("CONTEXT", &app.context_name)
@@ -2749,12 +2796,7 @@ async fn load_special(app: &mut App, runtime: &mut Runtime) {
             app.synthetic = Some((vec!["TYPE".into(), "PATH".into(), "STATUS".into()], rows));
         }
         Some(SpecialView::ScreenDumps) => {
-            let dir = runtime
-                .cli
-                .screen_dump_dir
-                .clone()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::env::temp_dir().join("kube-oxide-dumps"));
+            let dir = screen_dump_dir(&runtime.cli);
             let mut rows = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
@@ -3506,7 +3548,7 @@ async fn helm_values(app: &mut App, runtime: &mut Runtime) {
                 .get("config")
                 .cloned()
                 .unwrap_or(serde_json::json!({}));
-            let yaml = serde_yaml_ng::to_string(&values).unwrap_or_default();
+            let yaml = crate::yaml::to_string(&values).unwrap_or_default();
             app.show_text(format!("Helm values {ns}/{name}"), &yaml);
         }
         None => app.error = Some("helm release not found/decodable".into()),
@@ -3524,11 +3566,20 @@ async fn helm_rollback(app: &mut App, runtime: &mut Runtime) {
         app.set_toast(format!("helm rollback {ns}/{name} (demo)"));
         return;
     }
-    match tokio::process::Command::new("helm")
-        .args(["rollback", &name, "-n", &ns])
-        .output()
-        .await
-    {
+    // Forward the session's kubeconfig/context (external helm must
+    // hit the same cluster), `--` before the untrusted release
+    // name, and never leak the bearer token env (#65).
+    let mut cmd = tokio::process::Command::new("helm");
+    cmd.arg("rollback").arg("-n").arg(&ns);
+    if let Some(kubeconfig) = &runtime.cli.kubeconfig {
+        cmd.arg("--kubeconfig").arg(kubeconfig);
+    }
+    if !app.context_name.is_empty() && app.context_name != "in-cluster" {
+        cmd.arg("--kube-context").arg(&app.context_name);
+    }
+    cmd.arg("--").arg(&name);
+    cmd.env_remove("KUBE_OXIDE_TOKEN");
+    match cmd.output().await {
         Ok(output) if output.status.success() => {
             app.set_toast(format!("helm rollback {ns}/{name} done"));
             load(app, runtime).await;
@@ -3562,7 +3613,7 @@ async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
         .await;
         for candidate in roles {
             if obj_name(&candidate) == role {
-                body = serde_yaml_ng::to_string(&candidate).unwrap_or_default();
+                body = crate::yaml::to_string(&candidate).unwrap_or_default();
             }
         }
     }
@@ -3580,11 +3631,12 @@ async fn scan_image(app: &mut App) {
         return;
     };
     for (tool, args) in [
-        ("trivy", vec!["image", "--quiet", image.as_str()]),
-        ("grype", vec![image.as_str()]),
+        ("trivy", vec!["image", "--quiet", "--", image.as_str()]),
+        ("grype", vec!["--", image.as_str()]),
     ] {
         match tokio::process::Command::new(tool)
             .args(&args)
+            .env_remove("KUBE_OXIDE_TOKEN")
             .output()
             .await
         {
@@ -3601,4 +3653,18 @@ async fn scan_image(app: &mut App) {
         }
     }
     app.error = Some("image scan needs trivy or grype on PATH".into());
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn issue69_watch_backoff() {
+        assert_eq!(watch_backoff(0), Duration::ZERO);
+        assert_eq!(watch_backoff(1), Duration::from_millis(250));
+        assert_eq!(watch_backoff(2), Duration::from_millis(500));
+        assert_eq!(watch_backoff(3), Duration::from_millis(1000));
+        assert_eq!(watch_backoff(20), Duration::from_millis(30_000));
+    }
 }

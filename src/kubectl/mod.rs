@@ -519,7 +519,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     };
     let opts = match parse_args_for(&command, &args[1..]) {
         Ok(opts) => {
-            unsafe { std::env::set_var("KUBECTL_OXIDE_COLOR", if opts.color { "1" } else { "0" }) };
+            set_color_enabled(opts.color);
             opts
         }
         Err(e) => {
@@ -700,6 +700,52 @@ mod tests {
         assert!(names.contains(&"my-cfg-fbm84kfh86"), "{names:?}");
         assert!(names.contains(&"my-sec-h224c8cmk2"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue73_hook_edge_cases() {
+        // uninstall --timeout is a known flag.
+        let opts = parse_args_for(
+            "helm",
+            &[
+                "uninstall".into(),
+                "rel".into(),
+                "--timeout".into(),
+                "60s".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(opts.flag("--timeout").as_deref(), Some("60s"));
+        // Mixed regular + hook file splits per document.
+        let rendered = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: regular\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: hook\n  annotations:\n    helm.sh/hook: pre-install\n";
+        let docs = split_manifest_docs(rendered);
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert!(docs[0].contains("regular") && !docs[0].contains("helm.sh/hook"));
+        assert!(docs[1].contains("pre-install"));
+        // Job with failed pods but no Failed condition is not failed
+        // yet (backoffLimit retries may still succeed).
+        assert_eq!(
+            job_hook_outcome(&json!({"status": {"failed": 1, "active": 0}})),
+            None
+        );
+        assert_eq!(
+            job_hook_outcome(&json!({"status": {
+                "failed": 3,
+                "conditions": [{"type": "Failed", "status": "True"}]
+            }})),
+            Some(false)
+        );
+        assert_eq!(
+            job_hook_outcome(&json!({"status": {"succeeded": 1}})),
+            Some(true)
+        );
+        // Install hooks run for install, not upgrade (upgrade
+        // --install on a new release passes operation=install).
+        let hook = json!({"kind": "Job", "metadata": {
+            "name": "h", "annotations": {"helm.sh/hook": "pre-install,post-install"}
+        }});
+        assert!(hook_runs_for(&hook, "install"));
+        assert!(!hook_runs_for(&hook, "upgrade"));
     }
 
     #[test]

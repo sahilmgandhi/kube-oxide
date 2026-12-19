@@ -162,6 +162,7 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow!("exec credential plugin: command must be specified"))?;
     let mut cmd = std::process::Command::new(&command);
+    cmd.env_remove("KUBE_OXIDE_TOKEN");
     cmd.args(exec.args.clone().unwrap_or_default());
     if let Some(env) = &exec.env {
         // kubeconfig exec.env is a list of {name, value} maps, not
@@ -237,15 +238,59 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Load one kubeconfig file, or a colon-separated list merged
+/// first-wins by entry name (kubectl semantics).
+fn load_kubeconfig_files(path: &str) -> Result<Kubeconfig, kube::config::KubeconfigError> {
+    let mut merged: Option<Kubeconfig> = None;
+    for file in path.split(':').filter(|f| !f.is_empty()) {
+        let kc = Kubeconfig::read_from(file)?;
+        match &mut merged {
+            None => merged = Some(kc),
+            Some(base) => {
+                for cluster in kc.clusters {
+                    if !base.clusters.iter().any(|c| c.name == cluster.name) {
+                        base.clusters.push(cluster);
+                    }
+                }
+                for auth in kc.auth_infos {
+                    if !base.auth_infos.iter().any(|a| a.name == auth.name) {
+                        base.auth_infos.push(auth);
+                    }
+                }
+                for context in kc.contexts {
+                    if !base.contexts.iter().any(|c| c.name == context.name) {
+                        base.contexts.push(context);
+                    }
+                }
+                if base.current_context.is_none() {
+                    base.current_context = kc.current_context;
+                }
+            }
+        }
+    }
+    merged.ok_or_else(|| {
+        kube::config::KubeconfigError::ReadConfig(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "empty --kubeconfig"),
+            path.into(),
+        )
+    })
+}
+
 impl KubeClient {
     pub async fn connect(cli: &Cli) -> Result<Self> {
-        // kube-rs reads KUBECONFIG itself; honor --kubeconfig by pointing it
-        // there for this process.
-        if let Some(path) = &cli.kubeconfig {
-            // SAFETY: set before any threads read the environment in anger;
-            // this is a single-purpose CLI process.
-            unsafe { std::env::set_var("KUBECONFIG", path) };
-        }
+        // #79: validate --request-timeout before anything else so an
+        // invalid value errors instead of being silently ignored.
+        let request_timeout = match &cli.request_timeout {
+            Some(timeout) => {
+                let secs = parse_duration_secs(timeout).ok_or_else(|| {
+                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
+                })?;
+                Some(std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
+                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
+                })?)
+            }
+            None => None,
+        };
         let options = KubeConfigOptions {
             context: cli.context.clone(),
             cluster: cli.cluster.clone(),
@@ -259,7 +304,18 @@ impl KubeClient {
             || std::env::var_os("HOME")
                 .map(|home| std::path::Path::new(&home).join(".kube/config").exists())
                 .unwrap_or(false);
-        let mut config = match Config::from_kubeconfig(&options).await {
+        // Honor --kubeconfig by loading that file (colon-separated
+        // list merged first-wins, like kubectl) and handing it to
+        // kube-rs directly: mutating KUBECONFIG via set_var inside
+        // the multi-threaded Tokio runtime is UB (#66).
+        let loaded = match &cli.kubeconfig {
+            Some(path) => match load_kubeconfig_files(path) {
+                Ok(kubeconfig) => Config::from_custom_kubeconfig(kubeconfig, &options).await,
+                Err(e) => Err(e),
+            },
+            None => Config::from_kubeconfig(&options).await,
+        };
+        let mut config = match loaded {
             Ok(cfg) => cfg,
             Err(kubeconfig_err) if explicit => {
                 // Never silently fall back to in-cluster credentials
@@ -301,11 +357,9 @@ impl KubeClient {
         if !cli.impersonate_group.is_empty() {
             config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
         }
-        if let Some(timeout) = &cli.request_timeout
-            && let Some(secs) = parse_duration_secs(timeout)
-        {
-            config.read_timeout = Some(std::time::Duration::from_secs_f64(secs));
-            config.connect_timeout = Some(std::time::Duration::from_secs_f64(secs));
+        if let Some(duration) = request_timeout {
+            config.read_timeout = Some(duration);
+            config.connect_timeout = Some(duration);
         }
         if let Some(path) = &cli.certificate_authority {
             config.root_cert_file = Some(std::path::PathBuf::from(path));
@@ -636,6 +690,32 @@ impl KubeClient {
             .await
     }
 
+    /// Paginated list following `continue` tokens; `query` is the
+    /// selector parameter (already encoded), without limit/continue.
+    async fn list_paginated(&self, base: &str, query: &str) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+        loop {
+            let mut path = format!("{base}?{query}&limit=1000");
+            if let Some(token) = &cont {
+                path.push_str(&format!("&continue={}", url_encode(token)));
+            }
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            if let Some(page) = doc.get("items").and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            cont = doc
+                .pointer("/metadata/continue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
     /// List with a field selector (e.g. pods on a node, events for an object).
     pub async fn list_field_selector(
         &self,
@@ -644,13 +724,11 @@ impl KubeClient {
         selector: &str,
     ) -> Result<Vec<Value>> {
         let encoded = selector.replace('=', "%3D").replace(',', "%2C");
-        let path = format!("{}?fieldSelector={encoded}", gvr.collection_path(namespace));
-        let doc = self.request_json(Method::GET, &path, None).await?;
-        Ok(doc
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.list_paginated(
+            &gvr.collection_path(namespace),
+            &format!("fieldSelector={encoded}"),
+        )
+        .await
     }
 
     pub async fn list_label_selector(
@@ -660,16 +738,11 @@ impl KubeClient {
         selector: &str,
     ) -> Result<Vec<Value>> {
         let encoded = selector.replace('=', "%3D").replace(',', "%2C");
-        let path = format!(
-            "{}?labelSelector={encoded}&limit=1000",
-            gvr.collection_path(namespace)
-        );
-        let doc = self.request_json(Method::GET, &path, None).await?;
-        Ok(doc
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.list_paginated(
+            &gvr.collection_path(namespace),
+            &format!("labelSelector={encoded}"),
+        )
+        .await
     }
 
     /// Create an object in a collection.
@@ -1198,16 +1271,42 @@ impl KubeClient {
         if let Some(groups) = groups.get("groups").and_then(Value::as_array) {
             for group in groups {
                 let name = group.get("name").and_then(Value::as_str).unwrap_or("");
-                let version = group
-                    .pointer("/preferredVersion/version")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if name.is_empty() || version.is_empty() {
+                if name.is_empty() {
                     continue;
                 }
-                let path = format!("/apis/{name}/{version}");
-                if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
-                    collect_discovery(&doc, name, version, &mut out);
+                // #75: all versions, preferred first, dedupe by resource
+                let mut versions: Vec<String> = Vec::new();
+                if let Some(pref) = group
+                    .pointer("/preferredVersion/version")
+                    .and_then(Value::as_str)
+                {
+                    versions.push(pref.to_string());
+                }
+                if let Some(vs) = group.get("versions").and_then(Value::as_array) {
+                    for v in vs {
+                        if let Some(ver) = v.get("version").and_then(Value::as_str)
+                            && !versions.iter().any(|x| x == ver)
+                        {
+                            versions.push(ver.to_string());
+                        }
+                    }
+                }
+                let mut seen_res: std::collections::HashSet<String> = out
+                    .iter()
+                    .filter(|r| r.gvr.group == name)
+                    .map(|r| r.gvr.resource.clone())
+                    .collect();
+                for version in versions {
+                    let path = format!("/apis/{name}/{version}");
+                    if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
+                        let mut tmp = Vec::new();
+                        collect_discovery(&doc, name, &version, &mut tmp);
+                        for r in tmp {
+                            if seen_res.insert(r.gvr.resource.clone()) {
+                                out.push(r);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1229,9 +1328,11 @@ fn str_vec(value: Option<&Value>) -> Vec<String> {
 }
 
 /// Parse an `apidiscovery.k8s.io/v2` APIGroupDiscoveryList.
-/// Versions are in preference order; take the first version that
-/// actually serves resources (the preferred one, normally).
-/// Returns empty for any other document kind (legacy fallback).
+/// Versions are in preference order; walk all of them, keeping the
+/// first (most preferred) version defining each resource name in
+/// the group — multi-version CRDs serve some resources only in a
+/// non-preferred version (#67). Returns empty for any other
+/// document kind (legacy fallback).
 fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
     let mut out = Vec::new();
     if doc.get("kind").and_then(Value::as_str) != Some("APIGroupDiscoveryList") {
@@ -1248,6 +1349,7 @@ fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
         let Some(versions) = item.get("versions").and_then(Value::as_array) else {
             continue;
         };
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for version in versions {
             let Some(resources) = version.get("resources").and_then(Value::as_array) else {
                 continue;
@@ -1261,8 +1363,14 @@ fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
             }
             for res in resources {
                 let name = res.get("resource").and_then(Value::as_str).unwrap_or("");
-                // Skip subresources (pods/log, deployments/scale, ...).
-                if name.is_empty() || name.contains('/') {
+                // Skip subresources (pods/log, deployments/scale, ...)
+                // and resources an earlier (preferred) version of
+                // this group already defined.
+                if name.is_empty()
+                    || name.contains('/')
+                    || str_vec(res.get("verbs")).is_empty()
+                    || !seen.insert(name)
+                {
                     continue;
                 }
                 out.push(DiscoveredResource {
@@ -1277,7 +1385,6 @@ fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
                     verbs: str_vec(res.get("verbs")),
                 });
             }
-            break;
         }
     }
     out
@@ -1291,7 +1398,7 @@ fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<Disc
         let name = res.get("name").and_then(Value::as_str).unwrap_or("");
         // Skip subresources (pods/log, deployments/scale, ...).
         // Non-listable resources stay: api-resources shows them.
-        if name.is_empty() || name.contains('/') {
+        if name.is_empty() || name.contains('/') || str_vec(res.get("verbs")).is_empty() {
             continue;
         }
         out.push(DiscoveredResource {
@@ -1436,6 +1543,39 @@ fn parse_table_page(text: &str) -> Result<(TableResult, Option<String>)> {
 
 // ---- discovery disk cache ----
 
+/// Fresh cached discovery without connecting / exec auth (#75).
+pub fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
+    if std::env::var("KUBE_OXIDE_DISCOVERY_CACHE")
+        .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let contexts = list_contexts(cli);
+    let ctx_name = cli
+        .context
+        .clone()
+        .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))?;
+    let ctx = contexts.iter().find(|c| c.name == ctx_name)?;
+    // cluster server from kubeconfig files (no exec)
+    let mut server = None;
+    for path in kubeconfig_paths(cli) {
+        for file in path.split(':').filter(|f| !f.is_empty()) {
+            if let Ok(kc) = Kubeconfig::read_from(file) {
+                for cl in &kc.clusters {
+                    if cl.name == ctx.cluster {
+                        server = cl.cluster.as_ref().and_then(|c| c.server.clone());
+                    }
+                }
+            }
+        }
+    }
+    let server = server?;
+    let path = discovery_cache_path(&server, &ctx_name)?;
+    let (fetched_at, resources) = read_discovery_cache(&path, &server, &ctx_name)?;
+    discovery_cache_fresh(fetched_at, now_unix_secs()).then_some(resources)
+}
+
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1458,7 +1598,15 @@ fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::P
     Some(base.join(discovery_cache_filename(cluster_url, context)))
 }
 
+/// `http::Uri` formats cluster URLs with a trailing `/`, raw
+/// kubeconfig `server:` usually has none (#81) — normalize so the
+/// warm-cache lookup and the writer agree on one identity.
+fn normalize_cluster_url(cluster_url: &str) -> &str {
+    cluster_url.trim_end_matches('/')
+}
+
 fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
+    let cluster_url = normalize_cluster_url(cluster_url);
     let host: String = cluster_url
         .trim_start_matches("https://")
         .trim_start_matches("http://")
@@ -1492,7 +1640,7 @@ fn write_discovery_cache(
 ) -> Result<()> {
     let doc = serde_json::json!({
         "version": 1,
-        "cluster": cluster_url,
+        "cluster": normalize_cluster_url(cluster_url),
         "context": context,
         "fetched_at": fetched_at,
         "resources": resources.iter().map(|r| serde_json::json!({
@@ -1523,7 +1671,11 @@ fn read_discovery_cache(
     let text = std::fs::read_to_string(path).ok()?;
     let doc: Value = serde_json::from_str(&text).ok()?;
     if doc.get("version").and_then(Value::as_u64) != Some(1)
-        || doc.get("cluster").and_then(Value::as_str) != Some(cluster_url)
+        || doc
+            .get("cluster")
+            .and_then(Value::as_str)
+            .map(normalize_cluster_url)
+            != Some(normalize_cluster_url(cluster_url))
         || doc.get("context").and_then(Value::as_str) != Some(context)
     {
         return None;
@@ -1565,7 +1717,7 @@ mod table_discovery_tests {
     use super::*;
 
     #[test]
-    fn aggregated_discovery_preferred_version_and_non_listable() {
+    fn aggregated_discovery_all_versions_preferred_wins_and_non_listable() {
         let doc = serde_json::json!({
             "kind": "APIGroupDiscoveryList",
             "items": [
@@ -1588,13 +1740,19 @@ mod table_discovery_tests {
                     {"version": "v1", "resources": [
                         {"resource": "gadgets", "scope": "Cluster",
                          "responseKind": {"kind": "Gadget"},
+                         "verbs": ["get", "list"]},
+                        {"resource": "widgets", "scope": "Namespaced",
+                         "responseKind": {"kind": "Widget"},
                          "verbs": ["get", "list"]}
                     ]}
                 ]}
             ]
         });
         let out = parse_aggregated_discovery(&doc);
-        assert_eq!(out.len(), 3, "preferred version only: {out:?}");
+        // #67: gadgets exists only in the non-preferred v1 and must
+        // be kept; widgets is in both versions and stays at the
+        // preferred v2 (no duplicate).
+        assert_eq!(out.len(), 4, "all versions, deduped: {out:?}");
         let events = out.iter().find(|r| r.gvr.resource == "events").unwrap();
         assert_eq!(events.gvr.group, "");
         assert_eq!(events.shortnames, vec!["ev".to_string()]);
@@ -1606,6 +1764,13 @@ mod table_discovery_tests {
             out.iter()
                 .any(|r| r.gvr.resource == "widgets" && r.gvr.version == "v2")
         );
+        assert_eq!(
+            out.iter().filter(|r| r.gvr.resource == "widgets").count(),
+            1
+        );
+        let gadgets = out.iter().find(|r| r.gvr.resource == "gadgets").unwrap();
+        assert_eq!(gadgets.gvr.version, "v1");
+        assert!(!gadgets.namespaced);
         // Legacy documents parse as empty -> caller falls back.
         assert!(
             parse_aggregated_discovery(&serde_json::json!({"kind": "APIGroupList", "groups": []}))
@@ -1664,6 +1829,13 @@ mod table_discovery_tests {
             read_discovery_cache(&path, "https://example.com:6443", "ctx").unwrap();
         assert_eq!(fetched_at, 1000);
         assert_eq!(back, resources);
+        // Trailing-slash mismatch (#81): writer stores the Uri form
+        // with `/`, warm lookup hashes raw kubeconfig without it.
+        assert_eq!(
+            discovery_cache_filename("https://example.com:6443/", "ctx"),
+            discovery_cache_filename("https://example.com:6443", "ctx")
+        );
+        assert!(read_discovery_cache(&path, "https://example.com:6443/", "ctx").is_some());
         // Another context/cluster must not read this entry.
         assert!(read_discovery_cache(&path, "https://example.com:6443", "other").is_none());
         assert!(read_discovery_cache(&path, "https://other.example.com", "ctx").is_none());
@@ -1763,19 +1935,62 @@ pub fn url_encode(text: &str) -> String {
         .collect()
 }
 
-/// "30s", "2m", "500ms", or bare seconds.
+/// Go-style duration ("30s", "2m", "1m30s", "1h", "500ms") or bare
+/// seconds. Negative and malformed values are rejected.
 pub fn parse_duration_secs(text: &str) -> Option<f64> {
     let text = text.trim();
-    if let Some(v) = text.strip_suffix("ms") {
-        return v.parse::<f64>().ok().map(|v| v / 1000.0);
+    if text.is_empty() {
+        return None;
     }
-    if let Some(v) = text.strip_suffix('s') {
-        return v.parse().ok();
+    if let Ok(secs) = text.parse::<f64>() {
+        return valid_duration_secs(secs).then_some(secs);
     }
-    if let Some(v) = text.strip_suffix('m') {
-        return v.parse::<f64>().ok().map(|v| v * 60.0);
+    let mut rest = text;
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let unit_secs = if let Some(r) = rest.strip_prefix("ms") {
+            rest = r;
+            0.001
+        } else if let Some(r) = rest.strip_prefix("us").or_else(|| rest.strip_prefix("µs")) {
+            rest = r;
+            0.000_001
+        } else if let Some(r) = rest.strip_prefix("ns") {
+            rest = r;
+            0.000_000_001
+        } else {
+            let (secs, r) = match rest.chars().next()? {
+                's' => (1.0, &rest[1..]),
+                'm' => (60.0, &rest[1..]),
+                'h' => (3600.0, &rest[1..]),
+                _ => return None,
+            };
+            rest = r;
+            secs
+        };
+        total += value * unit_secs;
+        if !valid_duration_secs(total) {
+            return None;
+        }
     }
-    text.parse().ok()
+    valid_duration_secs(total).then_some(total)
+}
+
+/// A duration must be finite, non-negative, and representable as a
+/// `std::time::Duration` (#71: `inf`/`1e20` used to panic in
+/// `Duration::from_secs_f64`).
+/// Upper bound for any user-supplied duration (#79): finite values
+/// like 1e19 fit in a `Duration` but overflow `Instant::now() + d`.
+pub const MAX_DURATION_SECS: f64 = 1_000_000_000.0; // ~31 years
+
+fn valid_duration_secs(secs: f64) -> bool {
+    secs.is_finite()
+        && (0.0..=MAX_DURATION_SECS).contains(&secs)
+        && std::time::Duration::try_from_secs_f64(secs).is_ok()
 }
 
 #[cfg(test)]
@@ -1787,6 +2002,28 @@ mod tests {
         assert_eq!(parse_duration_secs("30s"), Some(30.0));
         assert_eq!(parse_duration_secs("2m"), Some(120.0));
         assert_eq!(parse_duration_secs("500ms"), Some(0.5));
+        assert_eq!(parse_duration_secs("5m"), Some(300.0));
+        assert_eq!(parse_duration_secs("1m30s"), Some(90.0));
+        assert_eq!(parse_duration_secs("1h"), Some(3600.0));
+        assert_eq!(parse_duration_secs("0"), Some(0.0));
+        assert_eq!(parse_duration_secs("banana"), None);
+        assert_eq!(parse_duration_secs("-5s"), None);
+        assert_eq!(parse_duration_secs(""), None);
+        // #71: non-finite / unrepresentable durations must not parse.
+        for bad in [
+            "inf",
+            "infinity",
+            "-inf",
+            "NaN",
+            "1e20",
+            "1e308s",
+            "999999999999999999h",
+            "1e19",
+            "1000000001",
+            "277778h",
+        ] {
+            assert_eq!(parse_duration_secs(bad), None, "{bad}");
+        }
         assert_eq!(url_encode("a/b+c="), "a%2Fb%2Bc%3D");
     }
 }

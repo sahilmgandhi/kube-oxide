@@ -45,7 +45,7 @@ against a `--write` server, if you actually need them.
 
 ## Benchmarks
 
-(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0, demo)
+(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0, demo)
 
 | Command | Mean | RSS |
 |---|---|---|

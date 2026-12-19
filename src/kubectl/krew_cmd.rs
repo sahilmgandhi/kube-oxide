@@ -132,6 +132,23 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                     if !dir.exists() {
                         bail!("error: index {name} not found");
                     }
+                    // Refuse to orphan plugins installed from this index.
+                    for plugin in krew_installed(&root) {
+                        let source =
+                            std::fs::read_to_string(root.join(format!("receipts/{plugin}.yaml")))
+                                .ok()
+                                .and_then(|text| crate::yaml::from_str::<Value>(&text).ok())
+                                .and_then(|v| {
+                                    v.pointer("/status/source/name")
+                                        .and_then(|x| x.as_str())
+                                        .map(|s| s.to_string())
+                                });
+                        if source.as_deref() == Some(name.as_str()) {
+                            bail!(
+                                "error: cannot remove index {name}: plugin \"{plugin}\" is installed from it"
+                            );
+                        }
+                    }
                     std::fs::remove_dir_all(&dir)?;
                     println!("Removed index {name}.");
                     Ok(())
@@ -267,7 +284,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 let receipt = root.join(format!("receipts/{name}.yaml"));
                 let version = std::fs::read_to_string(&receipt)
                     .ok()
-                    .and_then(|t| serde_yaml_ng::from_str::<Value>(&t).ok())
+                    .and_then(|t| crate::yaml::from_str::<Value>(&t).ok())
                     .and_then(|v| {
                         v.pointer("/spec/version")
                             .and_then(|x| x.as_str())
@@ -313,22 +330,9 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             } else {
                 "amd64"
             };
-            let platform = platforms.iter().find(|p| {
-                let selector = p
-                    .pointer("/selector/matchLabels")
-                    .cloned()
-                    .unwrap_or(json!({}));
-                selector
-                    .get("os")
-                    .and_then(|v| v.as_str())
-                    .map(|v| v == os)
-                    .unwrap_or(true)
-                    && selector
-                        .get("arch")
-                        .and_then(|v| v.as_str())
-                        .map(|v| v == arch)
-                        .unwrap_or(true)
-            });
+            let platform = platforms
+                .iter()
+                .find(|p| krew_platform_matches(p, os, arch));
             let Some(platform) = platform else {
                 bail!("error: plugin \"{name}\" does not offer installation for {os}/{arch}");
             };
@@ -346,16 +350,22 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 bail!("error: plugin URI must be https");
             }
             println!("Installing plugin: {name}");
-            let tmp = std::env::temp_dir().join(format!("krew-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&tmp)?;
-            let archive = tmp.join("plugin.tar.gz");
+            // Private random dir: verified archive must not be
+            // swappable between checksum and extract (#65).
+            let tmp_guard = crate::fsutil::private_temp_dir("krew-plugin")?;
+            let archive = tmp_guard.path().join("plugin.tar.gz");
             let status = tokio::process::Command::new("curl")
                 .args([
                     "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
                     "--max-time",
                     "120",
                     "-o",
                     &archive.to_string_lossy(),
+                    "--",
                     uri,
                 ])
                 .env_remove("KUBE_OXIDE_TOKEN")
@@ -367,15 +377,16 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
                 bail!("error: plugin \"{name}\" has no valid sha256 checksum");
             }
-            let actual = sha256_hex(&std::fs::read(&archive)?);
+            let archive_bytes = std::fs::read(&archive)?;
+            let actual = sha256_hex(&archive_bytes);
             if actual != sha.to_lowercase() {
                 bail!("error: checksum verification failed for plugin \"{name}\"");
             }
             let store = root.join(format!("store/{name}"));
             std::fs::create_dir_all(&store)?;
             if uri.ends_with(".zip") {
-                let file = std::fs::File::open(&archive)?;
-                let mut zip = zip::ZipArchive::new(file)
+                // Unpack from the verified buffer (#76).
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&archive_bytes))
                     .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
                 let mut extracted: u64 = 0;
                 for i in 0..zip.len() {
@@ -386,10 +397,6 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                     if entry.is_symlink() {
                         bail!("error: links not allowed in plugin archive");
                     }
-                    extracted = extracted.saturating_add(entry.size());
-                    if extracted > 512 * 1024 * 1024 {
-                        bail!("error: plugin archive too large");
-                    }
                     let dest = store.join(&path);
                     if entry.is_dir() {
                         std::fs::create_dir_all(&dest)?;
@@ -398,17 +405,19 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                             std::fs::create_dir_all(parent)?;
                         }
                         let mut out = std::fs::File::create(&dest)?;
-                        let remaining = 512 * 1024 * 1024 - extracted.min(512 * 1024 * 1024);
+                        // Track actual bytes copied; entry.size() is
+                        // untrusted and may under/overstate.
+                        let remaining = 512 * 1024 * 1024 - extracted;
                         let mut limited = std::io::Read::take(&mut entry, remaining + 1);
                         let copied = std::io::copy(&mut limited, &mut out)?;
                         if copied > remaining {
                             bail!("error: plugin archive too large");
                         }
+                        extracted += copied;
                     }
                 }
             } else {
-                let file = std::fs::File::open(&archive)?;
-                let gz = flate2::read::GzDecoder::new(file);
+                let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&archive_bytes));
                 let mut tar = tar::Archive::new(gz);
                 let mut extracted: u64 = 0;
                 for entry in tar.entries()? {
@@ -475,11 +484,18 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             }
             let receipts = root.join("receipts");
             std::fs::create_dir_all(&receipts)?;
+            let mut receipt = manifest.clone();
+            if let Some(obj) = receipt.as_object_mut() {
+                obj.insert(
+                    "status".into(),
+                    json!({"source": {"name": index_name.as_deref().unwrap_or("default")}}),
+                );
+            }
             std::fs::write(
                 receipts.join(format!("{name}.yaml")),
-                serde_yaml_ng::to_string(manifest)?,
+                crate::yaml::to_string(&receipt)?,
             )?;
-            let _ = std::fs::remove_dir_all(&tmp);
+            drop(tmp_guard);
             println!("Installed plugin: {name}");
             println!(
                 "WARNING: You installed plugin \"{name}\" from the krew-index plugin repository."
@@ -509,21 +525,39 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 args.clone()
             };
             for raw in names {
-                let name = raw.rsplit('/').next().unwrap_or(&raw).to_string();
-                let installed_version =
-                    std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
-                        .ok()
-                        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
-                        .and_then(|v| {
-                            v.pointer("/spec/version")
-                                .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
-                        });
-                let latest_version = krew_one_plugin(&root, &name).and_then(|m| {
-                    m.pointer("/spec/version")
+                let (index_name, name) = match raw.split_once('/') {
+                    Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
+                    None => (None, raw.clone()),
+                };
+                if !root.join(format!("receipts/{name}.yaml")).exists() {
+                    bail!("error: plugin \"{name}\" is not installed");
+                }
+                let receipt = std::fs::read_to_string(root.join(format!("receipts/{name}.yaml")))
+                    .ok()
+                    .and_then(|text| crate::yaml::from_str::<Value>(&text).ok());
+                let installed_version = receipt.as_ref().and_then(|v| {
+                    v.pointer("/spec/version")
                         .and_then(|x| x.as_str())
                         .map(|s| s.to_string())
                 });
+                // #74: no explicit index -> use receipt source index
+                let index_name = index_name.or_else(|| {
+                    receipt
+                        .as_ref()
+                        .and_then(|v| v.pointer("/status/source/name"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                });
+                let raw = match &index_name {
+                    Some(idx) => format!("{idx}/{name}"),
+                    None => raw,
+                };
+                let latest_version = krew_plugin_in_index(&root, index_name.as_deref(), &name)
+                    .and_then(|m| {
+                        m.pointer("/spec/version")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    });
                 if let (Some(installed), Some(latest)) = (&installed_version, &latest_version)
                     && installed == latest
                 {
@@ -569,7 +603,7 @@ pub(crate) fn krew_plugin_in_index(
         }
         let path = root.join(format!("index/{index}/plugins/{name}.yaml"));
         let text = std::fs::read_to_string(path).ok()?;
-        return serde_yaml_ng::from_str(&text).ok();
+        return crate::yaml::from_str(&text).ok();
     }
     krew_one_plugin(root, name)
 }
@@ -589,7 +623,7 @@ pub(crate) fn krew_one_plugin(root: &std::path::Path, name: &str) -> Option<Valu
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
         if let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(v) = serde_yaml_ng::from_str::<Value>(&text)
+            && let Ok(v) = crate::yaml::from_str::<Value>(&text)
         {
             return Some(v);
         }
@@ -632,7 +666,7 @@ pub(crate) fn krew_plugins(
         let path = entry.path();
         if path.extension().map(|e| e == "yaml").unwrap_or(false)
             && let Ok(text) = std::fs::read_to_string(&path)
-            && let Ok(value) = serde_yaml_ng::from_str::<Value>(&text)
+            && let Ok(value) = crate::yaml::from_str::<Value>(&text)
         {
             let name = value
                 .pointer("/metadata/name")
@@ -667,4 +701,71 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Label-selector match over the {os, arch} labels krew exposes,
+/// honoring both matchLabels and matchExpressions (In/NotIn/Exists/
+/// DoesNotExist). Unknown keys never match.
+pub(crate) fn krew_platform_matches(platform: &Value, os: &str, arch: &str) -> bool {
+    let label = |key: &str| match key {
+        "os" => Some(os),
+        "arch" => Some(arch),
+        _ => None,
+    };
+    if let Some(labels) = platform
+        .pointer("/selector/matchLabels")
+        .and_then(|v| v.as_object())
+    {
+        for (key, want) in labels {
+            if label(key) != want.as_str() {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = platform
+        .pointer("/selector/matchExpressions")
+        .and_then(|v| v.as_array())
+    {
+        for expr in exprs {
+            let key = expr.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let op = expr.get("operator").and_then(|v| v.as_str()).unwrap_or("");
+            let values: Vec<&str> = expr
+                .get("values")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let ok = match op {
+                "In" => label(key).map(|v| values.contains(&v)).unwrap_or(false),
+                "NotIn" => label(key).map(|v| !values.contains(&v)).unwrap_or(false),
+                "Exists" => label(key).is_some(),
+                "DoesNotExist" => label(key).is_none(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue68_match_expressions() {
+        let linux_only = json!({"selector": {"matchExpressions": [
+            {"key": "os", "operator": "In", "values": ["linux"]}]}});
+        assert!(krew_platform_matches(&linux_only, "linux", "amd64"));
+        assert!(!krew_platform_matches(&linux_only, "darwin", "arm64"));
+        let not_windows = json!({"selector": {"matchExpressions": [
+            {"key": "os", "operator": "NotIn", "values": ["windows"]},
+            {"key": "arch", "operator": "In", "values": ["arm64", "amd64"]}]}});
+        assert!(krew_platform_matches(&not_windows, "darwin", "arm64"));
+        let labels = json!({"selector": {"matchLabels": {"os": "darwin", "arch": "arm64"}}});
+        assert!(krew_platform_matches(&labels, "darwin", "arm64"));
+        assert!(!krew_platform_matches(&labels, "linux", "arm64"));
+        assert!(krew_platform_matches(&json!({}), "linux", "amd64"));
+    }
 }

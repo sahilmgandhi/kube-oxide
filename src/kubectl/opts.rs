@@ -14,6 +14,9 @@ pub struct GlobalOpts {
     pub show_labels: bool,
     pub no_headers: bool,
     pub watch: bool,
+    /// `--watch`/`-w` was given explicitly (rollout status defaults
+    /// to watching, so it must tell `--watch=false` from unset).
+    pub watch_set: bool,
     pub watch_only: bool,
     pub color: bool,
     pub show_managed_fields: bool,
@@ -91,7 +94,10 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--sort-by" => opts.sort_by = Some(take(&opts)?),
             "--show-labels" => opts.show_labels = parse_bool(&flag, inline_val.as_deref())?,
             "--no-headers" => opts.no_headers = parse_bool(&flag, inline_val.as_deref())?,
-            "-w" | "--watch" => opts.watch = parse_bool(&flag, inline_val.as_deref())?,
+            "-w" | "--watch" => {
+                opts.watch = parse_bool(&flag, inline_val.as_deref())?;
+                opts.watch_set = true;
+            }
             "--show-managed-fields" => {
                 opts.show_managed_fields = parse_bool(&flag, inline_val.as_deref())?
             }
@@ -123,6 +129,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--watch-only" => {
                 let value = parse_bool(&flag, inline_val.as_deref())?;
                 opts.watch = value;
+                opts.watch_set = true;
                 opts.watch_only = value;
             }
             "-f" if command == "logs" || command == "stern" => opts.rest.push("--follow".into()),
@@ -205,7 +212,10 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 for c in flag[1..].chars() {
                     match c {
                         'A' => opts.all_namespaces = true,
-                        'w' => opts.watch = true,
+                        'w' => {
+                            opts.watch = true;
+                            opts.watch_set = true;
+                        }
                         _ => opts.rest.push(format!("-{c}")),
                     }
                 }
@@ -349,7 +359,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
             "",
         ),
         "run" => spec(&["--command"], &["--image", "--restart", "--port"], "", ""),
-        "autoscale" => spec(&[], &["--min", "--max", "--cpu-percent"], "", ""),
+        "autoscale" => spec(&[], &["--min", "--max", "--cpu-percent", "--name"], "", ""),
         "wait" => spec(&[], &["--for", "--timeout"], "", ""),
         "label" | "annotate" => spec(&["--overwrite"], &[], "", ""),
         "logs" => spec(
@@ -483,7 +493,17 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "",
                 "",
             ),
-            "uninstall" => spec(&["--keep-history"], &[], "", ""),
+            "uninstall" => spec(
+                &[
+                    "--keep-history",
+                    "--no-hooks",
+                    "--ignore-not-found",
+                    "--wait",
+                ],
+                &["--timeout", "--cascade", "--description"],
+                "",
+                "",
+            ),
             "list" | "ls" => spec(&["--short"], &[], "q", ""),
             "history" | "status" | "test" => NO_FLAGS,
             "get" => {
@@ -495,7 +515,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 }
                 spec(&["--all"], &[], "", "")
             }
-            "rollback" => NO_FLAGS,
+            "rollback" => spec(&["--no-hooks"], &["--timeout"], "", ""),
             "repo" => match sub2 {
                 "add" => spec(
                     &["--force-update", "--plain-http"],
@@ -580,6 +600,7 @@ fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     let allowed: &[&str] = match command {
         "krew" => &[],
         "helm" => &[
+            "--ignore-not-found",
             "-n/--namespace",
             "-A/--all-namespaces",
             "-o/--output",

@@ -115,7 +115,13 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
                         println!();
                     }
                     first_type = false;
-                    if !(multiple_types && table.rows.is_empty() && opts.output.is_none()) {
+                    // Named get, all missing, --ignore-not-found:
+                    // upstream prints nothing at all (#81).
+                    let suppress =
+                        !names.is_empty() && table.rows.is_empty() && opts.ignore_not_found;
+                    if !suppress
+                        && !(multiple_types && table.rows.is_empty() && opts.output.is_none())
+                    {
                         print_server_table(opts, &def, &table, multiple_types);
                     }
                     continue;
@@ -162,14 +168,23 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
             }
         }
         first_type = false;
-        if !opts.watch_only && !(multiple_types && objects.is_empty() && opts.output.is_none()) {
+        let suppress = !names.is_empty() && objects.is_empty() && opts.ignore_not_found;
+        if !suppress
+            && !opts.watch_only
+            && !(multiple_types && objects.is_empty() && opts.output.is_none())
+        {
             print_objects(opts, &def, &objects, names.len() == 1)?;
         }
         if opts.watch {
             watch_objects(&client, opts, &def).await?;
         }
     }
-    if multiple_types && !any_objects && opts.output.is_none() && !opts.watch {
+    if multiple_types
+        && !any_objects
+        && opts.output.is_none()
+        && !opts.watch
+        && !opts.ignore_not_found
+    {
         eprintln!("No resources found");
     }
     Ok(())
@@ -184,6 +199,30 @@ pub(crate) fn print_server_table(
     table: &TableData,
     multiple_types: bool,
 ) {
+    let (headers, rows) = server_table_rows(opts, def, table, multiple_types);
+    if rows.is_empty() && !opts.no_headers {
+        if opts.all_namespaces || !def.namespaced {
+            eprintln!("No resources found");
+        } else {
+            eprintln!(
+                "No resources found in {} namespace.",
+                opts.namespace.as_deref().unwrap_or("default")
+            );
+        }
+        return;
+    }
+    print_table(&headers, &rows, opts.no_headers);
+}
+
+/// Headers/cells for a server-side Table, including the NAMESPACE
+/// column kubectl prepends for `-A` on namespaced resources (#58;
+/// the server Table itself never carries it).
+pub(crate) fn server_table_rows(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    table: &TableData,
+    multiple_types: bool,
+) -> (Vec<String>, Vec<Vec<String>>) {
     let wide = opts.output.as_deref() == Some("wide");
     let mut indexes: Vec<usize> = table
         .columns
@@ -209,9 +248,17 @@ pub(crate) fn print_server_table(
                 .collect()
         })
         .collect();
-    if multiple_types && opts.output.is_none() {
+    if opts.all_namespaces && def.namespaced && !headers.iter().any(|h| h == "NAMESPACE") {
+        headers.insert(0, "NAMESPACE".into());
+        for (row, cells) in table.rows.iter().zip(rows.iter_mut()) {
+            cells.insert(0, row.namespace.clone());
+        }
+    }
+    if multiple_types
+        && opts.output.is_none()
+        && let Some(name_idx) = headers.iter().position(|h| h == "NAME")
+    {
         // kubectl prefixes NAME with kind/ when several types.
-        let name_idx = headers.iter().position(|h| h == "NAME").unwrap_or(0);
         for (row, cells) in table.rows.iter().zip(rows.iter_mut()) {
             if let Some(cell) = cells.get_mut(name_idx) {
                 let name = if cell.is_empty() {
@@ -237,18 +284,7 @@ pub(crate) fn print_server_table(
             });
         }
     }
-    if rows.is_empty() && !opts.no_headers {
-        if opts.all_namespaces || !def.namespaced {
-            eprintln!("No resources found");
-        } else {
-            eprintln!(
-                "No resources found in {} namespace.",
-                opts.namespace.as_deref().unwrap_or("default")
-            );
-        }
-        return;
-    }
-    print_table(&headers, &rows, opts.no_headers);
+    (headers, rows)
 }
 
 pub(crate) async fn watch_objects(
@@ -499,7 +535,6 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
 }
 
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
-    let client = connect(opts).await?;
     // Aggregated discovery + disk cache (#54); --cached=false
     // forces a refetch, like kubectl.
     let use_cache = !opts.rest.iter().any(|arg| {
@@ -508,34 +543,25 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
             "--cached=false" | "--cached=0" | "--cached=no"
         )
     });
-    let discovered = client.discover_resources_cached(use_cache).await?;
+    // #75: warm cache must not invoke exec auth plugin
+    let discovered = match use_cache
+        .then(|| crate::client::cached_discovery(&make_cli(opts)))
+        .flatten()
+    {
+        Some(cached) => cached,
+        None => {
+            connect(opts)
+                .await?
+                .discover_resources_cached(use_cache)
+                .await?
+        }
+    };
     let registry_defs = registry();
     // Shortnames come from discovery (core events -> ev, CRD
     // shortNames, ...). The built-in registry is only a fallback
     // for servers that omit shortNames.
-    let shortnames_for = |gvr: &Gvr, discovered: &[String]| -> String {
-        let mut shortnames: Vec<String> = discovered.to_vec();
-        if shortnames.is_empty()
-            && let Some(def) = registry_defs
-                .iter()
-                .find(|def| def.gvr.resource == gvr.resource && def.gvr.group == gvr.group)
-        {
-            shortnames = def
-                .aliases
-                .iter()
-                .filter(|a| {
-                    **a != def.kind.to_lowercase() && gvr.resource.trim_end_matches('s') != **a
-                })
-                .map(|a| a.to_string())
-                .collect();
-        }
-        // The registry's events entry is events.k8s.io, so core
-        // v1 events miss the lookup above on shortName-less servers.
-        if gvr.resource == "events" && !shortnames.iter().any(|a| a == "ev") {
-            shortnames.insert(0, "ev".into());
-        }
-        shortnames.join(",")
-    };
+    // #75: shortnames exactly as server returns; no synthetic fallback
+    let shortnames_for = |_gvr: &Gvr, discovered: &[String]| -> String { discovered.join(",") };
     let mut rows: Vec<Vec<String>> = discovered
         .iter()
         .map(|res| {
@@ -1143,4 +1169,98 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-// ---- write commands ----
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{TableColumn, TableRow};
+
+    fn pod_table() -> TableData {
+        TableData {
+            columns: vec![
+                TableColumn {
+                    name: "Name".into(),
+                    priority: 0,
+                },
+                TableColumn {
+                    name: "Ready".into(),
+                    priority: 0,
+                },
+                TableColumn {
+                    name: "IP".into(),
+                    priority: 1,
+                },
+            ],
+            rows: vec![TableRow {
+                cells: vec!["coredns-abc".into(), "1/1".into(), "10.0.0.1".into()],
+                name: "coredns-abc".into(),
+                namespace: "kube-system".into(),
+                labels: vec![("app".into(), "coredns".into())],
+            }],
+        }
+    }
+
+    fn def(namespaced: bool) -> ResourceDef {
+        ResourceDef {
+            gvr: Gvr::new("", "v1", "pods"),
+            kind: "Pod".into(),
+            namespaced,
+            aliases: &[],
+        }
+    }
+
+    #[test]
+    fn server_table_all_namespaces_prepends_namespace() {
+        // #58: `get po -A` (also -o wide / --show-labels /
+        // multiple types) must show NAMESPACE first.
+        let table = pod_table();
+        let opts = GlobalOpts {
+            all_namespaces: true,
+            ..Default::default()
+        };
+        let (headers, rows) = server_table_rows(&opts, &def(true), &table, false);
+        assert_eq!(headers, ["NAMESPACE", "NAME", "READY"]);
+        assert_eq!(rows, [["kube-system", "coredns-abc", "1/1"]]);
+
+        let opts = GlobalOpts {
+            all_namespaces: true,
+            output: Some("wide".into()),
+            show_labels: true,
+            ..Default::default()
+        };
+        let (headers, rows) = server_table_rows(&opts, &def(true), &table, false);
+        assert_eq!(headers, ["NAMESPACE", "NAME", "READY", "IP", "LABELS"]);
+        assert_eq!(
+            rows,
+            [[
+                "kube-system",
+                "coredns-abc",
+                "1/1",
+                "10.0.0.1",
+                "app=coredns"
+            ]]
+        );
+
+        let opts = GlobalOpts {
+            all_namespaces: true,
+            ..Default::default()
+        };
+        let (headers, rows) = server_table_rows(&opts, &def(true), &table, true);
+        assert_eq!(headers, ["NAMESPACE", "NAME", "READY"]);
+        assert_eq!(rows, [["kube-system", "pod/coredns-abc", "1/1"]]);
+    }
+
+    #[test]
+    fn server_table_no_namespace_without_all_namespaces_or_cluster_scoped() {
+        let table = pod_table();
+        let (headers, rows) = server_table_rows(&GlobalOpts::default(), &def(true), &table, false);
+        assert_eq!(headers, ["NAME", "READY"]);
+        assert_eq!(rows, [["coredns-abc", "1/1"]]);
+
+        let opts = GlobalOpts {
+            all_namespaces: true,
+            ..Default::default()
+        };
+        let (headers, _) = server_table_rows(&opts, &def(false), &table, false);
+        assert_eq!(headers, ["NAME", "READY"]);
+    }
+}

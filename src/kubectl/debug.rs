@@ -629,12 +629,18 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             ),
             _ => (".".to_string(), trimmed.to_string()),
         };
+        // `cp pod:.. local` would escape the extraction dir via
+        // tmp.join(".."); a leading-dash base is a tar flag (#65).
+        if base == ".." || base == "." || base.is_empty() {
+            bail!("error: invalid remote path {remote_path}");
+        }
         let command = vec![
             "tar".into(),
             "cf".into(),
             "-".into(),
             "-C".into(),
             parent,
+            "--".into(),
             base.clone(),
         ];
         let (data, code, err) = exec_collect(
@@ -657,12 +663,8 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             );
         }
         // Extract to a temp dir, validating members, then move into place.
-        let tmp = std::env::temp_dir().join(format!(
-            "kube-oxide-cp-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
-        std::fs::create_dir_all(&tmp)?;
+        let tmp_guard = crate::fsutil::private_temp_dir("kube-oxide-cp")?;
+        let tmp = tmp_guard.path().to_path_buf();
         let extract = (|| -> Result<()> {
             let mut archive = tar::Archive::new(std::io::Cursor::new(&data));
             for entry in archive.entries()? {
@@ -683,13 +685,9 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             }
             Ok(())
         })();
-        if let Err(e) = extract {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
+        extract?;
         let extracted = tmp.join(&base);
         if !extracted.exists() {
-            let _ = std::fs::remove_dir_all(&tmp);
             bail!("error: {remote_path} not found in container");
         }
         let dst_path = std::path::Path::new(dst);
@@ -720,7 +718,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
                 Ok(())
             }
         })?;
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(tmp_guard);
         println!("copied {remote_path} to {dst}");
     } else if let Some((ns, pod, remote_path)) = parse_remote(dst) {
         // Upload: tar basename from local parent, extract into remote
@@ -742,7 +740,8 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             .unwrap_or_else(|| ".".into());
         let output = std::process::Command::new("tar")
             .env("COPYFILE_DISABLE", "1")
-            .args(["cf", "-", "-C", &parent, &base])
+            .env_remove("KUBE_OXIDE_TOKEN")
+            .args(["cf", "-", "-C", &parent, "--", &base])
             .output()?;
         if !output.status.success() {
             bail!(
@@ -905,9 +904,40 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
         let client = client.clone();
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut buf = vec![0u8; 16384];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Read the whole request: headers, then Content-Length
+            // body bytes. A single 16 KiB read truncated large or
+            // split-across-packets requests (#66). Cap at 10 MiB.
+            let mut raw: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 16384];
+            let header_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos + 4);
+                }
+                if raw.len() > 1024 * 1024 {
+                    break None;
+                }
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if let Some(header_end) = header_end {
+                let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0)
+                    .min(10 * 1024 * 1024);
+                while raw.len() < header_end + content_length {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                raw.truncate(header_end + content_length);
+            }
+            let request = String::from_utf8_lossy(&raw).to_string();
             // DNS-rebinding guard: only localhost Host headers, like
             // kubectl's default --accept-hosts.
             let header_block = request.split("\r\n\r\n").next().unwrap_or("");

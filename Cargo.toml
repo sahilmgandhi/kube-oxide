@@ -62,7 +62,7 @@ ratatui = "0.30"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde-saphyr = "2"
 tokio = { version = "1", features = ["full"] }
 # Sprig certificate generation (genCA/genSignedCert/... in helm.rs).
 # Backend follows the TLS provider features below so a FIPS build

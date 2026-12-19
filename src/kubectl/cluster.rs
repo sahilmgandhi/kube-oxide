@@ -68,45 +68,112 @@ pub(crate) fn drain_pod_action(
 /// TooManyRequests; drain must retry until the budget allows it (or
 /// the drain timeout), not fail the whole drain.
 pub(crate) fn is_pdb_block(error: &str) -> bool {
-    error.contains("429")
+    // Match the Status code/reason, not a bare "429" that could
+    // come from a pod name in the request path.
+    error.contains("code: 429")
         || error.contains("TooManyRequests")
         || error.contains("disruption budget")
         || error.contains("PodDisruptionBudget")
 }
 
-/// Parse one `kubectl taint` argument: `key=value:effect` adds,
-/// `key-` / `key=value:effect-` removes. Returns (key, Option<(value, effect)>).
-pub(crate) fn parse_taint_arg(arg: &str) -> (String, Option<(String, String)>) {
-    if let Some(stripped) = arg.strip_suffix('-') {
-        let key = stripped.split(['=', ':']).next().unwrap_or("");
-        return (key.to_string(), None);
-    }
-    match arg.split_once(':') {
-        Some((kv, effect)) => {
-            let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
-            (
-                key.to_string(),
-                Some((value.to_string(), effect.to_string())),
-            )
-        }
-        None => (arg.to_string(), None),
-    }
+/// Only an HTTP 404 means the pod is actually gone; any other GET
+/// error (500/403/...) during drain's termination poll is a real
+/// failure, not an eviction (#61).
+pub(crate) fn is_not_found(error: &str) -> bool {
+    error.contains("code: 404")
+        || error.contains("reason: \"NotFound\"")
+        || error.contains("(NotFound)")
 }
 
-pub(crate) fn apply_taints(current: &mut Vec<Value>, taints: &[String]) {
+/// One parsed `kubectl taint` argument (#67). Removal keeps the
+/// effect when given: `key-` removes every taint with that key,
+/// while `key:effect-` / `key=value:effect-` remove only the
+/// key+effect pair (a taint's identity; the value is ignored).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TaintOp {
+    Add {
+        key: String,
+        value: String,
+        effect: String,
+    },
+    Remove {
+        key: String,
+        effect: Option<String>,
+    },
+}
+
+pub(crate) fn parse_taint_arg(arg: &str) -> Result<TaintOp> {
+    if let Some(stripped) = arg.strip_suffix('-') {
+        let (kv, effect) = match stripped.split_once(':') {
+            Some((kv, effect)) => (kv, Some(effect.to_string())),
+            None => (stripped, None),
+        };
+        let key = kv.split('=').next().unwrap_or("");
+        if key.is_empty() || effect.as_deref() == Some("") {
+            bail!("error: invalid taint spec: {arg}");
+        }
+        return Ok(TaintOp::Remove {
+            key: key.to_string(),
+            effect,
+        });
+    }
+    let Some((kv, effect)) = arg.split_once(':') else {
+        bail!("error: invalid taint spec: {arg}");
+    };
+    let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+    if key.is_empty() || effect.is_empty() {
+        bail!("error: invalid taint spec: {arg}");
+    }
+    Ok(TaintOp::Add {
+        key: key.to_string(),
+        value: value.to_string(),
+        effect: effect.to_string(),
+    })
+}
+
+/// Apply taint adds/removals to a node's taint list. Adding a
+/// key+effect that already exists with a different value fails
+/// unless `overwrite` (kubectl requires `--overwrite`); re-adding
+/// the identical taint is a no-op. On error `current` may be
+/// partially updated — callers must not persist it.
+pub(crate) fn apply_taints(
+    current: &mut Vec<Value>,
+    taints: &[String],
+    overwrite: bool,
+) -> Result<()> {
     for taint in taints {
-        let (key, add) = parse_taint_arg(taint);
-        match add {
-            None => current.retain(|t| t.get("key").and_then(|v| v.as_str()) != Some(&key)),
-            Some((value, effect)) => {
-                current.retain(|t| {
-                    !(t.get("key").and_then(|v| v.as_str()) == Some(&key)
-                        && t.get("effect").and_then(|v| v.as_str()) == Some(&effect))
+        match parse_taint_arg(taint)? {
+            TaintOp::Remove { key, effect } => current.retain(|t| {
+                t.get("key").and_then(|v| v.as_str()) != Some(&key)
+                    || effect
+                        .as_deref()
+                        .is_some_and(|e| t.get("effect").and_then(|v| v.as_str()) != Some(e))
+            }),
+            TaintOp::Add { key, value, effect } => {
+                let existing = current.iter_mut().find(|t| {
+                    t.get("key").and_then(|v| v.as_str()) == Some(&key)
+                        && t.get("effect").and_then(|v| v.as_str()) == Some(&effect)
                 });
-                current.push(json!({"key": key, "value": value, "effect": effect}));
+                match existing {
+                    Some(t) => {
+                        let old = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        if old == value {
+                            continue;
+                        }
+                        if !overwrite {
+                            bail!(
+                                "error: '{key}' already has a taint with effect {effect} \
+                                 (value {old}), and --overwrite is false"
+                            );
+                        }
+                        t["value"] = Value::String(value);
+                    }
+                    None => current.push(json!({"key": key, "value": value, "effect": effect})),
+                }
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn csr_condition(approve: bool, now: &str) -> Value {
@@ -123,18 +190,20 @@ pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
     for name in positionals(&opts.rest) {
-        let patched = client
-            .merge_patch(
-                &def.gvr,
-                None,
-                &name,
-                json!({"spec": {"unschedulable": cordon}}),
-            )
-            .await?;
+        let patched = merge_patch_maybe_dry(
+            opts,
+            &client,
+            &def,
+            None,
+            &name,
+            json!({"spec": {"unschedulable": cordon}}),
+            None,
+        )
+        .await?;
         result_line(
             &def,
             &patched,
-            if cordon { "cordoned" } else { "uncordoned" },
+            &dry_verb(opts, if cordon { "cordoned" } else { "uncordoned" }),
             opts,
         );
     }
@@ -142,93 +211,176 @@ pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
 }
 
 pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
+    // `--timeout=5m` must parse as 300s, not silently fall back
+    // (#61); explicit 0 means no timeout. One deadline is shared
+    // by every pod/node below, not reset per pod.
+    let timeout = parse_timeout_flag(opts, Some(120.0))?;
+    let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     let client = connect(opts).await?;
     let node_def = resolve_def(&client, "nodes").await?;
     for node in positionals(&opts.rest) {
-        client
-            .merge_patch(
-                &node_def.gvr,
-                None,
-                &node,
-                json!({"spec": {"unschedulable": true}}),
-            )
-            .await?;
-        println!("node/{node} cordoned");
-        let mut evicted: Vec<(String, String)> = Vec::new();
-        let pods = client
-            .list_field_selector(
+        // Pre-flight (#61): classify every pod on the node before
+        // cordoning or evicting anything, so a blocked pod (e.g.
+        // unmanaged) cannot leave the node cordoned and
+        // half-evicted.
+        let pods = await_before_deadline(
+            deadline,
+            &format!("error: timed out draining node {node}"),
+            client.list_field_selector(
                 &Gvr::new("", "v1", "pods"),
                 None,
                 &format!("spec.nodeName={node}"),
-            )
-            .await?;
-        let timeout_secs = opts
-            .flag("--timeout")
-            .and_then(|v| v.trim_end_matches('s').parse::<u64>().ok())
-            .unwrap_or(120);
-        for pod in pods {
-            let ns = obj_namespace(&pod).to_string();
-            let name = obj_name(&pod).to_string();
+            ),
+        )
+        .await?;
+        let mut to_evict: Vec<(String, String)> = Vec::new();
+        for pod in &pods {
+            let ns = obj_namespace(pod).to_string();
+            let name = obj_name(pod).to_string();
             match drain_pod_action(
-                &pod,
+                pod,
                 opts.has("--ignore-daemonsets"),
                 opts.has("--delete-emptydir-data"),
                 opts.has("--force"),
             ) {
-                DrainAction::Skip(_) => continue,
+                DrainAction::Skip(_) => {}
                 DrainAction::Blocked(why) => bail!("error: {why}: {ns}/{name}"),
-                DrainAction::Evict => {}
+                DrainAction::Evict => to_evict.push((ns, name)),
             }
-            // PDB refusals (429) are retried until the budget allows
-            // the eviction or the drain timeout expires.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        }
+        // Client dry-run sends no cordon patch at all; server
+        // dry-run sends it with dryRun=All. Either way nothing is
+        // actually cordoned or evicted below (#59).
+        await_before_deadline(
+            deadline,
+            &format!("error: timed out draining node {node}"),
+            merge_patch_maybe_dry(
+                opts,
+                &client,
+                &node_def,
+                None,
+                &node,
+                json!({"spec": {"unschedulable": true}}),
+                None,
+            ),
+        )
+        .await?;
+        println!("node/{node} {}", dry_verb(opts, "cordoned"));
+        let mut evicted: Vec<(String, String)> = Vec::new();
+        for (ns, name) in &to_evict {
+            if is_client_dry(opts) {
+                println!("evicting pod {ns}/{name} (dry run)");
+                continue;
+            }
+            if is_server_dry(opts) {
+                // Dry eviction: apiserver/PDB validation only; the
+                // pod keeps running, so there is nothing to wait
+                // for and a PDB refusal is reported, not retried.
+                await_before_deadline(
+                    deadline,
+                    &format!("error: timed out draining node {node}"),
+                    client.raw_request(
+                        "POST",
+                        &format!("/api/v1/namespaces/{ns}/pods/{name}/eviction?dryRun=All"),
+                        Some(json!({
+                            "kind": "Eviction",
+                            "apiVersion": "policy/v1",
+                            "metadata": {"name": name, "namespace": ns},
+                            "deleteOptions": {"dryRun": ["All"]}
+                        })),
+                    ),
+                )
+                .await?;
+                println!("evicting pod {ns}/{name} (dry run)");
+                continue;
+            }
+            // PDB refusals (429) are retried until the budget
+            // allows the eviction or the shared deadline expires.
+            // Each attempt is bounded by the deadline: the kube-rs
+            // retry layer otherwise retries 429 with its own
+            // backoff and hangs far past --timeout (#61).
             loop {
-                match client.evict_pod(&ns, &name).await {
+                let attempt = await_before_deadline(
+                    deadline,
+                    &format!(
+                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                    ),
+                    client.evict_pod(ns, name),
+                )
+                .await;
+                match attempt {
                     Ok(()) => break,
+                    // Already gone (deleted since pre-flight).
+                    Err(e) if is_not_found(&e.to_string()) => break,
                     Err(e) if is_pdb_block(&e.to_string()) => {
-                        if std::time::Instant::now() > deadline {
-                            bail!(
-                                "error: timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}: {e}"
-                            );
-                        }
+                        let sleep = match deadline {
+                            Some(deadline) => {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if remaining.is_zero() {
+                                    bail!(
+                                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                                    );
+                                }
+                                remaining.min(std::time::Duration::from_secs(5))
+                            }
+                            None => std::time::Duration::from_secs(5),
+                        };
                         println!(
                             "evicting pod {ns}/{name} blocked by PodDisruptionBudget, retrying"
                         );
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        tokio::time::sleep(sleep).await;
                     }
                     Err(e) => return Err(e),
                 }
             }
             println!("evicting pod {ns}/{name}");
-            evicted.push((ns, name));
+            evicted.push((ns.clone(), name.clone()));
         }
-        // Wait for evicted pods to actually terminate.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        // Wait for evicted pods to actually terminate, still under
+        // the same shared deadline. Only HTTP 404 means gone; any
+        // other error is a failure, not an eviction (#61).
         for (ns, name) in &evicted {
             loop {
-                match client
-                    .get(&Gvr::new("", "v1", "pods"), Some(ns), name)
-                    .await
-                {
-                    Err(_) => break,
+                let got = await_before_deadline(
+                    deadline,
+                    &format!("error: timed out waiting for pod {ns}/{name} to terminate"),
+                    client.get(&Gvr::new("", "v1", "pods"), Some(ns), name),
+                )
+                .await;
+                match got {
+                    Err(e) if is_not_found(&e.to_string()) => break,
+                    Err(e) => return Err(e),
                     Ok(pod)
                         if pod.pointer("/metadata/deletionTimestamp").is_some()
-                            && pod.pointer("/status/phase").and_then(|v| v.as_str())
-                                == Some("Succeeded") =>
+                            && matches!(
+                                pod.pointer("/status/phase").and_then(|v| v.as_str()),
+                                Some("Succeeded" | "Failed")
+                            ) =>
                     {
                         break;
                     }
                     Ok(_) => {
-                        if std::time::Instant::now() > deadline {
-                            bail!("error: timed out waiting for pod {ns}/{name} to terminate");
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        let sleep = match deadline {
+                            Some(deadline) => {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if remaining.is_zero() {
+                                    bail!(
+                                        "error: timed out waiting for pod {ns}/{name} to terminate"
+                                    );
+                                }
+                                remaining.min(std::time::Duration::from_millis(500))
+                            }
+                            None => std::time::Duration::from_millis(500),
+                        };
+                        tokio::time::sleep(sleep).await;
                     }
                 }
             }
             println!("pod/{name} evicted");
         }
-        println!("node/{node} drained");
+        println!("node/{node} {}", dry_verb(opts, "drained"));
     }
     Ok(())
 }
@@ -252,10 +404,10 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        apply_taints(&mut current, &taints);
+        apply_taints(&mut current, &taints, opts.has("--overwrite"))?;
         obj["spec"]["taints"] = json!(current);
-        let replaced = client.replace(&def.gvr, None, node, obj).await?;
-        result_line(&def, &replaced, "tainted", opts);
+        let replaced = replace_maybe_dry(opts, &client, &def, None, node, obj).await?;
+        result_line(&def, &replaced, &dry_verb(opts, "tainted"), opts);
     }
     Ok(())
 }
@@ -271,10 +423,25 @@ pub(crate) async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
         let mut csr = client.get(&def.gvr, None, &name).await?;
         let condition = csr_condition(sub == "approve", &chrono_now());
         csr["status"]["conditions"] = json!([condition]);
-        let path =
-            format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval");
+        let verb = if sub == "approve" {
+            "approved"
+        } else {
+            "denied"
+        };
+        if is_client_dry(opts) {
+            result_line(&def, &csr, &dry_verb(opts, verb), opts);
+            continue;
+        }
+        let path = format!(
+            "/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval{}",
+            if is_server_dry(opts) {
+                "?dryRun=All"
+            } else {
+                ""
+            }
+        );
         let updated = client.raw_request("PUT", &path, Some(csr)).await?;
-        result_line(&def, &updated, &format!("{sub}d"), opts);
+        result_line(&def, &updated, &dry_verb(opts, verb), opts);
     }
     Ok(())
 }
@@ -351,6 +518,36 @@ mod tests {
         ));
         assert!(!is_pdb_block("pods \"x\" not found"));
         assert!(!is_pdb_block("connection refused"));
+        // A pod name containing 429 in the path is not a PDB block.
+        assert!(!is_pdb_block(
+            "/api/v1/namespaces/default/pods/web-429/eviction: code: 500"
+        ));
+        assert!(is_pdb_block(
+            "Status { reason: \"TooManyRequests\", code: 429 }"
+        ));
+    }
+
+    #[test]
+    fn drain_not_found_and_timeout_parse() {
+        // #61: only 404 ends the termination poll.
+        assert!(is_not_found("Status { reason: \"NotFound\", code: 404 }"));
+        assert!(!is_not_found("Status { reason: \"Forbidden\", code: 403 }"));
+        assert!(!is_not_found(
+            "/api/v1/namespaces/default/pods/web-404: code: 500"
+        ));
+        // --timeout=5m is 300s, not the 120s fallback.
+        let opts = parse_args_for("drain", &["node1".into(), "--timeout=5m".into()]).unwrap();
+        assert_eq!(
+            parse_timeout_flag(&opts, Some(120.0)).unwrap(),
+            Some(std::time::Duration::from_secs(300))
+        );
+        let opts = parse_args_for("drain", &["node1".into()]).unwrap();
+        assert_eq!(
+            parse_timeout_flag(&opts, Some(120.0)).unwrap(),
+            Some(std::time::Duration::from_secs(120))
+        );
+        let opts = parse_args_for("drain", &["node1".into(), "--timeout=banana".into()]).unwrap();
+        assert!(parse_timeout_flag(&opts, Some(120.0)).is_err());
     }
 
     #[test]
@@ -362,18 +559,83 @@ mod tests {
                 "dedicated=cpu:NoSchedule".into(),
                 "spot=true:NoExecute".into(),
             ],
-        );
+            true,
+        )
+        .unwrap();
         assert_eq!(current.len(), 2);
         assert_eq!(current[0]["value"], "cpu"); // same key+effect replaced
-        apply_taints(&mut current, &["spot-".into()]);
+        apply_taints(&mut current, &["spot-".into()], false).unwrap();
         assert_eq!(current.len(), 1);
-        apply_taints(&mut current, &["dedicated=cpu:NoSchedule-".into()]);
+        apply_taints(&mut current, &["dedicated=cpu:NoSchedule-".into()], false).unwrap();
         assert!(current.is_empty());
         assert_eq!(
-            parse_taint_arg("k=v:NoSchedule"),
-            ("k".into(), Some(("v".into(), "NoSchedule".into())))
+            parse_taint_arg("k=v:NoSchedule").unwrap(),
+            TaintOp::Add {
+                key: "k".into(),
+                value: "v".into(),
+                effect: "NoSchedule".into(),
+            }
         );
-        assert_eq!(parse_taint_arg("k-"), ("k".into(), None));
+        assert_eq!(
+            parse_taint_arg("k-").unwrap(),
+            TaintOp::Remove {
+                key: "k".into(),
+                effect: None,
+            }
+        );
+        assert_eq!(
+            parse_taint_arg("k:NoSchedule-").unwrap(),
+            TaintOp::Remove {
+                key: "k".into(),
+                effect: Some("NoSchedule".into()),
+            }
+        );
+        assert!(parse_taint_arg("k=v").is_err());
+    }
+
+    #[test]
+    fn taint_remove_by_effect_keeps_other_effects() {
+        // #67 repro A: removing dedicated:NoSchedule must keep
+        // dedicated=gpu:NoExecute.
+        let mut current = vec![
+            json!({"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}),
+            json!({"key": "dedicated", "value": "gpu", "effect": "NoExecute"}),
+            json!({"key": "spot", "value": "true", "effect": "NoSchedule"}),
+        ];
+        apply_taints(&mut current, &["dedicated:NoSchedule-".into()], false).unwrap();
+        assert_eq!(
+            current,
+            vec![
+                json!({"key": "dedicated", "value": "gpu", "effect": "NoExecute"}),
+                json!({"key": "spot", "value": "true", "effect": "NoSchedule"}),
+            ]
+        );
+        // key=value:effect- likewise matches key+effect only.
+        apply_taints(&mut current, &["dedicated=other:NoExecute-".into()], false).unwrap();
+        assert_eq!(current.len(), 1);
+        // Bare key- still removes every effect for that key.
+        let mut current = vec![
+            json!({"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}),
+            json!({"key": "dedicated", "value": "gpu", "effect": "NoExecute"}),
+        ];
+        apply_taints(&mut current, &["dedicated-".into()], false).unwrap();
+        assert!(current.is_empty());
+    }
+
+    #[test]
+    fn taint_overwrite_requires_flag() {
+        // #67 repro B: k=val1:NoSchedule + k=val2:NoSchedule
+        // without --overwrite fails; with it, replaces.
+        let mut current = vec![json!({"key": "k", "value": "val1", "effect": "NoSchedule"})];
+        let err = apply_taints(&mut current, &["k=val2:NoSchedule".into()], false).unwrap_err();
+        assert!(err.to_string().contains("--overwrite"), "{err}");
+        assert_eq!(current[0]["value"], "val1");
+        // Identical re-add and a different effect need no flag.
+        apply_taints(&mut current, &["k=val1:NoSchedule".into()], false).unwrap();
+        apply_taints(&mut current, &["k=val2:NoExecute".into()], false).unwrap();
+        assert_eq!(current.len(), 2);
+        apply_taints(&mut current, &["k=val2:NoSchedule".into()], true).unwrap();
+        assert_eq!(current[0]["value"], "val2");
     }
 
     #[test]

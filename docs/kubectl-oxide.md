@@ -11,21 +11,21 @@ It is differential-tested against real kubectl on a real apiserver.
 
 ### kubectl benchmarks
 
-Against kubectl v1.32.2 on the same cluster (real apiserver,
-medians of 7 runs, 2026-12-15):
+Master (2648198), Apple M4 Max, macOS arm64,
+hyperfine 2.0, against kubectl v1.32.2:
 
 | Metric | kubectl | kubectl-oxide |
 |---|---|---|
-| Binary size | 56.98 MB | **8.14 MB** |
-| Startup | 29.5 ms (42.2 MiB) | **6.5 ms (7.0 MiB)** |
+| Binary size | 56.98 MB | **9.26 MB** |
+| Startup | 29.5 ms | **8.8 ms (3.4x faster)** |
 | `get po -A` 100 pods | 23.1 ms | **5.6 ms** |
 | `get po -A` 1k pods | 23.3 ms | **19.3 ms** |
-| `get po -A` 10k pods | **45.0 ms (61 MiB)** | 159.4 ms (187.7 MiB) |
+| `get po -A` 10k pods (localhost, as=Table + gzip) | 403.1 ms / 97.7 MiB | **45.8 ms / 43.0 MiB (8.8x faster, 2.3x less RAM)** |
+| `get po -A` EKS (61 pods) | 680.2 ms | **666.5 ms** |
 | `get -o json` 10k pods | 493.5 ms | **150.7 ms** |
 | `kustomize` 50 resources | 45.4 ms | **9.0 ms** |
 
-(v0.4.0, Apple M4 Max, macOS arm64, hyperfine 2.0, localhost mock; 10k table crossover is the missing
-server-side Table/gzip path, tracked as #9.)
+
 
 Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.

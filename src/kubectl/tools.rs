@@ -86,8 +86,9 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         None => 10,
     };
     let follow = !opts.has("--no-follow");
-    let use_color = std::env::var_os("NO_COLOR").is_none()
-        && (opts.color || std::io::IsTerminal::is_terminal(&std::io::stdout()));
+    let use_color = opts.color
+        || (std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout()));
     let colors: [&str; 6] = if use_color {
         [
             "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[35m", "\x1b[34m", "\x1b[31m",
@@ -275,10 +276,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             .and_then(|v| v.as_str())
             .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
             .unwrap_or("");
-        if std::env::var("KUBECTL_OXIDE_COLOR")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-        {
+        if color_enabled() {
             println!(
                 "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
                 crate::ui::clean_text(kind),
@@ -1063,7 +1061,7 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
                     json!({"level": level, "object": object, "issue": issue})
                 })
                 .collect();
-            print!("{}", serde_yaml_ng::to_string(&value)?);
+            print!("{}", crate::yaml::to_string(&value)?);
         }
         _ => {
             if issues.is_empty() {
