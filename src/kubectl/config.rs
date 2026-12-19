@@ -4,7 +4,6 @@
 use super::*;
 
 mod subcommands;
-#[allow(unused_imports)]
 pub(crate) use subcommands::*;
 
 pub(crate) fn config_entry_exists(config: &Value, section: &str, name: &str) -> bool {
@@ -19,8 +18,28 @@ pub(crate) fn config_entry_exists(config: &Value, section: &str, name: &str) -> 
 }
 
 pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
-    let sub = opts.rest.first().cloned().unwrap_or_default();
+    // Flags may precede the subcommand (`config --raw view`);
+    // positionals are the subcommand and its arguments.
+    let pos = positionals(&opts.rest);
+    let sub = pos.first().cloned().unwrap_or_default();
     let paths = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref());
+    // An explicitly named kubeconfig that does not exist is an
+    // error, not an empty config (kubectl: `stat ...: no such
+    // file or directory`). The set-* commands are exempt: they
+    // create the file. A missing *default* kubeconfig stays an
+    // empty config, like kubectl.
+    if opts.kubeconfig.is_some()
+        && !matches!(
+            sub.as_str(),
+            "set-context" | "set-cluster" | "set-credentials"
+        )
+    {
+        for file_path in &paths {
+            if !std::path::Path::new(file_path).exists() {
+                bail!("error: stat {file_path}: no such file or directory");
+            }
+        }
+    }
     let path = paths.first().cloned().unwrap_or_default();
     // Merge all KUBECONFIG files like kubectl (first definition wins).
     let mut config = json!({});
@@ -83,8 +102,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             "set-cluster" => Some("clusters"),
             "set-credentials" => Some("users"),
             "set-context" | "delete-context" | "rename-context" => Some("contexts"),
-            "unset" => match opts
-                .rest
+            "unset" => match pos
                 .get(1)
                 .and_then(|k| k.split_once('.'))
                 .map(|(section, _)| section)
@@ -95,8 +113,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             _ => None,
         };
         let entry_name = if sub == "unset" {
-            opts.rest
-                .get(1)
+            pos.get(1)
                 .and_then(|k| k.split_once('.'))
                 .map(|(_, name)| name.to_string())
                 .unwrap_or_default()
@@ -107,7 +124,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 .unwrap_or("")
                 .to_string()
         } else {
-            opts.rest.get(1).cloned().unwrap_or_default()
+            pos.get(1).cloned().unwrap_or_default()
         };
         if let Some(section) = section {
             for (file_path, file_config) in &per_file {
@@ -138,8 +155,8 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     match sub.as_str() {
         "view" => config_cmd_view(opts, &mut config, &save_path, &path)?,
         "current-context" => {
-            if opts.rest.len() > 1 {
-                bail!("error: unexpected argument \"{}\"", opts.rest[1]);
+            if pos.len() > 1 {
+                bail!("error: unexpected argument \"{}\"", pos[1]);
             }
             println!(
                 "{}",
@@ -153,8 +170,8 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         }
         "get-contexts" => config_cmd_get_contexts(opts, &mut config, &save_path, &path)?,
         "use-context" => {
-            let name = opts.rest.get(1).cloned().unwrap_or_default();
-            if name.is_empty() || name.starts_with('-') || opts.rest.len() > 2 {
+            let name = pos.get(1).cloned().unwrap_or_default();
+            if name.is_empty() || name.starts_with('-') || pos.len() > 2 {
                 bail!("error: you must specify a context name");
             }
             if !config_entry_exists(&merged, "contexts", &name) {
@@ -166,8 +183,8 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         }
         "set-context" => config_cmd_set_context(opts, &mut config, &save_path, &path)?,
         "delete-context" => {
-            let name = opts.rest.get(1).cloned().unwrap_or_default();
-            if name.is_empty() || opts.rest.len() > 2 {
+            let name = pos.get(1).cloned().unwrap_or_default();
+            if name.is_empty() || pos.len() > 2 {
                 bail!("error: you must specify a context name");
             }
             if !config_entry_exists(&merged, "contexts", &name) {
@@ -185,10 +202,10 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         }
         "rename-context" => {
             let (old, new) = (
-                opts.rest.get(1).cloned().unwrap_or_default(),
-                opts.rest.get(2).cloned().unwrap_or_default(),
+                pos.get(1).cloned().unwrap_or_default(),
+                pos.get(2).cloned().unwrap_or_default(),
             );
-            if old.is_empty() || new.is_empty() || new.starts_with('-') || opts.rest.len() > 3 {
+            if old.is_empty() || new.is_empty() || new.starts_with('-') || pos.len() > 3 {
                 bail!("error: you must specify the old and new context names");
             }
             if !config_entry_exists(&merged, "contexts", &old) {
@@ -226,8 +243,8 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         "set-cluster" => config_cmd_set_cluster(opts, &mut config, &save_path, &path)?,
         "set-credentials" => config_cmd_set_credentials(opts, &mut config, &save_path, &path)?,
         "unset" => {
-            let key = opts.rest.get(1).cloned().unwrap_or_default();
-            if key.is_empty() || opts.rest.len() > 2 {
+            let key = pos.get(1).cloned().unwrap_or_default();
+            if key.is_empty() || pos.len() > 2 {
                 bail!("error: you must specify a property to unset");
             }
             // current-context, contexts.NAME, clusters.NAME, users.NAME
@@ -323,7 +340,8 @@ pub(crate) const KUBECTL_COMMANDS: &[&str] = &[
 ];
 
 pub(crate) fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
-    let shell = opts.rest.first().map(|s| s.as_str()).unwrap_or("bash");
+    let positional = positionals(&opts.rest);
+    let shell = positional.first().map(|s| s.as_str()).unwrap_or("bash");
     let commands = KUBECTL_COMMANDS.join(" ");
     match shell {
         "bash" => println!(
@@ -343,7 +361,31 @@ pub(crate) fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) fn load_kubeconfig(path: &str) -> Result<Value> {
-    match std::fs::read_to_string(path) {
+    // Capped read: a planted/huge kubeconfig (or a symlink to
+    // /dev/zero) must not OOM/hang config commands. Oversize is
+    // an error, never an empty config a later save would write
+    // back over the real one.
+    let read = (|| -> std::io::Result<String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "kubeconfig exceeds 16 MiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "kubeconfig exceeds 16 MiB",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    })();
+    match read {
         Ok(text) => {
             let value: Value = crate::yaml::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("error: parsing kubeconfig {path}: {e}"))?;
@@ -442,8 +484,7 @@ pub(crate) fn previous_file(opts: &GlobalOpts, kind: &str) -> String {
 }
 
 pub(crate) fn read_previous(opts: &GlobalOpts, kind: &str) -> Option<String> {
-    std::fs::read_to_string(previous_file(opts, kind))
-        .ok()
+    crate::fsutil::read_text_capped(std::path::Path::new(&previous_file(opts, kind)), 64 * 1024)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -462,6 +503,9 @@ pub(crate) fn merged_contexts(opts: &GlobalOpts) -> Result<(Vec<Value>, Option<S
     let mut contexts: Vec<Value> = Vec::new();
     let mut current: Option<String> = None;
     for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
+        if opts.kubeconfig.is_some() && !std::path::Path::new(&path).exists() {
+            bail!("error: stat {path}: no such file or directory");
+        }
         let config = load_kubeconfig(&path)?;
         if current.is_none() {
             current = config
@@ -499,6 +543,21 @@ mod tests {
         assert_eq!(
             crate::util::kubeconfig_paths(o.kubeconfig.as_deref()),
             ["/tmp/a", "/tmp/b"]
+        );
+    }
+
+    #[test]
+    fn load_kubeconfig_rejects_oversized() {
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-config-test").unwrap();
+        let path = dir.path().join("config");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(load_kubeconfig(path.to_str().unwrap()).is_err());
+        // Missing file is still an empty config, not an error.
+        assert_eq!(
+            load_kubeconfig(dir.path().join("absent").to_str().unwrap()).unwrap(),
+            json!({})
         );
     }
 
@@ -557,10 +616,13 @@ mod tests {
         assert!(run(&["rename-context", "nope", "gamma"]).await.is_err());
         assert!(run(&["unset", "contexts.nope"]).await.is_err());
         assert!(run(&["unset", "bogus"]).await.is_err());
+        // Missing cluster name is a parse-time usage error now.
         assert!(
-            run(&["set-cluster", "--server", "https://x"])
-                .await
-                .is_err()
+            parse_args_for(
+                "config",
+                &["set-cluster".into(), "--server".into(), "https://x".into()]
+            )
+            .is_err()
         );
         assert!(run(&["get-contexts", "nope"]).await.is_err());
         // beta lives in the second file; the switch must land in
@@ -597,6 +659,49 @@ mod tests {
             first_cfg.pointer("/clusters/0/cluster/insecure-skip-tls-verify"),
             Some(&json!(false))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_missing_kubeconfig_errors_except_set_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-config-missing-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("does-not-exist");
+        let run = |args: &[&str], kubeconfig: &std::path::Path| {
+            let mut opts = parse_args_for(
+                "config",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            opts.kubeconfig = Some(kubeconfig.to_string_lossy().to_string());
+            async move { cmd_config(&opts).await }
+        };
+        for args in [
+            &["view"][..],
+            &["current-context"][..],
+            &["get-contexts"][..],
+            &["use-context", "prod"][..],
+            &["delete-context", "prod"][..],
+            &["rename-context", "a", "b"][..],
+            &["unset", "current-context"][..],
+        ] {
+            let err = run(args, &missing).await.unwrap_err().to_string();
+            assert!(err.contains("no such file"), "{args:?}: {err}");
+        }
+        // set-cluster creates the file; then view works.
+        run(
+            &["set-cluster", "c1", "--server", "https://example.com:6443"],
+            &missing,
+        )
+        .await
+        .unwrap();
+        assert!(missing.exists());
+        run(&["view"], &missing).await.unwrap();
+        run(&["get-contexts"], &missing).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

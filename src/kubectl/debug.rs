@@ -188,12 +188,13 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
                 for line in text.lines() {
                     if prefix {
                         println!(
-                            "[pod/{}/{}] {line}",
+                            "[pod/{}/{}] {}",
                             crate::ui::clean_text(&name),
-                            crate::ui::clean_text(&c)
+                            crate::ui::clean_text(&c),
+                            crate::ui::clean_for_terminal(line)
                         );
                     } else {
-                        println!("{line}");
+                        println!("{}", crate::ui::clean_for_terminal(line));
                     }
                 }
             }
@@ -237,12 +238,13 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             for line in text.lines() {
                 if prefix {
                     println!(
-                        "[pod/{}/{}] {line}",
+                        "[pod/{}/{}] {}",
                         crate::ui::clean_text(&pod),
-                        crate::ui::clean_text(&c)
+                        crate::ui::clean_text(&c),
+                        crate::ui::clean_for_terminal(line)
                     );
                 } else {
-                    println!("{line}");
+                    println!("{}", crate::ui::clean_for_terminal(line));
                 }
             }
         }
@@ -265,7 +267,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         let mut lines = stream;
         while let Some(line) = lines.next().await {
             let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
-            println!("{line}");
+            println!("{}", crate::ui::clean_for_terminal(&line));
         }
         return Ok(());
     }
@@ -281,7 +283,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             timestamps,
         )
         .await?;
-    print!("{text}");
+    print!("{}", crate::ui::clean_for_terminal(&text));
     if !text.ends_with('\n') && !text.is_empty() {
         println!();
     }

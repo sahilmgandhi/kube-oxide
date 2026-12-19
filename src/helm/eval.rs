@@ -254,7 +254,7 @@ impl Renderer {
                     if parts.len() > 1 || piped.is_some() {
                         bail!("error: {head} is not a function");
                     }
-                    Ok(lookup(head, ctx, root))
+                    lookup(head, ctx, root)
                 }
                 _ if parts.len() == 1 && piped.is_none() => {
                     // Bare word that is not a literal/zero-arg function is an
@@ -427,14 +427,18 @@ impl Renderer {
                     bail!("error: {}", value_to_string(&arg(0)))
                 }
             }
-            "printf" => Ok(Value::String(printf(
-                &value_to_string(&arg(0)),
-                if eff_args.len() > 1 {
-                    &eff_args[1..]
-                } else {
-                    &[]
-                },
-            ))),
+            "printf" => {
+                // Go: the format operand must be a string;
+                // printf 5 / printf .Values.missing error rather
+                // than formatting the coerced text.
+                let Some(format) = eff_args.first().and_then(Value::as_str) else {
+                    bail!(
+                        "error: printf format must be a string, got {}",
+                        eff_args.first().map(go_type_name).unwrap_or("<nil>")
+                    );
+                };
+                Ok(Value::String(printf(format, &eff_args[1..])))
+            }
             "toYaml" | "mustToYaml" => Ok(Value::String(
                 crate::yaml::to_string(&last)
                     .unwrap_or_default()
@@ -461,6 +465,9 @@ impl Renderer {
             }
             "b64enc" => Ok(Value::String(b64_encode(value_to_string(&last).as_bytes()))),
             "index" => {
+                if args.is_empty() && piped.is_none() {
+                    bail!("error: missing argument for index");
+                }
                 // Go builtin: index collection key...; a numeric
                 // index out of range is an error, not element 0
                 // (a negative index used to read as u64 0).
@@ -527,6 +534,9 @@ impl Renderer {
                 args.iter().cloned().chain(piped.iter().cloned()).collect(),
             )),
             "gt" | "lt" | "ge" | "le" => {
+                if args.len() + usize::from(piped.is_some()) != 2 {
+                    bail!("error: {head} requires exactly two arguments");
+                }
                 let ordering = compare_values(&arg(0), &last).ok_or_else(|| {
                     anyhow::anyhow!("error: {head} requires comparable numbers or strings")
                 })?;

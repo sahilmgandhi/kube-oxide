@@ -168,6 +168,65 @@ pub(crate) fn object_ns(
         })
 }
 
+/// `def_for_object` for optional-client (client dry-run, no
+/// kubeconfig) paths: registry kinds resolve offline, CRD kinds
+/// need discovery and error clearly.
+pub(crate) async fn def_for_object_optional(
+    client: Option<&KubeClient>,
+    obj: &Value,
+) -> Result<ResourceDef> {
+    match client {
+        Some(client) => def_for_object(client, obj).await,
+        None => {
+            let kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("error: object has no kind"))?;
+            let api_version = obj
+                .get("apiVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("v1");
+            let (group, version) = match api_version.split_once('/') {
+                Some((g, v)) => (g, v),
+                None => ("", api_version),
+            };
+            registry()
+                .into_iter()
+                .find(|def| def.kind == kind && def.gvr.group == group && def.gvr.version == version)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "error: no matches for kind \"{kind}\" in version \"{api_version}\" (no kubeconfig for discovery; --dry-run=client can only preview built-in types offline)"
+                    )
+                })
+        }
+    }
+}
+
+/// `object_ns` for optional-client paths.
+pub(crate) fn object_ns_optional(
+    opts: &GlobalOpts,
+    client: Option<&KubeClient>,
+    def: &ResourceDef,
+    obj: &Value,
+) -> Option<String> {
+    if !def.namespaced {
+        return None;
+    }
+    obj.pointer("/metadata/namespace")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| opts.namespace.clone())
+        .or_else(|| {
+            Some(
+                client
+                    .map(|c| c.default_namespace.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".into()),
+            )
+        })
+}
+
 /// kubectl refuses `-n X` with a manifest pinned to namespace Y
 /// instead of silently applying/deleting in Y.
 pub(crate) fn check_manifest_namespace(
@@ -233,6 +292,30 @@ pub(crate) async fn create_maybe_dry(
         Some(_) => Ok(obj),
         None => client.create(&def.gvr, ns, obj).await,
     }
+}
+
+/// `create_maybe_dry` for optional-client paths: client dry-run
+/// previews the object as-is with no server at all.
+pub(crate) async fn create_maybe_dry_optional(
+    opts: &GlobalOpts,
+    client: Option<&KubeClient>,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    mut obj: Value,
+) -> Result<Value> {
+    if is_client_dry(opts) {
+        if let Some(ns) = ns {
+            if !obj.get("metadata").is_some_and(|m| m.is_object()) {
+                obj["metadata"] = json!({});
+            }
+            obj["metadata"]["namespace"] = Value::String(ns.to_string());
+        }
+        return Ok(obj);
+    }
+    let client = client.ok_or_else(|| {
+        anyhow::anyhow!("error: no kubeconfig available (only --dry-run=client works offline)")
+    })?;
+    create_maybe_dry(opts, client, def, ns, obj).await
 }
 
 /// `--dry-run=client` (and legacy `=true`): preview only, never send
@@ -370,10 +453,11 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                 if name.is_empty() {
                     bail!("error: You must specify a namespace name.");
                 }
-                let client = connect(opts).await?;
+                let client = connect_optional_client_dry(opts).await?;
                 let obj = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}});
-                let def = resolve_def(&client, "namespaces").await?;
-                let created = create_maybe_dry(opts, &client, &def, None, obj).await?;
+                let def = resolve_def_optional(client.as_ref(), "namespaces").await?;
+                let created =
+                    create_maybe_dry_optional(opts, client.as_ref(), &def, None, obj).await?;
                 result_line(
                     &def,
                     &created,
@@ -430,15 +514,25 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
     if manifests.is_empty() {
         bail!("error: no objects passed to create");
     }
-    let client = connect(opts).await?;
-    for mut obj in manifests {
-        let def = def_for_object(&client, &obj).await?;
+    // --dry-run=client previews with no kubeconfig at all.
+    let client = connect_optional_client_dry(opts).await?;
+    // Preflight every manifest before creating any.
+    let mut prepared = Vec::new();
+    for obj in manifests {
+        let def = def_for_object_optional(client.as_ref(), &obj).await?;
         check_manifest_namespace(opts, &def, &obj)?;
-        let ns = object_ns(opts, &client, &def, &obj);
+        let ns = object_ns_optional(opts, client.as_ref(), &def, &obj);
+        prepared.push((def, ns, obj));
+    }
+    for (def, ns, mut obj) in prepared {
         if let Some(ns) = &ns {
+            if !obj.get("metadata").is_some_and(|m| m.is_object()) {
+                obj["metadata"] = json!({});
+            }
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
-        let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), obj).await?;
+        let created =
+            create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
         result_line(
             &def,
             &created,
@@ -471,7 +565,6 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
     if name.is_empty() {
         bail!("error: You must specify a name.");
     }
-    let client = connect(opts).await?;
     let mut data = serde_json::Map::new();
     for source in &args.sources {
         match source {
@@ -577,9 +670,11 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
             json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name}}),
         ),
     };
-    let def = resolve_def(&client, resource).await?;
-    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), obj).await?;
+    let client = connect_optional_client_dry(opts).await?;
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
     result_line(
         &def,
         &created,
@@ -597,7 +692,6 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Apply(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     let server_side = args.server_side;
     let prune = args.prune;
     if prune
@@ -623,12 +717,25 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     if manifests.is_empty() {
         bail!("error: no objects passed to apply");
     }
+    // Argument/manifest validation above runs before connecting;
+    // --dry-run=client previews with no kubeconfig at all.
+    let client = connect_optional_client_dry(opts).await?;
+    if prune && client.is_none() {
+        bail!(
+            "error: --prune requires a cluster connection (cannot list objects to prune offline)"
+        );
+    }
+    fn require_client(client: &Option<KubeClient>) -> Result<&KubeClient> {
+        client.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("error: no kubeconfig available (only --dry-run=client works offline)")
+        })
+    }
     // Preflight every manifest before mutating any: a bad kind,
     // missing name, namespace mismatch, or non-object annotations
     // in document N must not leave documents 1..N applied.
     let mut prepared: Vec<(ResourceDef, Option<String>, Value)> = Vec::new();
     for obj in &manifests {
-        let def = def_for_object(&client, obj).await?;
+        let def = def_for_object_optional(client.as_ref(), obj).await?;
         check_manifest_namespace(opts, &def, obj)?;
         if obj_name(obj).is_empty() {
             bail!(
@@ -643,7 +750,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         {
             bail!("error: manifest metadata.annotations is not an object");
         }
-        let ns = object_ns(opts, &client, &def, obj);
+        let ns = object_ns_optional(opts, client.as_ref(), &def, obj);
         prepared.push((def, ns, obj.clone()));
     }
     for (def, ns, mut obj) in prepared {
@@ -662,7 +769,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 def.gvr.object_path(ns.as_deref(), &name),
                 crate::resource::encode_segment(&fm)
             );
-            let applied = client
+            let applied = require_client(&client)?
                 .patch_typed(
                     &path,
                     "application/apply-patch+yaml",
@@ -676,6 +783,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
             result_line(def, &obj, "configured (dry run)", opts);
             continue;
         }
+        let client = require_client(&client)?;
         let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         if server_side {
             let force = if args.force_conflicts {
@@ -763,7 +871,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         }
     }
     if prune {
-        prune_applied(&client, opts, &manifests).await?;
+        prune_applied(require_client(&client)?, opts, &manifests).await?;
     }
     Ok(())
 }
@@ -889,14 +997,14 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
     if manifests.is_empty() {
         bail!("error: no objects passed to replace");
     }
-    let client = connect(opts).await?;
+    let client = connect_optional_client_dry(opts).await?;
     let force = args.force;
     // Preflight every manifest before replacing any (a nameless
     // or unknown-kind document N must not leave 1..N replaced,
     // and --force must never delete an unnamed object).
     let mut prepared: Vec<(ResourceDef, Option<String>, Value)> = Vec::new();
     for obj in &manifests {
-        let def = def_for_object(&client, obj).await?;
+        let def = def_for_object_optional(client.as_ref(), obj).await?;
         check_manifest_namespace(opts, &def, obj)?;
         if obj_name(obj).is_empty() {
             bail!(
@@ -906,7 +1014,7 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
                     .unwrap_or("manifest")
             );
         }
-        let ns = object_ns(opts, &client, &def, obj);
+        let ns = object_ns_optional(opts, client.as_ref(), &def, obj);
         prepared.push((def, ns, obj.clone()));
     }
     for (def, ns, mut obj) in prepared {
@@ -918,6 +1026,11 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
             result_line(&def, &obj, "replaced (dry run)", opts);
             continue;
         }
+        // Non-client-dry paths always have a client
+        // (connect_optional_client_dry guarantees it).
+        let Some(client) = client.as_ref() else {
+            bail!("error: no kubeconfig available (only --dry-run=client works offline)");
+        };
         // Server dry-run validates via a dry PUT even for --force:
         // a dry delete+create would either persist nothing to create
         // against or fail AlreadyExists on the live object.
@@ -932,7 +1045,7 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
         {
             obj["metadata"]["resourceVersion"] = rv.clone();
         }
-        let replaced = replace_maybe_dry(opts, &client, &def, ns.as_deref(), &name, obj).await?;
+        let replaced = replace_maybe_dry(opts, client, &def, ns.as_deref(), &name, obj).await?;
         result_line(&def, &replaced, &dry_verb(opts, "replaced"), opts);
     }
     Ok(())
@@ -1026,7 +1139,9 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     if !opts.filename.is_empty() && has_selector {
         bail!("error: -f/--filename and a selector cannot be specified together");
     }
-    let client = connect(opts).await?;
+    // Named/-f client dry-run previews offline; selector/--all
+    // listing still needs a cluster (checked below).
+    let client = connect_optional_client_dry(opts).await?;
     let ignore_not_found = opts.ignore_not_found;
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
     if !opts.filename.is_empty() {
@@ -1035,7 +1150,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             bail!("error: no objects passed to delete");
         }
         for obj in &manifests {
-            let def = def_for_object(&client, obj).await?;
+            let def = def_for_object_optional(client.as_ref(), obj).await?;
             check_manifest_namespace(opts, &def, obj)?;
             if obj_name(obj).is_empty() {
                 bail!(
@@ -1045,13 +1160,13 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                         .unwrap_or("manifest")
                 );
             }
-            let ns = object_ns(opts, &client, &def, obj);
+            let ns = object_ns_optional(opts, client.as_ref(), &def, obj);
             targets.push((def, ns, obj_name(obj).to_string()));
         }
     } else if !positional.is_empty() {
         for (ty, names) in delete_positional_groups(&positional) {
-            let def = resolve_def(&client, &ty).await?;
-            let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+            let def = resolve_def_optional(client.as_ref(), &ty).await?;
+            let ns = scope_ns_optional(opts, client.as_ref(), &def);
             if names.is_empty() {
                 // kubectl requires --all or a selector; never delete
                 // a whole collection on a bare `delete <type>`.
@@ -1060,6 +1175,11 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                         "error: resource(s) were provided, but no name, label selector, or --all flag specified"
                     );
                 }
+                let Some(client) = client.as_ref() else {
+                    bail!(
+                        "error: --all/selector delete requires a cluster connection (cannot list objects offline)"
+                    );
+                };
                 let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
                 for obj in objects {
                     targets.push((
@@ -1096,13 +1216,24 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     }
     for (def, ns, name) in targets {
         if is_client_dry(opts) {
-            println!(
-                "{}/{} deleted (dry run)",
-                crate::ui::clean_text(&def.kind.to_lowercase()),
-                crate::ui::clean_text(&name)
-            );
+            if opts.output.as_deref() == Some("name") {
+                println!(
+                    "{}/{}",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&name)
+                );
+            } else {
+                println!(
+                    "{}/{} deleted (dry run)",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&name)
+                );
+            }
             continue;
         }
+        let Some(client) = client.as_ref() else {
+            bail!("error: no kubeconfig available (only --dry-run=client works offline)");
+        };
         let result = {
             let mut body = json!({
                 "kind": "DeleteOptions",
@@ -1130,6 +1261,11 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                 .map(|_| ())
         };
         match result {
+            Ok(()) if opts.output.as_deref() == Some("name") => println!(
+                "{}/{}",
+                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(&name)
+            ),
             Ok(()) => println!(
                 "{}/{} {}",
                 crate::ui::clean_text(&def.kind.to_lowercase()),
@@ -1234,6 +1370,8 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "-k",
         "--cascade",
         "--description",
+        "--node-port",
+        "--from",
         "-d",
     ];
     let mut out = Vec::new();
@@ -1755,8 +1893,9 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         bail!("error: You must specify the type of resource to set.");
     }
     let (ty, rest) = parse_type_names(positional);
-    let (names, pairs): (Vec<String>, Vec<String>) =
-        rest.into_iter().partition(|a| !a.contains('='));
+    let (names, pairs): (Vec<String>, Vec<String>) = rest
+        .into_iter()
+        .partition(|a| !a.contains('=') && !a.ends_with('-'));
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
@@ -1770,7 +1909,9 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         match sub {
             "image" => {
                 for pair in &pairs {
-                    let (container, image) = pair.split_once('=').unwrap();
+                    let Some((container, image)) = pair.split_once('=') else {
+                        bail!("error: invalid set image update \"{pair}\" (CONTAINER=IMAGE)");
+                    };
                     if let Some(containers) = obj
                         .pointer_mut(&format!("{pod_spec_ptr}/containers"))
                         .and_then(|v| v.as_array_mut())
@@ -1788,7 +1929,11 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
             }
             "env" => {
                 for pair in &pairs {
-                    let (key, value) = pair.split_once('=').unwrap();
+                    // KEY- removes the env var (kubectl set env).
+                    let (key, value) = match pair.split_once('=') {
+                        Some((key, value)) => (key, Some(value)),
+                        None => (pair.strip_suffix('-').unwrap_or(pair), None),
+                    };
                     if let Some(containers) = obj
                         .pointer_mut(&format!("{pod_spec_ptr}/containers"))
                         .and_then(|v| v.as_array_mut())
@@ -1802,7 +1947,9 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                             let env = container_obj.entry("env").or_insert_with(|| json!([]));
                             if let Some(arr) = env.as_array_mut() {
                                 arr.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(key));
-                                arr.push(json!({"name": key, "value": value}));
+                                if let Some(value) = value {
+                                    arr.push(json!({"name": key, "value": value}));
+                                }
                             }
                         }
                     }
@@ -1914,7 +2061,6 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Run(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     let positional = &args.args;
     let name = positional
         .first()
@@ -1956,9 +2102,11 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
         "metadata": {"name": name, "labels": {"run": name}},
         "spec": {"restartPolicy": restart, "containers": [container]}
     });
-    let def = resolve_def(&client, "pods").await?;
-    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), pod).await?;
+    let client = connect_optional_client_dry(opts).await?;
+    let def = resolve_def_optional(client.as_ref(), "pods").await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), pod).await?;
     result_line(
         &def,
         &created,
@@ -1976,10 +2124,7 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Autoscale(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
-    let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let parse_nonneg = |value: &Option<String>, flag: &str, default: Option<i64>| -> Result<i64> {
         match value {
             Some(v) => {
@@ -2003,6 +2148,9 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     if names.is_empty() || names.iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a resource name to autoscale.");
     }
+    let client = connect_optional_client_dry(opts).await?;
+    let def = resolve_def_optional(client.as_ref(), &ty).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
     for name in &names {
         let hpa = json!({
             "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
@@ -2015,8 +2163,9 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
                     "target": {"type": "Utilization", "averageUtilization": cpu}}}]
             }
         });
-        let hpa_def = resolve_def(&client, "hpa").await?;
-        let created = create_maybe_dry(opts, &client, &hpa_def, ns.as_deref(), hpa).await?;
+        let hpa_def = resolve_def_optional(client.as_ref(), "hpa").await?;
+        let created =
+            create_maybe_dry_optional(opts, client.as_ref(), &hpa_def, ns.as_deref(), hpa).await?;
         result_line(&hpa_def, &created, &dry_verb(opts, "autoscaled"), opts);
     }
     Ok(())
@@ -2469,7 +2618,95 @@ mod tests {
         // Explicit 0 = no timeout; invalid errors instead of 0.
         let opts = parse(&["status", "deploy/web", "--timeout=0"]);
         assert_eq!(parse_timeout_flag(&opts, None).unwrap(), None);
-        let opts = parse(&["status", "deploy/web", "--timeout=banana"]);
-        assert!(parse_timeout_flag(&opts, None).is_err());
+        // Invalid --timeout is rejected at parse time.
+        assert!(
+            parse_args_for(
+                "rollout",
+                &[
+                    "status".into(),
+                    "deploy/web".into(),
+                    "--timeout=banana".into()
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn client_dry_run_without_kubeconfig() {
+        // No kubeconfig is required for client dry-run previews
+        // of built-in types (create/apply/run/delete by name).
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-dry-run-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("cm.yaml");
+        std::fs::write(
+            &manifest,
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm1\ndata: {a: b}\n",
+        )
+        .unwrap();
+        let manifest = manifest.to_string_lossy().to_string();
+        let opts = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        cmd_create(&opts(
+            "create",
+            &["--dry-run=client", "-f", &manifest, "-o", "yaml"],
+        ))
+        .await
+        .unwrap();
+        cmd_apply(&opts("apply", &["--dry-run=client", "-f", &manifest]))
+            .await
+            .unwrap();
+        cmd_replace(&opts("replace", &["--dry-run=client", "-f", &manifest]))
+            .await
+            .unwrap();
+        cmd_create(&opts(
+            "create",
+            &[
+                "configmap",
+                "cm2",
+                "--from-literal=a=b",
+                "--dry-run=client",
+                "-o",
+                "yaml",
+            ],
+        ))
+        .await
+        .unwrap();
+        cmd_create(&opts(
+            "create",
+            &[
+                "deployment",
+                "web",
+                "--image=nginx",
+                "--dry-run=client",
+                "-o",
+                "yaml",
+            ],
+        ))
+        .await
+        .unwrap();
+        cmd_create(&opts("create", &["namespace", "prod", "--dry-run=client"]))
+            .await
+            .unwrap();
+        cmd_run(&opts(
+            "run",
+            &["web", "--image=nginx", "--dry-run=client", "-o", "yaml"],
+        ))
+        .await
+        .unwrap();
+        cmd_delete(&opts("delete", &["configmap/cm1", "--dry-run=client"]))
+            .await
+            .unwrap();
+        // An explicit nonexistent kubeconfig is still an error,
+        // not a silent offline preview.
+        let mut bad = opts("create", &["--dry-run=client", "-f", &manifest]);
+        bad.kubeconfig = Some(dir.join("nope").to_string_lossy().to_string());
+        assert!(cmd_create(&bad).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Read a config/cache/index text file with a size cap: these
 /// files live in user-writable dirs and may be planted, symlinked,
 /// or simply huge; never read one whole without bound.
-pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bytes_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
     if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
@@ -25,7 +25,11 @@ pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
     if bytes.len() as u64 > max_bytes {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
+}
+
+pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_bytes_capped(path, max_bytes)?).ok()
 }
 
 pub(crate) fn random_suffix() -> String {

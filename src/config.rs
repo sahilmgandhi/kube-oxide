@@ -673,19 +673,21 @@ pub struct Palette {
 
 impl Default for Palette {
     fn default() -> Self {
-        Self {
-            fg: (255, 255, 255),
-            bg: (0, 0, 0),
-            accent: (0, 255, 255),
-            dim: (128, 128, 128),
-            good: (0, 255, 0),
-            warn: (255, 255, 0),
-            bad: (255, 0, 0),
-        }
+        Self::DEFAULT
     }
 }
 
 impl Palette {
+    pub const DEFAULT: Self = Self {
+        fg: (255, 255, 255),
+        bg: (0, 0, 0),
+        accent: (0, 255, 255),
+        dim: (128, 128, 128),
+        good: (0, 255, 0),
+        warn: (255, 255, 0),
+        bad: (255, 0, 0),
+    };
+
     pub fn inverted(&self) -> Self {
         Self {
             fg: self.bg,

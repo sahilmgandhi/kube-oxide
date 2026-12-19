@@ -14,7 +14,8 @@ in the same single `kube-oxide` binary as `helm-oxide` (`h-o`) and
 - `kubecm merge <files...>` — merge kubeconfigs
 - `--color` — kubecolor-style status coloring on `get`
 - `helm` — template/lint/show/install/upgrade/uninstall/list/history/
-  status/get/rollback/repo/search/package/pull/create/dependency/test;
+  status/get/rollback/repo/search/package/pull/create/dependency/
+  registry/plugin/verify/test;
   releases are Helm-compatible
   Secrets; repo charts render in testing (ingress-nginx, prometheus,
   grafana, cert-manager, argo-cd — diff against upstream Helm)

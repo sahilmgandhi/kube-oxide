@@ -100,7 +100,16 @@ impl Renderer {
             parsed_files,
             ast_cache: Default::default(),
             root_override: Default::default(),
+            missing_no_value: false,
         }
+    }
+
+    /// Renderer for kubectl `-o go-template`: same engine, but a
+    /// missing key prints `<no value>` like Go's default mode.
+    pub fn go_template() -> Self {
+        let mut renderer = Self::new_with_values(&Chart::default(), &json!({}));
+        renderer.missing_no_value = true;
+        renderer
     }
 
     pub(crate) fn collect_files(
@@ -210,6 +219,7 @@ impl Renderer {
         // break/continue state is per-template: a break inside
         // tpl must not truncate the caller or the next file.
         let saved_flow = FLOW.with(|f| f.replace(0));
+        let saved_range_depth = RANGE_DEPTH.with(|d| d.replace(0));
         if top {
             ALIASES.with(|a| a.borrow_mut().clear());
             CTX_PATH.with(|c| c.borrow_mut().clear());
@@ -270,6 +280,7 @@ impl Renderer {
         }
         ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
         FLOW.with(|f| f.set(saved_flow));
+        RANGE_DEPTH.with(|d| d.set(saved_range_depth));
         RENDER_DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
@@ -304,12 +315,11 @@ impl Renderer {
                     if action.trim().is_empty() {
                         bail!("error: missing value for action");
                     }
-                    if action == "break" {
-                        FLOW.with(|f| f.set(1));
-                        return Ok(());
-                    }
-                    if action == "continue" {
-                        FLOW.with(|f| f.set(2));
+                    if action == "break" || action == "continue" {
+                        if RANGE_DEPTH.with(|d| d.get()) == 0 {
+                            bail!("error: {action} is not inside a range");
+                        }
+                        FLOW.with(|f| f.set(if action == "break" { 1 } else { 2 }));
                         return Ok(());
                     }
                     if action.starts_with("/*") {
@@ -333,6 +343,9 @@ impl Renderer {
                             bail!("error: cannot assign to field {var:?}");
                         }
                         if valid_var_name(var) && !expr.starts_with('=') {
+                            // Go: assignment to an undeclared
+                            // variable is a parse error.
+                            check_defined_var(var)?;
                             let value = self.eval(expr.trim(), ctx, root)?;
                             assign_var(var, expr.trim(), value, false);
                             continue;
@@ -343,6 +356,7 @@ impl Renderer {
                     // keys; maps/slices print Go-style map[k:v]/[a b].
                     let rendered = match &value {
                         Value::Array(_) | Value::Object(_) => go_value_string(&value),
+                        Value::Null if self.missing_no_value => "<no value>".into(),
                         other => value_to_string(other),
                     };
                     budget_charge((rendered.len() / 64) as u64)?;
@@ -424,7 +438,7 @@ impl Renderer {
                         bail!("error: range can't iterate over {value}");
                     }
                     let item_count = match &value {
-                        Value::Number(n) => n.as_i64().unwrap_or(0).clamp(0, 100000) as u64,
+                        Value::Number(n) => n.as_i64().unwrap_or(0).max(0) as u64,
                         Value::Array(items) => items.len() as u64,
                         Value::Object(map) => map.len() as u64,
                         Value::String(text) => text.chars().count() as u64,
@@ -434,8 +448,17 @@ impl Renderer {
                         cleanup_synthetic(&synthetic);
                         return Err(e);
                     }
+                    // Per-iteration charges (250) mean a range
+                    // this large can never finish within budget;
+                    // error instead of silently truncating it
+                    // (range 200000 used to stop at 100000) or
+                    // collecting tens of millions of items first.
+                    if item_count > 1_000_000 {
+                        cleanup_synthetic(&synthetic);
+                        bail!("error: template render budget exceeded");
+                    }
                     let items: Vec<(Value, Value, Option<String>)> = match &value {
-                        Value::Number(n) => (0..n.as_i64().unwrap_or(0).clamp(0, 100000))
+                        Value::Number(n) => (0..n.as_i64().unwrap_or(0).max(0))
                             .map(|i| (json!(i), json!(i), None))
                             .collect(),
                         Value::Array(items) => items
@@ -517,7 +540,9 @@ impl Renderer {
                             }
                         }
                         CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
+                        RANGE_DEPTH.with(|d| d.set(d.get() + 1));
                         result = self.render_nodes(body, &item, root, out);
+                        RANGE_DEPTH.with(|d| d.set(d.get() - 1));
                         end_scope();
                         CTX_PATH.with(|c| {
                             c.borrow_mut().pop();
@@ -615,7 +640,10 @@ impl Renderer {
             if let Some(close) = matching_paren(expr) {
                 let mut cur = self.eval(&expr[1..close], ctx, root)?;
                 let mut rest = expr[close + 1..].trim_start();
-                // Optional .field chain directly after the paren.
+                // Optional .field chain directly after the paren,
+                // with the same deep-missing rules as a plain path:
+                // `(dict).a` is nil, `(dict).a.b` errors like Helm.
+                let mut fields: Vec<&str> = Vec::new();
                 while let Some(field) = rest.strip_prefix('.') {
                     let len = field
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -623,8 +651,11 @@ impl Renderer {
                     if len == 0 {
                         break;
                     }
-                    cur = cur.get(&field[..len]).cloned().unwrap_or(Value::Null);
+                    fields.push(&field[..len]);
                     rest = field[len..].trim_start();
+                }
+                if !fields.is_empty() {
+                    cur = traverse_fields(&cur, &fields, expr)?;
                 }
                 if rest.is_empty() {
                     return Ok(cur);
@@ -692,6 +723,8 @@ impl Renderer {
         }
         let mut out = String::new();
         let saved_flow = FLOW.with(|f| f.replace(0));
+        // break/continue cannot cross a template boundary.
+        let saved_range_depth = RANGE_DEPTH.with(|d| d.replace(0));
         let (saved, mark) = begin_frame();
         let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
         CTX_PATH.with(|c| c.borrow_mut().push(abs));
@@ -702,6 +735,7 @@ impl Renderer {
         cleanup_synthetic(&synthetic);
         end_frame(saved, mark);
         FLOW.with(|f| f.set(saved_flow));
+        RANGE_DEPTH.with(|d| d.set(saved_range_depth));
         DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
@@ -732,7 +766,7 @@ impl Renderer {
         }
         if atom.starts_with('.') || atom.starts_with('$') {
             check_defined_var(atom)?;
-            return Ok(lookup(atom, ctx, root));
+            return lookup(atom, ctx, root);
         }
         if let Some(number) = parse_go_number(atom) {
             return Ok(number);

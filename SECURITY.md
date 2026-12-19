@@ -124,7 +124,8 @@ use in regulated environments.
 
 `scripts/release.sh` codesigns the macOS binary when
 `APPLE_SIGNING_IDENTITY` is set (Developer ID Application
-certificate), with hardened runtime and timestamp. Set
+certificate), with hardened runtime and timestamp; this path is
+wired but untested without a cert. Set
 `NOTARY_PROFILE` (a `notarytool` keychain profile) or
 `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`
 (app-specific password) to also notarize. Bare binaries

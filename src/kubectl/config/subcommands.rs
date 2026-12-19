@@ -139,14 +139,22 @@ pub(crate) fn config_cmd_view(
                             .get(file_key)
                             .and_then(|v| v.as_str().map(|s| s.to_string()))
                         {
-                            let bytes = std::fs::read(&file).or_else(|_| {
-                                dirs.iter()
-                                    .find_map(|d| std::fs::read(d.join(&file)).ok())
-                                    .ok_or_else(|| {
-                                        std::io::Error::from(std::io::ErrorKind::NotFound)
-                                    })
+                            // Capped: cert/key files are small; a
+                            // kubeconfig pointing at a huge file
+                            // must not OOM `config view --flatten`.
+                            let bytes = crate::fsutil::read_bytes_capped(
+                                std::path::Path::new(&file),
+                                4 * 1024 * 1024,
+                            )
+                            .or_else(|| {
+                                dirs.iter().find_map(|d| {
+                                    crate::fsutil::read_bytes_capped(
+                                        &d.join(&file),
+                                        4 * 1024 * 1024,
+                                    )
+                                })
                             });
-                            if let Ok(bytes) = bytes {
+                            if let Some(bytes) = bytes {
                                 map.remove(file_key);
                                 map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
                             }
@@ -177,7 +185,11 @@ pub(crate) fn config_cmd_view(
         }
         Some(o) if o.starts_with("jsonpath-as-json=") => {
             let expr = o.trim_start_matches("jsonpath-as-json=");
-            println!("{}", jsonpath(expr, &view).join(" "));
+            println!("{}", json!(jsonpath(expr, &view)));
+        }
+        Some(o) if o.starts_with("go-template=") => {
+            let template = o.trim_start_matches("go-template=");
+            print!("{}", go_template(template, &view)?);
         }
         _ => print!("{}", crate::yaml::to_string(&view)?),
     }
@@ -190,9 +202,10 @@ pub(crate) fn config_cmd_get_contexts(
     _save_path: &str,
     _path: &str,
 ) -> Result<()> {
-    if let Some(name) = opts.rest.get(1) {
-        if opts.rest.len() > 2 {
-            bail!("error: unexpected argument \"{}\"", opts.rest[2]);
+    let pos = positionals(&opts.rest);
+    if let Some(name) = pos.get(1) {
+        if pos.len() > 2 {
+            bail!("error: unexpected argument \"{}\"", pos[2]);
         }
         if !config_entry_exists(config, "contexts", name) {
             bail!("error: no context exists with the name \"{name}\"");
@@ -292,11 +305,7 @@ pub(crate) fn config_cmd_set_context(
             .unwrap_or("")
             .to_string()
     } else {
-        opts.rest
-            .get(1)
-            .filter(|s| !s.starts_with('-'))
-            .cloned()
-            .unwrap_or_default()
+        positionals(&opts.rest).get(1).cloned().unwrap_or_default()
     };
     if name.is_empty() {
         bail!("error: you must specify a context name or --current");
@@ -354,7 +363,7 @@ pub(crate) fn config_cmd_set_cluster(
     _path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
-    let name = opts.rest.get(1).cloned().unwrap_or_default();
+    let name = positionals(&opts.rest).get(1).cloned().unwrap_or_default();
     if name.is_empty() || name.starts_with('-') {
         bail!("error: you must specify a cluster name");
     }
@@ -387,8 +396,12 @@ pub(crate) fn config_cmd_set_cluster(
         }
         if let Some(ca) = opts.flag("--certificate-authority") {
             if opts.has("--embed-certs") {
-                cluster["certificate-authority-data"] =
-                    Value::String(base64_encode(&std::fs::read(&ca)?));
+                let bytes =
+                    crate::fsutil::read_bytes_capped(std::path::Path::new(&ca), 4 * 1024 * 1024)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("error: reading certificate-authority {ca}")
+                        })?;
+                cluster["certificate-authority-data"] = Value::String(base64_encode(&bytes));
             } else {
                 cluster["certificate-authority"] = Value::String(ca);
             }
@@ -412,7 +425,7 @@ pub(crate) fn config_cmd_set_credentials(
     _path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
-    let name = opts.rest.get(1).cloned().unwrap_or_default();
+    let name = positionals(&opts.rest).get(1).cloned().unwrap_or_default();
     if name.is_empty() || name.starts_with('-') {
         bail!("error: you must specify a user name");
     }

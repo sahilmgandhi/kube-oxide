@@ -105,34 +105,25 @@ impl Renderer {
             }
             "typeIs" | "typeIsLike" => Ok(Value::Bool({
                 let want = value_to_string(&arg(0));
-                let got = match &last {
-                    Value::Object(_) => "map[string]interface {}",
-                    Value::Array(_) => "[]interface {}",
-                    Value::String(_) => "string",
-                    Value::Bool(_) => "bool",
-                    Value::Number(n) if n.is_i64() || n.is_u64() => "int64",
-                    Value::Number(_) => "float64",
-                    Value::Null => "<nil>",
-                };
+                let got = go_type_name(&last);
                 want == got
                     || (head == "typeIsLike"
                         && (want.starts_with("map") && last.is_object()
                             || want.starts_with("[]") && last.is_array()))
                     || want == "map" && last.is_object()
                     || want == "slice" && last.is_array()
+                    // See typeOf: int literals/len are "int" in
+                    // Helm but indistinguishable from int64 here.
+                    || want == "int" && got == "int64"
             })),
-            "typeOf" => Ok(Value::String(
-                match &last {
-                    Value::Object(_) => "map[string]interface {}",
-                    Value::Array(_) => "[]interface {}",
-                    Value::String(_) => "string",
-                    Value::Bool(_) => "bool",
-                    Value::Number(n) if n.is_i64() || n.is_u64() => "int64",
-                    Value::Number(_) => "float64",
-                    Value::Null => "<nil>",
-                }
-                .into(),
-            )),
+            // Integers report int64: chart values and Sprig
+            // arithmetic are int64 in Helm, and Value cannot
+            // distinguish them from Go template int literals /
+            // len results (which Helm calls "int"). Reporting
+            // "int" instead would break the common
+            // `typeIs "int64" .Values.x` chart check, so the
+            // literal/len case stays a documented deviation.
+            "typeOf" => Ok(Value::String(go_type_name(&last).into())),
             "prepend" | "mustPrepend" => {
                 let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
                     (last.clone(), arg(0))
@@ -146,36 +137,66 @@ impl Renderer {
                 Ok(Value::Array(out))
             }
             "slice" | "mustSlice" => {
-                // `slice $list 1 3` and `$list | slice 1 3`.
-                let (list, indices): (Value, Vec<Value>) =
-                    if eff_args.first().is_some_and(Value::is_array) {
-                        (eff_args[0].clone(), eff_args[1..].to_vec())
-                    } else if eff_args.last().is_some_and(Value::is_array) {
-                        (
-                            eff_args[eff_args.len() - 1].clone(),
-                            eff_args[..eff_args.len() - 1].to_vec(),
-                        )
-                    } else {
-                        (Value::Null, Vec::new())
+                // Go builtin `slice item [low [high [max]]]` and
+                // the pipeline form `$list | slice 1 3` (piped
+                // value is the item, last argument). Bounds are
+                // NOT clamped: out-of-range is an execution error
+                // in Helm, and clamping hid off-by-one chart bugs.
+                let (item, indices): (Value, Vec<Value>) = if let Some(piped_value) = piped {
+                    (piped_value.clone(), args.to_vec())
+                } else if let Some((first, rest)) = args.split_first() {
+                    (first.clone(), rest.to_vec())
+                } else {
+                    bail!("error: slice requires an item argument");
+                };
+                if indices.len() > 3 {
+                    bail!("error: too many slice indexes: {}", indices.len());
+                }
+                let len = match &item {
+                    Value::Array(items) => items.len(),
+                    Value::String(text) => text.len(),
+                    other => bail!("error: can't slice item of type {}", go_type_name(other)),
+                };
+                let mut bounds = Vec::new();
+                for index in &indices {
+                    let Some(n) = index
+                        .as_i64()
+                        .or_else(|| index.as_u64().and_then(|n| i64::try_from(n).ok()))
+                    else {
+                        bail!(
+                            "error: slice index must be an integer, got {}",
+                            go_type_name(index)
+                        );
                     };
-                let items = list.as_array().cloned().unwrap_or_default();
-                let start = indices
-                    .first()
-                    .map(to_i64_cast)
-                    .unwrap_or(0)
-                    .clamp(0, items.len() as i64) as usize;
-                let end = indices
-                    .get(1)
-                    .map(to_i64_cast)
-                    .map(|e| e.clamp(0, items.len() as i64) as usize)
-                    .unwrap_or(items.len());
-                Ok(Value::Array(
-                    items
-                        .into_iter()
-                        .skip(start)
-                        .take(end.saturating_sub(start))
-                        .collect(),
-                ))
+                    bounds.push(n);
+                }
+                let low = bounds.first().copied().unwrap_or(0);
+                let high = bounds.get(1).copied().unwrap_or(len as i64);
+                let max = bounds.get(2).copied();
+                if low < 0 || high < low || high > len as i64 {
+                    bail!("error: slice bounds out of range [{low}:{high}] with length {len}");
+                }
+                if let Some(max) = max
+                    && (max < high || max > len as i64)
+                {
+                    bail!("error: slice bounds out of range [:{high}:{max}] with length {len}");
+                }
+                let (low, high) = (low as usize, high as usize);
+                match item {
+                    Value::Array(items) => Ok(Value::Array(items[low..high].to_vec())),
+                    Value::String(text) => {
+                        // Go slices bytes; a split UTF-8 sequence
+                        // cannot be represented, so error instead
+                        // of panicking or lossy-replacing.
+                        match text.get(low..high) {
+                            Some(part) => Ok(Value::String(part.to_string())),
+                            None => {
+                                bail!("error: slice bounds [{low}:{high}] split a UTF-8 character")
+                            }
+                        }
+                    }
+                    _ => unreachable!("item type checked above"),
+                }
             }
             "chunk" | "mustChunk" => {
                 let size = (arg(0).as_u64().unwrap_or(1) as usize).max(1);
@@ -798,44 +819,76 @@ impl Renderer {
                     .trim_matches(|c| value_to_string(&arg(0)).contains(c))
                     .to_string(),
             )),
-            "len" => Ok(json!(match &last {
-                Value::Array(a) => a.len(),
-                Value::Object(o) => o.len(),
-                Value::String(s) => s.len(),
-                _ => 0,
-            })),
+            // Go builtin len: string (bytes), slice, map only.
+            // `len 5` / `len .Values.missing` error in Helm
+            // instead of reading as 0.
+            "len" => {
+                if args.len() + usize::from(piped.is_some()) != 1 {
+                    bail!("error: len requires exactly one argument");
+                }
+                match &last {
+                    Value::Array(a) => Ok(json!(a.len())),
+                    Value::Object(o) => Ok(json!(o.len())),
+                    Value::String(s) => Ok(json!(s.len())),
+                    other => bail!("error: len of type {}", go_type_name(other)),
+                }
+            }
             "eq" => {
-                // Go: eq arg1 arg2... (piped value is last).
+                // Go: eq arg1 arg2... (piped value is last);
+                // arg1 is compared against each candidate, and
+                // incompatible kinds error (see eq_checked).
                 let candidates: Vec<&Value> = args.iter().chain(piped.iter()).collect();
-                Ok(Value::Bool(
-                    candidates.len() >= 2
-                        && candidates[1..]
-                            .iter()
-                            .any(|c| values_equal(candidates[0], c)),
-                ))
+                if candidates.len() < 2 {
+                    bail!("error: missing argument for eq");
+                }
+                let mut equal = false;
+                for candidate in &candidates[1..] {
+                    if eq_checked(candidates[0], candidate)? {
+                        equal = true;
+                        break;
+                    }
+                }
+                Ok(Value::Bool(equal))
             }
             "ne" => {
                 let candidates: Vec<&Value> = args.iter().chain(piped.iter()).collect();
-                Ok(Value::Bool(
-                    candidates.len() >= 2 && !values_equal(candidates[0], candidates[1]),
-                ))
+                if candidates.len() != 2 {
+                    bail!("error: ne requires exactly two arguments");
+                }
+                Ok(Value::Bool(!eq_checked(candidates[0], candidates[1])?))
             }
-            "not" => Ok(Value::Bool(!truthy(&last))),
+            "not" => {
+                if args.len() + usize::from(piped.is_some()) != 1 {
+                    bail!("error: not requires exactly one argument");
+                }
+                Ok(Value::Bool(!truthy(&last)))
+            }
             // Go: `and` returns its first empty argument (or the
             // last), `or` its first non-empty argument (or the
-            // last); the piped value is the final argument.
-            "and" => Ok(args
-                .iter()
-                .chain(piped.iter())
-                .find(|a| !truthy(a))
-                .cloned()
-                .unwrap_or_else(|| last.clone())),
-            "or" => Ok(args
-                .iter()
-                .chain(piped.iter())
-                .find(|a| truthy(a))
-                .cloned()
-                .unwrap_or_else(|| last.clone())),
+            // last); the piped value is the final argument. Both
+            // require at least one argument.
+            "and" => {
+                if args.is_empty() && piped.is_none() {
+                    bail!("error: missing argument for and");
+                }
+                Ok(args
+                    .iter()
+                    .chain(piped.iter())
+                    .find(|a| !truthy(a))
+                    .cloned()
+                    .unwrap_or_else(|| last.clone()))
+            }
+            "or" => {
+                if args.is_empty() && piped.is_none() {
+                    bail!("error: missing argument for or");
+                }
+                Ok(args
+                    .iter()
+                    .chain(piped.iter())
+                    .find(|a| truthy(a))
+                    .cloned()
+                    .unwrap_or_else(|| last.clone()))
+            }
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
                 let inner_ctx = if args.len() > 1 {

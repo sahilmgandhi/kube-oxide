@@ -31,22 +31,17 @@ pub(crate) struct CallArgs<'a> {
     pub root: &'a Value,
 }
 pub(crate) use crypto::decode_release_payload;
-#[allow(unused_imports)]
 pub(crate) use crypto::*;
 #[allow(unused_imports)]
 pub(crate) use eval::*;
 #[allow(unused_imports)]
 pub(crate) use eval_extra::*;
-#[allow(unused_imports)]
 pub(crate) use funcs::*;
 #[allow(unused_imports)]
 pub(crate) use oci::*;
 pub(crate) use oci::{OciOpts, load_oci_chart};
-#[allow(unused_imports)]
 pub(crate) use parse::*;
-#[allow(unused_imports)]
 pub(crate) use render::*;
-#[allow(unused_imports)]
 pub(crate) use vars::*;
 
 #[derive(Debug, Clone, Default)]
@@ -948,6 +943,9 @@ pub struct Renderer {
     /// Rc: handing the root to each template file is a refcount
     /// bump, not a deep clone of the whole values tree.
     root_override: std::cell::RefCell<Option<Rc<Value>>>,
+    /// kubectl `-o go-template` prints `<no value>` for a missing
+    /// key (Go's default missingkey mode); Helm strips it to "".
+    pub(crate) missing_no_value: bool,
 }
 
 /// Is `subchart_name` disabled by a `condition:` (or `tags:`) entry
@@ -1028,6 +1026,7 @@ mod tests {
             parsed_files: BTreeMap::new(),
             ast_cache: Default::default(),
             root_override: Default::default(),
+            missing_no_value: false,
         };
         renderer.render(
             template,
@@ -1053,7 +1052,6 @@ mod tests {
             "{{ \"x\" | omit }}",
             "{{ pick }}",
             "{{ \"x\" | pick }}",
-            "{{ index }}",
         ] {
             assert!(render(template).is_ok(), "{template}");
         }
@@ -1846,20 +1844,17 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
             .unwrap(),
             "outer"
         );
-        // break/continue inside an included template or tpl must
-        // not truncate the caller (FLOW is per-template state).
-        assert_eq!(
+        // break/continue inside an included template or tpl is
+        // not inside the caller's range: Go rejects it when that
+        // template is parsed, rather than truncating the caller.
+        assert!(
             render_with_defines(
                 r#"{{- range list 1 2 }}{{ include "b" . }}{{ . }}{{ end }}"#,
                 &[("b", "{{ break }}")],
             )
-            .unwrap(),
-            "12"
+            .is_err()
         );
-        assert_eq!(
-            render(r#"{{ tpl "{{ break }}" . }}after"#).unwrap(),
-            "after"
-        );
+        assert!(render(r#"{{ tpl "{{ break }}" . }}after"#).is_err());
         // Recursive tpl and deeply nested blocks error, not abort
         // the process with a stack overflow.
         assert!(render(r#"{{ tpl .Values.self . }}"#).is_err());
@@ -1877,6 +1872,121 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
         assert!(semver_satisfies("!=1.2.3", "1.2.4"));
         assert!(semver_satisfies("1.2", "1.2.9"));
         assert!(!semver_satisfies("1.2", "1.3.0"));
+    }
+
+    #[test]
+    fn go_template_strictness_regressions() {
+        // Deep missing key: final missing is nil (missingkey=zero),
+        // traversing through it errors like Helm.
+        assert_eq!(render(r#"{{ .Values.missing }}"#).unwrap(), "");
+        assert_eq!(
+            render(r#"{{ .Values.missing | default "fallback" }}"#).unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            render(r#"{{- if .Values.missing }}a{{- else }}b{{- end }}"#).unwrap(),
+            "b"
+        );
+        let err = render(r#"{{ .Values.missing.deep }}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nil pointer evaluating"), "{err}");
+        assert!(render(r#"{{ .Values.d.missing.deep }}"#).is_err());
+        assert!(render(r#"{{ $.Values.missing.deep }}"#).is_err());
+        assert!(render(r#"{{- $d := dict }}{{- $d.missing.deep }}"#).is_err());
+        assert!(render(r#"{{ (dict).missing.deep }}"#).is_err());
+        assert_eq!(render(r#"{{ (dict).missing }}"#).unwrap(), "");
+        // Field on a scalar errors; existing deep paths still work.
+        assert!(render(r#"{{ .Values.d.a.deep }}"#).is_err());
+        assert_eq!(render(r#"{{ .Values.d.a }}"#).unwrap(), "1");
+        // eq/ne: incompatible kinds error, nil comparison stays usable.
+        assert!(render(r#"{{ eq 1 "1" }}"#).is_err());
+        assert!(render(r#"{{ ne 1 "1" }}"#).is_err());
+        assert!(render(r#"{{ eq true "true" }}"#).is_err());
+        assert!(render(r#"{{ eq (dict) (dict) }}"#).is_err());
+        assert_eq!(
+            render(r#"{{ eq 1 1.0 }} {{ eq "a" "a" }}"#).unwrap(),
+            "true true"
+        );
+        assert_eq!(
+            render(r#"{{ eq .Values.missing nil }} {{ eq .Values.d nil }}"#).unwrap(),
+            "true false"
+        );
+        // len: only string/slice/map.
+        assert!(render(r#"{{ len 5 }}"#).is_err());
+        assert!(render(r#"{{ len .Values.missing }}"#).is_err());
+        assert!(render(r#"{{ len true }}"#).is_err());
+        assert_eq!(
+            render(r#"{{ len "abc" }} {{ len .Values.items }} {{ len .Values.d }}"#).unwrap(),
+            "3 2 1"
+        );
+        // slice: bounds are errors, not clamped; strings slice too.
+        assert!(
+            render(r#"{{ list 1 2 3 | slice 1 99 | toJson }}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("slice bounds out of range")
+        );
+        assert!(render(r#"{{ slice (list 1 2 3) -1 }}"#).is_err());
+        assert!(render(r#"{{ slice (list 1 2 3) 2 1 }}"#).is_err());
+        assert!(render(r#"{{ slice (list 1 2 3) "1" }}"#).is_err());
+        assert!(render(r#"{{ slice 5 1 }}"#).is_err());
+        assert_eq!(
+            render(r#"{{ slice (list 1 2 3) 1 }} {{ slice "hello" 1 3 }}"#).unwrap(),
+            "[2 3] el"
+        );
+        // printf verbs do not coerce mismatched types.
+        assert_eq!(render(r#"{{ printf "%d" "5" }}"#).unwrap(), "%!d(string=5)");
+        assert_eq!(render(r#"{{ printf "%s" 5 }}"#).unwrap(), "%!s(int64=5)");
+        assert_eq!(
+            render(r#"{{ printf "%f" "1.5" }}"#).unwrap(),
+            "%!f(string=1.5)"
+        );
+        assert_eq!(
+            render(r#"{{ printf "%t" "true" }}"#).unwrap(),
+            "%!t(string=true)"
+        );
+        assert_eq!(
+            render(r#"{{ printf "%d" 1.5 }}"#).unwrap(),
+            "%!d(float64=1.5)"
+        );
+        assert!(render(r#"{{ printf 5 }}"#).is_err());
+        // Correctly typed printf is unchanged.
+        assert_eq!(
+            render(r#"{{ printf "%s-%d-%.1f-%t" "web" 3 1.5 true }}"#).unwrap(),
+            "web-3-1.5-true"
+        );
+        // typeOf: values/arithmetic integers are int64 (see the
+        // documented int-literal deviation in eval_extra).
+        assert_eq!(render(r#"{{ typeOf .Values.d.a }}"#).unwrap(), "int64");
+        assert_eq!(render(r#"{{ typeOf 1.5 }}"#).unwrap(), "float64");
+        assert_eq!(render(r#"{{ typeIs "int" 1 }}"#).unwrap(), "true");
+        // break/continue outside a range and assignment to an
+        // undeclared variable are Go parse errors, not no-ops.
+        assert!(render(r#"{{ break }}"#).is_err());
+        assert!(render(r#"{{ continue }}"#).is_err());
+        assert!(render(r#"{{ if true }}{{ break }}{{ end }}"#).is_err());
+        assert_eq!(
+            render(r#"{{ range .Values.items }}{{ break }}{{ .name }}{{ end }}done"#).unwrap(),
+            "done"
+        );
+        assert!(render(r#"{{ $x = 2 }}"#).is_err());
+        assert_eq!(render(r#"{{ $x := 1 }}{{ $x = 2 }}{{ $x }}"#).unwrap(), "2");
+        // Builtin arity: extra/missing arguments error, not
+        // silently ignored; no a[0] indexing syntax.
+        for bad in [
+            r#"{{ len "a" "b" }}"#,
+            r#"{{ not 1 2 }}"#,
+            r#"{{ and }}"#,
+            r#"{{ or }}"#,
+            r#"{{ gt 1 }}"#,
+            r#"{{ gt 1 2 3 }}"#,
+            r#"{{ index }}"#,
+            r#"{{ .Values.items[0] }}"#,
+        ] {
+            assert!(render(bad).is_err(), "{bad}");
+        }
+        assert_eq!(render(r#"{{ and 1 2 }} {{ or 0 3 }}"#).unwrap(), "2 3");
     }
 
     #[test]

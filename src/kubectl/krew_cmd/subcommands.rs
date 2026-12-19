@@ -614,6 +614,111 @@ async fn run_git(args: &[&str], watch_dir: &std::path::Path) -> Result<std::proc
     run_git_capped(args, watch_dir, MAX_KREW_INDEX_BYTES).await
 }
 
+/// Refuse any symlink under `.git`, plus `commondir` /
+/// `objects/info/alternates` indirection: git writes FETCH_HEAD,
+/// refs, objects, and the index through these paths, so a
+/// planted link (config/index/HEAD were checked before; the
+/// rest were not) redirects writes outside the index repo.
+/// A plain clone's `.git` contains no symlinks.
+fn check_git_dir_no_indirection(repo: &std::path::Path, git_dir: &std::path::Path) -> Result<()> {
+    for name in ["commondir", "objects/info/alternates", "info/grafts"] {
+        if std::fs::symlink_metadata(git_dir.join(name)).is_ok() {
+            bail!(
+                "error: refusing to pull krew index at {}: .git/{name} indirection is not allowed",
+                repo.display()
+            );
+        }
+    }
+    let mut stack = vec![git_dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(children) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in children.flatten() {
+            seen += 1;
+            if seen > 1_000_000 {
+                bail!(
+                    "error: refusing to pull krew index at {}: .git has too many entries",
+                    repo.display()
+                );
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                bail!(
+                    "error: refusing to pull krew index at {}: .git/{} is a symlink",
+                    repo.display(),
+                    entry
+                        .path()
+                        .strip_prefix(git_dir)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse skip-worktree / assume-unchanged index entries: pull
+/// silently never updates those files, pinning a stale (possibly
+/// planted) plugin manifest while reporting success.
+async fn check_no_skip_worktree(repo: &std::path::Path, overrides: &[String]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(git_args_with(
+        &["-C", &repo.to_string_lossy(), "ls-files", "-v", "-z"],
+        overrides,
+    ))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    harden_git_env(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let read = async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok::<_, std::io::Error>(bytes)
+    };
+    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
+        Ok(Ok(bytes)) if bytes.len() <= 16 * 1024 * 1024 => bytes,
+        _ => {
+            let _ = child.kill().await;
+            bail!("error: refusing to pull krew index: cannot inspect its index entries");
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
+        Ok(Ok(status)) if status.success() => {}
+        _ => {
+            let _ = child.kill().await;
+            bail!("error: refusing to pull krew index: cannot inspect its index entries");
+        }
+    }
+    // `ls-files -v` tags: 'S' = skip-worktree, lowercase =
+    // assume-unchanged (e.g. 'h'); 'H' is the normal cached tag.
+    if bytes
+        .split(|b| *b == 0)
+        .filter(|entry| entry.len() > 2)
+        .any(|entry| entry[0] == b'S' || entry[0].is_ascii_lowercase())
+    {
+        bail!(
+            "error: refusing to pull krew index at {}: skip-worktree/assume-unchanged entries pin stale files",
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
 async fn run_git_capped(
     args: &[&str],
     watch_dir: &std::path::Path,
@@ -653,19 +758,7 @@ async fn run_git_capped(
                 repo.display()
             );
         }
-        // Symlinked config/index/HEAD would redirect git's
-        // writes outside the index repo.
-        for name in ["config", "index", "HEAD"] {
-            if std::fs::symlink_metadata(git_dir.join(name))
-                .map(|meta| meta.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                bail!(
-                    "error: refusing to pull krew index at {}: .git/{name} is a symlink",
-                    repo.display()
-                );
-            }
-        }
+        check_git_dir_no_indirection(repo, &git_dir)?;
     }
     // Enumerate the effective config and neutralize every
     // named driver/helper it contains (see git_config_overrides).
@@ -677,6 +770,9 @@ async fn run_git_capped(
             .map(|repo| repo.to_string_lossy().to_string())
             .as_deref(),
     )?;
+    if let Some(repo) = &repo {
+        check_no_skip_worktree(repo, &overrides).await?;
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(git_args_with(args, &overrides)).kill_on_drop(true);
     harden_git_env(&mut cmd);
@@ -1755,6 +1851,112 @@ mod tests {
             !marker.exists(),
             "planted filter/diff/merge driver executed during pull"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pull_refuses_git_symlinks_and_skip_worktree() {
+        // A symlinked .git/FETCH_HEAD (or objects/refs/...) would
+        // redirect git's writes outside the index repo, and a
+        // skip-worktree index entry pins a stale manifest that
+        // pull silently never updates. Both must refuse.
+        let root = crate::fsutil::private_temp_dir("krew-planted-git").unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+        };
+        let Ok(out) = git(&["init", "-q", "-b", "main", src.to_str().unwrap()]) else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        std::fs::write(src.join("a.yaml"), "v1\n").unwrap();
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "add", "."])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "commit", "-qm", "v1"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let status = run_git(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--no-recurse-submodules",
+                "--template=",
+                "--",
+                src.to_str().unwrap(),
+                dst.to_str().unwrap(),
+            ],
+            &dst,
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        std::fs::write(src.join("a.yaml"), "v2\n").unwrap();
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "commit", "-qam", "v2"])
+                .unwrap()
+                .status
+                .success()
+        );
+        // Plant both: skip-worktree on the manifest and a
+        // symlinked FETCH_HEAD pointing outside the repo.
+        assert!(
+            git(&[
+                "-C",
+                dst.to_str().unwrap(),
+                "update-index",
+                "--skip-worktree",
+                "a.yaml"
+            ])
+            .unwrap()
+            .status
+            .success()
+        );
+        let victim = root.path().join("victim");
+        std::fs::write(&victim, "original\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dst.join(".git/FETCH_HEAD")).unwrap();
+        let pull = |dst: &std::path::Path| {
+            let dst = dst.to_path_buf();
+            async move {
+                run_git(
+                    &[
+                        "-C",
+                        dst.to_str().unwrap(),
+                        "pull",
+                        "--ff-only",
+                        "--no-recurse-submodules",
+                    ],
+                    &dst,
+                )
+                .await
+            }
+        };
+        let err = pull(&dst).await.unwrap_err().to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
+        std::fs::remove_file(dst.join(".git/FETCH_HEAD")).unwrap();
+        let err = pull(&dst).await.unwrap_err().to_string();
+        assert!(err.contains("skip-worktree"), "{err}");
+        assert_eq!(std::fs::read_to_string(dst.join("a.yaml")).unwrap(), "v1\n");
     }
 
     #[test]

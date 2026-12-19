@@ -13,11 +13,7 @@ use crate::resource::{columns_for, now_unix, obj_name, row_for, row_health};
 
 thread_local! {
     static PALETTE: std::cell::Cell<crate::config::Palette> =
-        const { std::cell::Cell::new(crate::config::Palette {
-            fg: (255, 255, 255), bg: (0, 0, 0), accent: (0, 255, 255),
-            dim: (128, 128, 128), good: (0, 255, 0), warn: (255, 255, 0),
-            bad: (255, 0, 0),
-        }) };
+        const { std::cell::Cell::new(crate::config::Palette::DEFAULT) };
 }
 
 /// Truecolor support: COLORTERM, known modern terminals (Ghostty/
@@ -149,6 +145,28 @@ pub fn clean_text(text: &str) -> String {
 /// `clean_text` per line, preserving newlines (descriptions).
 pub fn clean_lines(text: &str) -> String {
     text.lines().map(clean_text).collect::<Vec<_>>().join("\n")
+}
+
+/// Raw cluster/chart-controlled text for stdout (pod logs, helm
+/// show/get output, jsonpath values): strip terminal escapes
+/// when stdout is a terminal, pass bytes through unchanged when
+/// piped/redirected so scripts see the exact value.
+pub fn clean_for_terminal(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::io::IsTerminal;
+    clean_for_terminal_if(text, std::io::stdout().is_terminal())
+}
+
+fn clean_for_terminal_if(text: &str, tty: bool) -> std::borrow::Cow<'_, str> {
+    if tty {
+        std::borrow::Cow::Owned(
+            text.split('\n')
+                .map(clean_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -891,6 +909,17 @@ mod tests {
         // invisible spoofing carriers too.
         let cleaned = clean_text("a\u{e0041}\u{2028}\u{3164}\u{034f}b");
         assert_eq!(cleaned.chars().filter(|c| *c == '\u{fffd}').count(), 4);
+        // Raw multi-line output (logs, chart readme/manifest):
+        // cleaned only for a terminal, byte-identical when piped
+        // so scripts extracting values are unaffected.
+        let raw = "log \x1b]52;c;AAAA\x07 line\nsecond\r\n";
+        assert_eq!(clean_for_terminal_if(raw, false), raw);
+        let cleaned = clean_for_terminal_if(raw, true);
+        assert!(
+            !cleaned.contains('\x1b') && !cleaned.contains('\x07'),
+            "{cleaned:?}"
+        );
+        assert!(cleaned.ends_with('\n'), "{cleaned:?}");
     }
 
     #[test]

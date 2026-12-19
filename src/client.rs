@@ -2034,14 +2034,30 @@ fn discovery_cache_fresh(fetched_at: u64, now: u64) -> bool {
     fetched_at <= now && now - fetched_at < DISCOVERY_CACHE_TTL_SECS
 }
 
+/// Cache base dir, absolute paths only: a relative HOME or
+/// KUBE_OXIDE_CACHE_DIR would resolve inside the cwd, where an
+/// untrusted checkout can plant `.kube/cache/discovery/...`
+/// entries (the filename/checksum are predictable, so the
+/// private-mode read check is the only thing keeping a planted
+/// mapping out — do not hand it a plantable location either).
+fn discovery_cache_base(
+    cache_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = cache_dir.filter(|d| !d.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        return dir.is_absolute().then_some(dir);
+    }
+    let home = std::path::PathBuf::from(home?);
+    home.is_absolute()
+        .then(|| home.join(".kube/cache/discovery"))
+}
+
 fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::PathBuf> {
-    let base = match std::env::var_os("KUBE_OXIDE_CACHE_DIR") {
-        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
-        _ => {
-            let home = std::env::var_os("HOME")?;
-            std::path::PathBuf::from(home).join(".kube/cache/discovery")
-        }
-    };
+    let base = discovery_cache_base(
+        std::env::var_os("KUBE_OXIDE_CACHE_DIR"),
+        std::env::var_os("HOME"),
+    )?;
     Some(base.join(discovery_cache_filename(cluster_url, context)))
 }
 
@@ -2158,13 +2174,15 @@ fn write_discovery_cache(
 
 /// Read the cache file without following a symlink at the final
 /// component, with a size cap, and only if neither the file nor
-/// its directory is group/other-writable (i.e. replaceable or
-/// editable by another local user). Any doubt is a cache miss.
+/// its directory grants group/other any access. Our writer only
+/// leaves 0o700/0o600, so a looser mode (e.g. a planted 0o644
+/// file in a 0o755 dir, checksum recomputed — it is unkeyed)
+/// was not written by us for this user. Any doubt is a miss.
 fn read_discovery_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::Read;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let meta = std::fs::symlink_metadata(parent).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() || !not_group_other_writable(&meta) {
+        if meta.file_type().is_symlink() || !meta.is_dir() || !is_private_mode(&meta) {
             return None;
         }
     }
@@ -2191,8 +2209,7 @@ fn read_discovery_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     }
     let file = options.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > DISCOVERY_CACHE_MAX_BYTES || !not_group_other_writable(&meta)
-    {
+    if !meta.is_file() || meta.len() > DISCOVERY_CACHE_MAX_BYTES || !is_private_mode(&meta) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -2203,13 +2220,13 @@ fn read_discovery_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn not_group_other_writable(meta: &std::fs::Metadata) -> bool {
+fn is_private_mode(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o022 == 0
+    meta.permissions().mode() & 0o077 == 0
 }
 
 #[cfg(not(unix))]
-fn not_group_other_writable(_meta: &std::fs::Metadata) -> bool {
+fn is_private_mode(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
@@ -2564,6 +2581,24 @@ mod table_discovery_tests {
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(read_discovery_cache(&real, "https://example.com:6443", "ctx").is_none());
+        // Group/other-readable (the shape a planted file in a
+        // shared/world-readable dir has, checksum recomputed):
+        // our writer only ever leaves 0o700/0o600, so anything
+        // looser was not written by us for this user.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_discovery_cache(&real, "https://example.com:6443", "ctx").is_none());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_discovery_cache(&real, "https://example.com:6443", "ctx").is_none());
+        // A relative HOME/cache dir would resolve inside the cwd
+        // (an untrusted checkout can plant .kube/cache there).
+        assert!(discovery_cache_base(None, Some("relative/home".into())).is_none());
+        assert!(discovery_cache_base(None, Some("".into())).is_none());
+        assert!(discovery_cache_base(Some("relative/cache".into()), None).is_none());
+        assert_eq!(
+            discovery_cache_base(None, Some("/home/u".into())),
+            Some(std::path::PathBuf::from("/home/u/.kube/cache/discovery"))
+        );
         // Writer refuses a symlinked cache directory outright.
         let target_dir = dir.path().join("target");
         std::fs::create_dir(&target_dir).unwrap();

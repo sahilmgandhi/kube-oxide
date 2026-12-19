@@ -853,7 +853,7 @@ mod tests {
         assert!(parse("rollout", &["bogus", "deploy/x"]).is_err());
         // Valid forms still parse: attached, combined, inline, globals.
         assert!(parse("logs", &["pod", "-cfoo", "--tail=5", "-pf"]).is_ok());
-        assert!(parse("exec", &["pod", "-it", "-c", "main"]).is_ok());
+        assert!(parse("exec", &["pod", "-it", "-c", "main", "--", "sh"]).is_ok());
         assert!(
             parse(
                 "helm",
@@ -1031,7 +1031,7 @@ mod tests {
             vec!["a\n", "b\n"]
         );
         assert_eq!(
-            go_template("{{index .metadata.annotations \"note\"}}", &obj),
+            go_template("{{index .metadata.annotations \"note\"}}", &obj).unwrap(),
             "hi"
         );
     }
@@ -1052,9 +1052,9 @@ mod tests {
             .collect();
         let opts = parse_args_for("exec", &args[1..]).unwrap();
         assert_eq!(opts.after_dashdash, vec!["grep", "-n", "x"]);
-        let args: Vec<String> = vec!["--color=false".into()];
+        let args: Vec<String> = vec!["pods".into(), "--color=false".into()];
         assert!(!parse_args_for("get", &args).unwrap().color);
-        let args: Vec<String> = vec!["--color".into()];
+        let args: Vec<String> = vec!["pods".into(), "--color".into()];
         assert!(parse_args_for("get", &args).unwrap().color);
         for (args, want) in [
             (vec!["--color=never"], false),
@@ -1062,10 +1062,12 @@ mod tests {
             (vec!["--color", "never"], false),
             (vec!["--color", "always"], true),
         ] {
-            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let mut full: Vec<String> = vec!["pods".into()];
+            full.extend(args.iter().map(|s| s.to_string()));
+            let args = full;
             let opts = parse_args_for("get", &args).unwrap();
             assert_eq!(opts.color, want, "{args:?}");
-            assert!(opts.rest.is_empty(), "{args:?}");
+            assert_eq!(opts.rest, ["pods"], "{args:?}");
         }
         assert!(parse_args_for("get", &["--color=bogus".into()]).is_err());
         let opts = parse_args_for("get", &["--show-managed-fields".into(), "pods".into()]).unwrap();

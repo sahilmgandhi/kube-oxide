@@ -5,21 +5,17 @@ use super::*;
 
 mod apply;
 mod cmd;
+mod extras;
 mod hooks;
 mod release;
 mod repo;
 mod subcommands;
-#[allow(unused_imports)]
 pub(crate) use apply::*;
-#[allow(unused_imports)]
 pub(crate) use cmd::*;
-#[allow(unused_imports)]
+pub(crate) use extras::*;
 pub(crate) use hooks::*;
-#[allow(unused_imports)]
 pub(crate) use release::*;
-#[allow(unused_imports)]
 pub(crate) use repo::*;
-#[allow(unused_imports)]
 pub(crate) use subcommands::*;
 
 #[cfg(test)]

@@ -664,8 +664,9 @@ mod tests {
         // No --timeout: kubectl default is no timeout, not 120s.
         let opts = parse_args_for("drain", &["node1".into()]).unwrap();
         assert_eq!(parse_timeout_flag(&opts, None).unwrap(), None);
-        let opts = parse_args_for("drain", &["node1".into(), "--timeout=banana".into()]).unwrap();
-        assert!(parse_timeout_flag(&opts, Some(120.0)).is_err());
+        // Invalid --timeout is a usage error at parse time,
+        // before any kubeconfig/cluster contact.
+        assert!(parse_args_for("drain", &["node1".into(), "--timeout=banana".into()]).is_err());
     }
 
     #[test]

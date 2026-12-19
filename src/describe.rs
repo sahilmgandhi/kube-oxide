@@ -97,84 +97,75 @@ pub(crate) fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&
     }
 }
 
+/// One YAML section from a JSON pointer into `obj`.
+fn pointer_section(lines: &mut Vec<String>, obj: &Value, title: &str, ptr: &str) {
+    yaml_section(lines, title, obj.pointer(ptr));
+}
+
+/// One scalar `Label: value` row (label padded to column 14),
+/// skipped when the pointer is missing or not a string.
+fn scalar_row(lines: &mut Vec<String>, obj: &Value, label: &str, ptr: &str) {
+    if let Some(value) = obj.pointer(ptr).and_then(Value::as_str) {
+        lines.push(format!("{label:<14}{}", clean(value)));
+    }
+}
+
 /// Per-kind describe sections (kubectl describe style highlights).
 pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     match def.gvr.resource.as_str() {
         "pods" => {
-            yaml_section(&mut lines, "Containers", obj.pointer("/spec/containers"));
-            yaml_section(
-                &mut lines,
-                "Init Containers",
-                obj.pointer("/spec/initContainers"),
-            );
-            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
-            yaml_section(&mut lines, "Volumes", obj.pointer("/spec/volumes"));
-            if let Some(node) = obj.pointer("/spec/nodeName").and_then(Value::as_str) {
-                lines.push(format!("Node:         {}", clean(node)));
-            }
-            if let Some(ip) = obj.pointer("/status/podIP").and_then(Value::as_str) {
-                lines.push(format!("IP:           {}", clean(ip)));
-            }
+            pointer_section(&mut lines, obj, "Containers", "/spec/containers");
+            pointer_section(&mut lines, obj, "Init Containers", "/spec/initContainers");
+            pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
+            pointer_section(&mut lines, obj, "Volumes", "/spec/volumes");
+            scalar_row(&mut lines, obj, "Node:", "/spec/nodeName");
+            scalar_row(&mut lines, obj, "IP:", "/status/podIP");
         }
         "services" => {
-            yaml_section(&mut lines, "Ports", obj.pointer("/spec/ports"));
-            yaml_section(&mut lines, "Selector", obj.pointer("/spec/selector"));
-            if let Some(ip) = obj.pointer("/spec/clusterIP").and_then(Value::as_str) {
-                lines.push(format!("ClusterIP:    {}", clean(ip)));
-            }
+            pointer_section(&mut lines, obj, "Ports", "/spec/ports");
+            pointer_section(&mut lines, obj, "Selector", "/spec/selector");
+            scalar_row(&mut lines, obj, "ClusterIP:", "/spec/clusterIP");
         }
         "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
-            yaml_section(&mut lines, "Strategy", obj.pointer("/spec/strategy"));
-            yaml_section(
+            pointer_section(&mut lines, obj, "Strategy", "/spec/strategy");
+            pointer_section(
                 &mut lines,
+                obj,
                 "Pod Template Containers",
-                obj.pointer("/spec/template/spec/containers"),
+                "/spec/template/spec/containers",
             );
-            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+            pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
         }
         "nodes" => {
-            yaml_section(&mut lines, "Capacity", obj.pointer("/status/capacity"));
-            yaml_section(
-                &mut lines,
-                "Allocatable",
-                obj.pointer("/status/allocatable"),
-            );
-            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
-            yaml_section(&mut lines, "Taints", obj.pointer("/spec/taints"));
-            yaml_section(&mut lines, "Addresses", obj.pointer("/status/addresses"));
+            pointer_section(&mut lines, obj, "Capacity", "/status/capacity");
+            pointer_section(&mut lines, obj, "Allocatable", "/status/allocatable");
+            pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
+            pointer_section(&mut lines, obj, "Taints", "/spec/taints");
+            pointer_section(&mut lines, obj, "Addresses", "/status/addresses");
         }
         "ingresses" => {
-            yaml_section(&mut lines, "Rules", obj.pointer("/spec/rules"));
-            yaml_section(&mut lines, "TLS", obj.pointer("/spec/tls"));
-            yaml_section(
-                &mut lines,
-                "Load Balancer",
-                obj.pointer("/status/loadBalancer"),
-            );
+            pointer_section(&mut lines, obj, "Rules", "/spec/rules");
+            pointer_section(&mut lines, obj, "TLS", "/spec/tls");
+            pointer_section(&mut lines, obj, "Load Balancer", "/status/loadBalancer");
         }
         "persistentvolumeclaims" | "persistentvolumes" => {
-            yaml_section(&mut lines, "Capacity", obj.pointer("/status/capacity"));
-            yaml_section(&mut lines, "Access Modes", obj.pointer("/spec/accessModes"));
-            yaml_section(
-                &mut lines,
-                "Storage Class",
-                obj.pointer("/spec/storageClassName"),
-            );
+            pointer_section(&mut lines, obj, "Capacity", "/status/capacity");
+            pointer_section(&mut lines, obj, "Access Modes", "/spec/accessModes");
+            pointer_section(&mut lines, obj, "Storage Class", "/spec/storageClassName");
         }
         "jobs" => {
-            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
-            yaml_section(
+            pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
+            pointer_section(
                 &mut lines,
+                obj,
                 "Pod Template Containers",
-                obj.pointer("/spec/template/spec/containers"),
+                "/spec/template/spec/containers",
             );
         }
         "cronjobs" => {
-            if let Some(schedule) = obj.pointer("/spec/schedule").and_then(Value::as_str) {
-                lines.push(format!("Schedule:     {}", clean(schedule)));
-            }
-            yaml_section(&mut lines, "Active Jobs", obj.pointer("/status/active"));
+            scalar_row(&mut lines, obj, "Schedule:", "/spec/schedule");
+            pointer_section(&mut lines, obj, "Active Jobs", "/status/active");
         }
         "secrets" | "configmaps" => {
             if let Some(data) = obj.get("data").and_then(Value::as_object) {
@@ -186,20 +177,16 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
             }
         }
         "roles" | "clusterroles" => {
-            yaml_section(&mut lines, "Rules", obj.get("rules"));
+            pointer_section(&mut lines, obj, "Rules", "/rules");
         }
         "rolebindings" | "clusterrolebindings" => {
-            yaml_section(&mut lines, "Role Ref", obj.get("roleRef"));
-            yaml_section(&mut lines, "Subjects", obj.get("subjects"));
+            pointer_section(&mut lines, obj, "Role Ref", "/roleRef");
+            pointer_section(&mut lines, obj, "Subjects", "/subjects");
         }
         "horizontalpodautoscalers" => {
-            yaml_section(
-                &mut lines,
-                "Scale Target",
-                obj.pointer("/spec/scaleTargetRef"),
-            );
-            yaml_section(&mut lines, "Metrics", obj.pointer("/spec/metrics"));
-            yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
+            pointer_section(&mut lines, obj, "Scale Target", "/spec/scaleTargetRef");
+            pointer_section(&mut lines, obj, "Metrics", "/spec/metrics");
+            pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
         }
         _ => {}
     }

@@ -1063,7 +1063,6 @@ pub struct CronJobSpec<'a> {
 pub struct CronJobStatus<'a> {
     /// Active job refs; only the count is displayed, and entries
     /// are counted even if malformed (old `.len()` behavior).
-    #[serde(default)]
     pub active: Vec<Value>,
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub last_schedule_time: Option<&'a str>,
@@ -1212,7 +1211,6 @@ pub struct ServiceAccount<'a> {
     #[serde(borrow, deserialize_with = "de_borrowed_struct_default")]
     pub metadata: ObjectMeta<'a>,
     /// Secret refs; only the count is displayed.
-    #[serde(default)]
     pub secrets: Vec<Value>,
 }
 parse_or_default!(ServiceAccount);
@@ -1375,7 +1373,6 @@ parse_or_default!(RoleBinding);
 #[serde(default)]
 pub struct K9sConfigFile {
     #[serde(
-        default,
         deserialize_with = "de_present_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1400,50 +1397,42 @@ impl K9sConfigFile {
 #[serde(rename_all = "camelCase", default)]
 pub struct K9sConfig {
     #[serde(
-        default,
         deserialize_with = "de_opt_f64",
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_rate: Option<f64>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub read_only: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub no_exit_on_ctrl_c: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub default_view: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string_list",
         skip_serializing_if = "Option::is_none"
     )]
     pub favorite_namespaces: Option<Vec<String>>,
     /// Extra resources for :workloads (k9s #4089).
     #[serde(
-        default,
         deserialize_with = "de_opt_string_list",
         skip_serializing_if = "Option::is_none"
     )]
     pub workloads: Option<Vec<String>>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub default_namespace: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1458,37 +1447,31 @@ pub struct K9sConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct K9sUi {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub skin: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub headless: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub logoless: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub crumbsless: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
     pub splashless: Option<bool>,
     #[serde(
-        default,
         deserialize_with = "de_opt_bool",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1503,7 +1486,6 @@ pub struct K9sUi {
 #[serde(default)]
 pub struct K9sAliasesFile {
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
@@ -1524,7 +1506,6 @@ impl K9sAliasesFile {
 #[serde(default)]
 pub struct K9sPluginsFile {
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
@@ -1543,19 +1524,19 @@ impl K9sPluginsFile {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct K9sPluginSpec {
-    #[serde(default, deserialize_with = "de_string_default")]
+    #[serde(deserialize_with = "de_string_default")]
     pub short_cut: String,
-    #[serde(default, deserialize_with = "de_string_default")]
+    #[serde(deserialize_with = "de_string_default")]
     pub description: String,
-    #[serde(default, deserialize_with = "de_string_list")]
+    #[serde(deserialize_with = "de_string_list")]
     pub scopes: Vec<String>,
-    #[serde(default, deserialize_with = "de_string_default")]
+    #[serde(deserialize_with = "de_string_default")]
     pub command: String,
-    #[serde(default, deserialize_with = "de_string_list")]
+    #[serde(deserialize_with = "de_string_list")]
     pub args: Vec<String>,
-    #[serde(default, deserialize_with = "de_bool_default")]
+    #[serde(deserialize_with = "de_bool_default")]
     pub background: bool,
-    #[serde(default, deserialize_with = "de_bool_default")]
+    #[serde(deserialize_with = "de_bool_default")]
     pub confirm: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -1566,7 +1547,6 @@ pub struct K9sPluginSpec {
 #[serde(default)]
 pub struct K9sHotkeysFile {
     #[serde(
-        default,
         rename = "hotKeys",
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
@@ -1574,7 +1554,6 @@ pub struct K9sHotkeysFile {
     )]
     pub hot_keys: Option<Vec<(String, K9sHotkeySpec)>>,
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
@@ -1596,14 +1575,13 @@ impl K9sHotkeysFile {
 #[serde(rename_all = "camelCase", default)]
 pub struct K9sHotkeySpec {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub short_cut: Option<String>,
-    #[serde(default, deserialize_with = "de_string_default")]
+    #[serde(deserialize_with = "de_string_default")]
     pub description: String,
-    #[serde(default, deserialize_with = "de_string_default")]
+    #[serde(deserialize_with = "de_string_default")]
     pub command: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -1614,7 +1592,6 @@ pub struct K9sHotkeySpec {
 #[serde(default)]
 pub struct K9sViewsFile {
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
@@ -1633,16 +1610,14 @@ impl K9sViewsFile {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct K9sViewSpec {
-    #[serde(default, deserialize_with = "de_string_list")]
+    #[serde(deserialize_with = "de_string_list")]
     pub columns: Vec<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub sort_column: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
@@ -1655,19 +1630,10 @@ pub struct K9sViewSpec {
 /// A view jump target: `{resource: deployments}`,
 /// `{command: pods}`, or a bare string.
 #[derive(Debug, Default, Clone, Serialize)]
-#[serde(default)]
 pub struct K9sJumpSpec {
-    #[serde(
-        default,
-        deserialize_with = "de_opt_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "de_opt_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// Bare-string form, captured when the entry is not a map.
     #[serde(skip)]
@@ -1690,9 +1656,9 @@ impl<'de> Deserialize<'de> for K9sJumpSpec {
                 #[derive(Deserialize, Default)]
                 #[serde(default)]
                 struct MapForm {
-                    #[serde(default, deserialize_with = "de_opt_string")]
+                    #[serde(deserialize_with = "de_opt_string")]
                     resource: Option<String>,
-                    #[serde(default, deserialize_with = "de_opt_string")]
+                    #[serde(deserialize_with = "de_opt_string")]
                     command: Option<String>,
                 }
                 let form: MapForm = serde_json::from_value(other).unwrap_or_default();
@@ -1752,37 +1718,31 @@ impl Default for K9sFastForwardsFile {
 #[serde(default)]
 pub struct K9sFastForwardSpec {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub namespace: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub pod: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub service: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub target: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_u64",
         skip_serializing_if = "Option::is_none"
     )]
     pub local: Option<u64>,
     #[serde(
-        default,
         deserialize_with = "de_opt_u64",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1798,14 +1758,12 @@ pub struct K9sFastForwardSpec {
 #[serde(default)]
 pub struct K9sKeybindingsFile {
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
         skip_serializing_if = "Option::is_none"
     )]
     pub views: Option<Vec<(String, K9sKeybindingView)>>,
     #[serde(
-        default,
         rename = "keyBindings",
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
@@ -1820,7 +1778,6 @@ pub struct K9sKeybindingsFile {
 #[serde(default)]
 pub struct K9sKeybindingView {
     #[serde(
-        default,
         rename = "keyBindings",
         deserialize_with = "de_opt_spec_map",
         serialize_with = "ser_opt_ordered_map",
@@ -1834,7 +1791,6 @@ pub struct K9sKeybindingView {
 /// One binding: `{key: ctrl-c}` / `{shortCut: ...}` or a bare
 /// key string (flat form). Null/wrong-typed reads as no key.
 #[derive(Debug, Default, Clone, Serialize)]
-#[serde(default)]
 pub struct K9sKeybindingSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -1859,9 +1815,9 @@ impl<'de> Deserialize<'de> for K9sKeybindingSpec {
                 #[derive(Deserialize, Default)]
                 #[serde(default)]
                 struct MapForm {
-                    #[serde(default, deserialize_with = "de_opt_string")]
+                    #[serde(deserialize_with = "de_opt_string")]
                     key: Option<String>,
-                    #[serde(default, rename = "shortCut", deserialize_with = "de_opt_string")]
+                    #[serde(rename = "shortCut", deserialize_with = "de_opt_string")]
                     short_cut: Option<String>,
                 }
                 let form: MapForm = serde_json::from_value(other).unwrap_or_default();
@@ -1891,7 +1847,6 @@ impl K9sKeybindingSpec {
 #[serde(default)]
 pub struct K9sSkinFile {
     #[serde(
-        default,
         deserialize_with = "de_present_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1917,7 +1872,6 @@ macro_rules! skin_section {
         pub struct $name {
             $(
                 #[serde(
-                    default,
                     rename = $rename,
                     deserialize_with = "de_opt_string",
                     skip_serializing_if = "Option::is_none"
@@ -1934,19 +1888,16 @@ macro_rules! skin_section {
 #[serde(default)]
 pub struct K9sSkin {
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub body: Option<SkinBody>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub info: Option<SkinInfo>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1967,19 +1918,16 @@ skin_section!(SkinInfo, (section_color, "sectionColor"));
 #[serde(default)]
 pub struct SkinFrame {
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub title: Option<SkinFrameTitle>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub menu: Option<SkinFrameMenu>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2009,98 +1957,80 @@ skin_section!(
 #[serde(default)]
 pub struct ChartMeta {
     #[serde(
-        default,
         rename = "apiVersion",
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub api_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub version: Option<String>,
     #[serde(
-        default,
         rename = "appVersion",
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub app_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
     #[serde(
-        default,
         rename = "type",
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub type_: Option<String>,
     #[serde(
-        default,
         rename = "kubeVersion",
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub kube_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub icon: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_chart_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub home: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub sources: Vec<String>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub keywords: Vec<String>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub maintainers: Vec<ChartMaintainer>,
     #[serde(
-        default,
         deserialize_with = "de_coerced_string_map",
         skip_serializing_if = "is_empty_map"
     )]
     pub annotations: BTreeMap<String, String>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub dependencies: Vec<ChartDependency>,
-    #[serde(
-        default,
-        deserialize_with = "de_bool_default",
-        skip_serializing_if = "is_false"
-    )]
+    #[serde(deserialize_with = "de_bool_default", skip_serializing_if = "is_false")]
     pub deprecated: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -2147,19 +2077,16 @@ impl ChartMeta {
 #[serde(default)]
 pub struct ChartMaintainer {
     #[serde(
-        default,
         deserialize_with = "de_opt_coerced_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_coerced_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub email: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_coerced_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2172,7 +2099,6 @@ pub struct ChartMaintainer {
 #[serde(default)]
 pub struct ChartDependency {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2180,41 +2106,32 @@ pub struct ChartDependency {
     /// Coerced (`version: 1.0` displays as written); null/absent
     /// displays empty, matching `value_to_string`.
     #[serde(
-        default,
         deserialize_with = "de_opt_coerced_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub repository: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub alias: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub condition: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub tags: Vec<String>,
     /// `import-values` entries are arbitrary chart data.
-    #[serde(
-        default,
-        rename = "import-values",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "import-values", skip_serializing_if = "Option::is_none")]
     pub import_values: Option<Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -2230,51 +2147,43 @@ pub struct ChartDependency {
 #[serde(default)]
 pub struct HelmRelease {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub namespace: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_u64",
         skip_serializing_if = "Option::is_none"
     )]
     pub version: Option<u64>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub info: Option<HelmReleaseInfo>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub chart: Option<HelmReleaseChart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Value>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub manifest: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub notes: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_spec_list",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2340,37 +2249,31 @@ impl HelmRelease {
 #[serde(default)]
 pub struct HelmReleaseInfo {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub status: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub first_deployed: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub last_deployed: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub deleted: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2383,13 +2286,12 @@ pub struct HelmReleaseInfo {
 #[serde(default)]
 pub struct HelmReleaseChart {
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
     pub metadata: Option<ChartMeta>,
     /// Chart default values: arbitrary user data.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -2400,41 +2302,35 @@ pub struct HelmReleaseChart {
 #[serde(default)]
 pub struct HelmHook {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub kind: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub path: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub manifest: Option<String>,
-    #[serde(default, deserialize_with = "de_string_list")]
+    #[serde(deserialize_with = "de_string_list")]
     pub events: Vec<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub last_run: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<i64>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -2448,21 +2344,19 @@ pub struct HelmHook {
 #[serde(default)]
 pub struct HelmRepositoriesFile {
     #[serde(
-        default,
         rename = "apiVersion",
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub api_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub generated: Option<String>,
     /// `repositories: null` / wrong-typed reads as empty (the
     /// old code had to special-case that before mutating, #66).
-    #[serde(default, deserialize_with = "de_spec_list")]
+    #[serde(deserialize_with = "de_spec_list")]
     pub repositories: Vec<HelmRepository>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -2484,13 +2378,11 @@ impl HelmRepositoriesFile {
 #[serde(default)]
 pub struct HelmRepository {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2504,19 +2396,17 @@ pub struct HelmRepository {
 #[serde(default)]
 pub struct HelmIndex {
     #[serde(
-        default,
         rename = "apiVersion",
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub api_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub generated: Option<String>,
-    #[serde(default, deserialize_with = "de_index_entries")]
+    #[serde(deserialize_with = "de_index_entries")]
     pub entries: BTreeMap<String, Vec<ChartIndexEntry>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -2543,44 +2433,37 @@ where
 #[serde(default)]
 pub struct ChartIndexEntry {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub version: Option<String>,
     #[serde(
-        default,
         rename = "appVersion",
         deserialize_with = "de_opt_coerced_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub app_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub urls: Vec<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub digest: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2598,32 +2481,27 @@ pub struct ChartIndexEntry {
 #[serde(default)]
 pub struct KrewPlugin {
     #[serde(
-        default,
         rename = "apiVersion",
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub api_version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub kind: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_struct_default",
         skip_serializing_if = "KrewMetadata::is_empty"
     )]
     pub metadata: KrewMetadata,
     #[serde(
-        default,
         deserialize_with = "de_struct_default",
         skip_serializing_if = "KrewSpec::is_empty"
     )]
     pub spec: KrewSpec,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2661,7 +2539,6 @@ impl KrewPlugin {
 #[serde(default)]
 pub struct KrewMetadata {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2680,37 +2557,31 @@ impl KrewMetadata {
 #[serde(rename_all = "camelCase", default)]
 pub struct KrewSpec {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub version: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub homepage: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub short_description: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub caveats: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -2735,31 +2606,26 @@ impl KrewSpec {
 #[serde(default)]
 pub struct KrewPlatform {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub uri: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub sha256: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub bin: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub files: Vec<KrewFileMapping>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2772,13 +2638,11 @@ pub struct KrewPlatform {
 #[serde(default)]
 pub struct KrewFileMapping {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub from: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2792,13 +2656,11 @@ pub struct KrewFileMapping {
 #[serde(rename_all = "camelCase", default)]
 pub struct KrewSelector {
     #[serde(
-        default,
         deserialize_with = "de_opt_string_map",
         skip_serializing_if = "is_empty_map"
     )]
     pub match_labels: BTreeMap<String, Option<String>>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -2811,19 +2673,16 @@ pub struct KrewSelector {
 #[serde(default)]
 pub struct KrewMatchExpression {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub key: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub operator: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_string_list",
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -2836,7 +2695,6 @@ pub struct KrewMatchExpression {
 #[serde(default)]
 pub struct KrewStatus {
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2849,7 +2707,6 @@ pub struct KrewStatus {
 #[serde(default)]
 pub struct KrewSource {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2867,14 +2724,12 @@ pub struct KrewSource {
 #[serde(default)]
 pub struct Kubeconfig {
     #[serde(
-        default,
         rename = "current-context",
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub current_context: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_spec_list",
         skip_serializing_if = "Vec::is_empty"
     )]
@@ -2887,13 +2742,11 @@ pub struct Kubeconfig {
 #[serde(default)]
 pub struct KubeconfigContext {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"
     )]
@@ -2906,19 +2759,16 @@ pub struct KubeconfigContext {
 #[serde(default)]
 pub struct KubeconfigContextBody {
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub cluster: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]
     pub user: Option<String>,
     #[serde(
-        default,
         deserialize_with = "de_opt_string",
         skip_serializing_if = "Option::is_none"
     )]

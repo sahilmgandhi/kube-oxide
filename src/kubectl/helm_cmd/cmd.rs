@@ -3,21 +3,139 @@
 
 use super::*;
 
+/// Positional arity per helm subcommand. Extra positionals used
+/// to be silently ignored (`helm template a b c` rendered chart
+/// `c`), which hides typos and diverges from Helm/cobra.
+/// `args` is the typed positional list: for repo/search/
+/// dependency the nested subcommand is already stripped, for
+/// registry/plugin it is `args[0]`. Commands Helm allows to
+/// repeat (lint/package/uninstall/repo remove/update) keep an
+/// unbounded maximum and are looped by their handlers.
+pub(crate) fn validate_helm_positionals(
+    sub: &str,
+    nested: Option<&str>,
+    args: &[String],
+    generate_name: bool,
+) -> Result<()> {
+    let (min, max, usage): (usize, usize, &str) = match (sub, nested) {
+        ("template", _) => (1, 2, "[NAME] CHART"),
+        ("lint", _) => (1, usize::MAX, "CHART..."),
+        ("show", _) => (1, 2, "[chart|values|readme|crds|all] CHART"),
+        ("install" | "upgrade", _) if generate_name => (1, 1, "CHART (--generate-name)"),
+        ("install" | "upgrade", _) => (2, 2, "RELEASE CHART"),
+        ("uninstall", _) => (1, usize::MAX, "RELEASE..."),
+        ("list" | "ls", _) => (0, 0, ""),
+        ("history" | "status" | "test", _) => (1, 1, "RELEASE"),
+        ("get", _) => (2, 2, "manifest|values|notes|hooks|metadata|all RELEASE"),
+        ("rollback", _) => (1, 2, "RELEASE [REVISION]"),
+        ("repo", Some("add")) => (2, 2, "NAME URL"),
+        ("repo", Some("list")) => (0, 0, ""),
+        ("repo", Some("update")) => (0, usize::MAX, "[REPO...]"),
+        ("repo", Some("remove")) => (1, usize::MAX, "NAME..."),
+        ("search", _) => (0, 1, "[KEYWORD]"),
+        ("package", _) => (1, usize::MAX, "CHART..."),
+        ("env" | "version", _) => (0, 0, ""),
+        ("completion", _) => (0, 1, "[bash|zsh|fish|powershell]"),
+        ("help", _) => (0, usize::MAX, "[COMMAND...]"),
+        ("create", _) => (1, 1, "NAME"),
+        ("pull", _) => (1, 1, "CHART"),
+        ("dependency" | "dependencies", _) => (0, 1, "[CHART]"),
+        ("verify", _) => (1, 1, "CHART.tgz"),
+        ("registry", Some("login" | "logout")) => (1, 1, "HOST"),
+        ("plugin", Some("list")) => (0, 0, ""),
+        ("plugin", Some("install")) => (1, 1, "SOURCE"),
+        ("plugin", Some("uninstall")) => (1, usize::MAX, "NAME..."),
+        ("plugin", Some("update")) => (0, usize::MAX, "[NAME...]"),
+        // Unknown nested subcommands get their specific error
+        // from the handler; arity is not meaningful yet.
+        ("repo" | "registry" | "plugin", _) => return Ok(()),
+        _ => return Ok(()),
+    };
+    // registry/plugin args still carry the nested subcommand.
+    let count = if matches!(sub, "registry" | "plugin") {
+        args.len().saturating_sub(1)
+    } else {
+        args.len()
+    };
+    let label = match nested {
+        Some(nested)
+            if matches!(
+                sub,
+                "repo" | "search" | "dependency" | "registry" | "plugin"
+            ) =>
+        {
+            format!("helm {sub} {nested}")
+        }
+        _ => format!("helm {sub}"),
+    };
+    if count < min {
+        bail!(
+            "Error: {label} requires {} argument(s) ({usage}), got {count}",
+            if min == max {
+                min.to_string()
+            } else {
+                format!("at least {min}")
+            }
+        );
+    }
+    if count > max {
+        bail!("Error: {label} accepts at most {max} argument(s) ({usage}), got {count}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     crate::helm::set_capabilities(
         opts.typed.helm().kube_version().map(|s| s.to_string()),
         opts.typed.helm().api_versions(),
     );
     let sub = opts.typed.helm().subcommand().to_string();
-    let args: Vec<String> = opts.typed.helm().args().to_vec();
+    let mut args: Vec<String> = opts.typed.helm().args().to_vec();
+    if sub == "registry" {
+        // Typed positionals do not know `-u` takes a value, so
+        // `registry login HOST -u alice` counted alice as a
+        // positional. Rebuild from raw argv for this subcommand.
+        const VALUE_FLAGS: &[&str] = &["--username", "-u", "--password", "-p"];
+        let mut cleaned = Vec::new();
+        let mut iter = opts.rest.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if VALUE_FLAGS.contains(&arg.as_str()) {
+                iter.next();
+            } else if arg.starts_with('-') {
+                continue;
+            } else {
+                cleaned.push(arg.clone());
+            }
+        }
+        args = cleaned;
+    }
+    validate_helm_positionals(
+        &sub,
+        opts.rest.get(1).map(|s| s.as_str()),
+        &args,
+        opts.typed.helm().generate_name(),
+    )?;
     let namespace = opts
         .namespace
         .clone()
         .unwrap_or_else(|| context_namespace(opts).unwrap_or_else(|| "default".into()));
     match sub.as_str() {
-        "template" | "lint" | "show" => helm_cmd_template(opts, &sub, &args, &namespace).await,
+        "template" | "show" => helm_cmd_template(opts, &sub, &args, &namespace).await,
+        // Helm lint accepts several charts; lint each in order.
+        "lint" => {
+            for chart in &args {
+                helm_cmd_template(opts, &sub, std::slice::from_ref(chart), &namespace).await?;
+            }
+            Ok(())
+        }
         "install" | "upgrade" => helm_cmd_install(opts, &sub, &args, &namespace).await,
-        "uninstall" => helm_cmd_uninstall(opts, &sub, &args, &namespace).await,
+        // Helm uninstall accepts several releases.
+        "uninstall" => {
+            for release in &args {
+                helm_cmd_uninstall(opts, &sub, std::slice::from_ref(release), &namespace).await?;
+            }
+            Ok(())
+        }
         "list" | "ls" => helm_cmd_list(opts, &sub, &args, &namespace).await,
         "history" => helm_cmd_history(opts, &sub, &args, &namespace).await,
         "status" => helm_cmd_status(opts, &sub, &args, &namespace).await,
@@ -40,7 +158,13 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         }
         "repo" => cmd_helm_repo(opts).await,
         "search" => cmd_helm_search(opts).await,
-        "package" => helm_cmd_package(opts, &sub, &args, &namespace).await,
+        // Helm package accepts several charts.
+        "package" => {
+            for chart in &args {
+                helm_cmd_package(opts, &sub, std::slice::from_ref(chart), &namespace).await?;
+            }
+            Ok(())
+        }
         "env" => {
             println!("HELM_BIN=\"helm\"");
             println!(
@@ -58,7 +182,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         }
         "help" => {
             println!(
-                "helm-oxide: Rust port of Helm (compatible subset)\n\nCommands:\n  template, lint, show, install, upgrade, uninstall, list, history,\n  status, get, rollback, repo, search, package, version, env,\n  create, pull, dependency, test, completion, help"
+                "helm-oxide: Rust port of Helm (compatible subset)\n\nCommands:\n  template, lint, show, install, upgrade, uninstall, list, history,\n  status, get, rollback, repo, search, package, version, env,\n  create, pull, dependency, test, registry, plugin, verify,\n  completion, help"
             );
             Ok(())
         }
@@ -66,7 +190,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             let shell = args.first().map(|s| s.as_str()).unwrap_or("bash");
             println!("# helm-oxide completion for {shell}");
             println!(
-                "# commands: template lint show install upgrade uninstall list history status get rollback repo search package version env create pull dependency test"
+                "# commands: template lint show install upgrade uninstall list history status get rollback repo search package version env create pull dependency test registry plugin verify"
             );
             Ok(())
         }
@@ -74,9 +198,9 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         "pull" => helm_cmd_pull(opts, &sub, &args, &namespace).await,
         "dependency" | "dependencies" => helm_cmd_dependency(opts, &sub, &args, &namespace).await,
         "test" => helm_cmd_test(opts, &sub, &args, &namespace).await,
-        "registry" | "plugin" | "verify" => {
-            bail!("Error: helm {sub} is not supported yet")
-        }
+        "registry" => helm_cmd_registry(opts, &args).await,
+        "plugin" => helm_cmd_plugin(opts, &args).await,
+        "verify" => helm_cmd_verify(opts, &args).await,
         "version" => {
             println!(
                 "version.BuildInfo{{Version:\"v{}\", GitCommit:\"\", GoVersion:\"rust\"}}",
@@ -85,7 +209,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "error: helm subcommands: template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, version, env, create, pull, dependency, test, completion, help"
+            "error: helm subcommands: template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, version, env, create, pull, dependency, test, registry, plugin, verify, completion, help"
         ),
     }
 }
@@ -106,23 +230,23 @@ pub(crate) async fn helm_cmd_template(
             "chart"
         };
         match what {
-            "chart" => print!("{}", chart.chart_yaml),
+            "chart" => print!("{}", crate::ui::clean_for_terminal(&chart.chart_yaml)),
             "values" => print!(
                 "{}",
                 crate::yaml::to_string(&chart.values).unwrap_or_default()
             ),
-            "readme" => print!("{}", chart.readme),
+            "readme" => print!("{}", crate::ui::clean_for_terminal(&chart.readme)),
             "crds" => {
                 for crd in &chart.crds {
                     println!("---");
-                    print!("{crd}");
+                    print!("{}", crate::ui::clean_for_terminal(crd));
                     if !crd.ends_with('\n') {
                         println!();
                     }
                 }
             }
             "all" => {
-                print!("{}", chart.chart_yaml);
+                print!("{}", crate::ui::clean_for_terminal(&chart.chart_yaml));
                 println!("---");
                 print!(
                     "{}",
@@ -130,7 +254,7 @@ pub(crate) async fn helm_cmd_template(
                 );
                 if !chart.readme.is_empty() {
                     println!("---");
-                    print!("{}", chart.readme);
+                    print!("{}", crate::ui::clean_for_terminal(&chart.readme));
                 }
             }
             other => bail!("Error: unknown command \"{other}\" for \"helm show\""),
@@ -227,7 +351,7 @@ pub(crate) async fn helm_cmd_template(
     if opts.typed.helm().include_crds() {
         for crd in &chart.crds {
             println!("---");
-            print!("{crd}");
+            print!("{}", crate::ui::clean_for_terminal(crd));
             if !crd.ends_with('\n') {
                 println!();
             }
@@ -257,7 +381,7 @@ pub(crate) async fn helm_cmd_template(
             continue;
         }
         println!("---\n{}", source_comment(&chart.name, &path));
-        print!("{rendered}");
+        print!("{}", crate::ui::clean_for_terminal(&rendered));
         if !rendered.ends_with('\n') {
             println!();
         }
@@ -429,8 +553,24 @@ pub(crate) async fn helm_cmd_install(
         bail!("error: helm {sub} requires RELEASE CHART");
     };
     let chart = helm_load_chart_ref(&chart_path, opts).await?;
-    let client = connect(opts).await?;
-    let existing = helm_releases(&client, Some(&namespace)).await?;
+    // `--dry-run=client` renders offline: no kubeconfig needed
+    // (lookup returns {}, like `helm template`). A real
+    // install/upgrade or `--dry-run=server` still connects.
+    let client = connect_optional_client_dry(opts).await?;
+    if client.is_none() && sub == "upgrade" && !opts.typed.helm().install_flag() {
+        bail!(
+            "Error: \"{release_name}\" has no deployed releases \
+             (offline --dry-run=client cannot load the existing release; \
+             use --install or a kubeconfig)"
+        );
+    }
+    if client.is_none() && opts.typed.helm().reuse_values() {
+        bail!("Error: --reuse-values requires a cluster connection to load the existing release");
+    }
+    let existing = match &client {
+        Some(client) => helm_releases(client, Some(&namespace)).await?,
+        None => Vec::new(),
+    };
     let latest = helm_latest(&existing, &release_name);
     let reuse_base = if opts.typed.helm().reuse_values() {
         latest.as_ref().and_then(|r| r.config.clone())
@@ -448,8 +588,8 @@ pub(crate) async fn helm_cmd_install(
     // Client dry-run renders offline (`lookup` returns {});
     // a real install/upgrade or `--dry-run=server` resolves
     // lookups against the cluster, like Helm.
-    let lookup = match opts.dry_run.as_deref() {
-        None | Some("server") => Some(helm_lookup_fn(client.clone())),
+    let lookup = match (opts.dry_run.as_deref(), &client) {
+        (None | Some("server"), Some(client)) => Some(helm_lookup_fn(client.clone())),
         _ => None,
     };
     let manifests = crate::helm::render_chart_opts_async_lookup(
@@ -513,6 +653,9 @@ pub(crate) async fn helm_cmd_install(
         println!("{manifest_text}");
         return Ok(());
     }
+    // Past dry-run a client is guaranteed (offline is client
+    // dry-run only).
+    let client = client.expect("non-dry-run helm install has a client");
     if opts.typed.helm().create_namespace() {
         let def = resolve_def(&client, "namespaces").await?;
         let _ = client
@@ -694,4 +837,85 @@ pub(crate) async fn helm_cmd_install(
         println!("NOTES:\n{notes}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod positional_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn extra_positionals_rejected() {
+        // The reported case: template takes [NAME] CHART only.
+        assert!(
+            validate_helm_positionals("template", None, &args(&["a", "b", "c"]), false).is_err()
+        );
+        assert!(validate_helm_positionals("template", None, &args(&["a", "b"]), false).is_ok());
+        assert!(validate_helm_positionals("template", None, &args(&["b"]), false).is_ok());
+        assert!(validate_helm_positionals("template", None, &args(&[]), false).is_err());
+        assert!(
+            validate_helm_positionals("install", None, &args(&["r", "c", "x"]), false).is_err()
+        );
+        assert!(validate_helm_positionals("install", None, &args(&["c"]), true).is_ok());
+        assert!(validate_helm_positionals("install", None, &args(&["r", "c"]), true).is_err());
+        assert!(validate_helm_positionals("list", None, &args(&["x"]), false).is_err());
+        assert!(validate_helm_positionals("status", None, &args(&["r", "x"]), false).is_err());
+        assert!(
+            validate_helm_positionals("get", None, &args(&["manifest", "r", "x"]), false).is_err()
+        );
+        assert!(
+            validate_helm_positionals("rollback", None, &args(&["r", "1", "x"]), false).is_err()
+        );
+        assert!(validate_helm_positionals("create", None, &args(&["a", "b"]), false).is_err());
+        assert!(validate_helm_positionals("pull", None, &args(&["a", "b"]), false).is_err());
+        assert!(validate_helm_positionals("env", None, &args(&["x"]), false).is_err());
+        assert!(
+            validate_helm_positionals("verify", None, &args(&["a.tgz", "b.tgz"]), false).is_err()
+        );
+        // Nested commands: args arrive with the nested word
+        // stripped (repo/search/dependency) or not (registry/plugin).
+        assert!(
+            validate_helm_positionals("repo", Some("add"), &args(&["n", "u", "x"]), false).is_err()
+        );
+        assert!(validate_helm_positionals("repo", Some("list"), &args(&["x"]), false).is_err());
+        assert!(
+            validate_helm_positionals("search", Some("hub"), &args(&["a", "b"]), false).is_err()
+        );
+        assert!(
+            validate_helm_positionals("dependency", Some("update"), &args(&["a", "b"]), false)
+                .is_err()
+        );
+        assert!(
+            validate_helm_positionals(
+                "registry",
+                Some("login"),
+                &args(&["login", "h", "x"]),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_helm_positionals("registry", Some("login"), &args(&["login", "h"]), false)
+                .is_ok()
+        );
+        assert!(
+            validate_helm_positionals("plugin", Some("list"), &args(&["list", "x"]), false)
+                .is_err()
+        );
+        assert!(
+            validate_helm_positionals("plugin", Some("install"), &args(&["install", "src"]), false)
+                .is_ok()
+        );
+        // Repeatable commands stay unbounded.
+        assert!(validate_helm_positionals("lint", None, &args(&["a", "b", "c"]), false).is_ok());
+        assert!(validate_helm_positionals("uninstall", None, &args(&["a", "b"]), false).is_ok());
+        assert!(validate_helm_positionals("package", None, &args(&["a", "b"]), false).is_ok());
+        assert!(
+            validate_helm_positionals("repo", Some("remove"), &args(&["a", "b"]), false).is_ok()
+        );
+        assert!(validate_helm_positionals("repo", Some("update"), &args(&[]), false).is_ok());
+    }
 }

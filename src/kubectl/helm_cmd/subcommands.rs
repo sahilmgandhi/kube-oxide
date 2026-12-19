@@ -240,7 +240,7 @@ pub(crate) async fn helm_cmd_get(
         bail!("Error: release: not found");
     };
     match what.as_str() {
-        "manifest" => print!("{}", release.manifest()),
+        "manifest" => print!("{}", crate::ui::clean_for_terminal(release.manifest())),
         "values" => {
             let config = release.config.clone().unwrap_or(json!({}));
             let shown = if opts.typed.helm().all() {
@@ -255,14 +255,20 @@ pub(crate) async fn helm_cmd_get(
             };
             print!("{}", crate::yaml::to_string(&shown)?);
         }
-        "notes" => print!("{}", release.notes.as_deref().unwrap_or("")),
+        "notes" => print!(
+            "{}",
+            crate::ui::clean_for_terminal(release.notes.as_deref().unwrap_or(""))
+        ),
         "hooks" => {
             for hook in release.hooks() {
                 println!(
                     "---\n# Source: {}",
                     clean_control(hook.path.as_deref().unwrap_or(""))
                 );
-                print!("{}", hook.manifest.as_deref().unwrap_or(""));
+                print!(
+                    "{}",
+                    crate::ui::clean_for_terminal(hook.manifest.as_deref().unwrap_or(""))
+                );
             }
         }
         "metadata" => {
@@ -548,33 +554,714 @@ pub(crate) async fn helm_cmd_pull(
     Ok(())
 }
 
+/// One resolved dependency (Chart.lock entry shape).
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedDep {
+    pub name: String,
+    pub alias: Option<String>,
+    pub version: String,
+    pub repository: String,
+}
+
+impl ResolvedDep {
+    fn display_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+fn dep_display_name(dep: &crate::types::ChartDependency) -> &str {
+    dep.alias
+        .as_deref()
+        .unwrap_or_else(|| dep.name.as_deref().unwrap_or(""))
+}
+
+/// Semver precedence key (core, release-beats-prerelease,
+/// prerelease text) for picking the highest satisfying version.
+fn version_sort_key(version: &str) -> (u64, u64, u64, bool, String) {
+    let (major, minor, patch, prerelease, _) = crate::helm::parse_semver_parts(version);
+    (major, minor, patch, prerelease.is_empty(), prerelease)
+}
+
+/// Highest version satisfying `constraint`, or the exact version
+/// when `exact` is set. Prereleases only match a constraint that
+/// mentions one (Masterminds/Helm behavior for ranges).
+pub(crate) fn select_version<'a>(
+    versions: impl IntoIterator<Item = &'a str>,
+    constraint: &str,
+    exact: Option<&str>,
+) -> Option<String> {
+    let mut candidates: Vec<&str> = versions
+        .into_iter()
+        .filter(|version| {
+            if let Some(exact) = exact {
+                return version.trim_start_matches('v') == exact.trim_start_matches('v');
+            }
+            if constraint.is_empty() || constraint == "*" {
+                // Latest stable; prereleases need an explicit ask.
+                return !version.contains('-');
+            }
+            let (_, _, _, prerelease, _) = crate::helm::parse_semver_parts(version);
+            if !prerelease.is_empty() && !constraint.contains('-') {
+                return false;
+            }
+            crate::helm::semver_satisfies(constraint, version)
+        })
+        .collect();
+    candidates.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)).then(a.cmp(b)));
+    candidates.pop().map(|v| v.to_string())
+}
+
+/// Helm's Chart.lock digest: sha256 of the Go-JSON-marshaled
+/// declared dependencies (chart.Dependency field order,
+/// omitempty), so a lock we write is accepted by real Helm and
+/// vice versa.
+fn chart_lock_digest(deps: &[crate::types::ChartDependency]) -> String {
+    let go_json_string = |value: &str| {
+        serde_json::to_string(value)
+            .unwrap_or_default()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    };
+    let entries: Vec<String> = deps
+        .iter()
+        .map(|dep| {
+            let mut fields = vec![format!(
+                "\"name\":{}",
+                go_json_string(dep.name.as_deref().unwrap_or(""))
+            )];
+            if let Some(version) = &dep.version {
+                fields.push(format!("\"version\":{}", go_json_string(version)));
+            }
+            if let Some(repository) = &dep.repository {
+                fields.push(format!("\"repository\":{}", go_json_string(repository)));
+            }
+            if let Some(condition) = &dep.condition {
+                fields.push(format!("\"condition\":{}", go_json_string(condition)));
+            }
+            if !dep.tags.is_empty() {
+                let tags: Vec<String> = dep.tags.iter().map(|t| go_json_string(t)).collect();
+                fields.push(format!("\"tags\":[{}]", tags.join(",")));
+            }
+            if let Some(import_values) = &dep.import_values {
+                fields.push(format!(
+                    "\"import-values\":{}",
+                    serde_json::to_string(import_values).unwrap_or_default()
+                ));
+            }
+            if let Some(alias) = &dep.alias {
+                fields.push(format!("\"alias\":{}", go_json_string(alias)));
+            }
+            format!("{{{}}}", fields.join(","))
+        })
+        .collect();
+    format!(
+        "sha256:{}",
+        sha256_hex(format!("[{}]", entries.join(",")).as_bytes())
+    )
+}
+
+fn read_chart_lock(chart_dir: &std::path::Path) -> Option<(Vec<ResolvedDep>, Option<String>)> {
+    let text = read_text_capped(&chart_dir.join("Chart.lock"), 16 * 1024 * 1024)?;
+    let value: Value = crate::yaml::from_str(&text).ok()?;
+    let digest = value
+        .get("digest")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string());
+    let deps = value.get("dependencies")?.as_array()?;
+    Some((
+        deps.iter()
+            .filter_map(|dep| {
+                Some(ResolvedDep {
+                    name: dep.get("name")?.as_str()?.to_string(),
+                    alias: dep
+                        .get("alias")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string()),
+                    version: match dep.get("version")? {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    },
+                    repository: dep
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+            })
+            .collect(),
+        digest,
+    ))
+}
+
+fn write_chart_lock(
+    chart_dir: &std::path::Path,
+    declared: &[crate::types::ChartDependency],
+    resolved: &[ResolvedDep],
+) -> Result<()> {
+    let dependencies: Vec<Value> = resolved
+        .iter()
+        .map(|dep| {
+            let mut entry = json!({
+                "name": dep.name,
+                "repository": dep.repository,
+                "version": dep.version,
+            });
+            if let Some(alias) = &dep.alias {
+                entry["alias"] = json!(alias);
+            }
+            entry
+        })
+        .collect();
+    let lock = json!({
+        "dependencies": dependencies,
+        "digest": chart_lock_digest(declared),
+        "generated": crate::util::now_rfc3339(),
+    });
+    crate::fsutil::atomic_write_private(
+        &chart_dir.join("Chart.lock"),
+        crate::yaml::to_string(&lock)?.as_bytes(),
+    )?;
+    Ok(())
+}
+
+async fn fetch_chart_bytes(url: &str) -> Result<Vec<u8>> {
+    let allow_http = url.starts_with("http://") && !helm_block_private_dns();
+    if url.starts_with("http://") && !allow_http {
+        bail!(
+            "Error: chart URL must be https: {} (set {}=1 for a private http repository)",
+            crate::util::redact_url(url),
+            HELM_ALLOW_PRIVATE_REPOS_ENV
+        );
+    }
+    let response = crate::http_client::get_follow(
+        url,
+        &[],
+        &crate::http_client::Options {
+            max_bytes: 100 * 1024 * 1024,
+            timeout: std::time::Duration::from_secs(120),
+            allow_http,
+            block_private_dns: helm_block_private_dns(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "Error: downloading {} failed: {e}{}",
+            crate::util::redact_url(url),
+            helm_private_dns_hint(&e)
+        )
+    })?;
+    if response.status != 200 {
+        bail!(
+            "Error: downloading {} failed (HTTP {})",
+            crate::util::redact_url(url),
+            response.status
+        );
+    }
+    Ok(response.body)
+}
+
+/// Resolve a dependency repository to a chart-repo base URL:
+/// `@name` / `alias:name` from repositories.yaml, or a direct
+/// http(s) URL.
+fn resolve_repo_url(repository: &str) -> Result<String> {
+    if let Some(name) = repository
+        .strip_prefix('@')
+        .or_else(|| repository.strip_prefix("alias:"))
+    {
+        let repos_text = read_text_capped(
+            &helm_config_dir().join("repositories.yaml"),
+            16 * 1024 * 1024,
+        )
+        .unwrap_or_default();
+        let repos: crate::types::HelmRepositoriesFile =
+            crate::yaml::from_str(&repos_text).unwrap_or_default();
+        return repos
+            .repositories
+            .iter()
+            .find(|r| r.name.as_deref() == Some(name))
+            .and_then(|r| r.url.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Error: repository \"{name}\" not found; run helm repo add {name} <url>"
+                )
+            });
+    }
+    if repository.starts_with("https://") || repository.starts_with("http://") {
+        return Ok(repository.trim_end_matches('/').to_string());
+    }
+    bail!("Error: unsupported dependency repository: {repository}")
+}
+
+/// Download `name` from a chart repository index, selecting the
+/// highest version satisfying the constraint (or the exact
+/// lock version). Digest from the index is verified when present.
+async fn download_repo_dependency(
+    repo_url: &str,
+    name: &str,
+    constraint: &str,
+    exact: Option<&str>,
+) -> Result<(String, Vec<u8>)> {
+    let index_text = fetch_text(&format!("{}/index.yaml", repo_url.trim_end_matches('/'))).await?;
+    let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)
+        .map_err(|_| anyhow::anyhow!("Error: repository index at {repo_url} is invalid YAML"))?;
+    let entries = index
+        .entries
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("Error: chart {name} not found in repository {repo_url}"))?;
+    let versions: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.version.as_deref())
+        .collect();
+    let version = select_version(versions, constraint, exact).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Error: no version of {name} satisfies {} in repository {repo_url}",
+            exact.unwrap_or(constraint)
+        )
+    })?;
+    let entry = entries
+        .iter()
+        .find(|e| e.version.as_deref() == Some(version.as_str()))
+        .unwrap();
+    let url = entry
+        .urls
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Error: chart {name}-{version} has no download URL"))?;
+    if let Some(oci_ref) = url.strip_prefix("oci://") {
+        let bytes = crate::helm::fetch_oci_chart_bytes(
+            &format!("oci://{oci_ref}"),
+            &crate::helm::OciOpts {
+                version: Some(version.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        return Ok((version, bytes));
+    }
+    let full_url = if url.starts_with("http://") || url.starts_with("https://") {
+        url.clone()
+    } else {
+        format!(
+            "{}/{}",
+            repo_url.trim_end_matches('/'),
+            url.trim_start_matches('/')
+        )
+    };
+    let bytes = fetch_chart_bytes(&full_url).await?;
+    match entry.digest.as_deref() {
+        Some(digest) if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) => {
+            if sha256_hex(&bytes) != digest.to_ascii_lowercase() {
+                bail!("Error: chart digest verification failed for {name}-{version}");
+            }
+        }
+        Some(_) => bail!("Error: chart index entry for {name}-{version} has an invalid digest"),
+        None => println!("Warning: no digest in index for {name}-{version}; skipping verification"),
+    }
+    Ok((version, bytes))
+}
+
+/// Rewrite the `name:` line of a Chart.yaml (alias installs).
+fn rewrite_chart_name(chart_yaml: &str, name: &str) -> String {
+    let mut done = false;
+    chart_yaml
+        .lines()
+        .map(|line| {
+            if !done && line.starts_with("name:") {
+                done = true;
+                format!("name: {name}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if chart_yaml.ends_with('\n') { "\n" } else { "" }
+}
+
+/// Save a downloaded dependency archive into `charts/`: as
+/// `<name>-<version>.tgz` like Helm, or unpacked under the alias
+/// (with Chart.yaml renamed) so values/condition keyed by the
+/// alias resolve in the renderer.
+fn save_dependency_archive(
+    chart_dir: &std::path::Path,
+    dep: &ResolvedDep,
+    bytes: &[u8],
+) -> Result<()> {
+    // The archive must actually be the chart it claims to be.
+    let chart = crate::helm::load_chart_bytes(bytes)?;
+    if chart.name != dep.name {
+        bail!(
+            "Error: downloaded chart is {}, dependency expects {}",
+            chart.name,
+            dep.name
+        );
+    }
+    if chart.version.trim_start_matches('v') != dep.version.trim_start_matches('v') {
+        bail!(
+            "Error: downloaded chart {} is version {}, dependency resolved {}",
+            dep.name,
+            chart.version,
+            dep.version
+        );
+    }
+    let charts_dir = crate::fsutil::ensure_contained_dir(chart_dir, "charts")?;
+    match &dep.alias {
+        None => {
+            if !valid_name(&dep.name)
+                || dep.version.contains(['/', '\\'])
+                || dep.version.contains("..")
+            {
+                bail!("Error: invalid dependency name or version");
+            }
+            let filename = format!("{}-{}.tgz", dep.name, dep.version);
+            crate::fsutil::write_contained(&charts_dir, &filename, bytes)?;
+            // An unpacked copy of the same chart would shadow /
+            // duplicate the archive; Helm replaces it.
+            let unpacked = charts_dir.join(&dep.name);
+            if unpacked.is_dir()
+                && !std::fs::symlink_metadata(&unpacked)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                std::fs::remove_dir_all(&unpacked)?;
+            }
+            Ok(())
+        }
+        Some(alias) => {
+            if !valid_name(alias) {
+                bail!("Error: invalid dependency alias: {alias}");
+            }
+            let staging = crate::fsutil::private_temp_dir("helm-dep")?;
+            let root = extract_tarball_root(bytes, &staging.path().join("extract"), "Chart.yaml")?;
+            let chart_yaml = std::fs::read_to_string(root.join("Chart.yaml"))?;
+            std::fs::write(
+                root.join("Chart.yaml"),
+                rewrite_chart_name(&chart_yaml, alias),
+            )?;
+            let dest = crate::fsutil::join_contained(&charts_dir, alias)?;
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                if dest.is_dir()
+                    && !std::fs::symlink_metadata(&dest)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
+                    std::fs::remove_dir_all(&dest)?;
+                } else {
+                    std::fs::remove_file(&dest)?;
+                }
+            }
+            copy_dir_tree(&root, &dest, false)
+        }
+    }
+}
+
+/// Fetch/copy one dependency into `chart_dir/charts/`.
+async fn fetch_dependency(
+    chart_dir: &std::path::Path,
+    dep: &crate::types::ChartDependency,
+    exact: Option<&str>,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Result<ResolvedDep> {
+    let name = dep.name.clone().unwrap_or_default();
+    if !valid_name(&name) {
+        bail!("Error: invalid dependency name: {name}");
+    }
+    let constraint = dep.version.clone().unwrap_or_default();
+    let repository = dep.repository.clone().unwrap_or_default();
+    if repository.is_empty() {
+        bail!("Error: dependency {name} has no repository");
+    }
+    // Local dependency: copy the chart directory (alias-renamed
+    // when aliased), then update its own dependencies.
+    if let Some(local) = repository
+        .strip_prefix("file://")
+        .or_else(|| repository.strip_prefix("file:"))
+    {
+        let src = if std::path::Path::new(local).is_absolute() {
+            std::path::PathBuf::from(local)
+        } else {
+            chart_dir.join(local)
+        };
+        let local_chart = crate::helm::load_chart(&src).map_err(|e| {
+            anyhow::anyhow!("Error: local dependency {name} at {}: {e}", src.display())
+        })?;
+        if local_chart.name != name {
+            bail!(
+                "Error: local dependency at {} is {}, expected {name}",
+                src.display(),
+                local_chart.name
+            );
+        }
+        if let Some(exact) = exact {
+            if local_chart.version.trim_start_matches('v') != exact.trim_start_matches('v') {
+                bail!(
+                    "Error: local dependency {name} is version {}, Chart.lock wants {exact}",
+                    local_chart.version
+                );
+            }
+        } else if !constraint.is_empty()
+            && constraint != "*"
+            && !crate::helm::semver_satisfies(&constraint, &local_chart.version)
+        {
+            bail!(
+                "Error: local dependency {name} version {} does not satisfy {constraint}",
+                local_chart.version
+            );
+        }
+        let resolved = ResolvedDep {
+            name: name.clone(),
+            alias: dep.alias.clone(),
+            version: local_chart.version.clone(),
+            repository: repository.clone(),
+        };
+        let charts_dir = crate::fsutil::ensure_contained_dir(chart_dir, "charts")?;
+        let dest = crate::fsutil::join_contained(&charts_dir, resolved.display_name())?;
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            if dest.is_dir()
+                && !std::fs::symlink_metadata(&dest)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                std::fs::remove_dir_all(&dest)?;
+            } else {
+                std::fs::remove_file(&dest)?;
+            }
+        }
+        copy_dir_tree(&src, &dest, false)?;
+        if let Some(alias) = &dep.alias {
+            let chart_yaml = std::fs::read_to_string(dest.join("Chart.yaml"))?;
+            std::fs::write(
+                dest.join("Chart.yaml"),
+                rewrite_chart_name(&chart_yaml, alias),
+            )?;
+        }
+        // Nested local dependencies resolve relative to the copy.
+        if depth < 5 && !local_chart.meta().dependencies.is_empty() {
+            Box::pin(dependency_update_inner(&dest, false, depth + 1, visited)).await?;
+        }
+        return Ok(resolved);
+    }
+    if let Some(oci_path) = repository.strip_prefix("oci://") {
+        let chart_ref = format!("oci://{}/{name}", oci_path.trim_end_matches('/'));
+        let version = match exact {
+            Some(exact) => exact.to_string(),
+            None if !constraint.is_empty()
+                && !constraint.contains(['^', '~', '<', '>', '=', '*', 'x', ',', '|', ' ']) =>
+            {
+                constraint.clone()
+            }
+            None => {
+                let tags = crate::helm::list_oci_tags(&chart_ref, &crate::helm::OciOpts::default())
+                    .await?;
+                select_version(tags.iter().map(|t| t.as_str()), &constraint, None).ok_or_else(
+                    || anyhow::anyhow!("Error: no tag of {chart_ref} satisfies {constraint}"),
+                )?
+            }
+        };
+        println!("Downloading {name} from repo {repository}");
+        let bytes = crate::helm::fetch_oci_chart_bytes(
+            &chart_ref,
+            &crate::helm::OciOpts {
+                version: Some(version.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let resolved = ResolvedDep {
+            name,
+            alias: dep.alias.clone(),
+            version,
+            repository,
+        };
+        save_dependency_archive(chart_dir, &resolved, &bytes)?;
+        return Ok(resolved);
+    }
+    let repo_url = resolve_repo_url(&repository)?;
+    println!("Downloading {name} from repo {repository}");
+    let (version, bytes) = download_repo_dependency(&repo_url, &name, &constraint, exact).await?;
+    let resolved = ResolvedDep {
+        name,
+        alias: dep.alias.clone(),
+        version,
+        repository,
+    };
+    save_dependency_archive(chart_dir, &resolved, &bytes)?;
+    Ok(resolved)
+}
+
+/// `dependency update` (resolve constraints, write Chart.lock)
+/// and `dependency build` (exact Chart.lock versions; without a
+/// lock it behaves as update, like Helm). Conditions/tags do not
+/// affect fetching: Helm downloads every declared dependency.
+async fn dependency_update_inner(
+    chart_dir: &std::path::Path,
+    build: bool,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Result<Vec<ResolvedDep>> {
+    let canonical = std::fs::canonicalize(chart_dir).unwrap_or_else(|_| chart_dir.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(Vec::new());
+    }
+    let chart = crate::helm::load_chart(chart_dir)?;
+    let deps = chart.meta().dependencies;
+    let previous = read_chart_lock(chart_dir);
+    let previous_lock = previous.as_ref().map(|(deps, _)| deps.clone());
+    let lock = if build { previous_lock.clone() } else { None };
+    if build
+        && let Some((_, Some(digest))) = &previous
+        && *digest != chart_lock_digest(&deps)
+    {
+        bail!(
+            "Error: Chart.lock is out of sync with Chart.yaml;              run helm dependency update"
+        );
+    }
+    println!("Saving {} charts", deps.len());
+    let mut resolved = Vec::new();
+    for dep in &deps {
+        let exact = match &lock {
+            Some(lock) => {
+                let entry = lock
+                    .iter()
+                    .find(|entry| {
+                        entry.name == dep.name.as_deref().unwrap_or("")
+                            && entry.alias == dep.alias
+                            && entry.repository == dep.repository.as_deref().unwrap_or("")
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Error: Chart.lock is out of sync with Chart.yaml \
+                             ({} missing); run helm dependency update",
+                            dep_display_name(dep)
+                        )
+                    })?;
+                let constraint = dep.version.as_deref().unwrap_or("");
+                if !constraint.is_empty()
+                    && constraint != "*"
+                    && !crate::helm::semver_satisfies(constraint, &entry.version)
+                {
+                    bail!(
+                        "Error: Chart.lock version {} for {} does not satisfy \
+                         Chart.yaml constraint {constraint}; run helm dependency update",
+                        entry.version,
+                        dep_display_name(dep)
+                    );
+                }
+                Some(entry.version.clone())
+            }
+            None => None,
+        };
+        resolved.push(fetch_dependency(chart_dir, dep, exact.as_deref(), depth, visited).await?);
+    }
+    if !build || lock.is_none() {
+        write_chart_lock(chart_dir, &deps, &resolved)?;
+    }
+    // Delete outdated archives from the previous lock that this
+    // resolution replaced or dropped.
+    println!("Deleting outdated charts");
+    if let Some(previous) = &previous_lock {
+        let charts_dir = chart_dir.join("charts");
+        for old in previous {
+            let still_current = resolved
+                .iter()
+                .any(|dep| dep.display_name() == old.display_name() && dep.version == old.version);
+            if still_current {
+                continue;
+            }
+            let archive = charts_dir.join(format!("{}-{}.tgz", old.name, old.version));
+            if archive.is_file()
+                && !std::fs::symlink_metadata(&archive)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&archive);
+            }
+            // A dropped alias leaves its unpacked directory.
+            if old.alias.is_some()
+                && !resolved
+                    .iter()
+                    .any(|dep| dep.display_name() == old.display_name())
+                && valid_name(old.display_name())
+            {
+                let dir = charts_dir.join(old.display_name());
+                if dir.is_dir()
+                    && !std::fs::symlink_metadata(&dir)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn dependency_present(chart_dir: &std::path::Path, dep: &crate::types::ChartDependency) -> bool {
+    let display = dep_display_name(dep);
+    let charts_dir = chart_dir.join("charts");
+    // Unpacked dir (local/alias) or packaged <name>-<version>.tgz.
+    // Names come from Chart.yaml; containment keeps a crafted
+    // name from probing outside charts/.
+    if crate::fsutil::join_contained(&charts_dir, display)
+        .map(|p| p.is_dir())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if !valid_name(display) {
+        return false;
+    }
+    std::fs::read_dir(&charts_dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let file = entry.file_name().to_string_lossy().to_string();
+                file.starts_with(&format!("{display}-"))
+                    && (file.ends_with(".tgz") || file.ends_with(".tar.gz"))
+            })
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) async fn helm_cmd_dependency(
     opts: &GlobalOpts,
     _sub: &str,
     args: &[String],
     _namespace: &str,
 ) -> Result<()> {
-    let action = args.first().map(|s| s.as_str()).unwrap_or("list");
-    let chart_path = args.get(1).cloned().unwrap_or_else(|| ".".into());
-    let chart = helm_load_chart_ref(&chart_path, opts).await?;
+    // The typed layer strips `dependency <action>`; the action
+    // itself is still in opts.rest. (Reading it from args made
+    // `dependency update ./chart` treat "./chart" as the action.)
+    let action = opts.rest.get(1).map(|s| s.as_str()).unwrap_or("list");
+    let chart_path = args.first().cloned().unwrap_or_else(|| ".".into());
+    let chart_dir = std::path::PathBuf::from(&chart_path);
+    if !chart_dir.is_dir() {
+        bail!("Error: helm dependency requires a local chart directory: {chart_path}");
+    }
+    let chart = crate::helm::load_chart(&chart_dir)?;
     let deps = chart.meta().dependencies;
     match action {
         "list" => {
+            let lock = read_chart_lock(&chart_dir)
+                .map(|(deps, _)| deps)
+                .unwrap_or_default();
             let rows: Vec<Vec<String>> = deps
                 .iter()
                 .map(|dep| {
-                    let name = dep.name.as_deref().unwrap_or("");
-                    // Dependency names come from Chart.yaml; a
-                    // name like ../../etc must not turn this into
-                    // an existence check outside charts/.
-                    let present = crate::fsutil::join_contained(&chart.dir.join("charts"), name)
-                        .map(|p| p.exists())
-                        .unwrap_or(false);
+                    let locked = lock
+                        .iter()
+                        .find(|entry| {
+                            entry.name == dep.name.as_deref().unwrap_or("")
+                                && entry.alias == dep.alias
+                        })
+                        .map(|entry| entry.version.clone());
                     vec![
-                        name.into(),
-                        dep.version.clone().unwrap_or_default(),
+                        dep_display_name(dep).to_string(),
+                        locked.unwrap_or_else(|| dep.version.clone().unwrap_or_default()),
                         dep.repository.clone().unwrap_or_default(),
-                        if present {
+                        if dependency_present(&chart_dir, dep) {
                             "ok".into()
                         } else {
                             "missing".into()
@@ -595,25 +1282,9 @@ pub(crate) async fn helm_cmd_dependency(
             Ok(())
         }
         "update" | "build" => {
-            let mut missing = Vec::new();
-            for dep in &deps {
-                let name = dep.name.as_deref().unwrap_or("");
-                let present = crate::fsutil::join_contained(&chart.dir.join("charts"), name)
-                    .map(|p| p.exists())
-                    .unwrap_or(false);
-                if !present {
-                    missing.push(name.to_string());
-                }
-            }
-            if missing.is_empty() {
-                println!("Saving 0 charts\nDeleting outdated charts");
-                Ok(())
-            } else {
-                bail!(
-                    "Error: dependencies missing in charts/: {} (remote dependency fetching not supported)",
-                    missing.join(", ")
-                )
-            }
+            let mut visited = std::collections::HashSet::new();
+            dependency_update_inner(&chart_dir, action == "build", 0, &mut visited).await?;
+            Ok(())
         }
         other => bail!("Error: unknown command \"{other}\" for \"helm dependency\""),
     }
@@ -777,6 +1448,76 @@ mod tests {
                 .iter()
                 .all(|n| !n.contains(".git") && !n.contains("linked")),
             "{names:?}"
+        );
+    }
+
+    #[test]
+    fn dependency_version_selection() {
+        let versions = ["1.0.0", "1.2.0", "1.9.9", "2.0.0", "2.1.0-beta.1"];
+        assert_eq!(
+            select_version(versions, "^1.0.0", None).as_deref(),
+            Some("1.9.9")
+        );
+        assert_eq!(
+            select_version(versions, "~1.2.0", None).as_deref(),
+            Some("1.2.0")
+        );
+        assert_eq!(
+            select_version(versions, "*", None).as_deref(),
+            Some("2.0.0"),
+            "prerelease excluded from *"
+        );
+        assert_eq!(
+            select_version(versions, ">=2.1.0-beta.1", None).as_deref(),
+            Some("2.1.0-beta.1")
+        );
+        assert_eq!(
+            select_version(versions, "^1.0.0", Some("1.2.0")).as_deref(),
+            Some("1.2.0"),
+            "lock version wins over constraint resolution"
+        );
+        assert_eq!(select_version(versions, "^3.0.0", None), None);
+        assert_eq!(
+            select_version(["v1.0.0", "v1.1.0"], "^1.0.0", None).as_deref(),
+            Some("v1.1.0")
+        );
+    }
+
+    #[test]
+    fn chart_lock_roundtrip_and_rewrite_name() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-dep").unwrap();
+        let resolved = vec![
+            ResolvedDep {
+                name: "sub".into(),
+                alias: None,
+                version: "1.2.0".into(),
+                repository: "https://charts.example.com".into(),
+            },
+            ResolvedDep {
+                name: "sub".into(),
+                alias: Some("sub2".into()),
+                version: "1.2.0".into(),
+                repository: "@repo".into(),
+            },
+        ];
+        let declared = vec![crate::types::ChartDependency {
+            name: Some("sub".into()),
+            version: Some("^1.0.0".into()),
+            repository: Some("https://charts.example.com".into()),
+            ..Default::default()
+        }];
+        write_chart_lock(root.path(), &declared, &resolved).unwrap();
+        let (read, digest) = read_chart_lock(root.path()).unwrap();
+        assert_eq!(
+            digest.as_deref(),
+            Some(chart_lock_digest(&declared).as_str())
+        );
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].version, "1.2.0");
+        assert_eq!(read[1].alias.as_deref(), Some("sub2"));
+        assert_eq!(
+            rewrite_chart_name("apiVersion: v2\nname: sub\nversion: 1.0.0\n", "sub2"),
+            "apiVersion: v2\nname: sub2\nversion: 1.0.0\n"
         );
     }
 }

@@ -28,6 +28,10 @@ cover, and what does that buy you? It kept growing.
 
 Known gaps: Helm three-way merge on upgrade (existing objects are
 replaced wholesale, so out-of-band edits are not preserved);
+template integers do not distinguish Go `int` literals from
+`int64` values (`typeOf 1` reports `int64`, Helm reports `int`);
+`helm verify` needs a `gpg` binary for the signature check, and
+installed Helm plugins cannot be invoked as `helm <plugin>`;
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization

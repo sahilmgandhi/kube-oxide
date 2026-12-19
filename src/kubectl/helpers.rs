@@ -182,6 +182,48 @@ pub(crate) fn effective_namespace<'a>(opts: &'a GlobalOpts, client: &'a KubeClie
         })
 }
 
+/// `scope_ns` for the optional-client (client dry-run, no
+/// kubeconfig) paths: no context namespace exists, so the
+/// explicit `-n` or "default" applies.
+pub(crate) fn scope_ns_optional(
+    opts: &GlobalOpts,
+    client: Option<&KubeClient>,
+    def: &ResourceDef,
+) -> Option<String> {
+    if !def.namespaced || opts.all_namespaces {
+        return None;
+    }
+    Some(match client {
+        Some(client) => effective_namespace(opts, client).to_string(),
+        None => opts
+            .namespace
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".into()),
+    })
+}
+
+/// `resolve_def` for optional-client paths: built-in registry
+/// types resolve offline; anything needing discovery (CRDs)
+/// errors clearly instead of guessing a plural/scope.
+pub(crate) async fn resolve_def_optional(
+    client: Option<&KubeClient>,
+    resource: &str,
+) -> Result<ResourceDef> {
+    if let Some(client) = client {
+        return resolve_def(client, resource).await;
+    }
+    if resource.is_empty() {
+        bail!("error: You must specify the type of resource.");
+    }
+    match resolve(resource, &[]) {
+        Some(Resolved::Resource(def)) => Ok(def),
+        _ => bail!(
+            "error: the server doesn't have a resource type \"{resource}\" (no kubeconfig for discovery; --dry-run=client can only preview built-in types offline)"
+        ),
+    }
+}
+
 /// Label selector match: k=v, k!=v, k, !k, k in (a,b), comma = AND.
 /// Malformed selectors match nothing: kubectl rejects them, and a
 /// delete/prune filter must never widen on a typo (e.g. an
@@ -1174,9 +1216,9 @@ pub(crate) fn print_objects(
             let parts = jsonpath(expr, &value);
             // Range output already carries its own separators/newlines.
             if parts.iter().any(|p| p.contains('\n')) {
-                print!("{}", parts.join(""));
+                print!("{}", crate::ui::clean_for_terminal(&parts.join("")));
             } else {
-                print!("{}", parts.join(" "));
+                print!("{}", crate::ui::clean_for_terminal(&parts.join(" ")));
             }
         }
         other if other.starts_with("jsonpath-as-json=") => {
@@ -1184,23 +1226,59 @@ pub(crate) fn print_objects(
             let value = list_value(objects);
             println!("{}", json!(jsonpath(expr, &value)));
         }
-        other if other.starts_with("go-template=") => {
-            let template = &other["go-template=".len()..];
+        other if other.starts_with("go-template=") || other.starts_with("go-template-file=") => {
+            let template = match other.strip_prefix("go-template-file=") {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading go-template file {path}: {e}"))?,
+                None => other["go-template=".len()..].to_string(),
+            };
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
                 list_value(objects)
             };
-            print!("{}", go_template(template, &value));
+            print!(
+                "{}",
+                crate::ui::clean_for_terminal(&go_template(&template, &value)?)
+            );
         }
-        other if other.starts_with("custom-columns=") => {
-            let spec = &other["custom-columns=".len()..];
+        other
+            if other.starts_with("custom-columns=")
+                || other.starts_with("custom-columns-file=") =>
+        {
             let mut headers = Vec::new();
             let mut paths = Vec::new();
-            for pair in spec.split(',') {
-                if let Some((name, path)) = pair.split_once(':') {
-                    headers.push(name.to_string());
-                    paths.push(path.to_string());
+            if let Some(path) = other.strip_prefix("custom-columns-file=") {
+                // kubectl file form: a header line, then a line
+                // of jsonpath column definitions.
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    anyhow::anyhow!("error: reading custom-columns file {path}: {e}")
+                })?;
+                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+                headers = lines
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                paths = lines
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                if headers.is_empty() || headers.len() != paths.len() {
+                    bail!(
+                        "error: custom-columns file {path} must have a header line and a matching column-definition line"
+                    );
+                }
+            } else {
+                let spec = &other["custom-columns=".len()..];
+                for pair in spec.split(',') {
+                    if let Some((name, path)) = pair.split_once(':') {
+                        headers.push(name.to_string());
+                        paths.push(path.to_string());
+                    }
                 }
             }
             let rows: Vec<Vec<String>> = objects

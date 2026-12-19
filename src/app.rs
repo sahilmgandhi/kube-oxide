@@ -20,7 +20,6 @@ mod mouse;
 mod prompt;
 mod state;
 mod util;
-#[allow(unused_imports)]
 pub(crate) use util::*;
 
 #[derive(Clone, Debug, PartialEq)]

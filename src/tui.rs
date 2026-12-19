@@ -27,19 +27,12 @@ mod mutate;
 mod special;
 mod support;
 mod tools;
-#[allow(unused_imports)]
 pub(crate) use actions::*;
-#[allow(unused_imports)]
 pub(crate) use agent::*;
-#[allow(unused_imports)]
 pub(crate) use load::*;
-#[allow(unused_imports)]
 pub(crate) use mutate::*;
-#[allow(unused_imports)]
 pub(crate) use special::*;
-#[allow(unused_imports)]
 pub(crate) use support::*;
-#[allow(unused_imports)]
 pub(crate) use tools::*;
 
 pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {

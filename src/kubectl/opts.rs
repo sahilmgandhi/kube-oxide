@@ -308,6 +308,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         bail!("error: flag needs a value");
     }
     validate_flags(command, &opts)?;
+    validate_args(command, &opts)?;
     opts.typed = super::typed::TypedCommand::from_command(command, &opts);
     Ok(opts)
 }
@@ -608,8 +609,8 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 other => bail!("error: unknown helm repo subcommand \"{other}\""),
             },
             "search" => {
-                if sub2 != "repo" {
-                    bail!("error: unknown helm search subcommand \"{sub2}\" (repo)");
+                if !matches!(sub2, "repo" | "hub") {
+                    bail!("error: unknown helm search subcommand \"{sub2}\" (repo|hub)");
                 }
                 NO_FLAGS
             }
@@ -627,9 +628,30 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 }
                 NO_FLAGS
             }
-            "registry" | "plugin" | "verify" => NO_FLAGS,
+            "registry" => match sub2 {
+                "login" => spec(
+                    &["--password-stdin", "--plain-http"],
+                    &["--username", "--password"],
+                    "",
+                    "up",
+                ),
+                "logout" => NO_FLAGS,
+                other => {
+                    bail!("error: unknown helm registry subcommand \"{other}\" (login|logout)")
+                }
+            },
+            "plugin" => match sub2 {
+                "install" => spec(&[], &["--version"], "", ""),
+                "list" | "uninstall" | "update" => NO_FLAGS,
+                other => {
+                    bail!(
+                        "error: unknown helm plugin subcommand \"{other}\" (list|install|uninstall|update)"
+                    )
+                }
+            },
+            "verify" => spec(&[], &["--keyring"], "", ""),
             other => bail!(
-                "error: unknown helm subcommand \"{other}\" (template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, pull, create, env, dependency, test, version, completion, help)"
+                "error: unknown helm subcommand \"{other}\" (template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, pull, create, env, dependency, test, registry, plugin, verify, completion, help)"
             ),
         },
         "krew" => match sub {
@@ -650,6 +672,838 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
         // the caller (command itself starting with '-' is rejected).
         _ => return Ok(NO_FLAGS),
     })
+}
+
+/// Argument validation that must happen before any kubeconfig is
+/// loaded or cluster contacted (#4): extra/missing positionals,
+/// invalid `-o` formats, and invalid flag values are usage errors
+/// (exit 2 via the caller), never silently ignored and never
+/// masked by a kubeconfig/cluster error. Helm/Krew have their own
+/// surfaces (validated elsewhere) and unknown commands are plugins.
+pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
+    if matches!(command, "helm" | "krew") || !KNOWN_COMMANDS.contains(&command) {
+        return Ok(());
+    }
+    validate_output(command, opts)?;
+    if let Some(selector) = &opts.selector {
+        validate_selector(selector)?;
+    }
+    if let Some(selector) = &opts.field_selector {
+        validate_field_selector(selector)?;
+    }
+    let pos = positionals(&opts.rest);
+    let sub = pos.first().map(|s| s.as_str()).unwrap_or("");
+    let flag = |name: &str| flag_value(&opts.rest, name);
+    let unexpected = |arg: &str| -> anyhow::Error {
+        anyhow::anyhow!("error: unexpected argument \"{arg}\" for {command}")
+    };
+    // At most `max` positionals; the first extra is named.
+    let at_most = |max: usize| -> Result<()> {
+        match pos.get(max) {
+            Some(extra) => Err(unexpected(extra)),
+            None => Ok(()),
+        }
+    };
+    let exact = |n: usize, usage: &str| -> Result<()> {
+        if pos.len() < n {
+            bail!("error: usage: {usage}");
+        }
+        at_most(n)
+    };
+    // TYPE/NAME or TYPE NAME... with at least `min_names` names.
+    // A slash in a later name (deploy/a deploy/b) is not a name.
+    let type_names = |min_names: usize, usage: &str| -> Result<Vec<String>> {
+        let Some(first) = pos.first() else {
+            bail!("error: usage: {usage}");
+        };
+        let names: Vec<String> = if let Some((ty, name)) = first.split_once('/') {
+            if ty.is_empty() || name.is_empty() || name.contains('/') {
+                bail!("error: invalid resource name \"{first}\" (expected TYPE/NAME)");
+            }
+            let mut names = vec![name.to_string()];
+            names.extend_from_slice(&pos[1..]);
+            names
+        } else {
+            pos[1..].to_vec()
+        };
+        if names.len() < min_names || names.iter().any(|n| n.is_empty() || n.contains('/')) {
+            bail!("error: usage: {usage}");
+        }
+        Ok(names)
+    };
+    let int_flag = |name: &str, min: i64, max: i64| -> Result<Option<i64>> {
+        match flag(name) {
+            None => Ok(None),
+            Some(v) => {
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("error: invalid {name} value \"{v}\""))?;
+                if n < min || n > max {
+                    bail!("error: {name} must be between {min} and {max}");
+                }
+                Ok(Some(n))
+            }
+        }
+    };
+    let duration_flag = |name: &str| -> Result<()> {
+        if let Some(v) = flag(name)
+            && crate::client::parse_duration_secs(&v).is_none()
+        {
+            bail!("error: invalid {name} value \"{v}\"");
+        }
+        Ok(())
+    };
+    match command {
+        "get" | "describe" => {
+            if pos.is_empty() && opts.filename.is_empty() {
+                bail!("error: You must specify the type of resource to {command}.");
+            }
+            for arg in &pos {
+                // TYPE, TYPE/NAME, TYPE,TYPE or NAME: empty
+                // segments (pod/, /web, pod,,svc) are usage errors.
+                if arg.split(',').any(|part| {
+                    part.is_empty()
+                        || part.split_once('/').is_some_and(|(ty, name)| {
+                            ty.is_empty() || name.is_empty() || name.contains('/')
+                        })
+                }) {
+                    bail!("error: invalid resource \"{arg}\"");
+                }
+            }
+        }
+        "version" | "api-versions" | "cluster-info" | "events" | "proxy" | "capacity"
+        | "popeye" => {
+            at_most(0)?;
+            if command == "proxy" {
+                int_flag("--port", 1, 65535)?;
+            }
+        }
+        "api-resources" => at_most(0)?,
+        "top" => {
+            // top pods|nodes [NAME]
+            if let Some(what) = pos.first()
+                && !matches!(
+                    what.as_str(),
+                    "pods" | "pod" | "po" | "nodes" | "node" | "no"
+                )
+            {
+                bail!("error: unknown resource type \"{what}\" for top (pods|nodes)");
+            }
+            at_most(2)?;
+        }
+        "explain" => exact(1, "explain TYPE[.FIELD...]")?,
+        "completion" => {
+            exact(1, "completion bash|zsh|fish")?;
+            if !matches!(sub, "bash" | "zsh" | "fish") {
+                bail!("error: unknown shell \"{sub}\" (bash|zsh|fish)");
+            }
+        }
+        "kustomize" => {
+            at_most(1)?;
+        }
+        "plugin" => {
+            if pos != ["list"] {
+                bail!("error: usage: plugin list");
+            }
+        }
+        "auth" => match sub {
+            "can-i" => {
+                if opts.has("--list") {
+                    if pos.len() > 1 {
+                        return Err(unexpected(&pos[1]));
+                    }
+                } else if !(3..=4).contains(&pos.len()) {
+                    bail!("error: usage: auth can-i VERB RESOURCE [NAME]");
+                }
+            }
+            "whoami" => {
+                if pos.len() > 1 {
+                    return Err(unexpected(&pos[1]));
+                }
+            }
+            _ => bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami)"),
+        },
+        "certificate" => {
+            if pos.len() < 2 {
+                bail!("error: usage: certificate approve|deny CSR...");
+            }
+        }
+        "cordon" | "uncordon" | "drain" => {
+            if pos.is_empty() || pos.iter().any(|n| n.is_empty()) {
+                bail!("error: You must specify a node name.");
+            }
+            duration_flag("--timeout")?;
+        }
+        "taint" => {
+            // taint [nodes] NODE... KEY=VALUE:EFFECT... / KEY:EFFECT-
+            let rest: &[String] = if matches!(sub, "nodes" | "node") {
+                &pos[1..]
+            } else {
+                &pos
+            };
+            let (nodes, taints): (Vec<&String>, Vec<&String>) = rest
+                .iter()
+                .partition(|a| !a.contains('=') && !a.contains(':') && !a.ends_with('-'));
+            if nodes.is_empty() {
+                bail!("error: You must specify a node name.");
+            }
+            if taints.is_empty() {
+                bail!("error: at least one taint update is required");
+            }
+            for taint in taints {
+                let effect = taint.rsplit(':').next().unwrap_or("");
+                let effect = effect.strip_suffix('-').unwrap_or(effect);
+                // KEY- removes every effect for the key.
+                if taint.contains(':')
+                    && !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute")
+                {
+                    bail!(
+                        "error: invalid taint \"{taint}\" (KEY=VALUE:EFFECT, EFFECT=NoSchedule|PreferNoSchedule|NoExecute)"
+                    );
+                }
+            }
+        }
+        "create" => validate_create_args(opts, &pos)?,
+        "apply" => {
+            at_most(0)?;
+            let kustomize = flag("-k").or_else(|| flag("--kustomize"));
+            if kustomize.is_some() && !opts.filename.is_empty() {
+                bail!("error: -k/--kustomize and -f/--filename cannot be specified together");
+            }
+            if kustomize.is_none() && opts.filename.is_empty() {
+                bail!("error: must specify one of -f and -k");
+            }
+            if opts.has("--prune")
+                && opts
+                    .selector
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                bail!("error: --prune requires a non-empty -l/--selector");
+            }
+        }
+        "delete" => {
+            int_flag("--grace-period", 0, i64::MAX)?;
+            if !opts.filename.is_empty() {
+                at_most(0)?;
+            } else if pos.is_empty() {
+                bail!("error: You must specify the type of resource to delete.");
+            }
+        }
+        "replace" | "diff" => {
+            at_most(0)?;
+            if opts.filename.is_empty() {
+                bail!("error: must specify -f/--filename");
+            }
+        }
+        "patch" => {
+            type_names(1, "patch TYPE NAME -p PATCH")?;
+            let has_patch = flag("-p").is_some()
+                || flag("--patch").is_some()
+                || opts
+                    .rest
+                    .iter()
+                    .any(|a| a.starts_with("-p") && a.len() > 2 && !a.starts_with("--"));
+            if !has_patch {
+                bail!("error: must specify --patch");
+            }
+            if let Some(ty) = flag("--type")
+                && !matches!(ty.as_str(), "merge" | "json" | "strategic")
+            {
+                bail!("error: invalid --type value \"{ty}\" (merge|json|strategic)");
+            }
+            // A JSON patch must at least parse before connecting.
+            if let Some(text) = flag("-p").or_else(|| flag("--patch"))
+                && serde_json::from_str::<Value>(&text).is_err()
+            {
+                bail!("error: invalid --patch value (not JSON)");
+            }
+        }
+        "scale" => {
+            type_names(1, "scale TYPE NAME --replicas N")?;
+            if int_flag("--replicas", 0, i64::MAX)?.is_none() {
+                bail!("error: --replicas is required");
+            }
+        }
+        "rollout" => {
+            // rollout SUB TYPE NAME... (args after the subcommand)
+            let rest = &pos[1.min(pos.len())..];
+            if rest.is_empty() {
+                bail!("error: usage: rollout {sub} TYPE NAME");
+            }
+            let first = &rest[0];
+            let names = if let Some((ty, name)) = first.split_once('/') {
+                if ty.is_empty() || name.is_empty() || name.contains('/') {
+                    bail!("error: invalid resource name \"{first}\" (expected TYPE/NAME)");
+                }
+                rest.len()
+            } else {
+                rest.len() - 1
+            };
+            if names == 0 || rest[1..].iter().any(|n| n.contains('/')) {
+                bail!("error: usage: rollout {sub} TYPE NAME");
+            }
+            duration_flag("--timeout")?;
+            int_flag("--to-revision", 0, i64::MAX)?;
+        }
+        "set" => {
+            let rest = &pos[1.min(pos.len())..];
+            if rest.is_empty() {
+                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+            }
+            let after_type: Vec<String> = match rest[0].split_once('/') {
+                Some((_, name)) => {
+                    let mut v = vec![name.to_string()];
+                    v.extend_from_slice(&rest[1..]);
+                    v
+                }
+                None => rest[1..].to_vec(),
+            };
+            let (names, pairs): (Vec<&String>, Vec<&String>) = after_type
+                .iter()
+                .partition(|a| !a.contains('=') && !a.ends_with('-'));
+            if names.is_empty() {
+                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+            }
+            if sub == "resources" {
+                if pairs.is_empty() && flag("--limits").is_none() && flag("--requests").is_none() {
+                    bail!("error: set resources requires --limits and/or --requests");
+                }
+                for name in ["--limits", "--requests"] {
+                    if let Some(spec) = flag(name)
+                        && spec.split(',').any(|pair| {
+                            pair.split_once('=')
+                                .is_none_or(|(k, v)| k.is_empty() || v.is_empty())
+                        })
+                    {
+                        bail!("error: invalid {name} value \"{spec}\" (cpu=500m,memory=512Mi)");
+                    }
+                }
+            } else if pairs.is_empty() {
+                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+            }
+        }
+        "expose" => {
+            type_names(1, "expose TYPE NAME --port P")?;
+            if int_flag("--port", 1, 65535)?.is_none() {
+                bail!("error: --port is required");
+            }
+            if let Some(ty) = flag("--type")
+                && !matches!(
+                    ty.as_str(),
+                    "ClusterIP" | "NodePort" | "LoadBalancer" | "ExternalName"
+                )
+            {
+                bail!("error: invalid --type value \"{ty}\"");
+            }
+        }
+        "run" => {
+            if pos.is_empty() {
+                bail!("error: usage: run NAME --image IMAGE");
+            }
+            // Extra positionals are the command (legacy form);
+            // with `--` present they would be silently dropped.
+            if !opts.after_dashdash.is_empty() && pos.len() > 1 {
+                return Err(unexpected(&pos[1]));
+            }
+            match flag("--image") {
+                Some(image) if !image.is_empty() => {}
+                _ => bail!("error: --image is required"),
+            }
+            if let Some(restart) = flag("--restart")
+                && !matches!(restart.as_str(), "Always" | "OnFailure" | "Never")
+            {
+                bail!("error: invalid --restart value \"{restart}\" (Always|OnFailure|Never)");
+            }
+            int_flag("--port", 1, 65535)?;
+        }
+        "autoscale" => {
+            type_names(1, "autoscale TYPE NAME --min N --max N")?;
+            let min = int_flag("--min", 0, i64::MAX)?.unwrap_or(1);
+            let max = match int_flag("--max", 0, i64::MAX)? {
+                Some(max) => max,
+                None => bail!("error: --max is required"),
+            };
+            int_flag("--cpu-percent", 0, i64::MAX)?;
+            if max == 0 || min > max {
+                bail!("error: --max must be >= 1 and >= --min");
+            }
+        }
+        "wait" => {
+            type_names(1, "wait TYPE NAME --for=condition=Ready")?;
+            duration_flag("--timeout")?;
+            if let Some(cond) = flag("--for")
+                && cond != "delete"
+                && !cond.starts_with("condition=")
+                && !cond.starts_with("jsonpath=")
+            {
+                bail!(
+                    "error: invalid --for value \"{cond}\" (condition=NAME|delete|jsonpath=EXPR)"
+                );
+            }
+        }
+        "label" | "annotate" => {
+            if pos.is_empty() {
+                bail!("error: usage: {command} TYPE NAME KEY=VALUE...");
+            }
+            let after_type: Vec<String> = match pos[0].split_once('/') {
+                Some((_, name)) => {
+                    let mut v = vec![name.to_string()];
+                    v.extend_from_slice(&pos[1..]);
+                    v
+                }
+                None => pos[1..].to_vec(),
+            };
+            let (names, pairs): (Vec<&String>, Vec<&String>) = after_type
+                .iter()
+                .partition(|a| !a.contains('=') && !a.ends_with('-'));
+            if names.is_empty() || names.iter().any(|n| n.contains('/')) {
+                bail!("error: usage: {command} TYPE NAME KEY=VALUE...");
+            }
+            if pairs.is_empty() {
+                bail!(
+                    "error: at least one {} update is required",
+                    if command == "annotate" {
+                        "annotation"
+                    } else {
+                        "label"
+                    }
+                );
+            }
+            for pair in pairs {
+                let key = pair
+                    .split_once('=')
+                    .map(|(k, _)| k)
+                    .unwrap_or_else(|| pair.strip_suffix('-').unwrap_or(pair));
+                if key.is_empty() {
+                    bail!("error: invalid {command} update \"{pair}\" (KEY=VALUE or KEY-)");
+                }
+            }
+        }
+        "edit" => {
+            let names = type_names(1, "edit TYPE NAME")?;
+            if names.len() > 1 {
+                return Err(unexpected(&names[1]));
+            }
+        }
+        "logs" => {
+            at_most(1)?;
+            if pos.is_empty() && opts.selector.is_none() {
+                bail!("error: You must specify a pod name or a selector.");
+            }
+            if let Some(tail) = flag("--tail")
+                && tail != "-1"
+                && tail.parse::<u32>().is_err()
+            {
+                bail!("error: invalid --tail value \"{tail}\"");
+            }
+            duration_flag("--since")?;
+        }
+        "exec" => {
+            if pos.is_empty() {
+                bail!("error: You must specify a pod name.");
+            }
+            if !opts.after_dashdash.is_empty() && pos.len() > 1 {
+                return Err(unexpected(&pos[1]));
+            }
+            if opts.after_dashdash.is_empty() && pos.len() < 2 {
+                bail!("error: You must specify a command to execute. Use \"--\" to separate.");
+            }
+        }
+        "attach" => exact(1, "attach POD")?,
+        "port-forward" => {
+            if pos.len() < 2 {
+                bail!("error: usage: port-forward TYPE/NAME [LOCAL:]REMOTE...");
+            }
+            for spec in &pos[1..] {
+                let parts: Vec<&str> = spec.split(':').collect();
+                let valid = match parts.as_slice() {
+                    [remote] => valid_port_spec(remote),
+                    [local, remote] => {
+                        (local.is_empty() || valid_port_spec(local)) && valid_port_spec(remote)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    bail!("error: invalid port specification \"{spec}\"");
+                }
+            }
+        }
+        "cp" => exact(2, "cp SRC DST")?,
+        "debug" => {
+            if pos.is_empty() {
+                bail!("error: You must specify a pod or node.");
+            }
+            if !opts.after_dashdash.is_empty() && pos.len() > 1 {
+                return Err(unexpected(&pos[1]));
+            }
+            if let Some(node) = pos[0].strip_prefix("node/")
+                && node.is_empty()
+            {
+                bail!("error: You must specify a node name.");
+            }
+        }
+        "config" => validate_config_args(opts, &pos)?,
+        "stern" => {
+            at_most(1)?;
+            if pos.is_empty()
+                && opts
+                    .selector
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                bail!("error: stern requires a pod query or -l selector");
+            }
+            if let Some(tail) = flag("--tail")
+                && tail.parse::<u64>().is_err()
+            {
+                bail!("error: invalid --tail value \"{tail}\"");
+            }
+        }
+        "tree" => {
+            let names = type_names(1, "tree TYPE NAME")?;
+            if names.len() > 1 {
+                return Err(unexpected(&names[1]));
+            }
+        }
+        "conform" | "validate" => {
+            if pos.is_empty() && opts.filename.is_empty() {
+                bail!("error: no manifests to validate (use -f or pass files)");
+            }
+        }
+        "kubecm" => {
+            if pos.len() < 2 && opts.filename.is_empty() {
+                bail!("error: usage: kubecm merge FILE...");
+            }
+        }
+        // ctx/ns validate their own exact-match flag scan before
+        // touching the kubeconfig (cmd_ctx_ns).
+        "ctx" | "ns" => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn valid_port_spec(spec: &str) -> bool {
+    // A port number, or a named port (letters/digits/-).
+    if spec.is_empty() {
+        return false;
+    }
+    match spec.parse::<i64>() {
+        Ok(n) => (1..=65535).contains(&n),
+        Err(_) => {
+            spec.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && spec.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        }
+    }
+}
+
+fn validate_create_args(opts: &GlobalOpts, pos: &[String]) -> Result<()> {
+    let flag = |name: &str| flag_value(&opts.rest, name);
+    let Some(kind) = pos.first().map(|s| s.as_str()) else {
+        if opts.filename.is_empty() {
+            bail!("error: must specify a create type or -f/--filename");
+        }
+        return Ok(());
+    };
+    if !opts.filename.is_empty() {
+        bail!("error: -f/--filename cannot be specified with a create generator");
+    }
+    // Generator name position: secret/service take an optional
+    // subtype word before the name.
+    let name_idx = if (kind == "secret"
+        && matches!(
+            pos.get(1).map(|s| s.as_str()),
+            Some("generic" | "tls" | "docker-registry")
+        ))
+        || (matches!(kind, "service" | "svc")
+            && matches!(
+                pos.get(1).map(|s| s.to_lowercase()).as_deref(),
+                Some("clusterip" | "nodeport" | "loadbalancer" | "externalname")
+            )) {
+        2
+    } else {
+        1
+    };
+    match kind {
+        "namespace" | "ns" | "configmap" | "cm" | "secret" | "serviceaccount" | "sa"
+        | "deployment" | "deploy" | "job" | "cronjob" | "cj" | "service" | "svc" | "token" => {}
+        other => bail!("error: unknown create type \"{other}\""),
+    }
+    if pos.get(name_idx).is_none() {
+        bail!("error: You must specify a name.");
+    }
+    if let Some(extra) = pos.get(name_idx + 1) {
+        bail!("error: unexpected argument \"{extra}\" for create");
+    }
+    // Flag values that the generators would otherwise only check
+    // after connecting.
+    let int_flag = |name: &str, min: i64, max: i64| -> Result<Option<i64>> {
+        match flag(name) {
+            None => Ok(None),
+            Some(v) => {
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("error: invalid {name} value \"{v}\""))?;
+                if n < min || n > max {
+                    bail!("error: {name} must be between {min} and {max}");
+                }
+                Ok(Some(n))
+            }
+        }
+    };
+    int_flag("--replicas", 0, i64::MAX)?;
+    int_flag("--port", 1, 65535)?;
+    int_flag("--node-port", 1, 65535)?;
+    for tcp in opts.flag_all("--tcp") {
+        for part in tcp.split(':') {
+            if part
+                .parse::<i64>()
+                .map(|n| !(1..=65535).contains(&n))
+                .unwrap_or(true)
+            {
+                bail!("error: invalid --tcp value \"{tcp}\"");
+            }
+        }
+    }
+    if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
+        && flag("--from").is_none()
+        && flag("--image").map(|i| i.is_empty()).unwrap_or(true)
+    {
+        bail!("error: --image is required");
+    }
+    if matches!(kind, "cronjob" | "cj") && flag("--schedule").is_none() {
+        bail!("error: --schedule is required");
+    }
+    if kind == "job"
+        && let Some(from) = flag("--from")
+        && !from.starts_with("cronjob/")
+        && !from.starts_with("cj/")
+    {
+        bail!("error: --from must be cronjob/<name>");
+    }
+    if kind == "token"
+        && let Some(duration) = flag("--duration")
+    {
+        match crate::client::parse_duration_secs(&duration) {
+            Some(secs) if secs >= 1.0 => {}
+            _ => bail!("error: invalid --duration value \"{duration}\""),
+        }
+    }
+    for literal in opts.flag_all("--from-literal") {
+        if literal.split_once('=').is_none_or(|(k, _)| k.is_empty()) {
+            bail!("error: invalid --from-literal value \"{literal}\" (key=value)");
+        }
+    }
+    Ok(())
+}
+
+fn validate_config_args(opts: &GlobalOpts, pos: &[String]) -> Result<()> {
+    let sub = pos.first().map(|s| s.as_str()).unwrap_or("");
+    let args = &pos[1.min(pos.len())..];
+    let (min, max, usage): (usize, usize, &str) = match sub {
+        "view" | "current-context" => (0, 0, "config view"),
+        "get-contexts" => (0, 1, "config get-contexts [NAME]"),
+        "use-context" => (1, 1, "config use-context NAME"),
+        "set-context" => (0, 1, "config set-context NAME"),
+        "delete-context" => (1, 1, "config delete-context NAME"),
+        "rename-context" => (2, 2, "config rename-context OLD NEW"),
+        "set-cluster" => (1, 1, "config set-cluster NAME --server URL"),
+        "set-credentials" => (1, 1, "config set-credentials NAME"),
+        "unset" => (1, 1, "config unset PATH"),
+        other => bail!("error: unknown config subcommand \"{other}\""),
+    };
+    if args.len() < min {
+        bail!("error: usage: {usage}");
+    }
+    if let Some(extra) = args.get(max) {
+        bail!("error: unexpected argument \"{extra}\" for config {sub}");
+    }
+    if sub == "set-context" && args.is_empty() && !opts.has("--current") {
+        bail!("error: you must specify a context name or --current");
+    }
+    Ok(())
+}
+
+/// `-o` is per-command in kubectl, not a global: a format the
+/// command cannot produce is a usage error, not a silent no-op.
+fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
+    let Some(output) = opts.output.as_deref() else {
+        return Ok(());
+    };
+    if command == "kubecm" {
+        return Ok(()); // -o is the output file path there.
+    }
+    let generic = matches!(output, "json" | "yaml" | "name" | "wide")
+        || [
+            "jsonpath=",
+            "jsonpath-as-json=",
+            "go-template=",
+            "go-template-file=",
+            "custom-columns=",
+            "custom-columns-file=",
+        ]
+        .iter()
+        .any(|prefix| output.starts_with(prefix) && output.len() > prefix.len());
+    if !generic {
+        bail!("error: output format \"{output}\" not recognized");
+    }
+    // Template/column files must exist before connecting.
+    for prefix in ["go-template-file=", "custom-columns-file="] {
+        if let Some(path) = output.strip_prefix(prefix)
+            && !std::path::Path::new(path).exists()
+        {
+            bail!("error: the path \"{path}\" does not exist");
+        }
+    }
+    let sub = opts.rest.first().map(|s| s.as_str()).unwrap_or("");
+    let allowed: bool = match command {
+        // Full print_objects formats.
+        "get" => true,
+        // result_line formats.
+        "create" | "apply" | "replace" | "patch" | "scale" | "set" | "expose" | "run"
+        | "autoscale" | "label" | "annotate" | "edit" | "cordon" | "uncordon" | "taint"
+        | "certificate" => matches!(output, "json" | "yaml" | "name"),
+        // delete prints kind/name only; -o json/yaml would need
+        // the deleted object, which we do not fetch.
+        "delete" => output == "name",
+        "rollout" => {
+            matches!(sub, "restart" | "pause" | "resume" | "undo")
+                && matches!(output, "json" | "yaml" | "name")
+        }
+        "version" => matches!(output, "json" | "yaml"),
+        "config" => match sub {
+            "view" => {
+                matches!(output, "json" | "yaml")
+                    || output.starts_with("jsonpath=")
+                    || output.starts_with("jsonpath-as-json=")
+                    || output.starts_with("go-template=")
+                    || output.starts_with("go-template-file=")
+            }
+            "get-contexts" => output == "name",
+            _ => false,
+        },
+        "api-resources" => matches!(output, "wide" | "name"),
+        "capacity" | "conform" | "validate" => output == "json",
+        "popeye" => matches!(output, "json" | "yaml"),
+        // Commands with no -o in kubectl.
+        _ => false,
+    };
+    if !allowed {
+        bail!("error: output format \"{output}\" not recognized for {command}");
+    }
+    Ok(())
+}
+
+fn validate_selector(selector: &str) -> Result<()> {
+    if selector.trim().is_empty() {
+        return Ok(());
+    }
+    // Split on commas outside parentheses.
+    let mut terms = Vec::new();
+    let mut depth = 0i64;
+    let mut cur = String::new();
+    for c in selector.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    bail!("error: invalid label selector \"{selector}\"");
+                }
+                cur.push(c);
+            }
+            ',' if depth == 0 => terms.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    if depth != 0 {
+        bail!("error: invalid label selector \"{selector}\"");
+    }
+    terms.push(cur);
+    let valid_key = |key: &str| -> bool {
+        let name = key.rsplit('/').next().unwrap_or("");
+        !name.is_empty()
+            && name.len() <= 63
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && key.matches('/').count() <= 1
+    };
+    for term in terms {
+        let term = term.trim();
+        if term.is_empty() {
+            bail!("error: invalid label selector \"{selector}\"");
+        }
+        let ok = if let Some(key) = term.strip_prefix('!') {
+            valid_key(key.trim())
+        } else if let Some((key, rest)) = term.split_once(" in ") {
+            valid_key(key.trim())
+                && rest.trim().starts_with('(')
+                && rest.trim().ends_with(')')
+                && rest
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .split(',')
+                    .all(|v| !v.trim().is_empty())
+        } else if let Some((key, rest)) = term.split_once(" notin ") {
+            valid_key(key.trim())
+                && rest.trim().starts_with('(')
+                && rest.trim().ends_with(')')
+                && rest
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .split(',')
+                    .all(|v| !v.trim().is_empty())
+        } else if let Some((key, _)) = term
+            .split_once("!=")
+            .or_else(|| term.split_once("=="))
+            .or_else(|| term.split_once('='))
+        {
+            valid_key(key.trim())
+        } else {
+            valid_key(term)
+        };
+        if !ok {
+            bail!("error: invalid label selector \"{selector}\"");
+        }
+    }
+    Ok(())
+}
+
+fn validate_field_selector(selector: &str) -> Result<()> {
+    if selector.trim().is_empty() {
+        return Ok(());
+    }
+    for term in selector.split(',') {
+        let term = term.trim();
+        let split = term
+            .split_once("!=")
+            .or_else(|| term.split_once("=="))
+            .or_else(|| term.split_once('='));
+        match split {
+            Some((key, _))
+                if !key.trim().is_empty()
+                    && key.trim().chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-' | '_')
+                    }) => {}
+            _ => bail!("error: invalid field selector \"{selector}\""),
+        }
+    }
+    Ok(())
 }
 
 /// Globals that make no sense for a command are errors, not no-ops.
@@ -1010,6 +1864,44 @@ pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
     KubeClient::connect(&make_cli(opts)).await
 }
 
+/// Client for paths that can complete without a server under
+/// `--dry-run=client` (create/apply/replace/run/... previews):
+/// with no kubeconfig present the preview still works, like
+/// kubectl. `None` only for client dry-run when connecting
+/// failed and the user did not explicitly name a kubeconfig /
+/// context / identity — an explicit `--kubeconfig /nonexistent`
+/// or `--context typo` is still an error, not a silent preview
+/// against the default namespace. Any non-dry-run (or server
+/// dry-run) path gets `Some(client)` or the connect error.
+pub(crate) async fn connect_optional_client_dry(opts: &GlobalOpts) -> Result<Option<KubeClient>> {
+    validate_server_combo(opts)?;
+    if !is_client_dry(opts) {
+        return Ok(Some(connect(opts).await?));
+    }
+    if let Some(kubeconfig) = &opts.kubeconfig {
+        for path in crate::util::kubeconfig_paths(Some(kubeconfig)) {
+            if !std::path::Path::new(&path).exists() {
+                bail!("error: stat {path}: no such file or directory");
+            }
+        }
+    }
+    let explicit_target = opts.kubeconfig.is_some()
+        // $KUBECONFIG names a config just as explicitly as the flag.
+        || std::env::var_os("KUBECONFIG").is_some_and(|v| !v.is_empty())
+        || opts.context.is_some()
+        || opts.cluster.is_some()
+        || opts.user.is_some()
+        || opts.impersonate.is_some()
+        || !opts.impersonate_groups.is_empty()
+        || opts.token.is_some()
+        || opts.server.is_some();
+    match connect(opts).await {
+        Ok(client) => Ok(Some(client)),
+        Err(e) if explicit_target => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,5 +1996,119 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn extra_positionals_and_invalid_values_rejected_before_connect() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // Extra positionals are usage errors, never ignored.
+        for (cmd, args) in [
+            ("version", &["--client", "extra"][..]),
+            ("api-versions", &["extra"][..]),
+            ("cluster-info", &["extra"][..]),
+            ("events", &["extra"][..]),
+            ("completion", &["bash", "extra"][..]),
+            ("explain", &["pod", "extra"][..]),
+            ("attach", &["pod", "extra"][..]),
+            ("cp", &["a", "b", "c"][..]),
+            ("logs", &["pod", "extra"][..]),
+            ("edit", &["pod/a", "b"][..]),
+            ("apply", &["extra", "-f", "/tmp/cm.yaml"][..]),
+            ("create", &["configmap", "cm", "extra"][..]),
+            ("create", &["namespace", "ns1", "extra"][..]),
+            ("config", &["view", "extra"][..]),
+            ("config", &["use-context", "a", "b"][..]),
+            ("auth", &["whoami", "extra"][..]),
+            ("auth", &["can-i", "get", "pods", "name", "extra"][..]),
+            ("top", &["pods", "a", "b"][..]),
+            ("plugin", &["list", "extra"][..]),
+            ("exec", &["pod", "extra", "--", "ls"][..]),
+        ] {
+            assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
+        }
+        // Missing positionals / required flags.
+        for (cmd, args) in [
+            ("get", &[][..]),
+            ("describe", &[][..]),
+            ("completion", &[][..]),
+            ("scale", &["deploy/web"][..]),
+            ("patch", &["pod/web"][..]),
+            ("expose", &["deploy/web"][..]),
+            ("run", &["web"][..]),
+            ("autoscale", &["deploy/web"][..]),
+            ("apply", &[][..]),
+            ("create", &[][..]),
+            ("create", &["bogus-kind", "x"][..]),
+            ("label", &["pod/web"][..]),
+            ("taint", &["node1"][..]),
+            ("wait", &["pod"][..]),
+        ] {
+            assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
+        }
+        // Invalid -o values, per command.
+        for (cmd, args) in [
+            ("version", &["--client", "-o", "bogus"][..]),
+            ("version", &["--client", "-o", "wide"][..]),
+            ("get", &["pods", "-o", "bogus"][..]),
+            ("get", &["pods", "-o", "jsonpath="][..]),
+            ("describe", &["pod", "-o", "json"][..]),
+            ("config", &["view", "-o", "wide"][..]),
+            ("config", &["get-contexts", "-o", "json"][..]),
+            ("delete", &["pod/web", "-o", "json"][..]),
+            ("capacity", &["-o", "yaml"][..]),
+        ] {
+            assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
+        }
+        // Invalid flag values.
+        for (cmd, args) in [
+            ("scale", &["deploy/web", "--replicas=banana"][..]),
+            ("scale", &["deploy/web", "--replicas=-1"][..]),
+            ("expose", &["deploy/web", "--port=70000"][..]),
+            ("run", &["web", "--image=nginx", "--restart=Sometimes"][..]),
+            ("patch", &["pod/web", "-p", "{}", "--type=bogus"][..]),
+            ("patch", &["pod/web", "-p", "not-json"][..]),
+            ("logs", &["pod", "--tail=banana"][..]),
+            ("logs", &["pod", "--since=banana"][..]),
+            ("get", &["pods", "-l", "app in (web"][..]),
+            ("get", &["pods", "--field-selector", "bogus"][..]),
+            ("autoscale", &["deploy/web", "--min=5", "--max=2"][..]),
+            ("taint", &["node1", "k=v:BogusEffect"][..]),
+            ("wait", &["pod/web", "--for=bogus"][..]),
+            ("top", &["bogus"][..]),
+            ("completion", &["powershell"][..]),
+            ("create", &["deployment", "web"][..]),
+            (
+                "create",
+                &["configmap", "cm", "--from-literal=noequals"][..],
+            ),
+        ] {
+            assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
+        }
+        // Valid forms still parse (multi-name, slash forms,
+        // assignments, command after --, output formats).
+        for (cmd, args) in [
+            ("version", &["--client", "-o", "json"][..]),
+            ("version", &["--client", "--output=yaml"][..]),
+            (
+                "get",
+                &["pods", "a", "b", "-o", "go-template={{.items}}"][..],
+            ),
+            ("get", &["pod/a", "svc/b"][..]),
+            ("describe", &["pod", "a", "b"][..]),
+            ("scale", &["deploy", "a", "b", "--replicas=2"][..]),
+            ("label", &["pod/web", "app=web", "old-"][..]),
+            ("set", &["image", "deploy/web", "app=nginx:1"][..]),
+            ("exec", &["pod", "--", "ls", "-la"][..]),
+            ("run", &["web", "--image=nginx", "--", "sleep", "1"][..]),
+            ("config", &["view", "--minify", "-o", "json"][..]),
+            ("config", &["get-contexts", "-o", "name"][..]),
+            ("taint", &["nodes", "node1", "k=v:NoSchedule"][..]),
+            ("delete", &["pod/web", "-o", "name"][..]),
+            ("top", &["pods", "web-abc"][..]),
+        ] {
+            assert!(parse(cmd, args).is_ok(), "{cmd} {args:?}");
+        }
     }
 }

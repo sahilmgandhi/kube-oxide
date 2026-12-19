@@ -2343,10 +2343,8 @@ mod tests {
         };
         assert_eq!(c.invalid_flag.as_deref(), Some("--unset=false"));
 
-        let o = parse(
-            "apply",
-            &["-f", "x.yaml", "-R", "--server-side", "-k", "dir"],
-        );
+        // -k and -f together is a usage error; parse separately.
+        let o = parse("apply", &["-R", "--server-side", "-k", "dir"]);
         let TypedCommand::Apply(a) = &o.typed else {
             panic!()
         };

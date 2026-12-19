@@ -44,12 +44,18 @@ fn helm_dir(
             dir.join(env_suffix)
         };
     }
+    // XDG bases must be absolute (spec); a relative XDG/HOME
+    // would resolve inside the cwd, where a checkout can plant
+    // repositories.yaml / index caches.
     let base = std::env::var(xdg_env)
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(home_fallback)
-        });
-    base.join(xdg_suffix)
+        .ok()
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| crate::util::home_dir().map(|home| home.join(home_fallback)));
+    match base {
+        Some(base) => base.join(xdg_suffix),
+        None => std::path::PathBuf::from("/nonexistent").join(xdg_suffix),
+    }
 }
 
 pub(crate) fn helm_config_dir() -> std::path::PathBuf {
@@ -182,6 +188,9 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             {
                 for repo in &repos.repositories {
                     let name = repo.name.as_deref().unwrap_or("");
+                    if !args.is_empty() && !args.iter().any(|want| want == name) {
+                        continue;
+                    }
                     let url = repo.url.as_deref().unwrap_or("");
                     // Name comes from repositories.yaml (may be
                     // crafted/shared): never let it traverse out
@@ -210,19 +219,24 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         "remove" => {
-            let name = args.first().cloned().unwrap_or_default();
-            let exists = repos
-                .repositories
-                .iter()
-                .any(|r| r.name.as_deref() == Some(&name));
-            if !exists {
-                bail!("Error: no repo named \"{name}\" found");
+            for name in &args {
+                let exists = repos
+                    .repositories
+                    .iter()
+                    .any(|r| r.name.as_deref() == Some(name.as_str()));
+                if !exists {
+                    bail!("Error: no repo named \"{name}\" found");
+                }
             }
-            repos
-                .repositories
-                .retain(|r| r.name.as_deref() != Some(&name));
+            repos.repositories.retain(|r| {
+                !args
+                    .iter()
+                    .any(|name| r.name.as_deref() == Some(name.as_str()))
+            });
             crate::fsutil::atomic_write_private(&file, crate::yaml::to_string(&repos)?.as_bytes())?;
-            println!("\"{name}\" has been removed from your repositories");
+            for name in &args {
+                println!("\"{name}\" has been removed from your repositories");
+            }
             Ok(())
         }
         _ => bail!("error: helm repo add|list|update|remove"),
@@ -334,6 +348,15 @@ pub(crate) fn helm_private_dns_hint(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Plain HTTP is allowed only for an explicitly `http://` repo
+/// URL. Scheme names are case-insensitive, so `HTTPS://` must
+/// not fall into the http-capable bucket and let a redirect
+/// downgrade it; unknown schemes fail closed in the client.
+pub(crate) fn repo_url_allows_http(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+}
+
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
     // An https repo must not redirect-downgrade to http (#65); an
     // explicitly http repo stays http-capable.
@@ -343,7 +366,7 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
         &crate::http_client::Options {
             max_bytes: 64 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(30),
-            allow_http: !url.starts_with("https://"),
+            allow_http: repo_url_allows_http(url),
             block_private_dns: helm_block_private_dns(),
         },
     )
@@ -367,7 +390,14 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
 
 pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
     if opts.rest.get(1).map(|s| s.as_str()) == Some("hub") {
-        bail!("Error: search hub is not supported (Artifact Hub); use search repo");
+        let keyword = opts
+            .typed
+            .helm()
+            .args()
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        return helm_search_hub(opts, &keyword).await;
     }
     let keyword = opts
         .typed
@@ -466,6 +496,22 @@ mod tests {
             assert!(err.contains("internal"), "{url}: {err}");
             assert!(err.contains(HELM_ALLOW_PRIVATE_REPOS_ENV), "{url}: {err}");
         }
+    }
+
+    #[test]
+    fn repo_url_scheme_case_cannot_downgrade() {
+        // Scheme names are case-insensitive: an `HTTPS://` repo
+        // must not be treated as plain-HTTP-capable (its redirect
+        // to http:// would then be followed).
+        assert!(!repo_url_allows_http(
+            "HTTPS://charts.example.com/index.yaml"
+        ));
+        assert!(!repo_url_allows_http(
+            "Https://charts.example.com/index.yaml"
+        ));
+        assert!(repo_url_allows_http("http://charts.example.com/index.yaml"));
+        assert!(repo_url_allows_http("HTTP://charts.example.com/index.yaml"));
+        assert!(!repo_url_allows_http("ftp://charts.example.com/index.yaml"));
     }
 
     #[test]

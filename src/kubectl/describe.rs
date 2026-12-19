@@ -7,9 +7,7 @@ use crate::describe::{annotations_kv, condition_lines, container_lines, kv_lines
 
 mod resources;
 mod workloads;
-#[allow(unused_imports)]
 pub(crate) use resources::*;
-#[allow(unused_imports)]
 pub(crate) use workloads::*;
 
 /// JSON-pointer field accessors for the per-kind describe

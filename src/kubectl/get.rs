@@ -8,10 +8,10 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Get(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     if args.resources.is_empty() {
         bail!("error: You must specify the type of resource to get.");
     }
+    let client = connect(opts).await?;
     // `get all` = pods, services, daemonsets, deployments, replicasets,
     // statefulsets, jobs, cronjobs (kubectl's list).
     let mut targets: Vec<(String, Vec<String>)> = Vec::new();
@@ -332,10 +332,10 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Describe(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     if args.args.is_empty() {
         bail!("error: You must specify the type of resource to describe.");
     }
+    let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def);
@@ -605,6 +605,17 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
             .then_with(|| a[2].cmp(&b[2]))
     });
     rows.dedup();
+    if opts.output.as_deref() == Some("name") {
+        for row in &rows {
+            // kubectl -o name: plural.group for grouped resources.
+            let api = &row[2];
+            match api.split_once('/') {
+                Some((group, _)) => println!("{}.{}", row[0], group),
+                None => println!("{}", row[0]),
+            }
+        }
+        return Ok(());
+    }
     print_table(
         &[
             "NAME".into(),
@@ -627,23 +638,59 @@ pub(crate) async fn cmd_api_versions(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// `version -o json|yaml` document, shaped like kubectl's:
+/// clientVersion/kustomizeVersion, plus serverVersion (the raw
+/// `/version` object) when the server was reached.
+pub(crate) fn version_value(server: Option<Value>) -> Value {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or("0");
+    let minor = parts.next().unwrap_or("0");
+    let mut doc = json!({
+        "clientVersion": {
+            "major": major,
+            "minor": minor,
+            "gitVersion": format!("kube-oxide {version}"),
+        },
+        "kustomizeVersion": format!("kube-oxide {version}"),
+    });
+    if let Some(server) = server {
+        doc["serverVersion"] = server;
+    }
+    doc
+}
+
 pub(crate) async fn cmd_version(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Version(args) = &opts.typed else {
         unreachable!("dispatch")
     };
     let client_only = args.client;
-    println!("Client Version: kube-oxide {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "Kustomize Version: kube-oxide {}",
-        env!("CARGO_PKG_VERSION")
-    );
+    let mut server: Option<Value> = None;
     if !client_only {
         match connect(opts).await {
-            Ok(client) => match client.server_version().await {
-                Ok(v) => println!("Server Version: {}", crate::ui::clean_text(&v)),
+            Ok(client) => match client.raw_request("GET", "/version", None).await {
+                Ok(doc) => server = Some(doc),
                 Err(e) => eprintln!("error: {e}"),
             },
             Err(e) => eprintln!("error: {e}"),
+        }
+    }
+    match opts.output.as_deref() {
+        Some("json") => println!("{}", serde_json::to_string_pretty(&version_value(server))?),
+        Some("yaml") => print!("{}", crate::yaml::to_string(&version_value(server))?),
+        _ => {
+            println!("Client Version: kube-oxide {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "Kustomize Version: kube-oxide {}",
+                env!("CARGO_PKG_VERSION")
+            );
+            if let Some(server) = &server {
+                let git = server
+                    .get("gitVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                println!("Server Version: {}", crate::ui::clean_text(git));
+            }
         }
     }
     Ok(())
@@ -742,11 +789,15 @@ pub(crate) fn top_mem(text: &str) -> String {
 }
 
 pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
-    let client = connect(opts).await?;
     let super::typed::TypedCommand::Top(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let what = args.what.as_deref().unwrap_or("pods");
+    // top pods|nodes [NAME]: the optional NAME filters, it is
+    // never silently ignored.
+    let positional = positionals(&opts.rest);
+    let what = positional.first().map(|s| s.as_str()).unwrap_or("pods");
+    let name_filter = positional.get(1).cloned();
+    let client = connect(opts).await?;
     let ns = if opts.all_namespaces {
         None
     } else {
@@ -755,7 +806,14 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
     match what {
         "pods" | "pod" | "po" => {
             if args.containers {
-                let rows = client.metrics_containers(ns).await;
+                let rows: Vec<_> = client
+                    .metrics_containers(ns)
+                    .await
+                    .into_iter()
+                    .filter(|(_, pod, _, _, _)| {
+                        name_filter.as_deref().is_none_or(|name| pod == name)
+                    })
+                    .collect();
                 if rows.is_empty() {
                     bail!("error: Metrics API not available");
                 }
@@ -794,6 +852,10 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
             }
             let mut rows: Vec<Vec<String>> = metrics
                 .iter()
+                .filter(|(key, _)| {
+                    let (_, name) = key.split_once('/').unwrap_or(("", key));
+                    name_filter.as_deref().is_none_or(|want| name == want)
+                })
                 .map(|(key, (cpu, mem))| {
                     let (ns, name) = key.split_once('/').unwrap_or(("", key));
                     if opts.all_namespaces {
@@ -834,6 +896,11 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
             };
             let mut rows: Vec<Vec<String>> = metrics
                 .iter()
+                .filter(|(name, _)| {
+                    name_filter
+                        .as_deref()
+                        .is_none_or(|want| (*name).as_str() == want)
+                })
                 .map(|(name, (cpu, mem))| {
                     let node = nodes.iter().find(|n| obj_name(n) == name);
                     let pct = |used: f64, cap: f64| {
@@ -1286,5 +1353,24 @@ mod tests {
         };
         let (headers, _) = server_table_rows(&opts, &def(false), &table, false);
         assert_eq!(headers, ["NAME", "READY"]);
+    }
+
+    #[test]
+    fn version_output_json_and_yaml_shape() {
+        let doc = version_value(None);
+        assert_eq!(
+            doc["clientVersion"]["gitVersion"],
+            format!("kube-oxide {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(doc["kustomizeVersion"].is_string());
+        assert!(doc.get("serverVersion").is_none());
+        let json = serde_json::to_string_pretty(&doc).unwrap();
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, doc);
+        let yaml = crate::yaml::to_string(&doc).unwrap();
+        assert!(yaml.contains("clientVersion:"), "{yaml}");
+        assert!(yaml.contains("gitVersion:"), "{yaml}");
+        let with_server = version_value(Some(json!({"gitVersion": "v1.30.0"})));
+        assert_eq!(with_server["serverVersion"]["gitVersion"], "v1.30.0");
     }
 }

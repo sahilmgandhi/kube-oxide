@@ -202,6 +202,19 @@ pub fn kubeconfig_paths(explicit: Option<&str>) -> Vec<String> {
     }
 }
 
+/// `$HOME` as an absolute path, or `None`. A relative/empty
+/// HOME would resolve config, credential, and plugin dirs
+/// inside the cwd, where an untrusted checkout can plant them
+/// (krew index, helm registry config, gnupg keyring).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    absolute_home(std::env::var_os("HOME"))
+}
+
+fn absolute_home(home: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(home?);
+    home.is_absolute().then_some(home)
+}
+
 /// Bounded compiled-regex cache (#89): dynamic patterns (helm
 /// regex*, filters, stern) compile once, not per call/row.
 pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
@@ -310,6 +323,13 @@ mod tests {
             kubeconfig_paths(Some("/tmp/a::/tmp/b")),
             ["/tmp/a", "/tmp/b"]
         );
+        assert_eq!(
+            absolute_home(Some("/home/u".into())),
+            Some("/home/u".into())
+        );
+        assert_eq!(absolute_home(Some("relative".into())), None);
+        assert_eq!(absolute_home(Some("".into())), None);
+        assert_eq!(absolute_home(None), None);
     }
 
     #[test]

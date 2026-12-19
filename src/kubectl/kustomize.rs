@@ -5,7 +5,6 @@
 use super::*;
 
 mod build;
-#[allow(unused_imports)]
 pub(crate) use build::*;
 
 /// Split a kustomize fieldPath: dots separate segments except inside
@@ -349,178 +348,13 @@ pub(crate) async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-/// Minimal go-template: {{.field.path}}, {{range .items}}...{{end}},
-/// {{printf "%s-%d" .metadata.name .spec.replicas}}, {{"\n"}}
-pub fn go_template(template: &str, value: &Value) -> String {
-    go_template_depth(template, value, 0)
-}
-
-fn go_template_depth(template: &str, value: &Value, depth: usize) -> String {
-    // Nested ranges recurse; cap depth so a malformed template
-    // cannot overflow the stack.
-    if depth > 32 {
-        return String::new();
-    }
-    fn lookup(path: &str, value: &Value) -> String {
-        let path = path.trim().trim_start_matches('.');
-        if path.is_empty() {
-            return value.to_string();
-        }
-        let mut current = value.clone();
-        for part in path.split('.') {
-            current = current.get(part).cloned().unwrap_or(Value::Null);
-        }
-        match current {
-            Value::String(s) => s,
-            Value::Null => "<no value>".into(),
-            other => other.to_string(),
-        }
-    }
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find("}}") else {
-            // Unclosed action: emit the remainder verbatim once
-            // (previously the prefix was duplicated).
-            out.push_str(&rest[start..]);
-            rest = "";
-            break;
-        };
-        let expr = rest[start + 2..start + end].trim();
-        rest = &rest[start + end + 2..];
-        if let Some(range_path) = expr.strip_prefix("range ") {
-            // Find matching {{end}} (no nesting support beyond one level
-            // of inner templates without range).
-            if let Some(end_pos) = rest.find("{{end}}") {
-                let body = &rest[..end_pos];
-                let items = {
-                    let path = range_path.trim().trim_start_matches('.');
-                    let mut current = value.clone();
-                    for part in path.split('.').filter(|s| !s.is_empty()) {
-                        current = current.get(part).cloned().unwrap_or(Value::Null);
-                    }
-                    current.as_array().cloned().unwrap_or_default()
-                };
-                for item in &items {
-                    out.push_str(&go_template_depth(body, item, depth + 1));
-                }
-                rest = &rest[end_pos + "{{end}}".len()..];
-            }
-        } else if let Some(printf) = expr.strip_prefix("printf ") {
-            // printf "%s %d" .a .b — the format is a quoted
-            // string that may itself contain spaces.
-            let printf = printf.trim_start();
-            let (format, args_str) = if let Some(quoted) = printf.strip_prefix('"') {
-                match quoted.find('"') {
-                    Some(end) => (&quoted[..end], &quoted[end + 1..]),
-                    None => (quoted, ""),
-                }
-            } else {
-                match printf.split_once(' ') {
-                    Some((f, rest)) => (f, rest),
-                    None => (printf, ""),
-                }
-            };
-            let args: Vec<String> = args_str
-                .split_whitespace()
-                .map(|a| {
-                    // Quoted literal args render as themselves.
-                    if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
-                        a[1..a.len() - 1].to_string()
-                    } else {
-                        lookup(a, value)
-                    }
-                })
-                .collect();
-            let mut rendered = String::new();
-            let mut arg_iter = args.iter();
-            let mut chars = format.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '%' {
-                    match chars.next() {
-                        Some('s') | Some('d') | Some('v') => {
-                            rendered.push_str(arg_iter.next().map(|s| s.as_str()).unwrap_or(""))
-                        }
-                        Some('%') => rendered.push('%'),
-                        Some('n') => rendered.push('\n'),
-                        _ => {}
-                    }
-                } else if c == '\\' && chars.peek() == Some(&'n') {
-                    chars.next();
-                    rendered.push('\n');
-                } else {
-                    rendered.push(c);
-                }
-            }
-            out.push_str(&rendered);
-        } else if expr.starts_with('"') {
-            out.push_str(expr.trim_matches('"').replace("\\n", "\n").as_str());
-        } else if let Some((func, arg)) = expr.split_once(' ') {
-            let arg = arg.trim();
-            let rendered = match func {
-                "index" => {
-                    // {{index .metadata.annotations "note"}} / {{index .items 0}}
-                    let mut split = arg.rsplitn(2, ' ');
-                    let key = split.next().unwrap_or("").trim();
-                    let path = split.next().unwrap_or("").trim();
-                    let mut current = value.clone();
-                    for part in path
-                        .trim_start_matches('.')
-                        .split('.')
-                        .filter(|s| !s.is_empty())
-                    {
-                        current = current.get(part).cloned().unwrap_or(Value::Null);
-                    }
-                    let found = if let Ok(idx) = key.parse::<usize>() {
-                        current.as_array().and_then(|a| a.get(idx)).cloned()
-                    } else {
-                        current
-                            .get(key.trim_matches('"').trim_matches('\''))
-                            .cloned()
-                    };
-                    match found {
-                        Some(Value::String(s)) => s,
-                        Some(other) => other.to_string(),
-                        None => "<no value>".into(),
-                    }
-                }
-                "upper" => lookup(arg, value).to_uppercase(),
-                "lower" => lookup(arg, value).to_lowercase(),
-                "trim" => lookup(arg, value).trim().to_string(),
-                "len" => {
-                    let path = arg.trim_start_matches('.');
-                    let mut current = value.clone();
-                    for part in path.split('.').filter(|s| !s.is_empty()) {
-                        current = current.get(part).cloned().unwrap_or(Value::Null);
-                    }
-                    match current {
-                        Value::Array(arr) => arr.len().to_string(),
-                        Value::String(s) => s.len().to_string(),
-                        Value::Object(map) => map.len().to_string(),
-                        _ => "0".into(),
-                    }
-                }
-                "default" => {
-                    let mut parts = arg.splitn(2, ' ');
-                    let fallback = parts.next().unwrap_or("").trim_matches('"');
-                    let field = parts.next().unwrap_or("");
-                    let found = lookup(field, value);
-                    if found.is_empty() || found == "<no value>" {
-                        fallback.to_string()
-                    } else {
-                        found
-                    }
-                }
-                _ => lookup(expr, value),
-            };
-            out.push_str(&rendered);
-        } else {
-            out.push_str(&lookup(expr, value));
-        }
-    }
-    out.push_str(rest);
-    out
+/// kubectl `-o go-template`: full Go-template semantics via the
+/// Helm renderer (if/with/range/else, pipelines, variables,
+/// printf), with `<no value>` for missing keys like Go's default
+/// missingkey mode. A malformed template is an error, not
+/// silently echoed or partially rendered.
+pub fn go_template(template: &str, value: &Value) -> Result<String> {
+    crate::helm::Renderer::go_template().render(template, value)
 }
 
 pub(crate) fn parse_port(value: &str, flag: &str) -> Result<i64> {
@@ -609,7 +443,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         };
         tcp_ports.push((p, target));
     }
-    let client = connect(opts).await?;
+    let client = connect_optional_client_dry(opts).await?;
     let mut container = json!({"name": name, "image": image});
     if let Some(port) = port_flag
         && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
@@ -627,8 +461,13 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             .strip_prefix("cronjob/")
             .or_else(|| from.strip_prefix("cj/"))
             .ok_or_else(|| anyhow::anyhow!("error: --from must be cronjob/<name>"))?;
-        let def = resolve_def(&client, "cronjobs").await?;
-        let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+        let Some(client) = client.as_ref() else {
+            bail!(
+                "error: create job --from requires a cluster connection (cannot read the cronjob offline)"
+            );
+        };
+        let def = resolve_def(client, "cronjobs").await?;
+        let ns = scope_ns(opts, client, &def).map(|s| s.to_string());
         let cj = client.get(&def.gvr, ns.as_deref(), cj_name).await?;
         let spec = cj
             .pointer("/spec/jobTemplate/spec")
@@ -639,8 +478,8 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             "metadata": {"name": name, "annotations": {"cronjob.kubernetes.io/instantiate": "manual"}},
             "spec": spec
         });
-        let job_def = resolve_def(&client, "jobs").await?;
-        let created = create_maybe_dry(opts, &client, &job_def, ns.as_deref(), obj).await?;
+        let job_def = resolve_def(client, "jobs").await?;
+        let created = create_maybe_dry(opts, client, &job_def, ns.as_deref(), obj).await?;
         result_line(
             &job_def,
             &created,
@@ -727,9 +566,10 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             )
         }
     };
-    let def = resolve_def(&client, resource).await?;
-    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), obj).await?;
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
     result_line(
         &def,
         &created,
@@ -808,18 +648,68 @@ mod tests {
 
     #[test]
     fn go_template_unclosed_and_printf_spaces() {
-        let doc = serde_json::json!({"metadata":{"name":"web"},"spec":{"replicas":3}});
-        assert_eq!(
-            go_template("hi {{.metadata.name", &doc),
-            "hi {{.metadata.name"
-        );
+        let doc = serde_json::json!({"metadata":{"name":"web","labels":{"app":"web"}},"spec":{"replicas":3},"items":[{"name":"a"},{"name":"b"}]});
+        // Malformed templates error like kubectl, not echo verbatim.
+        assert!(go_template("hi {{.metadata.name", &doc).is_err());
         assert_eq!(
             go_template(
                 "{{printf \"%s has %d replicas\" .metadata.name .spec.replicas}}",
                 &doc
-            ),
+            )
+            .unwrap(),
             "web has 3 replicas"
         );
+        // if/with/range/pipelines/variables (previously rendered
+        // as literal lookup text or empty).
+        assert_eq!(
+            go_template("{{if eq .spec.replicas 3}}three{{else}}other{{end}}", &doc).unwrap(),
+            "three"
+        );
+        assert_eq!(
+            go_template("{{with .metadata}}{{.name}}{{end}}", &doc).unwrap(),
+            "web"
+        );
+        assert_eq!(
+            go_template("{{range .items}}{{.name}},{{end}}", &doc).unwrap(),
+            "a,b,"
+        );
+        assert_eq!(
+            go_template("{{.metadata.name | printf \"%s!\"}}", &doc).unwrap(),
+            "web!"
+        );
+        assert_eq!(
+            go_template("{{$n := .metadata.name}}{{$n}}", &doc).unwrap(),
+            "web"
+        );
+        // Missing key prints <no value> (Go default), deep
+        // missing errors.
+        assert_eq!(
+            go_template("{{if .missing}}yes{{else}}no{{end}}", &doc).unwrap(),
+            "no"
+        );
+        assert_eq!(
+            go_template("{{range .missing}}x{{else}}empty{{end}}", &doc).unwrap(),
+            "empty"
+        );
+        assert_eq!(
+            go_template("{{with .missing}}x{{else}}none{{end}}", &doc).unwrap(),
+            "none"
+        );
+        assert_eq!(
+            go_template("{{range $i, $v := .items}}{{$i}}={{$v.name}};{{end}}", &doc).unwrap(),
+            "0=a;1=b;"
+        );
+        assert_eq!(go_template("{{.items | len}}", &doc).unwrap(), "2");
+        assert_eq!(
+            go_template(
+                "{{if and .metadata.name (eq .spec.replicas 3)}}ok{{end}}",
+                &doc
+            )
+            .unwrap(),
+            "ok"
+        );
+        assert_eq!(go_template("{{.missing}}", &doc).unwrap(), "<no value>");
+        assert!(go_template("{{.missing.deep}}", &doc).is_err());
         assert!(parse_port("80", "--port").is_ok());
         assert!(parse_port("0", "--port").is_err());
         assert!(parse_port("70000", "--port").is_err());

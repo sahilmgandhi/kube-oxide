@@ -4,7 +4,6 @@
 use super::*;
 
 mod subcommands;
-#[allow(unused_imports)]
 pub(crate) use subcommands::*;
 
 pub(crate) fn collect_glob(
@@ -86,16 +85,51 @@ pub(crate) fn krew_root() -> std::path::PathBuf {
     {
         return std::path::PathBuf::from(root);
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
-        return std::path::PathBuf::from(".krew");
+    // No absolute HOME: never fall back to a cwd-relative
+    // `.krew` an untrusted checkout could plant an index in.
+    // An impossible path makes reads miss and writes fail.
+    match crate::util::home_dir() {
+        Some(home) => home.join(".krew"),
+        None => std::path::PathBuf::from("/nonexistent/.krew"),
     }
-    std::path::PathBuf::from(home).join(".krew")
+}
+
+/// Positional arity per krew subcommand. Extra positionals used
+/// to be silently ignored (`krew search a b` searched only `a`,
+/// `krew list extra` listed anyway), hiding typos.
+pub(crate) fn validate_krew_positionals(sub: &str, args: &[String]) -> Result<()> {
+    let (min, max, usage): (usize, usize, &str) = match sub {
+        "index" => match args.first().map(|s| s.as_str()) {
+            // args[0] is the nested subcommand itself.
+            Some("list") => (1, 1, "krew index list"),
+            Some("add") => (3, 3, "krew index add NAME URL"),
+            Some("remove") => (2, 2, "krew index remove NAME"),
+            _ => return Ok(()), // handler reports the bad subcommand
+        },
+        "update" | "list" | "version" => (0, 0, ""),
+        "search" => (0, 1, "krew search [KEYWORD]"),
+        "info" => (1, 1, "krew info PLUGIN"),
+        "install" => (1, usize::MAX, "krew install PLUGIN..."),
+        "uninstall" => (1, usize::MAX, "krew uninstall PLUGIN..."),
+        "upgrade" => (0, usize::MAX, "krew upgrade [PLUGIN...]"),
+        _ => return Ok(()),
+    };
+    if args.len() < min {
+        bail!("error: usage: {usage}");
+    }
+    if args.len() > max {
+        bail!(
+            "error: unexpected argument \"{}\" for krew {sub}",
+            args[max]
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
+    validate_krew_positionals(&sub, &args)?;
     let root = krew_root();
     let index_dir = root.join("index/default");
     match sub.as_str() {
@@ -353,5 +387,22 @@ mod tests {
         ));
         assert!(glob_match("*_linux_*", "tool_linux_amd64"));
         assert!(!glob_match(&"*".repeat(5000), "tool"));
+    }
+
+    #[test]
+    fn extra_positionals_rejected() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(validate_krew_positionals("search", &args(&["a", "b"])).is_err());
+        assert!(validate_krew_positionals("search", &args(&["a"])).is_ok());
+        assert!(validate_krew_positionals("list", &args(&["x"])).is_err());
+        assert!(validate_krew_positionals("version", &args(&["x"])).is_err());
+        assert!(validate_krew_positionals("update", &args(&["x"])).is_err());
+        assert!(validate_krew_positionals("info", &args(&[])).is_err());
+        assert!(validate_krew_positionals("info", &args(&["a", "b"])).is_err());
+        assert!(validate_krew_positionals("install", &args(&["a", "b"])).is_ok());
+        assert!(validate_krew_positionals("index", &args(&["list", "x"])).is_err());
+        assert!(validate_krew_positionals("index", &args(&["add", "n"])).is_err());
+        assert!(validate_krew_positionals("index", &args(&["add", "n", "u"])).is_ok());
+        assert!(validate_krew_positionals("index", &args(&["remove", "n", "x"])).is_err());
     }
 }

@@ -1422,24 +1422,30 @@ pub(crate) fn split_args(expr: &str) -> Vec<&str> {
     out
 }
 
-pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Value {
+pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Result<Value> {
     // Fast paths traverse by reference and clone only the leaf.
     // (Previously every .Values access deep-cloned the whole root.)
+    // Checked traversal: final missing key is nil (missingkey=zero),
+    // deep missing / field-on-scalar errors like Helm.
     if let Some(rest) = path.strip_prefix("$.") {
-        if let Some(value) = read_root_fields(rest) {
+        if let Some(value) = read_root_fields_checked(rest, path) {
             return value;
         }
-    } else if path == "$" {
+        let fields: Vec<&str> = rest.split('.').filter(|p| !p.is_empty()).collect();
+        return traverse_fields(root, &fields, path);
+    }
+    if path == "$" {
         if let Some(value) = read_root_fields("") {
-            return value;
+            return Ok(value);
         }
-        return root.clone();
-    } else if path == "." || path.starts_with('.') {
+        return Ok(root.clone());
+    }
+    if path == "." || path.starts_with('.') {
         // Dot may have been mutated through an alias since the ctx
         // snapshot was taken; read current storage when we know it.
         match ctx_path().as_deref() {
             Some("$") => {
-                if let Some(value) = read_root_fields(path.trim_start_matches('.')) {
+                if let Some(value) = read_root_fields_checked(path.trim_start_matches('.'), path) {
                     return value;
                 }
             }
@@ -1449,48 +1455,31 @@ pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Value {
                 } else {
                     format!("{abs}{path}")
                 };
-                if let Some(value) = read_path(&full) {
+                if let Some(value) = read_path_checked(&full) {
                     return value;
                 }
             }
             None => {}
         }
         if path == "." {
-            return ctx.clone();
+            return Ok(ctx.clone());
         }
-        let mut cur = ctx;
-        for part in path
+        let fields: Vec<&str> = path
             .trim_start_matches('.')
             .split('.')
             .filter(|p| !p.is_empty())
-        {
-            match cur.get(part) {
-                Some(value) => cur = value,
-                None => return Value::Null,
-            }
-        }
-        return cur.clone();
+            .collect();
+        return traverse_fields(ctx, &fields, path);
     }
     if path.starts_with('$') {
-        let (var, rest) = match path.split_once('.') {
-            Some((var, rest)) => (var, rest),
-            None => (path, ""),
-        };
-        return VARS.with(|v| {
-            let vars = v.borrow();
-            let Some(mut cur) = vars.get(var) else {
-                return Value::Null;
-            };
-            for part in rest.split('.').filter(|p| !p.is_empty()) {
-                match cur.get(part) {
-                    Some(value) => cur = value,
-                    None => return Value::Null,
-                }
-            }
-            cur.clone()
-        });
+        // Undefined variables are rejected by check_defined_var at
+        // the call sites; no backing storage here reads as nil.
+        if let Some(value) = read_path_checked(path) {
+            return value;
+        }
+        return Ok(Value::Null);
     }
-    Value::Null
+    Ok(Value::Null)
 }
 
 /// Sprig/cast-style int64 conversion: floats truncate, numeric
@@ -1531,6 +1520,37 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         return a.as_f64() == b.as_f64();
     }
     a == b
+}
+
+/// Go template `eq`/`ne`: only basic kinds compare (numbers
+/// cross int/float, strings, bools). `eq 1 "1"` is an execution
+/// error in Helm ("incompatible types for comparison"), not
+/// false; maps/slices are not comparable either (use Sprig
+/// `deepEqual`). One deliberate leniency: comparing against nil
+/// (`eq .Values.foo nil`, a common chart idiom) yields false for
+/// a set value instead of erroring on the nil operand's kind.
+pub(crate) fn eq_checked(a: &Value, b: &Value) -> Result<bool> {
+    match (a, b) {
+        (Value::Null, Value::Null) => Ok(true),
+        (Value::Null, _) | (_, Value::Null) => Ok(false),
+        _ if a.is_number() && b.is_number() => Ok(values_equal(a, b)),
+        (Value::String(_), Value::String(_)) | (Value::Bool(_), Value::Bool(_)) => Ok(a == b),
+        (Value::Array(_), _)
+        | (Value::Object(_), _)
+        | (_, Value::Array(_))
+        | (_, Value::Object(_)) => {
+            bail!(
+                "error: invalid type for comparison: {} vs {}",
+                go_type_name(a),
+                go_type_name(b)
+            )
+        }
+        _ => bail!(
+            "error: incompatible types for comparison: {} vs {}",
+            go_type_name(a),
+            go_type_name(b)
+        ),
+    }
 }
 
 /// Ordering for gt/lt/ge/le: numbers (cross-type) and strings.
@@ -2020,6 +2040,22 @@ fn sign_prefix(negative: bool, flags: &str) -> &'static str {
     }
 }
 
+/// Go fmt bad-verb output for a type/verb mismatch:
+/// `%!d(string=5)`. Verbs do not coerce in Go (`%d "5"`,
+/// `%s 5`, `%f "1.5"`, `%t "true"` all render this form in
+/// Helm); coercing here silently produced output Helm never
+/// would, hiding chart type bugs.
+fn bad_verb(verb: char, arg: &Value) -> String {
+    match arg {
+        Value::Null => format!("%!{verb}(<nil>)"),
+        other => format!(
+            "%!{verb}({}={})",
+            go_type_name(other),
+            go_value_string(other)
+        ),
+    }
+}
+
 fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -> String {
     match verb {
         'v' => {
@@ -2034,7 +2070,10 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
             }
         }
         's' => {
-            let text = value_to_string(arg);
+            let Some(text) = arg.as_str() else {
+                return bad_verb(verb, arg);
+            };
+            let text = text.to_string();
             match precision {
                 Some(p) => text.chars().take(p).collect(),
                 None => text,
@@ -2046,11 +2085,10 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
                 let c = char::from_u32(to_i64_cast(arg) as u32).unwrap_or('\u{fffd}');
                 format!("'{}'", escape_go_char(c, '\''))
             }
-            _ => {
-                let text = value_to_string(arg);
+            Value::String(text) => {
                 let text = match precision {
                     Some(p) => text.chars().take(p).collect::<String>(),
-                    None => text,
+                    None => text.clone(),
                 };
                 format!(
                     "\"{}\"",
@@ -2059,6 +2097,7 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
                         .collect::<String>()
                 )
             }
+            other => bad_verb(verb, other),
         },
         'd' | 'i' | 'b' | 'o' | 'O' | 'x' | 'X' => {
             // %x/%X on a string hex-encodes its bytes.
@@ -2082,7 +2121,12 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
                     .collect();
                 return hex.trim_end().to_string();
             }
-            let n = to_i64_cast(arg);
+            let Some(n) = arg
+                .as_i64()
+                .or_else(|| arg.as_u64().and_then(|n| i64::try_from(n).ok()))
+            else {
+                return bad_verb(verb, arg);
+            };
             let digits = match verb {
                 'b' => format!("{:b}", n.unsigned_abs()),
                 'o' | 'O' => format!("{:o}", n.unsigned_abs()),
@@ -2114,7 +2158,12 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
             format!("{}{prefix}{digits}", sign_prefix(n < 0, flags))
         }
         'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
-            let value = to_f64_cast(arg);
+            let Some(value) = (match arg {
+                Value::Number(n) if n.is_f64() => n.as_f64(),
+                _ => None,
+            }) else {
+                return bad_verb(verb, arg);
+            };
             let body = if value.is_nan() {
                 "NaN".to_string()
             } else if value.is_infinite() {
@@ -2151,12 +2200,18 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
             // common cases are covered by precision formatting.
             body
         }
-        't' => truthy(arg).to_string(),
-        'c' => char::from_u32(to_i64_cast(arg) as u32)
-            .unwrap_or('\u{fffd}')
-            .to_string(),
+        't' => match arg.as_bool() {
+            Some(value) => value.to_string(),
+            None => bad_verb(verb, arg),
+        },
+        'c' => match arg.as_i64() {
+            Some(n) => char::from_u32(n as u32).unwrap_or('\u{fffd}').to_string(),
+            None => bad_verb(verb, arg),
+        },
         'U' => {
-            let n = to_i64_cast(arg);
+            let Some(n) = arg.as_i64() else {
+                return bad_verb(verb, arg);
+            };
             if flags.contains('#') {
                 let c = char::from_u32(n as u32).unwrap_or('\u{fffd}');
                 format!("U+{n:04X} '{}'", escape_go_char(c, '\''))
@@ -2164,7 +2219,7 @@ fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -
                 format!("U+{n:04X}")
             }
         }
-        _ => format!("%!{verb}({}={})", go_type_name(arg), go_value_string(arg)),
+        _ => bad_verb(verb, arg),
     }
 }
 

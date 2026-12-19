@@ -46,7 +46,13 @@ pub(crate) async fn helm_load_chart_ref(
             .first()
             .map(String::as_str)
             .ok_or_else(|| anyhow::anyhow!("Error: chart has no download URL"))?;
-        let full_url = if url.starts_with("http") {
+        let full_url = if url
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+            || url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
             url.to_string()
         } else {
             // relative to repo URL from repositories.yaml
@@ -69,7 +75,10 @@ pub(crate) async fn helm_load_chart_ref(
                 url.trim_start_matches('/')
             )
         };
-        if !full_url.starts_with("https://") {
+        if !full_url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
             bail!("Error: chart URL must be https");
         }
         // Validate the digest shape before fetching: an index

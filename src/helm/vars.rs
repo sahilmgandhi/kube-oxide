@@ -141,6 +141,9 @@ pub(crate) fn check_value_size(value: &Value) -> Result<()> {
 
 thread_local! {
     pub(crate) static FLOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; // 1=break 2=continue
+    /// Enclosing `range` bodies; `break`/`continue` outside one
+    /// are parse errors in Go, not silent no-ops.
+    pub(crate) static RANGE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Block scopes (if/with/range bodies): variable name ->
     /// value before its first declaration in the scope, restored
     /// on exit so `:=` inside a block does not leak (Go rules),
@@ -578,6 +581,105 @@ pub(crate) fn read_root_fields(rest: &str) -> Option<Value> {
             cur = cur.get(part)?;
         }
         Some(cur.clone())
+    })
+}
+
+/// Go/Helm field traversal (`missingkey=zero`): a missing map key
+/// in final position reads as nil, but traversing *through* a
+/// missing key or an explicit nil is the classic Helm error
+/// `nil pointer evaluating interface {}.<field>`, and a field on
+/// a scalar/slice is `can't evaluate field`. Silently returning
+/// nil for `.Values.foo.bar` hid chart typos that Helm rejects.
+/// Index segments come from internal alias paths (`$list[0].x`),
+/// not template syntax; an out-of-range index there means the
+/// storage moved, so it reads as nil rather than erroring.
+pub(crate) fn traverse_segs(cur: &Value, segs: &[Seg], path: &str) -> Result<Value> {
+    let mut cur = cur;
+    for (i, seg) in segs.iter().enumerate() {
+        let last = i + 1 == segs.len();
+        match seg {
+            Seg::Field(field) => match cur {
+                Value::Object(map) => match map.get(field) {
+                    Some(value) => cur = value,
+                    None if last => return Ok(Value::Null),
+                    None => {
+                        let next = match &segs[i + 1] {
+                            Seg::Field(next) => next.as_str(),
+                            Seg::Index(_) => field.as_str(),
+                        };
+                        bail!(
+                            "error: nil pointer evaluating interface {{}}.{next} \
+                             (in {path}: key {field:?} is missing)"
+                        );
+                    }
+                },
+                Value::Null => {
+                    bail!("error: nil pointer evaluating interface {{}}.{field} (in {path})");
+                }
+                other => {
+                    bail!(
+                        "error: can't evaluate field {field} in type {} (in {path})",
+                        go_type_name(other)
+                    );
+                }
+            },
+            Seg::Index(index) => match cur {
+                Value::Array(items) => match items.get(*index) {
+                    Some(value) => cur = value,
+                    None => return Ok(Value::Null),
+                },
+                Value::Object(map) => match map.get(&index.to_string()) {
+                    Some(value) => cur = value,
+                    None if last => return Ok(Value::Null),
+                    None => bail!(
+                        "error: nil pointer evaluating interface {{}} (in {path}: \
+                         key {index:?} is missing)"
+                    ),
+                },
+                _ => return Ok(Value::Null),
+            },
+        }
+    }
+    Ok(cur.clone())
+}
+
+/// Field-name convenience wrapper over [`traverse_segs`].
+pub(crate) fn traverse_fields(cur: &Value, fields: &[&str], path: &str) -> Result<Value> {
+    // Go templates have no `a[0]` indexing syntax; that is a
+    // parse error there, not a missing key named `a[0]`.
+    if fields.iter().any(|f| f.contains(['[', ']'])) {
+        bail!("error: unexpected \"[\" in {path} (use index)");
+    }
+    let segs: Vec<Seg> = fields.iter().map(|f| Seg::Field(f.to_string())).collect();
+    traverse_segs(cur, &segs, path)
+}
+
+/// Checked [`read_path`]: `None` when there is no backing storage
+/// to consult (caller falls back to its ctx snapshot); otherwise
+/// the authoritative result, including final-missing nil and
+/// deep-missing errors.
+pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
+    let (root, segs) = parse_abs(path)?;
+    match root {
+        None => ROOT_OVERRIDE.with(|r| {
+            let slot = r.borrow();
+            slot.as_ref().map(|cur| traverse_segs(cur, &segs, path))
+        }),
+        Some(var) => VARS.with(|v| {
+            let vars = v.borrow();
+            vars.get(&var).map(|cur| traverse_segs(cur, &segs, path))
+        }),
+    }
+}
+
+/// Checked [`read_root_fields`] (see [`read_path_checked`]).
+pub(crate) fn read_root_fields_checked(rest: &str, path: &str) -> Option<Result<Value>> {
+    ROOT_OVERRIDE.with(|r| {
+        let slot = r.borrow();
+        slot.as_ref().map(|cur| {
+            let fields: Vec<&str> = rest.split('.').filter(|p| !p.is_empty()).collect();
+            traverse_fields(cur, &fields, path)
+        })
     })
 }
 

@@ -76,7 +76,7 @@ fn oci_validate_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-fn oci_validate_host_port(host: &str) -> Result<()> {
+pub(crate) fn oci_validate_host_port(host: &str) -> Result<()> {
     let Some(normalized) = oci_normalize_host(host) else {
         bail!("Error: invalid OCI registry host: {host}");
     };
@@ -389,6 +389,12 @@ fn oci_is_multi_tenant_suffix(host: &str) -> bool {
         "r2.dev",
         "trycloudflare.com",
         "cfargotunnel.com",
+        "cloudflarestorage.com",
+        "firebasestorage.app",
+        "github.dev",
+        "gitpod.io",
+        "hf.space",
+        "streamlit.app",
         "cloudflareaccess.com",
         "fly.dev",
         "fly.io",
@@ -768,12 +774,12 @@ pub(crate) fn url_query_escape(value: &str) -> String {
 /// not go over plain HTTP either, except to loopback/localhost
 /// where plain HTTP is the local-registry login shape.
 pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<String> {
-    let config_home = std::env::var("HELM_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".config/helm")
-        });
+    // No absolute HOME: do not read registry credentials from
+    // a cwd-relative `.config/helm` a checkout could plant.
+    let config_home = match std::env::var("HELM_CONFIG_HOME") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => crate::util::home_dir()?.join(".config/helm"),
+    };
     // Capped read: the config lives in a user-writable dir and
     // a planted/huge file must not be buffered whole.
     let file = tokio::fs::File::open(config_home.join("registry/config.json"))
@@ -1128,7 +1134,16 @@ fn oci_verify_digest(body: &[u8], digest: &str) -> Result<()> {
 
 /// Pull a chart from an OCI registry and load it.
 pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
-    let parsed = parse_oci_ref(chart_ref)?;
+    let bytes = fetch_oci_chart_bytes(chart_ref, opts).await?;
+    // Unpack from the verified in-memory layer bytes (#76), on
+    // the blocking pool (#89).
+    super::load_chart_bytes_async(bytes).await
+}
+
+/// Pull a chart archive from an OCI registry, returning the
+/// digest-verified `.tgz` bytes (`helm dependency update` saves
+/// them into `charts/`; `load_oci_chart` unpacks them).
+async fn oci_client_for(parsed: &OciRef, opts: &OciOpts) -> OciClient {
     let plain = opts.plain_http
         || oci_normalize_host(&parsed.host)
             .map(|h| {
@@ -1142,14 +1157,46 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
         _ => oci_stored_auth(&parsed.host, plain).await,
     };
-    let mut client = OciClient {
+    OciClient {
         host: parsed.host.clone(),
         base: format!("{scheme}://{}/v2/{}", parsed.host, parsed.repository),
         repository: parsed.repository.clone(),
         bearer: None,
         basic,
         plain_http: plain,
-    };
+    }
+}
+
+/// List tags for an OCI chart repository (dependency version
+/// resolution against a range constraint).
+pub async fn list_oci_tags(chart_ref: &str, opts: &OciOpts) -> Result<Vec<String>> {
+    let parsed = parse_oci_ref(chart_ref)?;
+    let mut client = oci_client_for(&parsed, opts).await;
+    let url = format!("{}/tags/list?n=1000", client.base);
+    let resp = client
+        .get_follow(&url, "application/json", 4 * 1024 * 1024)
+        .await?;
+    if resp.status != 200 {
+        bail!(
+            "Error: listing tags for {chart_ref} failed (HTTP {})",
+            resp.status
+        );
+    }
+    let json: Value = serde_json::from_slice(&resp.body).unwrap_or(json!({}));
+    Ok(json
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+pub async fn fetch_oci_chart_bytes(chart_ref: &str, opts: &OciOpts) -> Result<Vec<u8>> {
+    let parsed = parse_oci_ref(chart_ref)?;
+    let mut client = oci_client_for(&parsed, opts).await;
     if let Some(version) = &opts.version {
         oci_validate_reference(version)?;
     }
@@ -1316,9 +1363,7 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     oci_verify_digest(&resp.body, &digest).map_err(|_| {
         anyhow::anyhow!("Error: chart layer digest verification failed for {chart_ref}")
     })?;
-    // Unpack from the verified in-memory layer bytes (#76), on
-    // the blocking pool (#89).
-    super::load_chart_bytes_async(resp.body).await
+    Ok(resp.body)
 }
 
 #[cfg(test)]
@@ -1555,6 +1600,20 @@ mod tests {
                 "registry.example.k12.ca.us",
                 "https://auth.evil.k12.ca.us/token",
             ),
+            // Storage/workspace tenant suffixes: one label per
+            // account, so a sibling is a different operator.
+            (
+                "victim.r2.cloudflarestorage.com",
+                "https://evil.r2.cloudflarestorage.com/token",
+            ),
+            (
+                "victim.firebasestorage.app",
+                "https://evil.firebasestorage.app/token",
+            ),
+            ("victim.github.dev", "https://evil.github.dev/token"),
+            ("victim.gitpod.io", "https://evil.gitpod.io/token"),
+            ("victim.hf.space", "https://evil.hf.space/token"),
+            ("victim.streamlit.app", "https://evil.streamlit.app/token"),
             // A public suffix itself is not a registrable domain.
             ("github.io", "https://evil.github.io/token"),
             ("example.co.uk", "https://co.uk/token"),
