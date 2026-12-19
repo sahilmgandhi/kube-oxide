@@ -34,11 +34,7 @@ template integers do not distinguish Go `int` literals from
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization
-is wired in release.sh but untested without a cert. kubectl gaps:
-`describe -f`, `get -k`/`delete -k`, `get -f --watch`, `-f` glob
-patterns, `delete --cascade/--wait/--timeout`, and
-`api-resources --categories` / `-o json|yaml` (wide shows VERBS
-but not CATEGORIES).
+is wired in release.sh but untested without a cert.
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 

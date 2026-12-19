@@ -24,6 +24,253 @@ fn is_manifest_url(file: &str) -> bool {
     file.starts_with("http://") || file.starts_with("https://")
 }
 
+/// Read one `-f` path: a directory contributes its
+/// .yaml/.yml/.json files (sorted, recursively with `-R`), a
+/// file contributes itself whatever its extension.
+fn read_manifest_path(
+    path: &std::path::Path,
+    recursive: bool,
+    sources: &mut Vec<String>,
+) -> Result<()> {
+    if path.is_dir() {
+        fn collect(
+            dir: &std::path::Path,
+            recursive: bool,
+            depth: usize,
+            out: &mut Vec<std::path::PathBuf>,
+        ) -> Result<()> {
+            // A symlinked directory cycle must not recurse
+            // until the stack overflows.
+            if depth > 32 {
+                bail!("error: manifest directory nesting too deep (symlink cycle?)");
+            }
+            for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    if recursive {
+                        collect(&entry_path, recursive, depth + 1, out)?;
+                    }
+                } else if entry_path
+                    .extension()
+                    .map(|e| {
+                        e.eq_ignore_ascii_case("yaml")
+                            || e.eq_ignore_ascii_case("yml")
+                            || e.eq_ignore_ascii_case("json")
+                    })
+                    .unwrap_or(false)
+                {
+                    out.push(entry_path);
+                    if out.len() > MANIFEST_MAX_SOURCES {
+                        bail!(
+                            "error: manifest directory has more than {MANIFEST_MAX_SOURCES} files"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut entries = Vec::new();
+        collect(path, recursive, 0, &mut entries)?;
+        entries.sort();
+        for entry in entries {
+            let what = entry.display().to_string();
+            sources.push(read_manifest_capped(std::fs::File::open(&entry)?, &what)?);
+        }
+    } else {
+        let what = path.display().to_string();
+        sources.push(read_manifest_capped(std::fs::File::open(path)?, &what)?);
+    }
+    if sources.len() > MANIFEST_MAX_SOURCES {
+        bail!("error: more than {MANIFEST_MAX_SOURCES} manifest sources");
+    }
+    Ok(())
+}
+
+/// One path segment against a Go `filepath.Match` pattern:
+/// `*`/`?` never cross `/` (segments have none), `[...]` is a
+/// character class (`[^...]` negates, `a-z` ranges), `\` escapes
+/// the next character. Malformed classes are an error, like
+/// Go's ErrBadPattern.
+fn glob_segment_match(pattern: &str, name: &str) -> Result<bool> {
+    fn class_match(pat: &[char], c: char) -> Result<Option<(bool, usize)>> {
+        // pat starts just after '['; returns (matched, consumed
+        // chars including the closing ']').
+        let mut i = 0;
+        let negate = pat.first() == Some(&'^');
+        if negate {
+            i += 1;
+        }
+        let mut matched = false;
+        let mut first = true;
+        loop {
+            match pat.get(i) {
+                None => return Ok(None),
+                Some(']') if !first => {
+                    return Ok(Some((matched != negate, i + 1)));
+                }
+                Some(&lo) => {
+                    first = false;
+                    if pat.get(i + 1) == Some(&'-') && pat.get(i + 2).is_some_and(|hi| *hi != ']') {
+                        let hi = pat[i + 2];
+                        if lo > hi {
+                            return Ok(None);
+                        }
+                        matched |= (lo..=hi).contains(&c);
+                        i += 3;
+                    } else {
+                        matched |= lo == c;
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Memoized on (pattern, name) offsets: a pattern like
+    // `*a*a*a*...` against a long filename must not branch
+    // exponentially.
+    fn go(
+        pat: &[char],
+        name: &[char],
+        memo: &mut std::collections::HashMap<(usize, usize), bool>,
+    ) -> Result<bool> {
+        if let Some(hit) = memo.get(&(pat.len(), name.len())) {
+            return Ok(*hit);
+        }
+        let result = (|| -> Result<bool> {
+            let Some((&head, rest)) = pat.split_first() else {
+                return Ok(name.is_empty());
+            };
+            match head {
+                '*' => {
+                    // Collapse consecutive stars; try every split.
+                    let rest = rest
+                        .iter()
+                        .skip_while(|c| **c == '*')
+                        .copied()
+                        .collect::<Vec<_>>();
+                    for skip in 0..=name.len() {
+                        if go(&rest, &name[skip..], memo)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                '?' => Ok(!name.is_empty() && go(rest, &name[1..], memo)?),
+                '[' => {
+                    if name.is_empty() {
+                        // Still validate the class shape.
+                        return match class_match(rest, '\0')? {
+                            Some(_) => Ok(false),
+                            None => bail!("error: syntax error in pattern"),
+                        };
+                    }
+                    match class_match(rest, name[0])? {
+                        Some((matched, consumed)) => {
+                            Ok(matched && go(&rest[consumed..], &name[1..], memo)?)
+                        }
+                        None => bail!("error: syntax error in pattern"),
+                    }
+                }
+                '\\' => match rest.split_first() {
+                    Some((&escaped, rest)) => {
+                        Ok(name.first() == Some(&escaped) && go(rest, &name[1..], memo)?)
+                    }
+                    None => bail!("error: syntax error in pattern"),
+                },
+                literal => Ok(name.first() == Some(&literal) && go(rest, &name[1..], memo)?),
+            }
+        })()?;
+        memo.insert((pat.len(), name.len()), result);
+        Ok(result)
+    }
+    go(
+        &pattern.chars().collect::<Vec<_>>(),
+        &name.chars().collect::<Vec<_>>(),
+        &mut std::collections::HashMap::new(),
+    )
+}
+
+fn has_glob_meta(segment: &str) -> bool {
+    segment.contains(['*', '?', '['])
+}
+
+/// Expand a `-f` glob pattern (`kubectl delete -f '*.json'`),
+/// Go `filepath.Glob` semantics: meta segments match directory
+/// entries (dotfiles included), matches are sorted, `**` is
+/// just two stars (no recursion). No match is an error, never
+/// a silent empty manifest set.
+fn expand_manifest_glob(pattern: &str) -> Result<Vec<std::path::PathBuf>> {
+    let (mut current, segments) = if let Some(rest) = pattern.strip_prefix('/') {
+        (
+            vec![std::path::PathBuf::from("/")],
+            rest.split('/').collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            vec![std::path::PathBuf::from(".")],
+            pattern.split('/').collect::<Vec<_>>(),
+        )
+    };
+    for segment in segments {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        let mut next = Vec::new();
+        if has_glob_meta(segment) {
+            // Validate the segment even if no directory reads.
+            glob_segment_match(segment, "")?;
+            for dir in &current {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut matched: Vec<std::path::PathBuf> = Vec::new();
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if glob_segment_match(segment, &name)? {
+                        matched.push(entry.path());
+                    }
+                }
+                matched.sort();
+                next.extend(matched);
+            }
+        } else {
+            // Literal segment (unescape `\x`): join as-is.
+            let literal: String = {
+                let mut out = String::new();
+                let mut chars = segment.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some(escaped) => out.push(escaped),
+                            None => bail!("error: syntax error in pattern"),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            };
+            for dir in &current {
+                next.push(dir.join(&literal));
+            }
+        }
+        if next.len() > MANIFEST_MAX_SOURCES {
+            bail!("error: manifest glob matches more than {MANIFEST_MAX_SOURCES} paths");
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current.retain(|path| path.exists());
+    current.sort();
+    current.dedup();
+    if current.is_empty() {
+        bail!("error: the path \"{pattern}\" does not exist");
+    }
+    Ok(current)
+}
+
 pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
     let mut sources: Vec<String> = Vec::new();
     for file in &opts.filename {
@@ -40,53 +287,15 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
             );
         } else {
             let path = std::path::Path::new(file);
-            if path.is_dir() {
-                let recursive = opts.typed.recursive();
-                fn collect(
-                    dir: &std::path::Path,
-                    recursive: bool,
-                    depth: usize,
-                    out: &mut Vec<std::path::PathBuf>,
-                ) -> Result<()> {
-                    // A symlinked directory cycle must not recurse
-                    // until the stack overflows.
-                    if depth > 32 {
-                        bail!("error: manifest directory nesting too deep (symlink cycle?)");
-                    }
-                    for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
-                        let entry_path = entry.path();
-                        if entry_path.is_dir() {
-                            if recursive {
-                                collect(&entry_path, recursive, depth + 1, out)?;
-                            }
-                        } else if entry_path
-                            .extension()
-                            .map(|e| {
-                                e.eq_ignore_ascii_case("yaml")
-                                    || e.eq_ignore_ascii_case("yml")
-                                    || e.eq_ignore_ascii_case("json")
-                            })
-                            .unwrap_or(false)
-                        {
-                            out.push(entry_path);
-                            if out.len() > MANIFEST_MAX_SOURCES {
-                                bail!(
-                                    "error: manifest directory has more than {MANIFEST_MAX_SOURCES} files"
-                                );
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                let mut entries = Vec::new();
-                collect(path, recursive, 0, &mut entries)?;
-                entries.sort();
-                for entry in entries {
-                    let what = entry.display().to_string();
-                    sources.push(read_manifest_capped(std::fs::File::open(&entry)?, &what)?);
-                }
+            let recursive = opts.typed.recursive();
+            if path.exists() || !file.split('/').any(has_glob_meta) {
+                // A literal path wins even when its name contains
+                // glob characters (a file really named `cm[1].yaml`).
+                read_manifest_path(path, recursive, &mut sources)?;
             } else {
-                sources.push(read_manifest_capped(std::fs::File::open(path)?, file)?);
+                for matched in expand_manifest_glob(file)? {
+                    read_manifest_path(&matched, recursive, &mut sources)?;
+                }
             }
         }
         if sources.len() > MANIFEST_MAX_SOURCES {
@@ -94,6 +303,21 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
         }
     }
     parse_manifest_sources(&sources)
+}
+
+/// Manifests for the filename-options commands: `-k DIR`
+/// builds the kustomization, otherwise `-f` file/dir/URL/glob/
+/// stdin. Conflicts were rejected at parse time; re-check here
+/// for manually built opts.
+pub(crate) async fn load_manifests_or_kustomize(opts: &GlobalOpts) -> Result<Vec<Value>> {
+    match opts.typed.kustomize_dir() {
+        Some(dir) => {
+            let recursive_ok = matches!(opts.typed, super::typed::TypedCommand::Apply(_));
+            validate_filename_options(opts, &[], recursive_ok)?;
+            kustomize_build(std::path::Path::new(dir))
+        }
+        None => load_manifests_async(opts).await,
+    }
 }
 
 /// `load_manifests` plus `-f http(s)://...` (upstream kubectl
@@ -818,17 +1042,10 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     {
         bail!("error: --prune requires a non-empty -l/--selector");
     }
-    if args.kustomize.is_some() && !opts.filename.is_empty() {
-        bail!("error: -k/--kustomize and -f/--filename cannot be specified together");
-    }
     if !args.args.is_empty() {
         bail!("error: unexpected argument \"{}\"", args.args[0]);
     }
-    let manifests = if let Some(dir) = &args.kustomize {
-        kustomize_build(std::path::Path::new(&dir))?
-    } else {
-        load_manifests_async(opts).await?
-    };
+    let manifests = load_manifests_or_kustomize(opts).await?;
     if manifests.is_empty() {
         bail!("error: no objects passed to apply");
     }
@@ -1278,6 +1495,105 @@ async fn fetch_delete_object(
     }
 }
 
+/// `--cascade` value -> DeleteOptions propagationPolicy.
+/// Default (and bare `--cascade`) is background, upstream.
+pub(crate) fn delete_propagation_policy(cascade: Option<&str>) -> Result<&'static str> {
+    match cascade {
+        None | Some("background") => Ok("Background"),
+        Some("foreground") => Ok("Foreground"),
+        Some("orphan") => Ok("Orphan"),
+        Some(other) => {
+            bail!("error: invalid --cascade value \"{other}\" (background|foreground|orphan)")
+        }
+    }
+}
+
+/// Effective `--wait` timeout: an explicit positive `--timeout`
+/// bounds the wait; absent/`0` is upstream's "wait (nearly)
+/// forever" (168h), not an immediate return.
+pub(crate) fn delete_wait_timeout(timeout: Option<&str>) -> Result<std::time::Duration> {
+    let secs = match timeout {
+        Some(value) => crate::client::parse_duration_secs(value)
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --timeout value \"{value}\""))?,
+        None => 0.0,
+    };
+    if secs <= 0.0 {
+        return Ok(std::time::Duration::from_secs(168 * 3600));
+    }
+    std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| anyhow::anyhow!("error: invalid --timeout value"))
+}
+
+/// `--wait` (default true): poll each deleted object until it
+/// is gone (NotFound, or recreated under a different UID),
+/// like upstream's IsDeleted wait. A Forbidden/MethodNotAllowed
+/// poll does not fail the delete (upstream: the caller may
+/// delete without being allowed to watch the result); any
+/// other poll error does. Timeout names the first survivor.
+async fn wait_for_deleted(
+    client: &KubeClient,
+    targets: &[(ResourceDef, Option<String>, String, String)],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut remaining: Vec<&(ResourceDef, Option<String>, String, String)> =
+        targets.iter().collect();
+    loop {
+        let mut still: Vec<&(ResourceDef, Option<String>, String, String)> = Vec::new();
+        for target in remaining {
+            let (def, ns, name, uid) = target;
+            let delete_ns = ns.as_deref().filter(|s| !s.is_empty());
+            match client.get(&def.gvr, delete_ns, name).await {
+                Ok(obj) => {
+                    let live_uid = obj
+                        .pointer("/metadata/uid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if uid.is_empty() || live_uid.is_empty() || live_uid == uid {
+                        still.push(target);
+                    }
+                    // Different UID: the deleted object is gone
+                    // and a new one took the name.
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    if msg.contains("NotFound")
+                        || msg.contains("code: 404")
+                        || msg.contains("404 Not Found")
+                        || msg.contains("Forbidden")
+                        || msg.contains("code: 403")
+                        || msg.contains("MethodNotAllowed")
+                        || msg.contains("code: 405")
+                    {
+                        // Gone, or not allowed to observe it.
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        remaining = still;
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let (def, _, name, _) = remaining[0];
+            bail!(
+                "error: timed out waiting for the condition on {}/{}",
+                def.kind.to_lowercase(),
+                crate::ui::clean_text(name)
+            );
+        }
+        tokio::time::sleep(
+            std::time::Duration::from_millis(500).min(deadline.saturating_duration_since(now)),
+        )
+        .await;
+    }
+}
+
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Delete(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -1286,6 +1602,11 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     // -o must never delete first and fail at print time.
     let needs_object = delete_output_needs_object(opts.output.as_deref())?;
     let grace = parse_delete_grace(args.grace_period.as_deref(), args.force)?;
+    let propagation_policy = delete_propagation_policy(args.cascade.as_deref())?;
+    let wait_timeout = delete_wait_timeout(args.timeout.as_deref())?;
+    // --wait defaults true upstream; dry runs never wait.
+    let wait = args.wait.unwrap_or(true) && opts.dry_run.is_none();
+    let manifest_source = !opts.filename.is_empty() || args.kustomize.is_some();
     let positional = positionals(&opts.rest);
     let has_selector = opts
         .selector
@@ -1297,13 +1618,13 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-    if !opts.filename.is_empty() && !positional.is_empty() {
+    if manifest_source && !positional.is_empty() {
         bail!("error: -f/--filename and resource names cannot be specified together");
     }
-    if !opts.filename.is_empty() && has_selector {
+    if manifest_source && has_selector {
         bail!("error: -f/--filename and a selector cannot be specified together");
     }
-    if !opts.filename.is_empty() && args.all {
+    if manifest_source && args.all {
         bail!("error: --all and -f/--filename cannot be specified together");
     }
     // Named/-f client dry-run previews offline; selector/--all
@@ -1315,8 +1636,8 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     // from a list, -f targets from the manifest; named targets
     // are fetched before deleting (below), like upstream.
     let mut targets: Vec<(ResourceDef, Option<String>, String, Option<Value>)> = Vec::new();
-    if !opts.filename.is_empty() {
-        let manifests = load_manifests_async(opts).await?;
+    if manifest_source {
+        let manifests = load_manifests_or_kustomize(opts).await?;
         if manifests.is_empty() {
             bail!("error: no objects passed to delete");
         }
@@ -1393,6 +1714,8 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     }
     let single = targets.len() == 1;
     let mut deleted: Vec<(ResourceDef, Value)> = Vec::new();
+    // (def, namespace, name, uid) actually deleted, for --wait.
+    let mut wait_targets: Vec<(ResourceDef, Option<String>, String, String)> = Vec::new();
     for (def, ns, name, known) in targets {
         // Resolve the object to print before mutating: a failed
         // fetch must not leave a deleted-but-unreported object.
@@ -1402,7 +1725,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         // client dry-run previews the manifest / a stub identity.
         let object = if needs_object {
             let fetched = match (&known, client.as_ref()) {
-                (Some(_), Some(client)) if !opts.filename.is_empty() => Some(
+                (Some(_), Some(client)) if manifest_source => Some(
                     fetch_delete_object(client, &def, ns.as_deref(), &name, ignore_not_found).await,
                 ),
                 (Some(obj), _) => Some(Ok(Some(obj.clone()))),
@@ -1460,11 +1783,21 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         let Some(client) = client.as_ref() else {
             bail!("error: no kubeconfig available (only --dry-run=client works offline)");
         };
+        // UID of the object being deleted (live object when
+        // fetched/listed, else the DELETE response below), so
+        // --wait can tell "gone" from "recreated".
+        let known_uid = object
+            .as_ref()
+            .or(known.as_ref())
+            .and_then(|obj| obj.pointer("/metadata/uid"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let result = {
             let mut body = json!({
                 "kind": "DeleteOptions",
                 "apiVersion": "v1",
-                "propagationPolicy": "Background",
+                "propagationPolicy": propagation_policy,
             });
             if let Some(secs) = grace {
                 body["gracePeriodSeconds"] = json!(secs);
@@ -1481,13 +1814,25 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             } else {
                 path
             };
-            client
-                .raw_request("DELETE", &path, Some(body))
-                .await
-                .map(|_| ())
+            client.raw_request("DELETE", &path, Some(body)).await
         };
         match result {
-            Ok(()) => {
+            Ok(response) => {
+                if wait {
+                    // Status details.uid, or the returned object's
+                    // metadata.uid when deletion is still pending.
+                    let uid = if known_uid.is_empty() {
+                        response
+                            .pointer("/details/uid")
+                            .or_else(|| response.pointer("/metadata/uid"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    } else {
+                        known_uid
+                    };
+                    wait_targets.push((def.clone(), ns.clone(), name.clone(), uid));
+                }
                 if needs_object {
                     deleted.push((def, object.unwrap()));
                 } else if opts.output.as_deref() == Some("name") {
@@ -1521,6 +1866,14 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     }
     if needs_object && !deleted.is_empty() {
         print_objects_mixed(opts, &deleted, single)?;
+    }
+    // Upstream prints each deletion, then waits for all of them
+    // to be gone (finalizers included) unless --wait=false.
+    if wait
+        && !wait_targets.is_empty()
+        && let Some(client) = client.as_ref()
+    {
+        wait_for_deleted(client, &wait_targets, wait_timeout).await?;
     }
     Ok(())
 }
@@ -1608,6 +1961,7 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "--field-manager",
         "--api-group",
         "--verbs",
+        "--categories",
         "--kustomize",
         "-k",
         "--cascade",
@@ -2683,6 +3037,28 @@ mod tests {
         assert_eq!(parse_delete_grace(Some("30"), true).unwrap(), Some(0));
         assert!(parse_delete_grace(Some("banana"), false).is_err());
         assert!(parse_delete_grace(Some("-1"), false).is_err());
+        // --cascade mapping/default; --timeout 0/absent waits
+        // (nearly) forever upstream, positive bounds the wait.
+        assert_eq!(delete_propagation_policy(None).unwrap(), "Background");
+        assert_eq!(
+            delete_propagation_policy(Some("foreground")).unwrap(),
+            "Foreground"
+        );
+        assert_eq!(delete_propagation_policy(Some("orphan")).unwrap(), "Orphan");
+        assert!(delete_propagation_policy(Some("true")).is_err());
+        assert_eq!(
+            delete_wait_timeout(None).unwrap(),
+            std::time::Duration::from_secs(168 * 3600)
+        );
+        assert_eq!(
+            delete_wait_timeout(Some("0")).unwrap(),
+            std::time::Duration::from_secs(168 * 3600)
+        );
+        assert_eq!(
+            delete_wait_timeout(Some("5s")).unwrap(),
+            std::time::Duration::from_secs(5)
+        );
+        assert!(delete_wait_timeout(Some("banana")).is_err());
         let groups = |args: &[&str]| {
             delete_positional_groups(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         };
@@ -3009,6 +3385,41 @@ mod tests {
         // -R recurses into sub/.
         let docs = load_manifests(&opts(&["-f", &dir_s, "-R"])).unwrap();
         assert_eq!(docs.len(), 4);
+        // Glob patterns in -f (kubectl delete -f '*.json'):
+        // sorted matches, meta in any segment, classes, no-match
+        // and bad-pattern errors, literal bracketed filename wins.
+        std::fs::write(
+            dir.join("cm[1].yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: bracketed}\n",
+        )
+        .unwrap();
+        let glob = format!("{dir_s}/*.yaml");
+        let docs = load_manifests(&opts(&["-f", &glob])).unwrap();
+        let names: Vec<&str> = docs
+            .iter()
+            .map(|d| d["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["bracketed", "a", "b", "web"], "sorted glob");
+        let glob = format!("{dir_s}/sub/*.yaml");
+        let docs = load_manifests(&opts(&["-f", &glob])).unwrap();
+        assert_eq!(docs[0]["metadata"]["name"], "nested");
+        let glob = format!("{dir_s}/cm[[]1[]].yaml");
+        let docs = load_manifests(&opts(&["-f", &glob])).unwrap();
+        assert_eq!(docs[0]["metadata"]["name"], "bracketed");
+        let literal = format!("{dir_s}/cm[1].yaml");
+        let docs = load_manifests(&opts(&["-f", &literal])).unwrap();
+        assert_eq!(docs[0]["metadata"]["name"], "bracketed");
+        let glob = format!("{dir_s}/*.json");
+        let err = load_manifests(&opts(&["-f", &glob]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        let glob = format!("{dir_s}/[bad.yaml");
+        assert!(load_manifests(&opts(&["-f", &glob])).is_err());
+        assert!(glob_segment_match("cm-?.yaml", "cm-a.yaml").unwrap());
+        assert!(!glob_segment_match("cm-?.yaml", "cm-ab.yaml").unwrap());
+        assert!(glob_segment_match("[^a]m.yaml", "cm.yaml").unwrap());
+        assert!(!glob_segment_match("[^a]m.yaml", "am.yaml").unwrap());
         // A URL in the sync loader is a clear error, not ENOENT
         // on a literal path.
         let err = load_manifests(&opts(&["-f", "https://example.com/cm.yaml"]))

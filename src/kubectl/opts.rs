@@ -209,6 +209,20 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 opts.insecure = parse_bool(&flag, inline_val.as_deref())?;
                 opts.insecure_set = true;
             }
+            // delete --cascade is a pflag string with
+            // NoOptDefVal="background": bare `--cascade` (before a
+            // positional or another flag) means background and
+            // consumes nothing; `--cascade=foreground` and the
+            // lenient space form `--cascade foreground` name it.
+            "--cascade" if command == "delete" && inline_val.is_none() => {
+                match args.get(i + 1).map(|s| s.as_str()) {
+                    Some(v @ ("background" | "foreground" | "orphan")) => {
+                        i += 1;
+                        opts.rest.push(format!("--cascade={v}"));
+                    }
+                    _ => opts.rest.push("--cascade=background".into()),
+                }
+            }
             "--" => {
                 opts.after_dashdash.extend_from_slice(&args[i + 1..]);
                 break;
@@ -374,13 +388,14 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
     let sub2 = rest.get(1).map(|s| s.as_str()).unwrap_or("");
     Ok(match command {
         // Read commands: globals only, plus their own switches.
-        "describe" | "events" | "api-versions" | "cluster-info" | "cordon" | "uncordon"
-        | "completion" | "kustomize" | "edit" | "diff" | "tree" | "plugin" => NO_FLAGS,
-        // get -f DIR -R: process the -f directory recursively.
-        "get" => spec(&["--recursive"], &[], "R", ""),
+        "events" | "api-versions" | "cluster-info" | "cordon" | "uncordon" | "completion"
+        | "kustomize" | "edit" | "diff" | "tree" | "plugin" => NO_FLAGS,
+        // get/describe filename options: -f FILE|DIR|URL [-R] or
+        // -k DIR (never together, upstream FilenameOptions).
+        "get" | "describe" => spec(&["--recursive"], &["--kustomize"], "R", "k"),
         "api-resources" => spec(
             &["--cached", "--namespaced"],
-            &["--api-group", "--verbs"],
+            &["--api-group", "--verbs", "--categories"],
             "",
             "",
         ),
@@ -437,10 +452,10 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
             "k",
         ),
         "delete" => spec(
-            &["--all", "--force", "--recursive"],
-            &["--grace-period"],
+            &["--all", "--force", "--recursive", "--wait"],
+            &["--grace-period", "--kustomize", "--cascade", "--timeout"],
             "R",
-            "",
+            "k",
         ),
         "replace" => spec(&["--force"], &[], "", ""),
         "patch" => spec(&[], &["--patch", "--type"], "", "p"),
@@ -715,6 +730,57 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
     })
 }
 
+/// `-k/--kustomize DIR` value from `rest` (space, `=`, and
+/// attached `-kDIR` forms; last wins, pflag semantics).
+pub(crate) fn kustomize_dir(opts: &GlobalOpts) -> Option<String> {
+    let mut result = None;
+    let mut iter = opts.rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-k" || arg == "--kustomize" {
+            if let Some(value) = iter.next() {
+                result = Some(value.clone());
+            }
+        } else if let Some(value) = arg
+            .strip_prefix("--kustomize=")
+            .or_else(|| arg.strip_prefix("-k="))
+        {
+            result = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("-k").filter(|v| !v.is_empty()) {
+            result = Some(value.to_string());
+        }
+    }
+    result
+}
+
+/// Upstream FilenameOptions conflicts, shared by get/describe/
+/// delete/apply: `-k` excludes `-f` (and `-R`, except apply
+/// where `-R -k` has long parsed here); a manifest source
+/// (`-f`/`-k`) excludes positional resource names. Returns the
+/// kustomize directory when `-k` was given.
+pub(crate) fn validate_filename_options(
+    opts: &GlobalOpts,
+    pos: &[String],
+    kustomize_recursive_ok: bool,
+) -> Result<Option<String>> {
+    let kustomize = kustomize_dir(opts);
+    if let Some(dir) = &kustomize {
+        if dir.is_empty() {
+            bail!("error: flag -k/--kustomize needs a value");
+        }
+        if !opts.filename.is_empty() {
+            bail!("error: -k/--kustomize and -f/--filename cannot be specified together");
+        }
+        if !kustomize_recursive_ok && (opts.has("--recursive") || opts.has("-R")) {
+            bail!("error: -k/--kustomize and -R/--recursive cannot be specified together");
+        }
+    }
+    if (!opts.filename.is_empty() || kustomize.is_some()) && !pos.is_empty() {
+        // Mixing them must not silently ignore the file/dir.
+        bail!("error: -f/--filename and resource names cannot be specified together");
+    }
+    Ok(kustomize)
+}
+
 /// Argument validation that must happen before any kubeconfig is
 /// loaded or cluster contacted (#4): extra/missing positionals,
 /// invalid `-o` formats, and invalid flag values are usage errors
@@ -796,16 +862,11 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
     };
     match command {
         "get" | "describe" => {
-            if pos.is_empty() && opts.filename.is_empty() {
+            // Upstream: (-f FILENAME | -k DIR | TYPE [NAME...]);
+            // get -f/-k --watch watches those objects.
+            let kustomize = validate_filename_options(opts, &pos, false)?;
+            if pos.is_empty() && opts.filename.is_empty() && kustomize.is_none() {
                 bail!("error: You must specify the type of resource to {command}.");
-            }
-            if command == "get" && !pos.is_empty() && !opts.filename.is_empty() {
-                // Upstream: get (-f FILENAME | TYPE [NAME...]).
-                // Mixing them must not silently ignore the file.
-                bail!("error: -f/--filename and resource names cannot be specified together");
-            }
-            if command == "get" && !opts.filename.is_empty() && opts.watch {
-                bail!("error: --watch cannot be specified with -f/--filename");
             }
             for arg in &pos {
                 // TYPE, TYPE/NAME, TYPE,TYPE or NAME: empty
@@ -843,6 +904,16 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
                     .any(|v| v.is_empty() || !v.chars().all(|c| c.is_ascii_lowercase()))
                 {
                     bail!("error: invalid --verbs value \"{verbs}\"");
+                }
+            }
+            for categories in opts.flag_all("--categories") {
+                if categories.split(',').any(|c| {
+                    c.is_empty()
+                        || !c
+                            .chars()
+                            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+                }) {
+                    bail!("error: invalid --categories value \"{categories}\"");
                 }
             }
         }
@@ -932,11 +1003,7 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
         }
         "create" => validate_create_args(opts, &pos)?,
         "apply" => {
-            at_most(0)?;
-            let kustomize = flag("-k").or_else(|| flag("--kustomize"));
-            if kustomize.is_some() && !opts.filename.is_empty() {
-                bail!("error: -k/--kustomize and -f/--filename cannot be specified together");
-            }
+            let kustomize = validate_filename_options(opts, &pos, true)?;
             if kustomize.is_none() && opts.filename.is_empty() {
                 bail!("error: must specify one of -f and -k");
             }
@@ -952,8 +1019,16 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
         }
         "delete" => {
             int_flag("--grace-period", 0, i64::MAX)?;
-            if !opts.filename.is_empty() {
-                at_most(0)?;
+            if let Some(cascade) = flag("--cascade")
+                && !matches!(cascade.as_str(), "background" | "foreground" | "orphan")
+            {
+                bail!(
+                    "error: invalid --cascade value \"{cascade}\" (background|foreground|orphan)"
+                );
+            }
+            duration_flag("--timeout")?;
+            let kustomize = validate_filename_options(opts, &pos, false)?;
+            if !opts.filename.is_empty() || kustomize.is_some() {
                 if opts.has("--all") {
                     bail!("error: --all and -f/--filename cannot be specified together");
                 }
@@ -1455,7 +1530,7 @@ fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
             "get-contexts" => output == "name",
             _ => false,
         },
-        "api-resources" => matches!(output, "wide" | "name"),
+        "api-resources" => matches!(output, "wide" | "name" | "json" | "yaml"),
         "capacity" | "conform" | "validate" => output == "json",
         "popeye" => matches!(output, "json" | "yaml"),
         // Commands with no -o in kubectl.
@@ -2211,7 +2286,63 @@ mod tests {
             assert!(parse("get", args).is_ok(), "get {args:?}");
         }
         assert!(parse("get", &["pods", "-f", "pod.yaml"]).is_err());
-        assert!(parse("get", &["-f", "pod.yaml", "-w"]).is_err());
+        // get -f/-k --watch (and --watch-only) watches the named
+        // objects upstream; -k excludes -f/-R/positionals.
+        for args in [
+            &["-f", "pod.yaml", "-w"][..],
+            &["-f", "pod.yaml", "--watch-only"][..],
+            &["-k", "dir/"][..],
+            &["--kustomize=dir/", "-w", "-o", "json"][..],
+        ] {
+            assert!(parse("get", args).is_ok(), "get {args:?}");
+        }
+        for args in [
+            &["pods", "-k", "dir/"][..],
+            &["-k", "dir/", "-f", "pod.yaml"][..],
+            &["-k", "dir/", "-R"][..],
+        ] {
+            assert!(parse("get", args).is_err(), "get {args:?}");
+        }
+        // describe -f/-k/-R: filename options, no TYPE mixed in.
+        for args in [
+            &["-f", "pod.yaml"][..],
+            &["-f", "dir/", "-R"][..],
+            &["-k", "dir/"][..],
+        ] {
+            assert!(parse("describe", args).is_ok(), "describe {args:?}");
+        }
+        for args in [
+            &["pod", "-f", "pod.yaml"][..],
+            &["-k", "dir/", "-f", "pod.yaml"][..],
+            &["-k", "dir/", "-R"][..],
+        ] {
+            assert!(parse("describe", args).is_err(), "describe {args:?}");
+        }
+        // delete -k and --cascade/--wait/--timeout.
+        for args in [
+            &["-k", "dir/"][..],
+            &["pod/web", "--cascade=orphan"][..],
+            &["pod/web", "--cascade", "foreground"][..],
+            &["pod/web", "--cascade"][..],
+            &["pod/web", "--wait=false", "--timeout=5s"][..],
+            &["pod/web", "--wait", "--timeout=0"][..],
+            &["-f", "*.yaml", "--cascade=background"][..],
+        ] {
+            assert!(parse("delete", args).is_ok(), "delete {args:?}");
+        }
+        for args in [
+            &["pod/web", "-k", "dir/"][..],
+            &["-k", "dir/", "-f", "pod.yaml"][..],
+            &["-k", "dir/", "-R"][..],
+            &["-k", "dir/", "--all"][..],
+            &["pod/web", "--cascade=bogus"][..],
+            &["pod/web", "--cascade=true"][..],
+            &["pod/web", "--wait=banana"][..],
+            &["pod/web", "--timeout=banana"][..],
+            &["pod/web", "--timeout=-5s"][..],
+        ] {
+            assert!(parse("delete", args).is_err(), "delete {args:?}");
+        }
         // delete -o: object formats, but not wide (upstream).
         for fmt in [
             "name",
@@ -2240,6 +2371,9 @@ mod tests {
             &["--api-group", "apps", "--verbs=list,get"][..],
             &["--verbs", "list", "--verbs=get", "--sort-by=kind"][..],
             &["--sort-by=name", "--cached=false"][..],
+            &["--categories=all"][..],
+            &["--categories", "all,apps", "-o", "json"][..],
+            &["-o", "yaml", "--categories=all", "--categories=apps"][..],
         ] {
             assert!(
                 parse("api-resources", args).is_ok(),
@@ -2252,6 +2386,8 @@ mod tests {
             &["--verbs=list,,get"][..],
             &["--api-group="][..],
             &["--namespaced=banana"][..],
+            &["--categories="][..],
+            &["--categories=all,,apps"][..],
             &["extra"][..],
         ] {
             assert!(

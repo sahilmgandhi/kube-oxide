@@ -30,32 +30,28 @@ impl Renderer {
                 | "genSignedCertWithKey"
                 | "genPrivateKey"
         ) {
-            // RSA-4096 key generation takes seconds; allow at
-            // most a handful per chart render.
-            if head == "genPrivateKey" && parts.get(1).map(|p| p.contains("rsa")).unwrap_or(false) {
-                budget_charge(5_000_000)?;
-            } else {
-                budget_charge(100_000)?;
-            }
+            // ~100 cert/key generations per chart render at most.
+            // RSA-4096 (genPrivateKey "rsa") is topped up below,
+            // once the evaluated type is known: the source text
+            // can hide it behind a variable or a pipeline.
+            budget_charge(500_000)?;
         }
         if head == "tpl" {
             budget_charge(1_000)?;
         }
-        // bcrypt (cost 10) is tens of milliseconds per call; a
-        // range over it must not turn into unbounded CPU. The
-        // sha/apr1 htpasswd forms are cheap and charged less.
         if head == "getHostByName" || head == "lookup" {
-            // Network round-trips (DNS / API server): bound how
-            // many a single render can issue.
-            budget_charge(100_000)?;
+            // Network round-trips (DNS / API server), each with
+            // its own deadline: at most ~100 per chart render.
+            budget_charge(500_000)?;
         }
-        if head == "bcrypt"
-            || (head == "htpasswd"
-                && !parts
-                    .iter()
-                    .any(|p| p.contains("apr1") || p.contains("\"sha\"")))
-        {
-            budget_charge(250_000)?;
+        // bcrypt (cost 10) is tens of milliseconds per call; a
+        // range over it must not turn into unbounded CPU (~20
+        // per chart render). htpasswd is charged below, where
+        // the evaluated algorithm is known: a password that
+        // merely contains "apr1"/"sha" must not dodge the
+        // bcrypt charge, and a piped algorithm must not either.
+        if head == "bcrypt" {
+            budget_charge(2_500_000)?;
         }
         // include/template hot path: `include "name" .` must not
         // deep-clone the whole root context as an evaluated arg
@@ -143,6 +139,19 @@ impl Renderer {
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
+        // Expensive forms whose cost depends on an evaluated
+        // argument (see the pre-charges above).
+        if head == "genPrivateKey" && value_to_string(&last) == "rsa" {
+            // RSA-4096 key generation takes seconds; with the
+            // pre-charge this allows at most ~10 per chart.
+            budget_charge(4_500_000)?;
+        }
+        if head == "htpasswd" {
+            let algorithm = eff_args.get(2).map(value_to_string).unwrap_or_default();
+            if algorithm.is_empty() || algorithm == "bcrypt" {
+                budget_charge(2_500_000)?;
+            }
+        }
         // A regex pattern is compiled (and cached) per distinct
         // string; cap its size so a values-supplied pattern cannot
         // force unbounded compile work. Source text is charged.

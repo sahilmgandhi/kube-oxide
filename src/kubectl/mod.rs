@@ -98,9 +98,11 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
         }
         [cmd] => match cmd.as_str() {
             "get" => {
-                "get TYPE [NAME...] | get -f FILE|-|DIR|URL [-R] [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
+                "get TYPE [NAME...] | get -f FILE|-|DIR|URL|GLOB [-R] | get -k DIR [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
             }
-            "describe" => "describe TYPE [NAME...]",
+            "describe" => {
+                "describe TYPE [NAME...] | describe -f FILE|-|DIR|URL|GLOB [-R] | describe -k DIR"
+            }
             "create" => {
                 "create -f FILE | create namespace|configmap|secret|serviceaccount|deployment|job|cronjob|service|token NAME [flags]"
             }
@@ -108,7 +110,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
                 "apply -f FILE|-k DIR [--server-side] [--prune -l selector] [--force-conflicts] [-R] [--dry-run=client|server]"
             }
             "delete" => {
-                "delete TYPE NAME... | delete -f FILE|-|DIR|URL [-R] [--all] [-l selector] [--force] [--grace-period N] [-o name|json|yaml|jsonpath=...] [--ignore-not-found] [--dry-run=client|server]"
+                "delete TYPE NAME... | delete -f FILE|-|DIR|URL|GLOB [-R] | delete -k DIR [--all] [-l selector] [--cascade background|foreground|orphan] [--wait[=false]] [--timeout DURATION] [--force] [--grace-period N] [-o name|json|yaml|jsonpath=...] [--ignore-not-found] [--dry-run=client|server]"
             }
             "edit" => "edit TYPE NAME",
             "patch" => "patch TYPE NAME -p PATCH [--type strategic|merge|json]",
@@ -155,7 +157,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             "events" => "events [-A] [-w]",
             "explain" => "explain TYPE[.FIELD...] [--recursive]",
             "api-resources" => {
-                "api-resources [-o wide|name] [--api-group GROUP] [--namespaced[=true|false]] [--verbs list,get] [--sort-by=name|kind] [--cached=false] [--no-headers]"
+                "api-resources [-o wide|name|json|yaml] [--api-group GROUP] [--namespaced[=true|false]] [--verbs list,get] [--categories all] [--sort-by=name|kind] [--cached=false] [--no-headers]"
             }
             "api-versions" => "api-versions",
             "cluster-info" => "cluster-info",

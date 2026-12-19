@@ -575,6 +575,35 @@ fn dep_display_name(dep: &crate::types::ChartDependency) -> &str {
         .unwrap_or_else(|| dep.name.as_deref().unwrap_or(""))
 }
 
+/// `<name>-<version>.tgz` under `charts/` for a Chart.lock entry.
+/// Lock entries are chart-controlled: a version like
+/// `x/../../../victim` must not turn outdated-archive cleanup
+/// into deleting a `.tgz` outside the chart.
+fn outdated_archive_path(
+    charts_dir: &std::path::Path,
+    old: &ResolvedDep,
+) -> Option<std::path::PathBuf> {
+    if !valid_name(&old.name)
+        || old.version.is_empty()
+        || old.version.contains(['/', '\\'])
+        || old.version.contains("..")
+    {
+        return None;
+    }
+    crate::fsutil::join_contained(charts_dir, &format!("{}-{}.tgz", old.name, old.version)).ok()
+}
+
+/// Repository string safe to print: URLs lose userinfo/path/
+/// query (chart-controlled, may carry credentials); `@name` /
+/// `alias:name` forms print as-is, terminal-cleaned.
+fn display_repository(repository: &str) -> String {
+    if repository.contains("://") {
+        crate::util::redact_url(repository)
+    } else {
+        crate::ui::clean_text(repository)
+    }
+}
+
 /// Semver precedence key (core, release-beats-prerelease,
 /// prerelease text) for picking the highest satisfying version.
 fn version_sort_key(version: &str) -> (u64, u64, u64, bool, String) {
@@ -889,7 +918,10 @@ fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
             name: None,
         });
     }
-    bail!("Error: unsupported dependency repository: {repository}")
+    bail!(
+        "Error: unsupported dependency repository: {}",
+        crate::ui::clean_text(repository)
+    )
 }
 
 /// Download `name` from a chart repository index, selecting the
@@ -936,20 +968,28 @@ async fn download_repo_dependency(
             index_text
         }
     };
-    let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)
-        .map_err(|_| anyhow::anyhow!("Error: repository index at {repo_url} is invalid YAML"))?;
-    let entries = index
-        .entries
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Error: chart {name} not found in repository {repo_url}"))?;
+    let index: crate::types::HelmIndex =
+        crate::types::from_yaml_lenient(&index_text).map_err(|_| {
+            anyhow::anyhow!(
+                "Error: repository index at {} is invalid YAML",
+                crate::util::redact_url(repo_url)
+            )
+        })?;
+    let entries = index.entries.get(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Error: chart {name} not found in repository {}",
+            crate::util::redact_url(repo_url)
+        )
+    })?;
     let versions: Vec<&str> = entries
         .iter()
         .filter_map(|e| e.version.as_deref())
         .collect();
     let version = select_version(versions, constraint, exact).ok_or_else(|| {
         anyhow::anyhow!(
-            "Error: no version of {name} satisfies {} in repository {repo_url}",
-            exact.unwrap_or(constraint)
+            "Error: no version of {name} satisfies {} in repository {}",
+            exact.unwrap_or(constraint),
+            crate::util::redact_url(repo_url)
         )
     })?;
     let entry = entries
@@ -1140,6 +1180,14 @@ async fn fetch_dependency(
     if !valid_name(&name) {
         bail!("Error: invalid dependency name: {name}");
     }
+    // The alias becomes a directory under charts/ (and is
+    // remove_dir_all'd on replace): it must be one safe
+    // component, not a nested path through a planted symlink.
+    if let Some(alias) = &dep.alias
+        && !valid_name(alias)
+    {
+        bail!("Error: invalid dependency alias: {alias}");
+    }
     let constraint = dep.version.clone().unwrap_or_default();
     let repository = dep.repository.clone().unwrap_or_default();
     if repository.is_empty() {
@@ -1258,7 +1306,10 @@ async fn fetch_dependency(
                 )?
             }
         };
-        println!("Downloading {name} from repo {repository}");
+        println!(
+            "Downloading {name} from repo {}",
+            display_repository(&repository)
+        );
         let bytes = crate::helm::fetch_oci_chart_bytes(
             &chart_ref,
             &crate::helm::OciOpts {
@@ -1283,7 +1334,10 @@ async fn fetch_dependency(
     if let Some(auth) = dep_opts.flag_auth() {
         repo.auth = Some(auth);
     }
-    println!("Downloading {name} from repo {repository}");
+    println!(
+        "Downloading {name} from repo {}",
+        display_repository(&repository)
+    );
     let (version, bytes) = download_repo_dependency(
         &repo,
         &name,
@@ -1385,8 +1439,8 @@ async fn dependency_update_inner(
             if still_current {
                 continue;
             }
-            let archive = charts_dir.join(format!("{}-{}.tgz", old.name, old.version));
-            if archive.is_file()
+            if let Some(archive) = outdated_archive_path(&charts_dir, old)
+                && archive.is_file()
                 && !std::fs::symlink_metadata(&archive)
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false)
@@ -1593,6 +1647,37 @@ mod tests {
             "https://charts.example.com:8443/repo",
             "https://charts.example.com/repo/chart.tgz"
         ));
+        // Chart.lock cleanup paths stay inside charts/: a crafted
+        // name/version cannot delete a .tgz outside the chart.
+        let charts = std::path::Path::new("/chart/charts");
+        let dep = |name: &str, version: &str| ResolvedDep {
+            name: name.into(),
+            alias: None,
+            version: version.into(),
+            repository: String::new(),
+        };
+        assert_eq!(
+            outdated_archive_path(charts, &dep("web", "1.2.3")),
+            Some(charts.join("web-1.2.3.tgz"))
+        );
+        for (name, version) in [
+            ("a", "x/../../../victim"),
+            ("../a", "1.0.0"),
+            ("a/b", "1.0.0"),
+            ("a", "..\\..\\victim"),
+            ("a", ""),
+        ] {
+            assert_eq!(
+                outdated_archive_path(charts, &dep(name, version)),
+                None,
+                "{name} {version}"
+            );
+        }
+        assert_eq!(
+            display_repository("https://user:pass@charts.example.com/repo?token=x"),
+            "https://charts.example.com"
+        );
+        assert_eq!(display_repository("@stable"), "@stable");
     }
 
     #[test]

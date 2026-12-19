@@ -247,6 +247,12 @@ pub struct DiscoveredResource {
     pub kind: String,
     pub shortnames: Vec<String>,
     pub verbs: Vec<String>,
+    /// Discovery categories (`all`, ...) for
+    /// `api-resources --categories` / wide CATEGORIES.
+    pub categories: Vec<String>,
+    /// Discovery singular name (`pod`), for
+    /// `api-resources -o json|yaml`; may be empty.
+    pub singular_name: String,
 }
 
 #[derive(Clone)]
@@ -682,9 +688,16 @@ impl KubeClient {
         }
         let token = match (&cli.token, &cli.token_file) {
             (Some(token), _) => Some(token.clone()),
+            // Capped, FIFO-safe read: a token is small; a huge
+            // or planted non-regular file must not OOM/hang.
             (None, Some(path)) => Some(
-                std::fs::read_to_string(path)
-                    .map_err(|e| anyhow!("reading --token-file {path}: {e}"))?
+                crate::fsutil::read_text_capped(std::path::Path::new(path), 1024 * 1024)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "reading --token-file {path}: missing, not a regular file, \
+                         invalid UTF-8, or over 1 MiB"
+                        )
+                    })?
                     .trim()
                     .to_string(),
             ),
@@ -1828,6 +1841,12 @@ fn parse_aggregated_discovery(doc: &Value) -> Vec<DiscoveredResource> {
                         .to_string(),
                     shortnames: str_vec(res.get("shortNames")),
                     verbs: str_vec(res.get("verbs")),
+                    categories: str_vec(res.get("categories")),
+                    singular_name: res
+                        .get("singularResource")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                 });
             }
         }
@@ -1859,6 +1878,12 @@ fn collect_discovery(doc: &Value, group: &str, version: &str, out: &mut Vec<Disc
                 .to_string(),
             shortnames: str_vec(res.get("shortNames")),
             verbs: str_vec(res.get("verbs")),
+            categories: str_vec(res.get("categories")),
+            singular_name: res
+                .get("singularName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
     }
 }
@@ -2099,10 +2124,11 @@ fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
     format!("{host}-{hash:016x}.json")
 }
 
-/// Cache format v2: v1 entries had no integrity check and were
+/// Cache format v3: v1 entries had no integrity check and were
 /// read through symlinks without a size cap, so they are not
-/// trusted; a v1 file simply misses and is rewritten on fetch.
-const DISCOVERY_CACHE_VERSION: u64 = 2;
+/// trusted; v2 entries lack categories/singular names. An old
+/// file simply misses and is rewritten on fetch.
+const DISCOVERY_CACHE_VERSION: u64 = 3;
 const DISCOVERY_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const DISCOVERY_CACHE_MAX_RESOURCES: usize = 20_000;
 
@@ -2124,7 +2150,7 @@ fn discovery_cache_checksum(
     );
     for r in resources {
         material.push_str(&format!(
-            "\x1e{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+            "\x1e{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
             r.gvr.group,
             r.gvr.version,
             r.gvr.resource,
@@ -2132,6 +2158,8 @@ fn discovery_cache_checksum(
             r.kind,
             r.shortnames.join("\x1d"),
             r.verbs.join("\x1d"),
+            r.categories.join("\x1d"),
+            r.singular_name,
         ));
     }
     crate::util::sha256_hex(material.as_bytes())
@@ -2158,6 +2186,8 @@ fn write_discovery_cache(
             "kind": r.kind,
             "shortnames": r.shortnames,
             "verbs": r.verbs,
+            "categories": r.categories,
+            "singular_name": r.singular_name,
         })).collect::<Vec<_>>(),
     });
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -2292,12 +2322,16 @@ fn parse_cached_resource(entry: &Value) -> Option<DiscoveredResource> {
     let kind = entry.get("kind")?.as_str()?;
     let shortnames = cached_str_list(entry.get("shortnames"), 32)?;
     let verbs = cached_str_list(entry.get("verbs"), 32)?;
+    let categories = cached_str_list(entry.get("categories"), 32)?;
+    let singular_name = entry.get("singular_name")?.as_str()?;
     if !valid_cached_group(group)
         || !valid_cached_name(version, 63, "")
         || !valid_cached_name(resource, 128, "-")
         || !valid_cached_kind(kind)
         || verbs.is_empty()
         || !shortnames.iter().all(|s| valid_cached_name(s, 63, "-"))
+        || !categories.iter().all(|s| valid_cached_name(s, 63, "-"))
+        || !(singular_name.is_empty() || valid_cached_name(singular_name, 128, "-"))
         || !verbs
             .iter()
             .all(|v| !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_lowercase()))
@@ -2310,6 +2344,8 @@ fn parse_cached_resource(entry: &Value) -> Option<DiscoveredResource> {
         kind: kind.to_string(),
         shortnames,
         verbs,
+        categories,
+        singular_name: singular_name.to_string(),
     })
 }
 
@@ -2373,6 +2409,7 @@ mod table_discovery_tests {
                     {"version": "v1", "resources": [
                         {"resource": "events", "scope": "Namespaced",
                          "responseKind": {"kind": "Event"},
+                         "singularResource": "event", "categories": ["all"],
                          "verbs": ["get", "list"], "shortNames": ["ev"]},
                         {"resource": "bindings", "scope": "Namespaced",
                          "responseKind": {"kind": "Binding"},
@@ -2404,6 +2441,8 @@ mod table_discovery_tests {
         let events = out.iter().find(|r| r.gvr.resource == "events").unwrap();
         assert_eq!(events.gvr.group, "");
         assert_eq!(events.shortnames, vec!["ev".to_string()]);
+        assert_eq!(events.categories, vec!["all".to_string()]);
+        assert_eq!(events.singular_name, "event");
         assert!(
             out.iter()
                 .any(|r| r.gvr.resource == "bindings" && r.verbs == vec!["create".to_string()])
@@ -2471,6 +2510,8 @@ mod table_discovery_tests {
             kind: "Event".into(),
             shortnames: vec!["ev".into()],
             verbs: vec!["get".into(), "list".into()],
+            categories: vec!["all".into()],
+            singular_name: "event".into(),
         }];
         write_discovery_cache(&path, "https://example.com:6443", "ctx", 1000, &resources).unwrap();
         let (fetched_at, back) =
@@ -2509,6 +2550,8 @@ mod table_discovery_tests {
             kind: "Pod".into(),
             shortnames: vec!["po".into()],
             verbs: vec!["get".into(), "list".into()],
+            categories: vec!["all".into()],
+            singular_name: "pod".into(),
         }];
         let now = now_unix_secs();
         write_discovery_cache(&path, "https://example.com:6443", "ctx", now, &resources).unwrap();
@@ -2565,6 +2608,8 @@ mod table_discovery_tests {
             kind: "Pod".into(),
             shortnames: vec![],
             verbs: vec!["list".into()],
+            categories: vec![],
+            singular_name: "pod".into(),
         }];
         let now = now_unix_secs();
         let real = dir.path().join("real.json");

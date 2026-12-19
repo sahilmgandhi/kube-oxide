@@ -1483,8 +1483,13 @@ async fn handle_mcp_single(
     // MCP ids are string/number (null tolerated); fractional
     // numbers, booleans and containers are invalid requests and
     // cannot be echoed, so they answer with id null.
+    // String ids are echoed in the response; cap them so a
+    // near-1 MiB id cannot force a near-1 MiB reply.
     let valid_id = id.as_ref().is_none_or(|v| {
-        v.is_string() || v.is_null() || v.as_i64().is_some() || v.as_u64().is_some()
+        v.as_str().is_some_and(|s| s.len() <= 256)
+            || v.is_null()
+            || v.as_i64().is_some()
+            || v.as_u64().is_some()
     });
     let method = obj.get("method").and_then(|v| v.as_str());
     let envelope_ok = obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")

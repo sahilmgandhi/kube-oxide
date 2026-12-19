@@ -350,7 +350,12 @@ pub(crate) async fn helm_cmd_registry(opts: &GlobalOpts, args: &[String]) -> Res
             let password = if rest_bool_flag(&opts.rest, &["--password-stdin"]) {
                 use std::io::Read;
                 let mut text = String::new();
-                std::io::stdin().read_to_string(&mut text)?;
+                std::io::stdin()
+                    .take(1024 * 1024 + 1)
+                    .read_to_string(&mut text)?;
+                if text.len() > 1024 * 1024 {
+                    bail!("Error: --password-stdin exceeds 1 MiB");
+                }
                 Some(text.trim_end_matches(['\n', '\r']).to_string())
             } else {
                 rest_flag(&opts.rest, &["--password", "-p"])
@@ -674,6 +679,7 @@ pub(crate) fn run_plugin(
         .arg(&meta.name)
         .args(args)
         .current_dir(dir)
+        .env_remove("KUBE_OXIDE_TOKEN")
         .env("HELM_PLUGIN_DIR", dir)
         .env("HELM_PLUGIN_NAME", &meta.name)
         .env("HELM_BIN", helm_bin)
@@ -747,14 +753,18 @@ pub(crate) fn copy_dir_tree(src: &Path, dest: &Path, keep_git: bool) -> Result<(
                 }
                 std::fs::copy(entry.path(), &target)?;
                 // Preserve the executable bit: plugin commands
-                // are usually scripts/binaries.
+                // are usually scripts/binaries. Strip
+                // setuid/setgid/sticky and group/other write,
+                // like the tar/zip extraction paths: an installed
+                // plugin binary must not be replaceable (or
+                // privileged) via its source mode.
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if let Ok(meta) = entry.metadata() {
                         let _ = std::fs::set_permissions(
                             &target,
-                            std::fs::Permissions::from_mode(meta.permissions().mode()),
+                            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o755),
                         );
                     }
                 }
@@ -930,6 +940,7 @@ fn run_plugin_hook(dir: &Path, meta: &PluginMeta, hook: &str) -> Result<()> {
         .arg("-c")
         .arg(hook)
         .current_dir(dir)
+        .env_remove("KUBE_OXIDE_TOKEN")
         .env("HELM_PLUGIN_DIR", dir)
         .env("HELM_PLUGIN_NAME", &meta.name)
         .env("HELM_BIN", "helm")
@@ -1022,10 +1033,80 @@ pub(crate) fn install_plugin_from_archive(
 }
 
 fn is_git_plugin_source(source: &str) -> bool {
-    source.ends_with(".git")
-        || source.starts_with("git@")
-        || source.starts_with("git://")
-        || source.starts_with("ssh://")
+    // A transport-helper source (`ext::sh -c ...#.git`) ends in
+    // `.git` too; it is never a plugin repository.
+    !source.contains("::")
+        && !source.starts_with('-')
+        && (source.ends_with(".git")
+            || source.starts_with("git@")
+            || source.starts_with("git://")
+            || source.starts_with("ssh://"))
+}
+
+/// `git` for plugin clone/pull with the krew index hardening
+/// essentials: no transport helpers, no hooks/fsmonitor/
+/// sshCommand/credential-helper from a planted `.git/config`,
+/// no inherited git config injection, and no cluster token.
+fn hardened_git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.arg("--no-pager");
+    for override_ in [
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "protocol.http.allow=always",
+        "protocol.ssh.allow=always",
+        "protocol.git.allow=always",
+        "protocol.file.allow=always",
+        "protocol.ext.allow=never",
+        "protocol.fd.allow=never",
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=",
+        "core.sshCommand=ssh",
+        "core.pager=cat",
+        "core.askPass=",
+        "core.gitProxy=",
+        "credential.helper=",
+        "init.templateDir=/dev/null",
+        "submodule.recurse=false",
+        "fetch.recurseSubmodules=false",
+        "gc.auto=0",
+        "maintenance.auto=false",
+    ] {
+        command.args(["-c", override_]);
+    }
+    for name in [
+        "KUBE_OXIDE_TOKEN",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_PROTOCOL_FROM_USER",
+    ] {
+        command.env_remove(name);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+            command.env_remove(&key);
+        }
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file");
+    command
 }
 
 pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Result<()> {
@@ -1070,8 +1151,14 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
             let meta = if is_git_plugin_source(&source) {
                 let staging = crate::fsutil::private_temp_dir("helm-plugin")?;
                 let clone_dir = staging.path().join("clone");
-                let mut command = std::process::Command::new("git");
-                command.args(["clone", "--depth", "1"]);
+                let mut command = hardened_git_command();
+                command.args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--no-recurse-submodules",
+                    "--template=",
+                ]);
                 if let Some(version) = &version {
                     command.args(["--branch", version]);
                 }
@@ -1124,10 +1211,11 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                 if path.is_dir() {
                     install_plugin_from_dir(&path, &plugins_dir, false, true)?
                 } else if path.is_file() {
-                    let bytes = std::fs::read(&path)?;
-                    if bytes.len() > 100 * 1024 * 1024 {
-                        bail!("Error: plugin archive too large");
-                    }
+                    // Cap before allocating, not after.
+                    let bytes = crate::fsutil::read_bytes_capped(&path, 100 * 1024 * 1024)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Error: plugin archive too large or unreadable")
+                        })?;
                     install_plugin_from_archive(&bytes, &plugins_dir, true)?
                 } else {
                     bail!("Error: plugin source not found: {source}");
@@ -1181,10 +1269,10 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                          cannot be updated in place; uninstall and reinstall it"
                     );
                 }
-                let status = std::process::Command::new("git")
+                let status = hardened_git_command()
                     .arg("-C")
                     .arg(&dest)
-                    .args(["pull", "--ff-only"])
+                    .args(["pull", "--ff-only", "--no-recurse-submodules"])
                     .status()
                     .map_err(|e| anyhow::anyhow!("Error: running git pull: {e}"))?;
                 if !status.success() {
@@ -1290,7 +1378,9 @@ fn gpg_verify_prov(prov_path: &Path, keyring: Option<&Path>) -> Result<(String, 
         );
     };
     let mut command = std::process::Command::new(gpg);
-    command.args(["--batch", "--yes", "--trust-model", "always"]);
+    command
+        .env_remove("KUBE_OXIDE_TOKEN")
+        .args(["--batch", "--yes", "--trust-model", "always"]);
     if let Some(keyring) = keyring {
         command
             .arg("--no-default-keyring")
@@ -1428,11 +1518,14 @@ pub(crate) async fn helm_cmd_verify(opts: &GlobalOpts, args: &[String]) -> Resul
     if chart_path.is_dir() {
         bail!("Error: helm verify requires a packaged chart (.tgz), not a directory");
     }
-    let bytes = std::fs::read(&chart_path)
-        .map_err(|e| anyhow::anyhow!("Error: reading chart {}: {e}", chart_path.display()))?;
-    if bytes.len() > 256 * 1024 * 1024 {
-        bail!("Error: chart archive too large");
-    }
+    // Cap before allocating, not after.
+    let bytes =
+        crate::fsutil::read_bytes_capped(&chart_path, 256 * 1024 * 1024).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Error: reading chart {}: missing, not a regular file, or over 256 MiB",
+                chart_path.display()
+            )
+        })?;
     let prov_path = PathBuf::from(format!("{}.prov", chart_path.display()));
     let prov_text = read_text_capped(&prov_path, 16 * 1024 * 1024).ok_or_else(|| {
         anyhow::anyhow!("Error: provenance file not found: {}", prov_path.display())
@@ -1534,6 +1627,16 @@ mod tests {
             ]
         );
         assert!(parse_artifacthub_results(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn git_plugin_source_rejects_transport_helpers() {
+        assert!(is_git_plugin_source("https://example.com/plug.git"));
+        assert!(is_git_plugin_source("git@example.com:plug.git"));
+        assert!(is_git_plugin_source("ssh://git@example.com/plug"));
+        assert!(!is_git_plugin_source("ext::sh -c evil#.git"));
+        assert!(!is_git_plugin_source("fd::17#.git"));
+        assert!(!is_git_plugin_source("--upload-pack=touch pwned"));
     }
 
     #[test]

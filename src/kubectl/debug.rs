@@ -644,6 +644,10 @@ const MAX_EXEC_COLLECT_BYTES: u64 = 64 * 1024 * 1024;
 /// memory blow-up), but a hostile/broken pod still must not fill
 /// the disk without bound.
 const MAX_CP_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// `cp` upload cap. The tarball streams through a temp file
+/// (bounded memory), but staging it must not fill the disk
+/// without bound either.
+const MAX_CP_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Exec stderr kept for error reporting; the rest is drained and
 /// discarded so the pod never blocks on a full stderr pipe.
 const MAX_EXEC_STDERR_BYTES: usize = 1024 * 1024;
@@ -723,8 +727,15 @@ enum ExecSink {
     File(tokio::fs::File),
 }
 
-/// Run exec, feeding stdin bytes, collecting stderr/status and
-/// stdout into `sink` under a hard `max_stdout` cap.
+enum ExecInput {
+    Empty,
+    /// Streamed to stdin in bounded chunks, never buffered whole.
+    File(tokio::fs::File),
+}
+
+/// Run exec, streaming `input` to stdin, collecting
+/// stderr/status and stdout into `sink` under a hard
+/// `max_stdout` cap.
 /// Returns (stdout bytes in memory — empty for `File`, total
 /// stdout bytes, exit_code, stderr).
 #[allow(clippy::too_many_arguments)]
@@ -734,7 +745,7 @@ async fn exec_sink(
     pod: &str,
     container: Option<&str>,
     command: &[String],
-    input: Vec<u8>,
+    input: ExecInput,
     sink: ExecSink,
     max_stdout: u64,
 ) -> Result<(Vec<u8>, u64, i32, String)> {
@@ -748,7 +759,13 @@ async fn exec_sink(
     let mut stderr = attached.stderr();
     let write_task = tokio::spawn(async move {
         if let Some(mut s) = stdin.take() {
-            let _ = s.write_all(&input).await;
+            if let ExecInput::File(mut file) = input {
+                // Stdin write errors are not surfaced directly: a
+                // remote command that exits early (tar refusing
+                // the archive) breaks the pipe, and its exit code
+                // + stderr are the useful error.
+                let _ = copy_capped(&mut file, &mut s, MAX_CP_UPLOAD_BYTES, "cp upload").await;
+            }
             let _ = s.flush().await;
             // Dropping does not close stdin in kube-rs; shutdown is EOF.
             let _ = s.shutdown().await;
@@ -806,29 +823,29 @@ async fn exec_sink(
     Ok((data, bytes, code, String::from_utf8_lossy(&err).to_string()))
 }
 
-/// Run exec, feeding stdin bytes, collecting stdout (capped at
-/// `MAX_EXEC_COLLECT_BYTES`), stderr and status.
-/// Returns (stdout, exit_code, stderr).
-pub(crate) async fn exec_collect(
+/// Run exec, streaming `file` to stdin in bounded chunks,
+/// collecting stdout (capped at `MAX_EXEC_COLLECT_BYTES`),
+/// stderr and status. Returns (exit_code, stderr).
+async fn exec_from_file(
     client: &KubeClient,
     ns: &str,
     pod: &str,
     container: Option<&str>,
     command: &[String],
-    input: Vec<u8>,
-) -> Result<(Vec<u8>, i32, String)> {
-    let (data, _, code, err) = exec_sink(
+    file: tokio::fs::File,
+) -> Result<(i32, String)> {
+    let (_, _, code, err) = exec_sink(
         client,
         ns,
         pod,
         container,
         command,
-        input,
+        ExecInput::File(file),
         ExecSink::Memory,
         MAX_EXEC_COLLECT_BYTES,
     )
     .await?;
-    Ok((data, code, err))
+    Ok((code, err))
 }
 
 /// Run exec streaming stdout to `file` (capped at
@@ -848,7 +865,7 @@ async fn exec_to_file(
         pod,
         container,
         command,
-        Vec::new(),
+        ExecInput::Empty,
         ExecSink::File(file),
         MAX_CP_DOWNLOAD_BYTES,
     )
@@ -907,6 +924,86 @@ pub(crate) fn cp_upload_target(remote_path: &str, base: &str) -> Result<(String,
         None => ".".to_string(),
     };
     Ok((dir, dest_name.to_string()))
+}
+
+/// Sync writer that refuses to pass more than `max` bytes: the
+/// `cp` upload tarball streams through a temp file, and staging
+/// it must not fill the disk without bound.
+struct CappedWriter<W: std::io::Write> {
+    inner: W,
+    written: u64,
+    max: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written + buf.len() as u64 > self.max {
+            return Err(std::io::Error::other(format!(
+                "error: cp upload exceeds {} byte cap; aborting",
+                self.max
+            )));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Stream the `cp` upload tarball for `parent`/`base` to
+/// `writer` under a hard `max` byte cap; returns bytes written.
+/// Memory stays bounded regardless of source size: the tar
+/// builder copies file contents in chunks. Symlinks are stored
+/// as symlinks, never followed (`follow_symlinks(false)`), and
+/// member modes pass through exactly as the in-memory builder
+/// produced them.
+fn build_cp_upload_tar<W: std::io::Write>(
+    parent: &str,
+    base: &str,
+    writer: W,
+    max: u64,
+) -> Result<u64> {
+    use std::io::Write;
+    let capped = CappedWriter {
+        inner: writer,
+        written: 0,
+        max,
+    };
+    let mut builder = tar::Builder::new(capped);
+    builder.follow_symlinks(false);
+    let full = std::path::Path::new(parent).join(base);
+    if full.is_dir() {
+        builder.append_dir_all(base, &full)?;
+    } else {
+        builder.append_path_with_name(&full, base)?;
+    }
+    builder.finish()?;
+    let mut capped = builder.into_inner()?;
+    capped.flush()?;
+    Ok(capped.written)
+}
+
+/// Stage the `cp` upload tarball in `dir` (a private temp dir
+/// owned by the caller, removed on drop — including on error,
+/// so a failed staging or transfer leaves nothing behind) and
+/// return the archive path. Building the whole archive before
+/// exec starts preserves the old in-memory error behavior: a
+/// local read/cap failure aborts before anything reaches the
+/// pod, never a partial remote extraction.
+fn stage_cp_upload_tar(
+    dir: &std::path::Path,
+    parent: &str,
+    base: &str,
+    max: u64,
+) -> Result<std::path::PathBuf> {
+    let archive_path = dir.join("upload.tar");
+    let archive_file = crate::fsutil::create_file_no_follow(&archive_path)?;
+    let writer = std::io::BufWriter::with_capacity(64 * 1024, archive_file);
+    build_cp_upload_tar(parent, base, writer, max)?;
+    Ok(archive_path)
 }
 
 pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
@@ -1029,33 +1126,28 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".into());
-        let tar_bytes = {
-            let mut buf = Vec::new();
-            {
-                let mut builder = tar::Builder::new(&mut buf);
-                builder.follow_symlinks(false);
-                let full = std::path::Path::new(&parent).join(&base);
-                if full.is_dir() {
-                    builder.append_dir_all(&base, &full)?;
-                } else {
-                    builder.append_path_with_name(&full, &base)?;
-                }
-                builder.finish()?;
-            }
-            buf
-        };
+        // Stream the tarball through a private temp file instead
+        // of buffering it in memory: a large upload must not OOM
+        // the client. The guard removes the archive on every
+        // exit path (staging failure, invalid remote path,
+        // exec failure, success).
+        let archive_guard = crate::fsutil::private_temp_dir("kube-oxide-cp-upload")?;
+        let archive_path =
+            stage_cp_upload_tar(archive_guard.path(), &parent, &base, MAX_CP_UPLOAD_BYTES)?;
         let (remote_dir, dest_name) = cp_upload_target(&remote_path, &base)?;
         let script = cp_upload_script(&remote_dir, &base, &dest_name);
         let command = vec!["sh".into(), "-c".into(), script];
-        let (_, code, err) = exec_collect(
+        let archive_file = std::fs::File::open(&archive_path)?;
+        let (code, err) = exec_from_file(
             &client,
             &ns,
             &pod,
             container.as_deref(),
             &command,
-            tar_bytes,
+            tokio::fs::File::from_std(archive_file),
         )
         .await?;
+        drop(archive_guard);
         if code != 0 {
             bail!(
                 "error: {}",
@@ -1873,6 +1965,192 @@ mod tests {
         assert!(target_dir.join("keep").exists());
         assert!(target_dir.join("new").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cp_upload_tar_streams_large_file() {
+        use std::io::Write;
+        let src = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let data: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(src.path().join("big.bin"), &data).unwrap();
+        let parent = src.path().to_string_lossy().to_string();
+        // A discarding writer proves the archive is produced in
+        // bounded chunks, never as one in-memory buffer.
+        #[derive(Default)]
+        struct CountingSink {
+            total: u64,
+            max_chunk: usize,
+        }
+        impl Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.total += buf.len() as u64;
+                self.max_chunk = self.max_chunk.max(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = CountingSink::default();
+        let written =
+            build_cp_upload_tar(&parent, "big.bin", &mut sink, MAX_CP_UPLOAD_BYTES).unwrap();
+        assert_eq!(written, sink.total);
+        assert!(written > data.len() as u64);
+        assert!(
+            sink.max_chunk <= 128 * 1024,
+            "max write chunk {} for {} byte archive",
+            sink.max_chunk,
+            written
+        );
+        // Exact cap boundary: at the cap succeeds, one byte
+        // under it is a clear error.
+        let mut sink = CountingSink::default();
+        assert_eq!(
+            build_cp_upload_tar(&parent, "big.bin", &mut sink, written).unwrap(),
+            written
+        );
+        let mut sink = CountingSink::default();
+        let err = build_cp_upload_tar(&parent, "big.bin", &mut sink, written - 1).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("cp upload exceeds {} byte cap", written - 1)),
+            "{err}"
+        );
+        assert!(sink.total < written);
+        // Staged archive round-trips through the download-side
+        // extractor byte for byte.
+        let stage = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let archive =
+            stage_cp_upload_tar(stage.path(), &parent, "big.bin", MAX_CP_UPLOAD_BYTES).unwrap();
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), written);
+        let out = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        extract_cp_tar(
+            std::fs::File::open(&archive).unwrap(),
+            out.path(),
+            "big.bin",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(out.path().join("big.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn cp_upload_stdin_streams_from_staged_file() {
+        // The exec stdin path (copy_capped over the staged file)
+        // delivers the archive exactly, under the same cap.
+        let src = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 241) as u8).collect();
+        std::fs::write(src.path().join("big.bin"), &data).unwrap();
+        let parent = src.path().to_string_lossy().to_string();
+        let stage = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let archive =
+            stage_cp_upload_tar(stage.path(), &parent, "big.bin", MAX_CP_UPLOAD_BYTES).unwrap();
+        let expected = std::fs::read(&archive).unwrap();
+        let mut file = tokio::fs::File::from_std(std::fs::File::open(&archive).unwrap());
+        let mut sent: Vec<u8> = Vec::new();
+        let n = copy_capped(&mut file, &mut sent, MAX_CP_UPLOAD_BYTES, "cp upload")
+            .await
+            .unwrap();
+        assert_eq!(n, expected.len() as u64);
+        assert_eq!(sent, expected);
+        // Over-cap stdin stream errors instead of sending more.
+        let mut file = tokio::fs::File::from_std(std::fs::File::open(&archive).unwrap());
+        let mut sent: Vec<u8> = Vec::new();
+        let err = copy_capped(&mut file, &mut sent, 1024, "cp upload")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cp upload exceeds"), "{err}");
+        assert!(sent.len() <= 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cp_upload_tar_symlink_and_mode_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        // A large outside file: if the symlink were followed,
+        // the archive would embed it.
+        let secret = src.path().join("secret.bin");
+        std::fs::write(&secret, vec![b's'; 1024 * 1024]).unwrap();
+        let tree = src.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::os::unix::fs::symlink(&secret, tree.join("link")).unwrap();
+        std::fs::write(tree.join("tool"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(tree.join("tool"), std::fs::Permissions::from_mode(0o4755))
+            .unwrap();
+        let parent = src.path().to_string_lossy().to_string();
+        let mut buf: Vec<u8> = Vec::new();
+        build_cp_upload_tar(&parent, "tree", &mut buf, MAX_CP_UPLOAD_BYTES).unwrap();
+        assert!(buf.len() < 64 * 1024, "archive {} bytes", buf.len());
+        let mut archive = tar::Archive::new(buf.as_slice());
+        let mut saw_link = false;
+        let mut saw_suid = false;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            if path == std::path::Path::new("tree/link") {
+                saw_link = true;
+                assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+                assert_eq!(
+                    entry.link_name().unwrap().unwrap().as_ref(),
+                    secret.as_path()
+                );
+            }
+            if path == std::path::Path::new("tree/tool") {
+                saw_suid = entry.header().mode().unwrap() & 0o4000 != 0;
+            }
+        }
+        assert!(saw_link, "symlink member missing");
+        assert!(saw_suid, "suid bit not preserved in member mode");
+        // Top-level symlink to a file is stored as a symlink too.
+        std::os::unix::fs::symlink(&secret, src.path().join("toplink")).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        build_cp_upload_tar(&parent, "toplink", &mut buf, MAX_CP_UPLOAD_BYTES).unwrap();
+        assert!(buf.len() < 64 * 1024, "archive {} bytes", buf.len());
+        let mut archive = tar::Archive::new(buf.as_slice());
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.header().entry_type(), tar::EntryType::Symlink);
+    }
+
+    #[test]
+    fn cp_upload_staging_failure_cleans_up() {
+        let src = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        std::fs::write(src.path().join("big.bin"), vec![b'x'; 1024 * 1024]).unwrap();
+        let parent = src.path().to_string_lossy().to_string();
+        // Cap failure: clear error, staged file never exceeds
+        // the cap, and dropping the guard (the cmd_cp error
+        // path) removes the whole staging dir.
+        let stage = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let stage_path = stage.path().to_path_buf();
+        let err = stage_cp_upload_tar(stage.path(), &parent, "big.bin", 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("cp upload exceeds 1024 byte cap"),
+            "{err}"
+        );
+        assert!(
+            std::fs::metadata(stage_path.join("upload.tar"))
+                .unwrap()
+                .len()
+                <= 1024
+        );
+        drop(stage);
+        assert!(!stage_path.exists());
+        // Missing source: staging errors before exec, same
+        // cleanup.
+        let stage = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let stage_path = stage.path().to_path_buf();
+        assert!(
+            stage_cp_upload_tar(stage.path(), &parent, "nope.bin", MAX_CP_UPLOAD_BYTES).is_err()
+        );
+        drop(stage);
+        assert!(!stage_path.exists());
+        // Success: archive present until the guard drops.
+        let stage = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+        let stage_path = stage.path().to_path_buf();
+        let archive =
+            stage_cp_upload_tar(stage.path(), &parent, "big.bin", MAX_CP_UPLOAD_BYTES).unwrap();
+        assert!(archive.exists());
+        drop(stage);
+        assert!(!stage_path.exists());
     }
 
     #[test]

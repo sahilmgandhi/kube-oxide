@@ -609,6 +609,20 @@ fn helm_lookup_fn(client: KubeClient) -> crate::helm::LookupFn {
                         kind: kind.clone(),
                         shortnames: Vec::new(),
                         verbs: Vec::new(),
+                        categories: found
+                            .get("categories")
+                            .and_then(Value::as_array)
+                            .map(|cats| {
+                                cats.iter()
+                                    .filter_map(|c| c.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        singular_name: found
+                            .get("singularName")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                     };
                     if let Ok(mut slot) = discovered.lock()
                         && let Some(cached) = slot.as_mut()

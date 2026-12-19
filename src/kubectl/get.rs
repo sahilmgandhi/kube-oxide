@@ -4,12 +4,14 @@
 
 use super::*;
 
-/// `kubectl get -f FILE|- |DIR|URL [-R]`: fetch the objects the
-/// manifest names from the cluster and print them in the
-/// requested format. Namespace: the manifest's own namespace
-/// wins, an explicit `-n` must match it (upstream errors on a
-/// conflict rather than overriding), `-n` applies when the
-/// manifest omits one, else the context namespace/default.
+/// `kubectl get -f FILE|-|DIR|URL|GLOB [-R]` / `get -k DIR`:
+/// fetch the objects the manifest names from the cluster and
+/// print them in the requested format; `--watch`/`--watch-only`
+/// then watches exactly those objects. Namespace: the
+/// manifest's own namespace wins, an explicit `-n` must match
+/// it (upstream errors on a conflict rather than overriding),
+/// `-n` applies when the manifest omits one, else the context
+/// namespace/default.
 pub(crate) async fn cmd_get_filename(
     opts: &GlobalOpts,
     args: &super::typed::GetArgs,
@@ -17,30 +19,43 @@ pub(crate) async fn cmd_get_filename(
     if !args.resources.is_empty() {
         bail!("error: -f/--filename and resource names cannot be specified together");
     }
-    if opts.watch {
-        bail!("error: --watch cannot be specified with -f/--filename");
-    }
     // Read/parse the manifest before connecting: a bad file is
     // a usage error, not masked by a cluster error.
-    let manifests = load_manifests_async(opts).await?;
+    let manifests = load_manifests_or_kustomize(opts).await?;
     if manifests.is_empty() {
         bail!("error: no objects passed to get");
     }
     let single = manifests.len() == 1;
     let client = connect(opts).await?;
-    let items = fetch_manifest_objects(&client, opts, &manifests).await?;
-    print_objects_mixed(opts, &items, single)
+    let targets = fetch_manifest_targets(&client, opts, &manifests).await?;
+    if !opts.watch_only {
+        let items: Vec<(ResourceDef, Value)> = targets
+            .iter()
+            .filter(|(_, _, _, obj)| !filter_objects(opts, vec![obj.clone()]).is_empty())
+            .map(|(def, _, _, obj)| (def.clone(), obj.clone()))
+            .collect();
+        print_objects_mixed(opts, &items, single)?;
+    }
+    if opts.watch {
+        watch_manifest_targets(&client, opts, &targets).await?;
+    }
+    Ok(())
 }
+
+/// One manifest-named live object: (def, namespace, name, object).
+pub(crate) type ManifestTarget = (ResourceDef, Option<String>, String, Value);
 
 /// Preflight every manifest object (kind resolves, name present,
 /// namespace conflict) before fetching any, then GET each from
-/// the cluster. Selector/field-selector filter the fetched
-/// objects; --ignore-not-found skips missing ones.
-pub(crate) async fn fetch_manifest_objects(
+/// the cluster. --ignore-not-found skips missing ones. Returns
+/// (def, namespace, name, live object) unfiltered: callers apply
+/// selector filtering for printing, while `--watch` still
+/// watches a currently-filtered-out object for later matches.
+pub(crate) async fn fetch_manifest_targets(
     client: &KubeClient,
     opts: &GlobalOpts,
     manifests: &[Value],
-) -> Result<Vec<(ResourceDef, Value)>> {
+) -> Result<Vec<ManifestTarget>> {
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
     for obj in manifests {
         let def = def_for_object(client, obj).await?;
@@ -59,11 +74,7 @@ pub(crate) async fn fetch_manifest_objects(
     let mut items = Vec::new();
     for (def, ns, name) in targets {
         match client.get(&def.gvr, ns.as_deref(), &name).await {
-            Ok(obj) => {
-                if !filter_objects(opts, vec![obj.clone()]).is_empty() {
-                    items.push((def, obj));
-                }
-            }
+            Ok(obj) => items.push((def, ns, name, obj)),
             Err(e)
                 if opts.ignore_not_found
                     && (e.to_string().contains("NotFound") || e.to_string().contains("404")) => {}
@@ -73,11 +84,124 @@ pub(crate) async fn fetch_manifest_objects(
     Ok(items)
 }
 
+pub(crate) async fn fetch_manifest_objects(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    manifests: &[Value],
+) -> Result<Vec<(ResourceDef, Value)>> {
+    Ok(fetch_manifest_targets(client, opts, manifests)
+        .await?
+        .into_iter()
+        .filter(|(_, _, _, obj)| !filter_objects(opts, vec![obj.clone()]).is_empty())
+        .map(|(def, _, _, obj)| (def, obj))
+        .collect())
+}
+
+/// Watch the manifest-named objects: one collection watch per
+/// (type, namespace) group, events filtered to the named
+/// objects (and the selector), merged in arrival order.
+async fn watch_manifest_targets(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    targets: &[ManifestTarget],
+) -> Result<()> {
+    use futures::StreamExt;
+    // Group names by (GVR, namespace), first-appearance order.
+    type WatchGroup = (ResourceDef, Option<String>, Vec<String>, Vec<Value>);
+    let mut groups: Vec<WatchGroup> = Vec::new();
+    for (def, ns, name, obj) in targets {
+        if let Some((_, _, names, objects)) = groups
+            .iter_mut()
+            .find(|(d, n, _, _)| d.gvr == def.gvr && n == ns)
+        {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+            objects.push(obj.clone());
+        } else {
+            groups.push((
+                def.clone(),
+                ns.clone(),
+                vec![name.clone()],
+                vec![obj.clone()],
+            ));
+        }
+    }
+    let multiple_types = groups.len() > 1;
+    let mut streams = Vec::new();
+    for (def, ns, names, objects) in groups {
+        // Start from the collection's current resourceVersion so
+        // the initial objects are not replayed as ADDED; a
+        // get-only RBAC grant may refuse the list, in which case
+        // the newest fetched object's resourceVersion is the
+        // best available starting point.
+        let rv = match client.list_with_rv(&def.gvr, ns.as_deref()).await {
+            Ok((_, rv)) => rv.unwrap_or_else(|| "0".into()),
+            Err(_) => objects
+                .iter()
+                .filter_map(|obj| {
+                    obj.pointer("/metadata/resourceVersion")
+                        .and_then(|v| v.as_str())
+                        .and_then(|rv| rv.parse::<u64>().ok())
+                })
+                .max()
+                .map(|rv| rv.to_string())
+                .unwrap_or_else(|| "0".into()),
+        };
+        let stream = client.watch_stream(&def.gvr, ns.as_deref(), &rv).await?;
+        streams.push(stream.map(move |item| (def.clone(), names.clone(), item)));
+    }
+    let mut merged = futures::stream::select_all(streams);
+    let mut first = true;
+    while let Some((def, names, item)) = merged.next().await {
+        let line = item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if event.get("type").and_then(|v| v.as_str()) == Some("ERROR") {
+            let message = event
+                .pointer("/object/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("watch error");
+            bail!(
+                "error: watch {}: {}",
+                def.gvr.resource,
+                crate::ui::clean_text(message)
+            );
+        }
+        let Some(obj) = event.get("object") else {
+            continue;
+        };
+        if !names.iter().any(|name| name == obj_name(obj)) {
+            continue;
+        }
+        if filter_objects(opts, vec![obj.clone()]).is_empty() {
+            continue;
+        }
+        let mut obj = obj.clone();
+        if multiple_types && opts.output.is_none() {
+            let name = obj_name(&obj).to_string();
+            obj["metadata"]["name"] = Value::String(format!("{}/{name}", def.kind.to_lowercase()));
+        }
+        // Header once: with --watch the initial table had it;
+        // with --watch-only the first event carries it.
+        let mut event_opts = opts.clone();
+        if !(first && opts.watch_only) {
+            event_opts.no_headers = true;
+        }
+        first = false;
+        print_objects_mixed(&event_opts, &[(def, obj)], true)?;
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Get(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    if !opts.filename.is_empty() {
+    if !opts.filename.is_empty() || args.kustomize.is_some() {
         return cmd_get_filename(opts, args).await;
     }
     if args.resources.is_empty() {
@@ -404,189 +528,214 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Describe(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    if args.args.is_empty() {
-        bail!("error: You must specify the type of resource to describe.");
-    }
-    let client = connect(opts).await?;
-    let (ty, names) = parse_type_names(&args.args);
-    let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &client, &def);
-    let objects = if names.is_empty() {
-        filter_objects(opts, client.list(&def.gvr, ns).await?)
-    } else {
-        let mut found = Vec::new();
-        for name in &names {
-            found.push(client.get(&def.gvr, ns, name).await?);
-        }
-        found
-    };
-    for (i, obj) in objects.iter().enumerate() {
+    // describe (-f FILE|DIR|URL|GLOB [-R] | -k DIR | TYPE [NAME...]):
+    // a manifest source names the objects, the cluster provides
+    // the live state to describe (same fetch as get -f).
+    let (client, items): (KubeClient, Vec<(ResourceDef, Value)>) =
+        if !opts.filename.is_empty() || args.kustomize.is_some() {
+            if !args.args.is_empty() {
+                bail!("error: -f/--filename and resource names cannot be specified together");
+            }
+            let manifests = load_manifests_or_kustomize(opts).await?;
+            if manifests.is_empty() {
+                bail!("error: no objects passed to describe");
+            }
+            let client = connect(opts).await?;
+            let items = fetch_manifest_objects(&client, opts, &manifests).await?;
+            (client, items)
+        } else {
+            if args.args.is_empty() {
+                bail!("error: You must specify the type of resource to describe.");
+            }
+            let client = connect(opts).await?;
+            let (ty, names) = parse_type_names(&args.args);
+            let def = resolve_def(&client, &ty).await?;
+            let ns = scope_ns(opts, &client, &def);
+            let objects = if names.is_empty() {
+                filter_objects(opts, client.list(&def.gvr, ns).await?)
+            } else {
+                let mut found = Vec::new();
+                for name in &names {
+                    found.push(client.get(&def.gvr, ns, name).await?);
+                }
+                found
+            };
+            let items = objects.into_iter().map(|obj| (def.clone(), obj)).collect();
+            (client, items)
+        };
+    for (i, (def, obj)) in items.iter().enumerate() {
         if i > 0 {
             println!("\n\n");
         }
-        for line in describe_kubectl(&def, obj) {
-            for part in line.split('\n') {
-                println!("{}", crate::ui::clean_text(part));
-            }
-        }
-        if def.gvr.resource == "services" {
-            let ep_gvr = Gvr::new("", "v1", "endpoints");
-            let addrs = client
-                .get(&ep_gvr, Some(obj_namespace(obj)), obj_name(obj))
-                .await
-                .ok()
-                .and_then(|ep| {
-                    ep.get("subsets").and_then(|v| v.as_array()).map(|subsets| {
-                        subsets
-                            .iter()
-                            .flat_map(|subset| {
-                                let ports: Vec<String> = subset
-                                    .get("ports")
-                                    .and_then(|v| v.as_array())
-                                    .map(|ps| {
-                                        ps.iter()
-                                            .filter_map(|p| p.get("port").and_then(|v| v.as_i64()))
-                                            .map(|p| p.to_string())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                subset
-                                    .get("addresses")
-                                    .and_then(|v| v.as_array())
-                                    .map(|addrs| {
-                                        addrs
-                                            .iter()
-                                            .filter_map(|a| a.get("ip").and_then(|v| v.as_str()))
-                                            .flat_map(|ip| {
-                                                ports
-                                                    .iter()
-                                                    .map(move |port| format!("{ip}:{port}"))
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    })
-                })
-                .unwrap_or_default();
-            println!(
-                "Endpoints:         {}",
-                if addrs.is_empty() {
-                    "<none>".into()
-                } else {
-                    addrs
-                }
-            );
-        }
-        if def.gvr.resource == "nodes" {
-            let pods = client
-                .list_field_selector(
-                    &Gvr::new("", "v1", "pods"),
-                    None,
-                    &format!("spec.nodeName={}", obj_name(obj)),
-                )
-                .await
-                .unwrap_or_default();
-            let live: Vec<&Value> = pods
-                .iter()
-                .filter(|p| {
-                    !matches!(
-                        p.pointer("/status/phase").and_then(|v| v.as_str()),
-                        Some("Succeeded" | "Failed")
-                    )
-                })
-                .collect();
-            println!("Non-terminated Pods:          ({})", live.len());
-            println!(
-                "  Namespace                   Name                                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age"
-            );
-            let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
-            for pod in &live {
-                let (mut pc_r, mut pc_l, mut pm_r, mut pm_l) = (0.0, 0.0, 0.0, 0.0);
-                if let Some(cs) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
-                    for c in cs {
-                        let q = |ptr: &str| {
-                            c.pointer(ptr)
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0")
-                                .to_string()
-                        };
-                        pc_r += crate::util::parse_cpu_millis(&q("/resources/requests/cpu"));
-                        pc_l += crate::util::parse_cpu_millis(&q("/resources/limits/cpu"));
-                        pm_r += crate::util::parse_memory_bytes(&q("/resources/requests/memory"));
-                        pm_l += crate::util::parse_memory_bytes(&q("/resources/limits/memory"));
-                    }
-                }
-                cpu_req += pc_r;
-                cpu_lim += pc_l;
-                mem_req += pm_r;
-                mem_lim += pm_l;
-                println!(
-                    "  {:<28}{:<36}{:<14}{:<12}{:<17}{:<15}{}",
-                    obj_namespace(pod),
-                    obj_name(pod),
-                    crate::client::format_cpu(pc_r),
-                    crate::client::format_cpu(pc_l),
-                    crate::client::format_memory(pm_r),
-                    crate::client::format_memory(pm_l),
-                    crate::resource::obj_age(pod, now_unix())
-                );
-            }
-            let alloc = |ptr: &str| {
-                obj.pointer(ptr)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("0")
-                    .to_string()
-            };
-            let cpu_cap = crate::util::parse_cpu_millis(&alloc("/status/allocatable/cpu"));
-            let mem_cap = crate::util::parse_memory_bytes(&alloc("/status/allocatable/memory"));
-            let pct = |used: f64, cap: f64| {
-                if cap > 0.0 {
-                    format!("{}%", (used / cap * 100.0).round() as i64)
-                } else {
-                    "0%".into()
-                }
-            };
-            println!("Allocated resources:");
-            println!("  (Total limits may be over 100 percent, i.e., overcommitted.)");
-            println!("  Resource           Requests          Limits");
-            println!("  --------           --------          ------");
-            println!(
-                "  cpu                {} ({})   {} ({})",
-                crate::client::format_cpu(cpu_req),
-                pct(cpu_req, cpu_cap),
-                crate::client::format_cpu(cpu_lim),
-                pct(cpu_lim, cpu_cap)
-            );
-            println!(
-                "  memory             {} ({})   {} ({})",
-                crate::client::format_memory(mem_req),
-                pct(mem_req, mem_cap),
-                crate::client::format_memory(mem_lim),
-                pct(mem_lim, mem_cap)
-            );
-        }
-        // Events for this object.
-        let events_gvr = Gvr::new("", "v1", "events");
-        if let Ok(events) = client
-            .list_field_selector(
-                &events_gvr,
-                Some(obj_namespace(obj)),
-                &format!("involvedObject.name={}", obj_name(obj)),
-            )
-            .await
-            && !events.is_empty()
-        {
-            for line in crate::describe::event_table_lines(&events, now_unix()) {
-                // Event type/reason/from are cluster-controlled.
-                println!("{}", crate::ui::clean_text(&line));
-            }
-        }
+        describe_one(&client, def, obj).await;
     }
     Ok(())
+}
+
+/// Describe one live object, including the service-endpoints,
+/// node-pod-allocation, and events sections kubectl appends.
+async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &Value) {
+    for line in describe_kubectl(def, obj) {
+        for part in line.split('\n') {
+            println!("{}", crate::ui::clean_text(part));
+        }
+    }
+    if def.gvr.resource == "services" {
+        let ep_gvr = Gvr::new("", "v1", "endpoints");
+        let addrs = client
+            .get(&ep_gvr, Some(obj_namespace(obj)), obj_name(obj))
+            .await
+            .ok()
+            .and_then(|ep| {
+                ep.get("subsets").and_then(|v| v.as_array()).map(|subsets| {
+                    subsets
+                        .iter()
+                        .flat_map(|subset| {
+                            let ports: Vec<String> = subset
+                                .get("ports")
+                                .and_then(|v| v.as_array())
+                                .map(|ps| {
+                                    ps.iter()
+                                        .filter_map(|p| p.get("port").and_then(|v| v.as_i64()))
+                                        .map(|p| p.to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            subset
+                                .get("addresses")
+                                .and_then(|v| v.as_array())
+                                .map(|addrs| {
+                                    addrs
+                                        .iter()
+                                        .filter_map(|a| a.get("ip").and_then(|v| v.as_str()))
+                                        .flat_map(|ip| {
+                                            ports
+                                                .iter()
+                                                .map(move |port| format!("{ip}:{port}"))
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+            })
+            .unwrap_or_default();
+        println!(
+            "Endpoints:         {}",
+            if addrs.is_empty() {
+                "<none>".into()
+            } else {
+                addrs
+            }
+        );
+    }
+    if def.gvr.resource == "nodes" {
+        let pods = client
+            .list_field_selector(
+                &Gvr::new("", "v1", "pods"),
+                None,
+                &format!("spec.nodeName={}", obj_name(obj)),
+            )
+            .await
+            .unwrap_or_default();
+        let live: Vec<&Value> = pods
+            .iter()
+            .filter(|p| {
+                !matches!(
+                    p.pointer("/status/phase").and_then(|v| v.as_str()),
+                    Some("Succeeded" | "Failed")
+                )
+            })
+            .collect();
+        println!("Non-terminated Pods:          ({})", live.len());
+        println!(
+            "  Namespace                   Name                                CPU Requests  CPU Limits  Memory Requests  Memory Limits  Age"
+        );
+        let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
+        for pod in &live {
+            let (mut pc_r, mut pc_l, mut pm_r, mut pm_l) = (0.0, 0.0, 0.0, 0.0);
+            if let Some(cs) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
+                for c in cs {
+                    let q = |ptr: &str| {
+                        c.pointer(ptr)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("0")
+                            .to_string()
+                    };
+                    pc_r += crate::util::parse_cpu_millis(&q("/resources/requests/cpu"));
+                    pc_l += crate::util::parse_cpu_millis(&q("/resources/limits/cpu"));
+                    pm_r += crate::util::parse_memory_bytes(&q("/resources/requests/memory"));
+                    pm_l += crate::util::parse_memory_bytes(&q("/resources/limits/memory"));
+                }
+            }
+            cpu_req += pc_r;
+            cpu_lim += pc_l;
+            mem_req += pm_r;
+            mem_lim += pm_l;
+            println!(
+                "  {:<28}{:<36}{:<14}{:<12}{:<17}{:<15}{}",
+                obj_namespace(pod),
+                obj_name(pod),
+                crate::client::format_cpu(pc_r),
+                crate::client::format_cpu(pc_l),
+                crate::client::format_memory(pm_r),
+                crate::client::format_memory(pm_l),
+                crate::resource::obj_age(pod, now_unix())
+            );
+        }
+        let alloc = |ptr: &str| {
+            obj.pointer(ptr)
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_string()
+        };
+        let cpu_cap = crate::util::parse_cpu_millis(&alloc("/status/allocatable/cpu"));
+        let mem_cap = crate::util::parse_memory_bytes(&alloc("/status/allocatable/memory"));
+        let pct = |used: f64, cap: f64| {
+            if cap > 0.0 {
+                format!("{}%", (used / cap * 100.0).round() as i64)
+            } else {
+                "0%".into()
+            }
+        };
+        println!("Allocated resources:");
+        println!("  (Total limits may be over 100 percent, i.e., overcommitted.)");
+        println!("  Resource           Requests          Limits");
+        println!("  --------           --------          ------");
+        println!(
+            "  cpu                {} ({})   {} ({})",
+            crate::client::format_cpu(cpu_req),
+            pct(cpu_req, cpu_cap),
+            crate::client::format_cpu(cpu_lim),
+            pct(cpu_lim, cpu_cap)
+        );
+        println!(
+            "  memory             {} ({})   {} ({})",
+            crate::client::format_memory(mem_req),
+            pct(mem_req, mem_cap),
+            crate::client::format_memory(mem_lim),
+            pct(mem_lim, mem_cap)
+        );
+    }
+    // Events for this object.
+    let events_gvr = Gvr::new("", "v1", "events");
+    if let Ok(events) = client
+        .list_field_selector(
+            &events_gvr,
+            Some(obj_namespace(obj)),
+            &format!("involvedObject.name={}", obj_name(obj)),
+        )
+        .await
+        && !events.is_empty()
+    {
+        for line in crate::describe::event_table_lines(&events, now_unix()) {
+            // Event type/reason/from are cluster-controlled.
+            println!("{}", crate::ui::clean_text(&line));
+        }
+    }
 }
 
 pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
@@ -602,19 +751,16 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
     }
 }
 
-/// Headers/rows for `api-resources`: filters (--namespaced,
-/// --api-group, --verbs=all-must-match), ordering (core group
-/// first, then group, then name; --sort-by=name|kind overrides),
-/// and the VERBS column `-o wide` adds upstream. Verbs are
-/// sorted/deduped for display. (Upstream wide also has a
-/// CATEGORIES column; discovery categories are not retained by
-/// the client yet — see README known gaps.)
-pub(crate) fn api_resource_table(
-    discovered: &[crate::client::DiscoveredResource],
+/// Filtered, ordered resources for `api-resources` (shared by
+/// table/name/json/yaml): --namespaced, --api-group,
+/// --verbs (all must be supported), --categories (any must
+/// match); ordering core group first, then group, then name
+/// (--sort-by=name|kind overrides).
+pub(crate) fn filtered_api_resources<'a>(
+    discovered: &'a [crate::client::DiscoveredResource],
     args: &super::typed::ApiResourcesArgs,
     sort_by: Option<&str>,
-    wide: bool,
-) -> (Vec<String>, Vec<Vec<String>>) {
+) -> Vec<&'a crate::client::DiscoveredResource> {
     let mut resources: Vec<&crate::client::DiscoveredResource> = discovered
         .iter()
         .filter(|res| {
@@ -627,6 +773,11 @@ pub(crate) fn api_resource_table(
                     .verbs
                     .iter()
                     .all(|verb| res.verbs.iter().any(|v| v == verb))
+                && (args.categories.is_empty()
+                    || args
+                        .categories
+                        .iter()
+                        .any(|cat| res.categories.iter().any(|c| c == cat)))
         })
         .collect();
     match sort_by {
@@ -667,12 +818,25 @@ pub(crate) fn api_resource_table(
             res.gvr.resource.clone(),
         ))
     });
+    resources
+}
+
+/// Headers/rows for `api-resources` table output; `-o wide`
+/// adds VERBS and CATEGORIES (sorted/deduped for display).
+pub(crate) fn api_resource_table(
+    discovered: &[crate::client::DiscoveredResource],
+    args: &super::typed::ApiResourcesArgs,
+    sort_by: Option<&str>,
+    wide: bool,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    let resources = filtered_api_resources(discovered, args, sort_by);
     let mut headers: Vec<String> = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]
         .iter()
         .map(|h| h.to_string())
         .collect();
     if wide {
         headers.push("VERBS".into());
+        headers.push("CATEGORIES".into());
     }
     let rows = resources
         .iter()
@@ -695,11 +859,54 @@ pub(crate) fn api_resource_table(
                 verbs.sort();
                 verbs.dedup();
                 row.push(verbs.join(","));
+                let mut categories = res.categories.clone();
+                categories.sort();
+                categories.dedup();
+                row.push(categories.join(","));
             }
             row
         })
         .collect();
     (headers, rows)
+}
+
+/// `api-resources -o json|yaml` document: one APIResourceList
+/// whose resources each carry their group/version (the
+/// metav1.APIResource shape discovery itself returns; empty
+/// shortNames/categories/group are omitted, Go omitempty).
+pub(crate) fn api_resources_value(
+    discovered: &[crate::client::DiscoveredResource],
+    args: &super::typed::ApiResourcesArgs,
+    sort_by: Option<&str>,
+) -> Value {
+    let resources: Vec<Value> = filtered_api_resources(discovered, args, sort_by)
+        .iter()
+        .map(|res| {
+            let mut entry = json!({
+                "name": res.gvr.resource,
+                "singularName": res.singular_name,
+                "namespaced": res.namespaced,
+                "kind": res.kind,
+                "verbs": res.verbs,
+                "version": res.gvr.version,
+            });
+            if !res.gvr.group.is_empty() {
+                entry["group"] = Value::String(res.gvr.group.clone());
+            }
+            if !res.shortnames.is_empty() {
+                entry["shortNames"] = json!(res.shortnames);
+            }
+            if !res.categories.is_empty() {
+                entry["categories"] = json!(res.categories);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "kind": "APIResourceList",
+        "apiVersion": "v1",
+        "resources": resources,
+    })
 }
 
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
@@ -733,8 +940,35 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
                 kind: def.kind,
                 shortnames: Vec::new(),
                 verbs: Vec::new(),
+                categories: Vec::new(),
+                singular_name: String::new(),
             })
             .collect();
+    }
+    match opts.output.as_deref() {
+        Some("json") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&api_resources_value(
+                    &discovered,
+                    args,
+                    opts.sort_by.as_deref()
+                ))?
+            );
+            return Ok(());
+        }
+        Some("yaml") => {
+            print!(
+                "{}",
+                crate::yaml::to_string(&api_resources_value(
+                    &discovered,
+                    args,
+                    opts.sort_by.as_deref()
+                ))?
+            );
+            return Ok(());
+        }
+        _ => {}
     }
     let wide = opts.output.as_deref() == Some("wide");
     let (headers, rows) = api_resource_table(&discovered, args, opts.sort_by.as_deref(), wide);
@@ -1517,12 +1751,14 @@ mod tests {
             kind: kind.into(),
             shortnames: vec![],
             verbs: verbs.iter().map(|v| v.to_string()).collect(),
+            categories: vec![],
+            singular_name: resource.trim_end_matches('s').to_string(),
         }
     }
 
     #[test]
     fn api_resources_wide_verbs_and_filters() {
-        let all = vec![
+        let mut all = vec![
             discovered(
                 "apps",
                 "v1",
@@ -1542,6 +1778,10 @@ mod tests {
                 &["get", "list"],
             ),
         ];
+        // pods/deployments are in category "all" upstream.
+        all[0].categories = vec!["all".into()];
+        all[1].categories = vec!["all".into()];
+        all[1].shortnames = vec!["po".into()];
         let args = |rest: &[&str]| {
             let opts = parse_args_for(
                 "api-resources",
@@ -1553,7 +1793,7 @@ mod tests {
             };
             args
         };
-        // Wide adds VERBS (sorted, deduped); core group first.
+        // Wide adds VERBS + CATEGORIES (sorted, deduped); core first.
         let (headers, rows) = api_resource_table(&all, &args(&["-o", "wide"]), None, true);
         assert_eq!(
             headers,
@@ -1563,13 +1803,44 @@ mod tests {
                 "APIVERSION",
                 "NAMESPACED",
                 "KIND",
-                "VERBS"
+                "VERBS",
+                "CATEGORIES"
             ]
         );
         assert_eq!(rows[0][0], "nodes");
         assert_eq!(rows[1][0], "pods");
+        assert_eq!(rows[1][6], "all");
         assert_eq!(rows[2][0], "daemonsets");
+        assert_eq!(rows[2][6], "");
         assert_eq!(rows[3][5], "get,list,watch");
+        assert_eq!(rows[3][6], "all");
+        // --categories filters (any-match across repeats/commas).
+        let (_, rows) = api_resource_table(&all, &args(&["--categories=all"]), None, false);
+        assert_eq!(
+            rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+            ["pods", "deployments"]
+        );
+        let (_, rows) = api_resource_table(&all, &args(&["--categories=nope,all"]), None, false);
+        assert_eq!(rows.len(), 2);
+        let (_, rows) = api_resource_table(&all, &args(&["--categories=nope"]), None, false);
+        assert!(rows.is_empty());
+        // -o json|yaml document: APIResourceList, per-resource
+        // group/version/singularName/categories/shortNames.
+        let doc = api_resources_value(&all, &args(&["--categories=all"]), None);
+        assert_eq!(doc["kind"], "APIResourceList");
+        assert_eq!(doc["apiVersion"], "v1");
+        let resources = doc["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 2);
+        assert_eq!(resources[0]["name"], "pods");
+        assert_eq!(resources[0]["singularName"], "pod");
+        assert_eq!(resources[0]["categories"], json!(["all"]));
+        assert_eq!(resources[0]["shortNames"], json!(["po"]));
+        assert!(resources[0].get("group").is_none());
+        assert_eq!(resources[1]["group"], "apps");
+        assert_eq!(resources[1]["version"], "v1");
+        let yaml = crate::yaml::to_string(&doc).unwrap();
+        assert!(yaml.contains("kind: APIResourceList"), "{yaml}");
+        assert!(yaml.contains("categories:"), "{yaml}");
         // Filters: namespaced=false, api-group, verbs all-match.
         let (_, rows) = api_resource_table(&all, &args(&["--namespaced=false"]), None, false);
         assert_eq!(rows.len(), 1);

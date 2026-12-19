@@ -417,8 +417,14 @@ typed_args!(GetArgs, "kubectl-oxide get", CommonArgs, |o| {
     resources: Vec<String> = pos(o),
     #[arg(short = 'R', long)]
     recursive: bool = b(o, &["--recursive", "-R"]),
+    #[arg(short, long)]
+    kustomize: Option<String> = v(o, &["-k", "--kustomize"]),
 });
 typed_args!(DescribeArgs, "kubectl-oxide describe", CommonArgs, |o| {
+    #[arg(short = 'R', long)]
+    recursive: bool = b(o, &["--recursive", "-R"]),
+    #[arg(short, long)]
+    kustomize: Option<String> = v(o, &["-k", "--kustomize"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(ApiResourcesArgs, "kubectl-oxide api-resources", CommonArgs, |o| {
@@ -433,6 +439,12 @@ typed_args!(ApiResourcesArgs, "kubectl-oxide api-resources", CommonArgs, |o| {
     /// --verbs list,get (repeatable): all must be supported.
     #[arg(long)]
     verbs: Vec<String> = vs(o, "--verbs")
+        .iter()
+        .flat_map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
+        .collect(),
+    /// --categories all,apps (repeatable): any must match.
+    #[arg(long)]
+    categories: Vec<String> = vs(o, "--categories")
         .iter()
         .flat_map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
         .collect(),
@@ -632,6 +644,18 @@ typed_args!(DeleteArgs, "kubectl-oxide delete", CommonArgs, |o| {
     grace_period: Option<String> = v(o, &["--grace-period"]),
     #[arg(short = 'R', long)]
     recursive: bool = b(o, &["--recursive", "-R"]),
+    #[arg(short, long)]
+    kustomize: Option<String> = v(o, &["-k", "--kustomize"]),
+    /// --cascade background|foreground|orphan (default background).
+    #[arg(long)]
+    cascade: Option<String> = v(o, &["--cascade"]),
+    /// --wait[=true|false]: unset waits (upstream default true).
+    #[arg(long)]
+    wait: Option<bool> = ob(o, "--wait"),
+    /// --timeout duration for the wait; 0/absent waits (nearly)
+    /// forever upstream (168h), not "no wait".
+    #[arg(long)]
+    timeout: Option<String> = v(o, &["--timeout"]),
     resources: Vec<String> = pos(o),
 });
 typed_args!(ReplaceArgs, "kubectl-oxide replace", CommonArgs, |o| {
@@ -2167,6 +2191,7 @@ impl TypedCommand {
     pub fn timeout(&self) -> Option<&str> {
         match self {
             Self::Wait(a) => a.timeout.as_deref(),
+            Self::Delete(a) => a.timeout.as_deref(),
             Self::Drain(a) => a.timeout.as_deref(),
             Self::Rollout(a) => a.timeout(),
             Self::Helm(a) => a.timeout(),
@@ -2174,15 +2199,28 @@ impl TypedCommand {
         }
     }
 
-    /// `-R/--recursive` (apply/get/delete -f DIR; shared
-    /// load_manifests helper).
+    /// `-R/--recursive` (apply/get/describe/delete -f DIR;
+    /// shared load_manifests helper).
     pub fn recursive(&self) -> bool {
         match self {
             Self::Apply(a) => a.recursive,
             Self::Get(a) => a.recursive,
+            Self::Describe(a) => a.recursive,
             Self::Delete(a) => a.recursive,
             Self::Explain(a) => a.recursive,
             _ => false,
+        }
+    }
+
+    /// `-k/--kustomize DIR` for the filename-options commands
+    /// (get/describe/delete/apply); None elsewhere.
+    pub fn kustomize_dir(&self) -> Option<&str> {
+        match self {
+            Self::Get(a) => a.kustomize.as_deref(),
+            Self::Describe(a) => a.kustomize.as_deref(),
+            Self::Delete(a) => a.kustomize.as_deref(),
+            Self::Apply(a) => a.kustomize.as_deref(),
+            _ => None,
         }
     }
 
