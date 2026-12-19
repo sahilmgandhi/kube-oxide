@@ -386,7 +386,10 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
             matches!(a.as_str(), "-i" | "--stdin" | "-it" | "-ti") || a.starts_with("--stdin=")
         });
     let code = run_attached(attached, stdin_enabled).await?;
-    std::process::exit(code);
+    if code != 0 {
+        return Err(crate::util::ExitError(code).into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
@@ -401,7 +404,10 @@ pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
     let container = default_container(&client, &ns, &pod, container).await?;
     let attached = client.attach(&ns, &pod, container.as_deref()).await?;
     let code = run_attached(attached, true).await?;
-    std::process::exit(code);
+    if code != 0 {
+        return Err(crate::util::ExitError(code).into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
@@ -738,17 +744,21 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".into());
-        let output = std::process::Command::new("tar")
-            .env("COPYFILE_DISABLE", "1")
-            .env_remove("KUBE_OXIDE_TOKEN")
-            .args(["cf", "-", "-C", &parent, "--", &base])
-            .output()?;
-        if !output.status.success() {
-            bail!(
-                "error: tar: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        let tar_bytes = {
+            let mut buf = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut buf);
+                builder.follow_symlinks(false);
+                let full = std::path::Path::new(&parent).join(&base);
+                if full.is_dir() {
+                    builder.append_dir_all(&base, &full)?;
+                } else {
+                    builder.append_path_with_name(&full, &base)?;
+                }
+                builder.finish()?;
+            }
+            buf
+        };
         let remote_dir = if remote_path.ends_with('/') {
             remote_path.trim_end_matches('/').to_string()
         } else {
@@ -787,7 +797,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             &pod,
             container.as_deref(),
             &command,
-            output.stdout,
+            tar_bytes,
         )
         .await?;
         if code != 0 {
@@ -1033,3 +1043,14 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
 }
 
 // ---- cluster / config commands ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn container_names() {
+        let pod = serde_json::json!({"spec":{"containers":[{"name":"a"},{"name":"b"},{}]}});
+        assert_eq!(pod_container_names(&pod), ["a", "b"]);
+        assert!(pod_container_names(&serde_json::json!({})).is_empty());
+    }
+}

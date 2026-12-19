@@ -881,3 +881,18 @@ pub(crate) fn print_objects(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selectors() {
+        let labels = serde_json::json!({"app":"web","tier":"fe"});
+        assert!(selector_matches("app=web", &labels));
+        assert!(selector_matches("app!=db,tier", &labels));
+        assert!(!selector_matches("app=db", &labels));
+        let obj = serde_json::json!({"metadata":{"name":"x"}});
+        assert!(field_matches("metadata.name=x", &obj));
+        assert!(!field_matches("metadata.name=y", &obj));
+    }
+}

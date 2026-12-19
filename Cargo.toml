@@ -16,33 +16,21 @@ exclude = ["dist/", "docs/", "scripts/", "Dockerfile", ".dockerignore", "Makefil
 name = "k9s-oxide"
 path = "src/main.rs"
 
-[[bin]]
-name = "k9so"
-path = "src/bin/k9so.rs"
 
 [[bin]]
 name = "kubectl-oxide"
 path = "src/bin/kubectl-oxide.rs"
 
-[[bin]]
-name = "ko-ctl"
-path = "src/bin/ko-ctl.rs"
 
 [[bin]]
 name = "helm-oxide"
 path = "src/bin/helm-oxide.rs"
 
-[[bin]]
-name = "h-o"
-path = "src/bin/h-o.rs"
 
 [[bin]]
 name = "krew-oxide"
 path = "src/bin/krew-oxide.rs"
 
-[[bin]]
-name = "k-o"
-path = "src/bin/k-o.rs"
 
 [dependencies]
 anyhow = "1"

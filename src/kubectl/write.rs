@@ -483,28 +483,7 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
 }
 
 pub fn base64_encode(bytes: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        out.push(CHARS[(b[0] >> 2) as usize] as char);
-        out.push(CHARS[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            CHARS[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            CHARS[(b[2] & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    crate::util::base64_encode(bytes)
 }
 
 pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
@@ -1841,7 +1820,10 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
             }
         }
     }
-    std::process::exit(exit);
+    if exit != 0 {
+        return Err(crate::util::ExitError(exit).into());
+    }
+    Ok(())
 }
 pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;

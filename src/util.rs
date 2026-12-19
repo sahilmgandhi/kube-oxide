@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shared helpers (#88/#89): one base64, one quantity parser, a
+//! bounded regex cache, and a typed exit-code error so library code
+//! never calls `std::process::exit`.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Typed process exit: return this as an error; the boundary
+/// (kubectl::run / tui::run / main) converts it to an exit code.
+#[derive(Debug)]
+pub struct ExitError(pub i32);
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}", self.0)
+    }
+}
+impl std::error::Error for ExitError {}
+
+pub fn exit_code_of(e: &anyhow::Error) -> Option<i32> {
+    e.downcast_ref::<ExitError>().map(|x| x.0)
+}
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Strict-ish decode: invalid chars -> None, whitespace/padding skipped.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for c in input.bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        vals.push(B64.iter().position(|&t| t == c)? as u32);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let mut acc: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Lenient decode (helm b64dec): stops at padding, skips junk.
+pub fn base64_decode_lenient(text: &str) -> Vec<u8> {
+    let cleaned: String = text
+        .chars()
+        .take_while(|&c| c != '=')
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/')
+        .collect();
+    base64_decode(&cleaned).unwrap_or_default()
+}
+
+/// One k8s quantity parser: 250m, 0.5, 10Gi, 128Mi, 50%, 1500n.
+pub fn parse_quantity(s: &str) -> Option<f64> {
+    let s = s.trim().trim_end_matches('%');
+    for (suffix, mult) in [
+        ("Ki", 1024.0),
+        ("Mi", 1024.0_f64.powi(2)),
+        ("Gi", 1024.0_f64.powi(3)),
+        ("Ti", 1024.0_f64.powi(4)),
+        ("Pi", 1024.0_f64.powi(5)),
+        ("Ei", 1024.0_f64.powi(6)),
+        ("K", 1e3),
+        ("k", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+        ("P", 1e15),
+        ("E", 1e18),
+        ("m", 0.001),
+        ("u", 1e-6),
+        ("n", 1e-9),
+    ] {
+        if let Some(num) = s.strip_suffix(suffix)
+            && let Ok(v) = num.parse::<f64>()
+        {
+            return Some(v * mult);
+        }
+    }
+    s.parse::<f64>().ok()
+}
+
+pub fn parse_cpu_millis(q: &str) -> f64 {
+    parse_quantity(q).map(|v| v * 1000.0).unwrap_or(0.0)
+}
+
+pub fn parse_memory_bytes(q: &str) -> f64 {
+    parse_quantity(q).unwrap_or(0.0)
+}
+
+/// Bounded compiled-regex cache (#89): dynamic patterns (helm
+/// regex*, filters, stern) compile once, not per call/row.
+pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(re) = guard.get(pattern)
+    {
+        return Ok(re.clone());
+    }
+    let re = regex::Regex::new(pattern)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), re.clone());
+    }
+    Ok(re)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn util_base64_quantity_regex() {
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode_lenient("aGVsbG8= junk"), b"hello");
+        assert!(base64_decode("!!!").is_none());
+        assert_eq!(parse_quantity("250m"), Some(0.25));
+        assert_eq!(parse_cpu_millis("250m"), 250.0);
+        assert_eq!(parse_memory_bytes("1Gi"), 1073741824.0);
+        assert!(cached_regex("^a+$").unwrap().is_match("aaa"));
+        assert!(cached_regex("^a+$").unwrap().is_match("aa"));
+    }
+}

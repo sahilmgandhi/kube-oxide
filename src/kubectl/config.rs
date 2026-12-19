@@ -687,3 +687,18 @@ pub(crate) fn merged_contexts(opts: &GlobalOpts) -> Result<(Vec<Value>, Option<S
     }
     Ok((contexts, current))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kubeconfig_paths_default() {
+        let o = GlobalOpts::default();
+        assert!(!kubeconfig_paths(&o).is_empty());
+        let o = GlobalOpts {
+            kubeconfig: Some("/tmp/a:/tmp/b".into()),
+            ..Default::default()
+        };
+        assert_eq!(kubeconfig_paths(&o), ["/tmp/a", "/tmp/b"]);
+    }
+}

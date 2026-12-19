@@ -29,6 +29,10 @@ check() { # name, then command...
   fi
 }
 
+# Short names are symlinks to the multicall binaries (#86).
+for pair in "k9so k9s-oxide" "ko-ctl kubectl-oxide" "h-o helm-oxide" "k-o krew-oxide"; do
+  set -- $pair; [ -x "$BINDIR/$1" ] || ln -sf "$2" "$BINDIR/$1"
+done
 for bin in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
   if [ ! -x "$BINDIR/$bin" ]; then
     echo "FAIL $bin missing/not executable in $BINDIR" >&2

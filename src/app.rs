@@ -2341,29 +2341,7 @@ pub fn decode_secret_data(obj: &Value) -> Value {
 }
 
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut vals = Vec::new();
-    for c in input.bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
-        vals.push(TABLE.iter().position(|&t| t == c)? as u32);
-    }
-    let mut out = Vec::new();
-    for chunk in vals.chunks(4) {
-        let mut acc: u32 = 0;
-        for (i, v) in chunk.iter().enumerate() {
-            acc |= v << (18 - 6 * i);
-        }
-        out.push((acc >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((acc >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(acc as u8);
-        }
-    }
-    Some(out)
+    crate::util::base64_decode(input)
 }
 
 /// k9s shortcut name for a key event: "Shift-L", "Ctrl-X", or the char.
@@ -2386,22 +2364,7 @@ pub fn object_key(obj: &Value) -> String {
 
 /// Parse a k8s-ish quantity for sorting: 250m, 0.5, 10Gi, 128Mi, 50%.
 fn parse_quantity(s: &str) -> Option<f64> {
-    let s = s.trim().trim_end_matches('%');
-    for (suffix, mult) in [
-        ("Ki", 1024.0),
-        ("Mi", 1024.0_f64.powi(2)),
-        ("Gi", 1024.0_f64.powi(3)),
-        ("Ti", 1024.0_f64.powi(4)),
-        ("K", 1e3),
-        ("M", 1e6),
-        ("G", 1e9),
-        ("m", 0.001),
-    ] {
-        if let Some(num) = s.strip_suffix(suffix) {
-            return num.parse::<f64>().ok().map(|v| v * mult);
-        }
-    }
-    s.parse::<f64>().ok()
+    crate::util::parse_quantity(s)
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {

@@ -986,3 +986,18 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 // ---- Extra tools (stern/tree/capacity/ctx/ns/popeye/conform/kubecm) ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn three_way_and_kv() {
+        let orig = serde_json::json!({"a":1,"b":2});
+        let modified = serde_json::json!({"a":9});
+        let current = serde_json::json!({"a":1,"b":2,"c":3});
+        let patch = three_way_patch(&orig, &modified, &current);
+        assert_eq!(patch["a"], 9);
+        assert!(patch.get("b").map(|v| v.is_null()).unwrap_or(false));
+        assert_eq!(kv_lines(&[("Name".into(), "x".into())], 6), ["Name: x"]);
+    }
+}

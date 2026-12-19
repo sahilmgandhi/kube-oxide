@@ -27,7 +27,7 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.subcommand {
         Some(Sub::Kubectl { ref args }) => {
-            std::process::exit(crate::kubectl::run(args.clone()).await);
+            return Err(crate::util::ExitError(crate::kubectl::run(args.clone()).await).into());
         }
         Some(Sub::Version { short }) => {
             if short {
@@ -185,7 +185,7 @@ async fn run_agent_command(cli: &Cli) -> Result<()> {
         }
         Err(e) => {
             eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
-            std::process::exit(1);
+            Err(crate::util::ExitError(1).into())
         }
     }
 }

@@ -672,39 +672,18 @@ pub fn obj_namespace(obj: &Value) -> &str {
 /// `events.k8s.io/v1` (`note`/`regarding`/`deprecatedCount` or
 /// `series.count`/`deprecatedLastTimestamp`/`eventTime`) — #21.
 pub fn event_message(e: &Value) -> Option<&str> {
-    // Filter by type, not presence: events.k8s.io/v1 objects always
-    // serialize deprecated fields as explicit null (#52).
-    ["message", "note"]
-        .iter()
-        .find_map(|k| e.get(k).and_then(Value::as_str))
+    crate::types::Event::parse(e).and_then(|ev| ev.message())
 }
 pub fn event_object(e: &Value) -> (Option<&str>, Option<&str>) {
-    let obj = ["involvedObject", "regarding"]
-        .iter()
-        .find_map(|k| e.get(k).filter(|v| v.is_object()));
-    (
-        obj.and_then(|o| o.get("kind")).and_then(Value::as_str),
-        obj.and_then(|o| o.get("name")).and_then(Value::as_str),
-    )
+    crate::types::Event::parse(e).map_or((None, None), |ev| ev.object())
 }
 pub fn event_count(e: &Value) -> Option<u64> {
     // Single-occurrence events.k8s.io/v1 events set neither
     // deprecatedCount nor series; they happened once (#52).
-    e.get("count")
-        .and_then(Value::as_u64)
-        .or_else(|| e.get("deprecatedCount").and_then(Value::as_u64))
-        .or_else(|| e.pointer("/series/count").and_then(Value::as_u64))
-        .or(Some(1))
+    Some(crate::types::Event::parse(e).map_or(1, |ev| ev.count()))
 }
 pub fn event_last_seen(e: &Value) -> Option<&str> {
-    e.get("lastTimestamp")
-        .and_then(Value::as_str)
-        .or_else(|| e.get("deprecatedLastTimestamp").and_then(Value::as_str))
-        .or_else(|| {
-            e.pointer("/series/lastObservedTime")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| e.get("eventTime").and_then(Value::as_str))
+    crate::types::Event::parse(e).and_then(|ev| ev.last_seen())
 }
 
 pub fn obj_age(obj: &Value, now_unix: i64) -> String {
@@ -1282,7 +1261,7 @@ pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
 pub fn validate_filter(filter: &str) -> Result<(), String> {
     let f = filter.trim().trim_start_matches('!').trim();
     if let Some(pattern) = f.strip_prefix("re:") {
-        regex::Regex::new(pattern).map_err(|e| format!("invalid regex filter: {e}"))?;
+        crate::util::cached_regex(pattern).map_err(|e| format!("invalid regex filter: {e}"))?;
     }
     Ok(())
 }
@@ -1323,7 +1302,7 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
     }
     // Regex: "re:^web-.*$"
     if let Some(pattern) = f.strip_prefix("re:") {
-        return regex::Regex::new(pattern)
+        return crate::util::cached_regex(pattern)
             .map(|re| haystacks.iter().any(|h| re.is_match(h)))
             .unwrap_or(false);
     }

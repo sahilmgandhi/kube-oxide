@@ -213,3 +213,13 @@ pub fn demo_logs(pod: &str) -> String {
          (demo logs — connect to a cluster for the real thing)\n"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn demo_data() {
+        assert!(!demo_logs("web-0").is_empty());
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+}

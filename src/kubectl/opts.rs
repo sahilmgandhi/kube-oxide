@@ -851,3 +851,16 @@ pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
     }
     KubeClient::connect(&make_cli(opts)).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bool_and_parse() {
+        assert!(parse_bool("--x", None).unwrap());
+        assert!(!parse_bool("--x", Some("false")).unwrap());
+        assert!(parse_bool("--x", Some("banana")).is_err());
+        let o = parse_args(&["-n".into(), "prod".into(), "pods".into()]).unwrap();
+        assert_eq!(o.namespace.as_deref(), Some("prod"));
+    }
+}

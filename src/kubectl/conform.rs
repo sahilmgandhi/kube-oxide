@@ -516,3 +516,17 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
         _ => bail!("error: kubecm subcommands: merge"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schema_validation() {
+        let schema = serde_json::json!({"type":"object","required":["name"],
+            "properties":{"name":{"type":"string"}}});
+        let defs = serde_json::Map::new();
+        assert!(validate_schema(&serde_json::json!({"name":"x"}), &schema, &defs, "").is_empty());
+        assert!(!validate_schema(&serde_json::json!({}), &schema, &defs, "").is_empty());
+        assert!(!validate_schema(&serde_json::json!({"name":1}), &schema, &defs, "").is_empty());
+    }
+}

@@ -28,6 +28,7 @@ mod krew_cmd;
 mod kustomize;
 mod opts;
 mod tools;
+pub(crate) mod typed;
 mod write;
 
 pub(crate) use cluster::*;
@@ -620,7 +621,7 @@ pub async fn run(args: Vec<String>) -> i32 {
                         .env_remove("KUBE_OXIDE_TOKEN")
                         .status()
                     {
-                        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                        Ok(status) => return status.code().unwrap_or(1),
                         Err(e) => result = Some(e),
                     }
                 }
@@ -634,6 +635,9 @@ pub async fn run(args: Vec<String>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
+            if let Some(code) = crate::util::exit_code_of(&e) {
+                return code;
+            }
             let message = e.to_string();
             eprintln!("{}", format_api_error(&message));
             if message.starts_with("error: unknown")

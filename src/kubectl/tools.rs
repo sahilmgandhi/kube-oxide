@@ -20,13 +20,13 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         None
     } else {
         Some(
-            regex::Regex::new(&query)
+            crate::util::cached_regex(&query)
                 .map_err(|e| anyhow::anyhow!("error: invalid pod query regex: {e}"))?,
         )
     };
     let container_re = match opts.flag("--container").or_else(|| opts.flag("-c")) {
         Some(pattern) => Some(
-            regex::Regex::new(&pattern)
+            crate::util::cached_regex(&pattern)
                 .map_err(|e| anyhow::anyhow!("error: invalid container regex: {e}"))?,
         ),
         None => None,
@@ -35,7 +35,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         opts.flag_all(flag)
             .iter()
             .map(|pattern| {
-                regex::Regex::new(pattern)
+                crate::util::cached_regex(pattern)
                     .map_err(|e| anyhow::anyhow!("error: invalid {flag} regex: {e}"))
             })
             .collect()
@@ -1084,4 +1084,17 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
         bail!("error: {warnings} warning(s) found");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn image_pinning() {
+        assert!(image_is_pinned("nginx:1.28"));
+        assert!(image_is_pinned("reg:5000/app@sha256:abc"));
+        assert!(!image_is_pinned("nginx"));
+        assert!(!image_is_pinned("nginx:latest"));
+        assert!(!image_is_pinned("reg:5000/app"));
+    }
 }

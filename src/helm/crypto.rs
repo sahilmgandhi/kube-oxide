@@ -1,0 +1,851 @@
+//! Sprig certificate generation, split from helm.rs (#87).
+
+use super::*;
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::io::Read;
+
+// ---- Sprig certificate generation (genCA, genSignedCert, ...) ----
+//
+// Real X.509 via rcgen. Sprig generates 2048-bit RSA keys; the ring
+// backend cannot generate RSA keys, so generated keys are ECDSA
+// P-256 (PKCS#8 PEM) in ring builds and RSA in aws-lc/FIPS builds
+// only for genPrivateKey "rsa". Signing with an existing RSA/EC CA
+// key (buildCustomCert, gen*WithKey) works in both: PKCS#1/SEC1 PEM
+// is wrapped into PKCS#8 below for rcgen's parser.
+
+pub(crate) fn cert_dict(cert_pem: String, key_pem: String) -> Value {
+    json!({"Cert": cert_pem, "Key": key_pem})
+}
+
+pub(crate) fn string_list(value: &Value) -> Vec<String> {
+    match value {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items
+            .iter()
+            .map(value_to_string)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) if s.is_empty() => Vec::new(),
+        other => vec![value_to_string(other)],
+    }
+}
+
+pub(crate) fn cert_days(value: &Value) -> Result<i64> {
+    let days = value
+        .as_i64()
+        .or_else(|| value_to_string(value).parse().ok())
+        .unwrap_or(0);
+    if days <= 0 {
+        bail!("error: certificate validity must be a positive number of days");
+    }
+    Ok(days.min(36500))
+}
+
+pub(crate) fn cert_params(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: i64,
+    is_ca: bool,
+) -> Result<rcgen::CertificateParams> {
+    let mut params = rcgen::CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    if !cn.is_empty() {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+    }
+    let mut sans: Vec<rcgen::SanType> = Vec::new();
+    for ip in string_list(ips) {
+        let ip: std::net::IpAddr = ip
+            .parse()
+            .map_err(|_| anyhow::anyhow!("error: invalid IP address {ip:?} in certificate"))?;
+        sans.push(rcgen::SanType::IpAddress(ip));
+    }
+    let dns_names = string_list(dns_names);
+    for name in &dns_names {
+        sans.push(rcgen::SanType::DnsName(name.clone().try_into().map_err(
+            |_| anyhow::anyhow!("error: invalid DNS name {name:?} in certificate"),
+        )?));
+    }
+    // Modern verifiers ignore CN; add it as a SAN for leaf certs so
+    // `genSelfSignedCert "web" nil nil 365` is usable for "web".
+    if !is_ca && !cn.is_empty() && !dns_names.iter().any(|name| name == cn) {
+        if let Ok(ip) = cn.parse::<std::net::IpAddr>() {
+            sans.push(rcgen::SanType::IpAddress(ip));
+        } else if cn.len() <= 253
+            && cn
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+            && !cn.starts_with(['-', '.'])
+            && !cn.ends_with(['-', '.'])
+            && let Ok(name) = cn.to_string().try_into()
+        {
+            sans.push(rcgen::SanType::DnsName(name));
+        }
+    }
+    params.subject_alt_names = sans;
+    let now = time::OffsetDateTime::now_utc();
+    // Backdate slightly for clock skew between renderer and verifier.
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = now + time::Duration::days(days);
+    params.is_ca = if is_ca {
+        rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained)
+    } else {
+        rcgen::IsCa::ExplicitNoCa
+    };
+    params.key_usages = if is_ca {
+        vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ]
+    } else {
+        vec![rcgen::KeyUsagePurpose::DigitalSignature]
+    };
+    params.extended_key_usages = vec![
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    params.use_authority_key_identifier_extension = true;
+    Ok(params)
+}
+
+pub(crate) fn generate_cert_key() -> Result<rcgen::KeyPair> {
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| anyhow::anyhow!("error: generating certificate key: {e}"))
+}
+
+/// A leaf/CA key: freshly generated, or the PEM the template gave
+/// (returned verbatim in the cert dict, like sprig).
+pub(crate) fn cert_key(given_pem: Option<&str>) -> Result<(rcgen::KeyPair, String)> {
+    match given_pem {
+        Some(pem) if !pem.trim().is_empty() => Ok((key_pair_from_pem(pem)?, pem.to_string())),
+        _ => {
+            let key = generate_cert_key()?;
+            let pem = key.serialize_pem();
+            Ok((key, pem))
+        }
+    }
+}
+
+pub(crate) fn gen_self_signed(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: &Value,
+    is_ca: bool,
+    given_key_pem: Option<&str>,
+) -> Result<Value> {
+    let params = cert_params(cn, ips, dns_names, cert_days(days)?, is_ca)?;
+    let (key, key_pem) = cert_key(given_key_pem)?;
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| anyhow::anyhow!("error: generating certificate: {e}"))?;
+    Ok(cert_dict(cert.pem(), key_pem))
+}
+
+pub(crate) fn gen_signed(
+    cn: &str,
+    ips: &Value,
+    dns_names: &Value,
+    days: &Value,
+    ca: &Value,
+    given_key_pem: Option<&str>,
+) -> Result<Value> {
+    let ca_cert = ca.get("Cert").and_then(Value::as_str).unwrap_or("");
+    let ca_key = ca.get("Key").and_then(Value::as_str).unwrap_or("");
+    if ca_cert.is_empty() || ca_key.is_empty() {
+        bail!(
+            "error: genSignedCert requires a CA with Cert and Key (from genCA or buildCustomCert)"
+        );
+    }
+    let issuer = rcgen::Issuer::from_ca_cert_pem(ca_cert, key_pair_from_pem(ca_key)?)
+        .map_err(|e| anyhow::anyhow!("error: parsing CA certificate: {e}"))?;
+    let params = cert_params(cn, ips, dns_names, cert_days(days)?, false)?;
+    let (key, key_pem) = cert_key(given_key_pem)?;
+    let cert = params
+        .signed_by(&key, &issuer)
+        .map_err(|e| anyhow::anyhow!("error: signing certificate: {e}"))?;
+    Ok(cert_dict(cert.pem(), key_pem))
+}
+
+pub(crate) fn gen_private_key(kind: &str) -> Result<String> {
+    let key = match kind {
+        "ecdsa" => generate_cert_key()?,
+        "ed25519" => rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
+            .map_err(|e| anyhow::anyhow!("error: generating ed25519 key: {e}"))?,
+        "rsa" => {
+            #[cfg(feature = "fips")]
+            {
+                rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_4096)
+                    .map_err(|e| anyhow::anyhow!("error: generating RSA key: {e}"))?
+            }
+            #[cfg(not(feature = "fips"))]
+            bail!(
+                "error: genPrivateKey \"rsa\" is not supported in this build \
+                 (ring cannot generate RSA keys); use \"ecdsa\"/\"ed25519\" \
+                 or a FIPS (aws-lc-rs) build"
+            )
+        }
+        "dsa" => bail!("error: genPrivateKey \"dsa\" is not supported"),
+        other => bail!("error: genPrivateKey: unknown key type {other:?}"),
+    };
+    Ok(key.serialize_pem())
+}
+
+pub(crate) fn key_pair_from_pem(pem: &str) -> Result<rcgen::KeyPair> {
+    let normalized = normalize_private_key_pem(pem)?;
+    rcgen::KeyPair::from_pem(&normalized)
+        .map_err(|e| anyhow::anyhow!("error: parsing private key PEM: {e}"))
+}
+
+/// Wrap PKCS#1 (`RSA PRIVATE KEY`, what sprig/openssl emit) and SEC1
+/// (`EC PRIVATE KEY`) keys into PKCS#8, the only form rcgen's ring
+/// backend parses. PKCS#8 input passes through unchanged.
+pub(crate) fn normalize_private_key_pem(pem: &str) -> Result<String> {
+    let mut label = "";
+    let mut body = String::new();
+    for line in pem.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            label = rest.trim_end_matches('-').trim();
+        } else if !line.starts_with("-----") && !line.contains(':') {
+            body.push_str(line);
+        }
+    }
+    if label.is_empty() || body.is_empty() {
+        bail!("error: no PEM private key found");
+    }
+    if label == "PRIVATE KEY" {
+        return Ok(pem.to_string());
+    }
+    let der = b64_decode(&body);
+    // AlgorithmIdentifier contents for the PKCS#8 wrapper.
+    let algorithm = match label {
+        // rsaEncryption OID + NULL parameters
+        "RSA PRIVATE KEY" => vec![
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+        "EC PRIVATE KEY" => {
+            // id-ecPublicKey OID + the curve OID from SEC1 [0].
+            let curve_oid = sec1_curve_oid(&der)
+                .ok_or_else(|| anyhow::anyhow!("error: EC private key has no curve OID"))?;
+            let mut algorithm = vec![0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+            algorithm.extend_from_slice(curve_oid);
+            algorithm
+        }
+        other => bail!("error: unsupported private key PEM type {other:?}"),
+    };
+    let mut pkcs8 = der_tlv(0x02, &[0]); // version 0
+    pkcs8.extend(der_tlv(0x30, &algorithm));
+    pkcs8.extend(der_tlv(0x04, &der));
+    Ok(pem_encode("PRIVATE KEY", &der_tlv(0x30, &pkcs8)))
+}
+
+pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if content.len() < 128 {
+        out.push(content.len() as u8);
+    } else {
+        let len = content.len().to_be_bytes();
+        let len = &len[len.iter().position(|b| *b != 0).unwrap_or(len.len() - 1)..];
+        out.push(0x80 | len.len() as u8);
+        out.extend_from_slice(len);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// (tag, header length, content length) of the DER TLV at `offset`.
+pub(crate) fn der_read_tlv(data: &[u8], offset: usize) -> Option<(u8, usize, usize)> {
+    let tag = *data.get(offset)?;
+    let first_len = *data.get(offset + 1)?;
+    if first_len < 128 {
+        Some((tag, 2, first_len as usize))
+    } else {
+        let len_bytes = (first_len & 0x7f) as usize;
+        if len_bytes == 0 || len_bytes > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..len_bytes {
+            len = (len << 8) | *data.get(offset + 2 + i)? as usize;
+        }
+        Some((tag, 2 + len_bytes, len))
+    }
+}
+
+/// The curve OID TLV inside a SEC1 ECPrivateKey's [0] parameters.
+pub(crate) fn sec1_curve_oid(der: &[u8]) -> Option<&[u8]> {
+    let (tag, header, len) = der_read_tlv(der, 0)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut offset = header;
+    let end = header + len;
+    while offset < end {
+        let (tag, header, len) = der_read_tlv(der, offset)?;
+        if tag == 0xa0 {
+            // [0] wraps the OID TLV directly.
+            let inner = offset + header;
+            let (oid_tag, oid_header, oid_len) = der_read_tlv(der, inner)?;
+            if oid_tag == 0x06 {
+                return der.get(inner..inner + oid_header + oid_len);
+            }
+            return None;
+        }
+        offset += header + len;
+    }
+    None
+}
+
+pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
+    let encoded = b64_encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+pub(crate) fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in msg.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    [a0, b0, c0, d0]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(crate) fn parse_semver(text: &str) -> (u64, u64, u64) {
+    let text = text.trim().trim_start_matches('v');
+    let mut parts = text.split(['.', '-']);
+    (
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
+    )
+}
+
+pub(crate) fn semver_satisfies(constraint: &str, version: &str) -> bool {
+    let actual = parse_semver(version);
+    for part in constraint.split(',') {
+        let part = part.trim();
+        let (op, target) = if let Some(rest) = part.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = part.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = part.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = part.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = part.strip_prefix('^') {
+            ("^", rest)
+        } else if let Some(rest) = part.strip_prefix('~') {
+            ("~", rest)
+        } else {
+            ("=", part.trim_start_matches('='))
+        };
+        let want = parse_semver(target.trim());
+        let ok = match op {
+            ">=" => actual >= want,
+            "<=" => actual <= want,
+            ">" => actual > want,
+            "<" => actual < want,
+            "^" => actual >= want && actual.0 == want.0,
+            "~" => actual >= want && actual.0 == want.0 && actual.1 == want.1,
+            _ => actual == want,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn sha1_hex(input: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+pub(crate) fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// --kube-version / --api-versions for `.Capabilities`, set once by
+/// cmd_helm. Replaces HELM_OXIDE_* env vars: set_var inside the
+/// multi-threaded Tokio runtime is UB (#66).
+static CAPABILITIES: std::sync::RwLock<(Option<String>, Vec<String>)> =
+    std::sync::RwLock::new((None, Vec::new()));
+
+pub fn set_capabilities(kube_version: Option<String>, api_versions: Vec<String>) {
+    if let Ok(mut caps) = CAPABILITIES.write() {
+        *caps = (kube_version, api_versions);
+    }
+}
+
+pub(crate) fn kube_version_json() -> Value {
+    let version = CAPABILITIES
+        .read()
+        .ok()
+        .and_then(|caps| caps.0.clone())
+        .unwrap_or_else(|| "v1.32.0".into());
+    let version = if version.starts_with('v') {
+        version
+    } else {
+        format!("v{version}")
+    };
+    let (major, minor, _) = parse_semver(&version);
+    json!({
+        "Version": version,
+        "Major": major.to_string(),
+        "Minor": minor.to_string(),
+        "GitVersion": version,
+    })
+}
+
+pub(crate) fn api_versions_json() -> Value {
+    let mut versions: Vec<Value> = [
+        "v1",
+        "apps/v1",
+        "batch/v1",
+        "batch/v1beta1",
+        "autoscaling/v1",
+        "autoscaling/v2",
+        "networking.k8s.io/v1",
+        "policy/v1",
+        "rbac.authorization.k8s.io/v1",
+        "storage.k8s.io/v1",
+        "admissionregistration.k8s.io/v1",
+        "apiextensions.k8s.io/v1",
+        "scheduling.k8s.io/v1",
+        "coordination.k8s.io/v1",
+        "discovery.k8s.io/v1",
+        "flowcontrol.apiserver.k8s.io/v1",
+        "certificates.k8s.io/v1",
+    ]
+    .iter()
+    .map(|v| Value::String(v.to_string()))
+    .collect();
+    if let Ok(caps) = CAPABILITIES.read() {
+        for version in caps
+            .1
+            .iter()
+            .flat_map(|v| v.split(','))
+            .filter(|v| !v.is_empty())
+        {
+            versions.push(Value::String(version.to_string()));
+        }
+    }
+    Value::Array(versions)
+}
+
+/// `.Chart` template context: Helm exposes chart.Metadata with Go
+/// field names, so Chart.yaml `annotations:` is
+/// `.Chart.Annotations`. Bitnami's common.fips.enabled gates
+/// OPENSSL_FIPS on `.Chart.Annotations.fips == "true"`; omitting
+/// Annotations silently dropped that env var.
+pub(crate) fn chart_metadata_json(chart: &Chart) -> Value {
+    let meta: Value = crate::yaml::from_str(&chart.chart_yaml).unwrap_or(json!({}));
+    let string = |key: &str| match meta.get(key) {
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Null) | None => Value::String(String::new()),
+        Some(other) => Value::String(value_to_string(other)),
+    };
+    let annotations = meta
+        .get("annotations")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.clone(), Value::String(value_to_string(v))))
+                .collect::<serde_json::Map<_, _>>()
+        })
+        .unwrap_or_default();
+    let maintainers = meta
+        .get("maintainers")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let field = |key: &str| {
+                        m.get(key)
+                            .map(|v| Value::String(value_to_string(v)))
+                            .unwrap_or(Value::String(String::new()))
+                    };
+                    json!({"Name": field("name"), "Email": field("email"), "Url": field("url")})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let dependencies = meta
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|d| {
+                    let field = |key: &str| {
+                        d.get(key)
+                            .map(|v| Value::String(value_to_string(v)))
+                            .unwrap_or(Value::String(String::new()))
+                    };
+                    json!({
+                        "Name": field("name"),
+                        "Version": field("version"),
+                        "Repository": field("repository"),
+                        "Condition": field("condition"),
+                        "Alias": field("alias"),
+                        "Tags": d.get("tags").cloned().unwrap_or(json!([])),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "Name": chart.name,
+        "Version": chart.version,
+        "AppVersion": chart.app_version,
+        "Description": chart.description,
+        "Type": string("type"),
+        "ApiVersion": string("apiVersion"),
+        "KubeVersion": string("kubeVersion"),
+        "Icon": string("icon"),
+        "Home": string("home"),
+        "Sources": meta.get("sources").cloned().unwrap_or(json!([])),
+        "Keywords": meta.get("keywords").cloned().unwrap_or(json!([])),
+        "Maintainers": maintainers,
+        "Dependencies": dependencies,
+        "Annotations": annotations,
+        "Deprecated": meta.get("deprecated").cloned().unwrap_or(json!(false)),
+    })
+}
+
+/// `---` glued to a following comment (`---# Source: ...`, from
+/// `---` + `{{- /* ... */ -}}` + `# comment`) is not a YAML document
+/// separator and breaks downstream parsers; split it (#72).
+pub fn fix_doc_separators(rendered: &str) -> String {
+    if !rendered.contains("---#") {
+        return rendered.to_string();
+    }
+    let mut out = rendered
+        .lines()
+        .map(|line| match line.strip_prefix("---#") {
+            Some(rest) => format!("---\n#{rest}"),
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if rendered.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+pub fn render_chart(
+    chart: &Chart,
+    release_name: &str,
+    namespace: &str,
+    values: &Value,
+    revision: u64,
+    is_upgrade: bool,
+) -> Result<Vec<(String, String)>> {
+    render_chart_opts(
+        chart,
+        release_name,
+        namespace,
+        values,
+        revision,
+        is_upgrade,
+        false,
+    )
+}
+
+pub fn render_notes(
+    chart: &Chart,
+    release_name: &str,
+    namespace: &str,
+    values: &Value,
+    revision: u64,
+    is_upgrade: bool,
+) -> Result<String> {
+    let manifests = render_chart_opts(
+        chart,
+        release_name,
+        namespace,
+        values,
+        revision,
+        is_upgrade,
+        false,
+    )?;
+    Ok(manifests
+        .into_iter()
+        .find(|(path, _)| path.ends_with("NOTES.txt"))
+        .map(|(_, content)| content)
+        .unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_chart_opts(
+    chart: &Chart,
+    release_name: &str,
+    namespace: &str,
+    values: &Value,
+    revision: u64,
+    is_upgrade: bool,
+    include_tests: bool,
+) -> Result<Vec<(String, String)>> {
+    let ctx = json!({
+        "Values": values,
+        "Release": {
+            "Name": release_name,
+            "Namespace": namespace,
+            "Revision": revision,
+            "IsUpgrade": is_upgrade,
+            "IsInstall": !is_upgrade,
+            "Service": "Helm",
+        },
+        "Chart": chart_metadata_json(chart),
+        "Capabilities": {
+            "KubeVersion": kube_version_json(),
+            "APIVersions": api_versions_json(),
+            "HelmVersion": {"Version": "v3.0.0", "GitCommit": "", "GitTreeState": "clean", "GoVersion": "rust"}
+        },
+        "Files": chart.files.iter().map(|(p, c)| (p.clone(), Value::String(c.clone()))).collect::<serde_json::Map<_, _>>(),
+        "Template": {"Name": "", "BasePath": format!("{}/templates", chart.name)},
+    });
+    let renderer = Renderer::new_with_values(chart, values);
+    let mut out = Vec::new();
+    // subcharts under charts/ (depth-capped against symlink cycles)
+    thread_local! {
+        static SUBCHART_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let depth = SUBCHART_DEPTH.with(|d| {
+        let v = d.get() + 1;
+        d.set(v);
+        v
+    });
+    if depth > 10 {
+        SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
+        bail!("error: subchart nesting too deep (cycle?)");
+    }
+    let subchart_result = (|| -> Result<Vec<(String, String)>> {
+        let mut sub_out = Vec::new();
+        let charts_dir = chart.dir.join("charts");
+        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                if subdir.join("Chart.yaml").exists() {
+                    let subchart = load_chart(&subdir)?;
+                    // dependencies condition/tags: redis-ha.enabled etc.
+                    if dependency_disabled(chart, &subchart.name, values) {
+                        continue;
+                    }
+                    let mut sub_values = merge_values(
+                        &subchart.values,
+                        values.get(&subchart.name).unwrap_or(&json!({})),
+                    );
+                    if let Some(global) = values.get("global") {
+                        let merged_global =
+                            merge_values(sub_values.get("global").unwrap_or(&json!({})), global);
+                        if let Some(obj) = sub_values.as_object_mut() {
+                            obj.insert("global".into(), merged_global);
+                        }
+                    }
+                    let rendered = render_chart_opts(
+                        &subchart,
+                        release_name,
+                        namespace,
+                        &sub_values,
+                        revision,
+                        is_upgrade,
+                        include_tests,
+                    )?;
+                    for (path, content) in rendered {
+                        sub_out.push((format!("charts/{}/{path}", subchart.name), content));
+                    }
+                }
+            }
+        }
+        Ok(sub_out)
+    })();
+    SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
+    out.extend(subchart_result?);
+    for (path, content) in &chart.templates {
+        if path.ends_with("_helpers.tpl")
+            || path.contains("/_")
+            || (!include_tests && path.contains("templates/tests/"))
+        {
+            continue;
+        }
+        let rendered = match renderer.render_file(path, &ctx) {
+            Some(rendered) => rendered?,
+            None => renderer.render(content, &ctx)?,
+        };
+        if rendered.trim().is_empty() {
+            continue;
+        }
+        out.push((path.clone(), fix_doc_separators(&rendered)));
+    }
+    Ok(out)
+}
+
+pub fn release_payload(release: &Value) -> String {
+    let json_bytes = serde_json::to_vec(release).unwrap_or_default();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = encoder.write_all(&json_bytes);
+    let gz = encoder.finish().unwrap_or_default();
+    b64_encode(&gz)
+}
+
+pub fn decode_release_payload(data: &str) -> Option<Value> {
+    let gz = b64_decode(data);
+    let decoder = flate2::read::GzDecoder::new(&gz[..]);
+    let mut inner = String::new();
+    decoder
+        .take(16 * 1024 * 1024)
+        .read_to_string(&mut inner)
+        .ok()?;
+    if let Ok(v) = serde_json::from_str::<Value>(inner.trim()) {
+        return Some(v);
+    }
+    let json_bytes = b64_decode(inner.trim());
+    serde_json::from_slice(&json_bytes).ok()
+}

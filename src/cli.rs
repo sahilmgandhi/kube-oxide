@@ -233,3 +233,16 @@ pub enum Sub {
     /// MCP server over stdio for AI agents (read-only unless --write)
     Mcp,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    #[test]
+    fn cli_parse() {
+        let c = Cli::try_parse_from(["k9s-oxide", "-A", "-n", "prod"]).unwrap();
+        assert!(c.all_namespaces);
+        assert_eq!(c.namespace.as_deref(), Some("prod"));
+        assert!(Cli::try_parse_from(["k9s-oxide", "--bogus"]).is_err());
+    }
+}

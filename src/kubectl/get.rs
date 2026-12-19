@@ -965,7 +965,7 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
                 .unwrap_or(false);
             println!("{}", if allowed { "yes" } else { "no" });
             if !allowed {
-                std::process::exit(1);
+                return Err(crate::util::ExitError(1).into());
             }
             Ok(())
         }

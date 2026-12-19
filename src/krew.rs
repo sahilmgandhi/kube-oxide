@@ -6,3 +6,13 @@
 pub async fn run(args: Vec<String>) -> i32 {
     crate::kubectl::run_krew(args).await
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn krew_entry_exists() {
+        // run() is exercised via krew_cmd tests; assert signature compiles.
+        let _f: fn(Vec<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = i32>>> =
+            |args| Box::pin(super::run(args));
+    }
+}

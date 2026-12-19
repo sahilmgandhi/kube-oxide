@@ -214,28 +214,7 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        out.push(TABLE[(b[0] >> 2) as usize] as char);
-        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(b[2] & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    crate::util::base64_encode(data)
 }
 
 /// Load one kubeconfig file, or a colon-separated list merged
@@ -1854,35 +1833,12 @@ mod table_discovery_tests {
 
 /// Parse a k8s CPU quantity ("250m", "1", "1500m", "0.5") to millicores.
 pub fn parse_cpu_millis(q: &str) -> f64 {
-    if let Some(m) = q.strip_suffix('m') {
-        m.parse().unwrap_or(0.0)
-    } else if let Some(n) = q.strip_suffix('n') {
-        n.parse::<f64>().unwrap_or(0.0) / 1_000_000.0
-    } else if let Some(u) = q.strip_suffix('u') {
-        u.parse::<f64>().unwrap_or(0.0) / 1_000.0
-    } else {
-        q.parse::<f64>().unwrap_or(0.0) * 1000.0
-    }
+    crate::util::parse_cpu_millis(q)
 }
 
 /// Parse a k8s memory quantity ("128Mi", "1Gi", "500M", "1024") to bytes.
 pub fn parse_memory_bytes(q: &str) -> f64 {
-    const UNITS: &[(&str, f64)] = &[
-        ("Ki", 1024.0),
-        ("Mi", 1_048_576.0),
-        ("Gi", 1_073_741_824.0),
-        ("Ti", 1_099_511_627_776.0),
-        ("K", 1e3),
-        ("M", 1e6),
-        ("G", 1e9),
-        ("T", 1e12),
-    ];
-    for (suffix, mult) in UNITS {
-        if let Some(v) = q.strip_suffix(suffix) {
-            return v.parse::<f64>().unwrap_or(0.0) * mult;
-        }
-    }
-    q.parse().unwrap_or(0.0)
+    crate::util::parse_memory_bytes(q)
 }
 
 pub fn format_cpu(millis: f64) -> String {

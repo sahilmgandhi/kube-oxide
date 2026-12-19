@@ -1141,3 +1141,26 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn field_paths_and_merge() {
+        let mut doc = serde_json::json!({"spec":{"containers":[{"name":"a","image":"x:1"}]}});
+        assert_eq!(
+            get_field_path(&doc, "spec.containers.[name=a].image").unwrap(),
+            "x:1"
+        );
+        set_field_path(
+            &mut doc,
+            "spec.containers.0.image",
+            Value::String("y:2".into()),
+        );
+        assert_eq!(doc["spec"]["containers"][0]["image"], "y:2");
+        let mut base = serde_json::json!({"a":1,"b":{"c":2}});
+        strategic_merge(&mut base, &serde_json::json!({"b":{"d":3}}));
+        assert_eq!(base["b"]["c"], 2);
+        assert_eq!(base["b"]["d"], 3);
+    }
+}

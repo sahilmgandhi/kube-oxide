@@ -24,18 +24,25 @@ compile_error!(
      build FIPS with `cargo build --no-default-features --features fips`"
 );
 
-pub mod agent;
-pub mod app;
-pub mod cli;
+pub(crate) mod agent;
+pub(crate) mod app;
+pub(crate) mod cli;
 pub mod client;
-pub mod config;
-pub mod crypto;
-pub mod demo;
+pub(crate) mod config;
+pub(crate) mod crypto;
+pub(crate) mod demo;
 pub(crate) mod fsutil;
 pub mod helm;
 pub mod krew;
 pub mod kubectl;
+pub mod multicall;
 pub mod resource;
 pub mod tui;
-pub mod ui;
-pub mod yaml;
+pub mod types;
+pub(crate) mod ui;
+pub(crate) mod util;
+pub(crate) mod yaml;
+
+pub fn exit_code_of(e: &anyhow::Error) -> Option<i32> {
+    util::exit_code_of(e)
+}

@@ -35,8 +35,6 @@ else
   echo "ERROR: install cargo-audit (cargo install cargo-audit) - gate not skipped" >&2
   exit 1
 fi
-# k9so.rs is a copy of main.rs; keep them identical (#32 class).
-diff -q src/main.rs src/bin/k9so.rs
 
 if [ "${1:-}" = "--sbom" ]; then
   echo "== SBOM (CycloneDX from Cargo.lock)"
