@@ -58,7 +58,7 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
         && opts.sort_by.is_none();
     for (ty, names) in &targets {
         let def = resolve_def(&client, ty).await?;
-        let ns = scope_ns(opts, &def);
+        let ns = scope_ns(opts, &client, &def);
         let mut prefetched: Option<Vec<Value>> = None;
         if table_output
             && (names.is_empty() || (opts.selector.is_none() && opts.field_selector.is_none()))
@@ -295,7 +295,7 @@ pub(crate) async fn watch_objects(
     opts: &GlobalOpts,
     def: &ResourceDef,
 ) -> Result<()> {
-    let ns = scope_ns(opts, def);
+    let ns = scope_ns(opts, client, def);
     let (_, rv) = client.list_with_rv(&def.gvr, ns).await?;
     let stream = client
         .watch_stream(&def.gvr, ns, rv.as_deref().unwrap_or("0"))
@@ -335,7 +335,7 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
     }
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def);
+    let ns = scope_ns(opts, &client, &def);
     let objects = if names.is_empty() {
         filter_objects(opts, client.list(&def.gvr, ns).await?)
     } else {
@@ -506,7 +506,8 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
             && !events.is_empty()
         {
             for line in crate::describe::event_table_lines(&events, now_unix()) {
-                println!("{line}");
+                // Event type/reason/from are cluster-controlled.
+                println!("{}", crate::ui::clean_text(&line));
             }
         }
     }
@@ -618,7 +619,7 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
 pub(crate) async fn cmd_api_versions(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     for v in client.api_versions().await? {
-        println!("{v}");
+        println!("{}", crate::ui::clean_text(&v));
     }
     Ok(())
 }
@@ -636,7 +637,7 @@ pub(crate) async fn cmd_version(opts: &GlobalOpts) -> Result<()> {
     if !client_only {
         match connect(opts).await {
             Ok(client) => match client.server_version().await {
-                Ok(v) => println!("Server Version: {v}"),
+                Ok(v) => println!("Server Version: {}", crate::ui::clean_text(&v)),
                 Err(e) => eprintln!("error: {e}"),
             },
             Err(e) => eprintln!("error: {e}"),
@@ -1132,7 +1133,10 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         println!("\nFIELD: {last} <{ty}>\n");
     }
     if let Some(desc) = resolved.get("description").and_then(|v| v.as_str()) {
-        println!("\nDESCRIPTION:\n    {}", desc.replace('\n', "\n    "));
+        println!(
+            "\nDESCRIPTION:\n    {}",
+            crate::ui::clean_lines(desc).replace('\n', "\n    ")
+        );
     }
     if let Some(props) = resolved.get("properties").and_then(|v| v.as_object()) {
         println!("\nFIELDS:");

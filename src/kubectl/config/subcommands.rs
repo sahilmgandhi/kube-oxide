@@ -3,6 +3,50 @@
 
 use super::*;
 
+/// Redact secrets like `kubectl config view` (without --raw):
+/// credential fields in any spelling (token/password/secret/
+/// private-key/api-key substrings, so extensions and
+/// auth-provider config variants are covered), exec/auth-provider
+/// blocks wholesale, and userinfo in server/proxy URLs.
+pub(crate) fn redact_kubeconfig(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let norm: String = k
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if norm == "certificateauthoritydata" {
+                    *v = Value::String("DATA+OMITTED".into());
+                } else if matches!(norm.as_str(), "exec" | "authprovider")
+                    || [
+                        "token",
+                        "password",
+                        "secret",
+                        "privatekey",
+                        "apikey",
+                        "clientkeydata",
+                        "clientcertificatedata",
+                    ]
+                    .iter()
+                    .any(|needle| norm.contains(needle))
+                {
+                    *v = Value::String("REDACTED".into());
+                } else if matches!(k.as_str(), "server" | "proxy-url")
+                    && let Some(url) = v.as_str()
+                {
+                    *v = Value::String(crate::util::strip_url_userinfo(url));
+                } else {
+                    redact_kubeconfig(v);
+                }
+            }
+        }
+        Value::Array(arr) => arr.iter_mut().for_each(redact_kubeconfig),
+        _ => {}
+    }
+}
+
 #[allow(unused_variables)]
 pub(crate) fn config_cmd_view(
     opts: &GlobalOpts,
@@ -63,7 +107,14 @@ pub(crate) fn config_cmd_view(
         view = minified;
     }
     if opts.has("--flatten") {
-        fn flatten(value: &mut Value) {
+        // Relative cert paths resolve against the kubeconfig's
+        // directory, not the process cwd. An unreadable file keeps
+        // its path entry instead of silently vanishing.
+        let dirs: Vec<std::path::PathBuf> = kubeconfig_paths(opts)
+            .iter()
+            .filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()))
+            .collect();
+        fn flatten(value: &mut Value, dirs: &[std::path::PathBuf]) {
             match value {
                 Value::Object(map) => {
                     for (file_key, data_key) in [
@@ -72,56 +123,34 @@ pub(crate) fn config_cmd_view(
                         ("client-key", "client-key-data"),
                     ] {
                         if let Some(file) = map
-                            .remove(file_key)
+                            .get(file_key)
                             .and_then(|v| v.as_str().map(|s| s.to_string()))
-                            && let Ok(bytes) = std::fs::read(&file)
                         {
-                            map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
+                            let bytes = std::fs::read(&file).or_else(|_| {
+                                dirs.iter()
+                                    .find_map(|d| std::fs::read(d.join(&file)).ok())
+                                    .ok_or_else(|| {
+                                        std::io::Error::from(std::io::ErrorKind::NotFound)
+                                    })
+                            });
+                            if let Ok(bytes) = bytes {
+                                map.remove(file_key);
+                                map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
+                            }
                         }
                     }
                     for v in map.values_mut() {
-                        flatten(v);
+                        flatten(v, dirs);
                     }
                 }
-                Value::Array(arr) => arr.iter_mut().for_each(flatten),
+                Value::Array(arr) => arr.iter_mut().for_each(|v| flatten(v, dirs)),
                 _ => {}
             }
         }
-        flatten(&mut view);
+        flatten(&mut view, &dirs);
     }
     if !opts.has("--raw") && !opts.has("--flatten") {
-        // Redact secrets like kubectl config view.
-        fn redact(value: &mut Value) {
-            match value {
-                Value::Object(map) => {
-                    for (k, v) in map.iter_mut() {
-                        if k == "certificate-authority-data" {
-                            *v = Value::String("DATA+OMITTED".into());
-                        } else if k == "exec"
-                            || k == "auth-provider"
-                            || [
-                                "token",
-                                "password",
-                                "client-key-data",
-                                "client-certificate-data",
-                                "id-token",
-                                "access-token",
-                                "refresh-token",
-                                "client-secret",
-                            ]
-                            .contains(&k.as_str())
-                        {
-                            *v = Value::String("REDACTED".into());
-                        } else {
-                            redact(v);
-                        }
-                    }
-                }
-                Value::Array(arr) => arr.iter_mut().for_each(redact),
-                _ => {}
-            }
-        }
-        redact(&mut view);
+        redact_kubeconfig(&mut view);
     }
     match opts.output.as_deref() {
         Some("json") => println!("{}", serde_json::to_string_pretty(&view)?),
@@ -146,6 +175,17 @@ pub(crate) fn config_cmd_get_contexts(
     path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    if let Some(name) = opts.rest.get(1) {
+        if opts.rest.len() > 2 {
+            bail!("error: unexpected argument \"{}\"", opts.rest[2]);
+        }
+        if !config_entry_exists(config, "contexts", name) {
+            bail!("error: no context exists with the name \"{name}\"");
+        }
+        if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
+            arr.retain(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+        }
+    }
     if opts.output.as_deref() == Some("name") {
         if let Some(ctxs) = config.get("contexts").and_then(|v| v.as_array()) {
             for c in ctxs {
@@ -203,6 +243,23 @@ pub(crate) fn config_cmd_get_contexts(
     Ok(())
 }
 
+/// Ensure `entry[field]` is an object before assigning into it;
+/// malformed kubeconfigs (context: "foo") error instead of panic.
+pub(crate) fn ensure_entry_object<'a>(
+    entry: &'a mut Value,
+    field: &str,
+    name: &str,
+) -> Result<&'a mut Value> {
+    let map = entry
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("error: kubeconfig entry \"{name}\" is not a mapping"))?;
+    let value = map.entry(field.to_string()).or_insert_with(|| json!({}));
+    if !value.is_object() {
+        bail!("error: kubeconfig entry \"{name}\" field \"{field}\" is not a mapping");
+    }
+    Ok(value)
+}
+
 #[allow(unused_variables)]
 pub(crate) fn config_cmd_set_context(
     opts: &GlobalOpts,
@@ -226,6 +283,9 @@ pub(crate) fn config_cmd_set_context(
     };
     if name.is_empty() {
         bail!("error: you must specify a context name or --current");
+    }
+    if positionals(&opts.rest).len() > 2 {
+        bail!("error: unexpected argument");
     }
     let existed = config
         .get("contexts")
@@ -251,14 +311,15 @@ pub(crate) fn config_cmd_set_context(
                 arr.last_mut().unwrap()
             }
         };
+        let context = ensure_entry_object(entry, "context", &name)?;
         if let Some(cluster) = opts.flag("--cluster").or_else(|| opts.cluster.clone()) {
-            entry["context"]["cluster"] = Value::String(cluster);
+            context["cluster"] = Value::String(cluster);
         }
         if let Some(user) = opts.flag("--user").or_else(|| opts.user.clone()) {
-            entry["context"]["user"] = Value::String(user);
+            context["user"] = Value::String(user);
         }
         if let Some(ns) = opts.flag("--namespace").or_else(|| opts.namespace.clone()) {
-            entry["context"]["namespace"] = Value::String(ns);
+            context["namespace"] = Value::String(ns);
         }
     }
     save_config(config)?;
@@ -278,6 +339,12 @@ pub(crate) fn config_cmd_set_cluster(
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = opts.rest.get(1).cloned().unwrap_or_default();
+    if name.is_empty() || name.starts_with('-') {
+        bail!("error: you must specify a cluster name");
+    }
+    if positionals(&opts.rest).len() > 2 {
+        bail!("error: unexpected argument");
+    }
     let clusters = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
@@ -294,30 +361,27 @@ pub(crate) fn config_cmd_set_cluster(
                 arr.last_mut().unwrap()
             }
         };
+        let cluster = ensure_entry_object(entry, "cluster", &name)?;
         if let Some(server) = opts.flag("--server").or_else(|| opts.server.clone()) {
-            entry["cluster"]["server"] = Value::String(server);
+            cluster["server"] = Value::String(server);
         }
-        if opts.insecure
-            || opts
-                .rest
-                .iter()
-                .any(|a| a == "--insecure-skip-tls-verify=true")
-        {
-            entry["cluster"]["insecure-skip-tls-verify"] = json!(true);
+        if opts.insecure_set {
+            // Explicit =false clears a previous true; unset leaves it.
+            cluster["insecure-skip-tls-verify"] = json!(opts.insecure);
         }
         if let Some(ca) = opts.flag("--certificate-authority") {
             if opts.has("--embed-certs") {
-                entry["cluster"]["certificate-authority-data"] =
+                cluster["certificate-authority-data"] =
                     Value::String(base64_encode(&std::fs::read(&ca)?));
             } else {
-                entry["cluster"]["certificate-authority"] = Value::String(ca);
+                cluster["certificate-authority"] = Value::String(ca);
             }
         }
         if let Some(name) = opts.flag("--tls-server-name") {
-            entry["cluster"]["tls-server-name"] = Value::String(name);
+            cluster["tls-server-name"] = Value::String(name);
         }
         if let Some(proxy) = opts.flag("--proxy-url") {
-            entry["cluster"]["proxy-url"] = Value::String(proxy);
+            cluster["proxy-url"] = Value::String(proxy);
         }
     }
     save_config(config)?;
@@ -334,6 +398,12 @@ pub(crate) fn config_cmd_set_credentials(
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = opts.rest.get(1).cloned().unwrap_or_default();
+    if name.is_empty() || name.starts_with('-') {
+        bail!("error: you must specify a user name");
+    }
+    if positionals(&opts.rest).len() > 2 {
+        bail!("error: unexpected argument");
+    }
     let users = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
@@ -350,17 +420,58 @@ pub(crate) fn config_cmd_set_credentials(
                 arr.last_mut().unwrap()
             }
         };
+        let user = ensure_entry_object(entry, "user", &name)?;
         if let Some(token) = opts.flag("--token").or_else(|| opts.token.clone()) {
-            entry["user"]["token"] = Value::String(token);
+            user["token"] = Value::String(token);
         }
         if let Some(username) = opts.flag("--username") {
-            entry["user"]["username"] = Value::String(username);
+            user["username"] = Value::String(username);
         }
         if let Some(password) = opts.flag("--password") {
-            entry["user"]["password"] = Value::String(password);
+            user["password"] = Value::String(password);
         }
     }
     save_config(config)?;
     println!("User \"{name}\" set.");
     Ok(())
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn config_view_redaction_covers_variants_and_userinfo() {
+        let mut view = json!({
+            "clusters": [{"name": "c", "cluster": {
+                "server": "https://user:pass@host:6443/k8s",
+                "proxy-url": "http://u:p@proxy:3128",
+                "certificate-authority-data": "Q0VEQQ==",
+                "extensions": [{"extension": {"api_key": "k1", "client_secret": "s1"}}]
+            }}],
+            "users": [{"name": "u", "user": {
+                "token": "t1", "refresh_token": "t2", "password": "p1",
+                "client-key-data": "KEY", "exec": {"command": "aws", "args": ["--secret", "x"]},
+                "auth-provider": {"config": {"id-token": "t3"}}
+            }}]
+        });
+        redact_kubeconfig(&mut view);
+        let text = view.to_string();
+        for leaked in [
+            "user:pass",
+            "u:p@",
+            "Q0VEQQ",
+            "\"k1\"",
+            "\"s1\"",
+            "\"t1\"",
+            "\"t2\"",
+            "\"p1\"",
+            "KEY",
+            "\"t3\"",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
+        assert!(text.contains("https://host:6443/k8s"), "{text}");
+        assert!(text.contains("DATA+OMITTED"), "{text}");
+    }
 }

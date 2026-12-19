@@ -105,7 +105,12 @@ pub(crate) async fn def_for_object(client: &KubeClient, obj: &Value) -> Result<R
     bail!("error: no matches for kind \"{kind}\" in version \"{api_version}\"")
 }
 
-pub(crate) fn object_ns(opts: &GlobalOpts, def: &ResourceDef, obj: &Value) -> Option<String> {
+pub(crate) fn object_ns(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    def: &ResourceDef,
+    obj: &Value,
+) -> Option<String> {
     if !def.namespaced {
         return None;
     }
@@ -114,7 +119,35 @@ pub(crate) fn object_ns(opts: &GlobalOpts, def: &ResourceDef, obj: &Value) -> Op
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| opts.namespace.clone())
-        .or_else(|| Some("default".into()))
+        .or_else(|| {
+            Some(if client.default_namespace.is_empty() {
+                "default".into()
+            } else {
+                client.default_namespace.clone()
+            })
+        })
+}
+
+/// kubectl refuses `-n X` with a manifest pinned to namespace Y
+/// instead of silently applying/deleting in Y.
+pub(crate) fn check_manifest_namespace(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    obj: &Value,
+) -> Result<()> {
+    if def.namespaced
+        && let Some(flag_ns) = opts.namespace.as_deref()
+        && let Some(manifest_ns) = obj
+            .pointer("/metadata/namespace")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        && manifest_ns != flag_ns
+    {
+        bail!(
+            "error: the namespace from the provided object \"{manifest_ns}\" does not match the namespace \"{flag_ns}\""
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
@@ -300,7 +333,10 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                     .get(1)
                     .cloned()
                     .unwrap_or_else(|| "default".into());
-                let ns = opts.namespace.as_deref().unwrap_or("default");
+                let ns = opts
+                    .namespace
+                    .as_deref()
+                    .unwrap_or(&client.default_namespace);
                 let duration = args
                     .duration
                     .as_deref()
@@ -313,7 +349,11 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                 let resp = client
                     .raw_request(
                         "POST",
-                        &format!("/api/v1/namespaces/{ns}/serviceaccounts/{sa}/token"),
+                        &format!(
+                            "/api/v1/namespaces/{}/serviceaccounts/{}/token",
+                            crate::resource::encode_segment(ns),
+                            crate::resource::encode_segment(&sa)
+                        ),
                         Some(body),
                     )
                     .await?;
@@ -331,7 +371,8 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     for mut obj in load_manifests(opts)? {
         let def = def_for_object(&client, &obj).await?;
-        let ns = object_ns(opts, &def, &obj);
+        check_manifest_namespace(opts, &def, &obj)?;
+        let ns = object_ns(opts, &client, &def, &obj);
         if let Some(ns) = &ns {
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
@@ -467,7 +508,7 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
         ),
     };
     let def = resolve_def(&client, resource).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), obj).await?;
     result_line(
         &def,
@@ -502,14 +543,45 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     {
         bail!("error: --prune requires a non-empty -l/--selector");
     }
+    if args.kustomize.is_some() && !opts.filename.is_empty() {
+        bail!("error: -k/--kustomize and -f/--filename cannot be specified together");
+    }
+    if !args.args.is_empty() {
+        bail!("error: unexpected argument \"{}\"", args.args[0]);
+    }
     let manifests = if let Some(dir) = &args.kustomize {
         kustomize_build(std::path::Path::new(&dir))?
     } else {
         load_manifests(opts)?
     };
-    for mut obj in manifests.clone() {
-        let def = def_for_object(&client, &obj).await?;
-        let ns = object_ns(opts, &def, &obj);
+    if manifests.is_empty() {
+        bail!("error: no objects passed to apply");
+    }
+    // Preflight every manifest before mutating any: a bad kind,
+    // missing name, namespace mismatch, or non-object annotations
+    // in document N must not leave documents 1..N applied.
+    let mut prepared: Vec<(ResourceDef, Option<String>, Value)> = Vec::new();
+    for obj in &manifests {
+        let def = def_for_object(&client, obj).await?;
+        check_manifest_namespace(opts, &def, obj)?;
+        if obj_name(obj).is_empty() {
+            bail!(
+                "error: {} object has no metadata.name",
+                obj.get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("manifest")
+            );
+        }
+        if let Some(annotations) = obj.pointer("/metadata/annotations")
+            && !annotations.is_object()
+        {
+            bail!("error: manifest metadata.annotations is not an object");
+        }
+        let ns = object_ns(opts, &client, &def, obj);
+        prepared.push((def, ns, obj.clone()));
+    }
+    for (def, ns, mut obj) in prepared {
+        let def = &def;
         if let Some(ns) = &ns {
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
@@ -520,8 +592,9 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
-                "{}?fieldManager={fm}&dryRun=All",
-                def.gvr.object_path(ns.as_deref(), &name)
+                "{}?fieldManager={}&dryRun=All",
+                def.gvr.object_path(ns.as_deref(), &name),
+                crate::resource::encode_segment(&fm)
             );
             let applied = client
                 .patch_typed(
@@ -530,11 +603,11 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                     crate::yaml::to_string(&obj)?.into_bytes(),
                 )
                 .await?;
-            result_line(&def, &applied, "configured (dry run)", opts);
+            result_line(def, &applied, "configured (dry run)", opts);
             continue;
         }
         if opts.dry_run.is_some() {
-            result_line(&def, &obj, "configured (dry run)", opts);
+            result_line(def, &obj, "configured (dry run)", opts);
             continue;
         }
         let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
@@ -549,8 +622,9 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
-                "{}?fieldManager={fm}{force}",
-                def.gvr.object_path(ns.as_deref(), &name)
+                "{}?fieldManager={}{force}",
+                def.gvr.object_path(ns.as_deref(), &name),
+                crate::resource::encode_segment(&fm)
             );
             let applied = client
                 .patch_typed(
@@ -560,7 +634,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 )
                 .await?;
             result_line(
-                &def,
+                def,
                 &applied,
                 if existing.is_some() {
                     "configured"
@@ -574,12 +648,22 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         // Client-side apply: three-way merge against the
         // last-applied-configuration annotation, like kubectl.
         let manifest_json = serde_json::to_string(&obj)?;
+        if !obj.get("metadata").map(|m| m.is_object()).unwrap_or(false) {
+            obj["metadata"] = json!({});
+        }
+        if !obj
+            .pointer("/metadata/annotations")
+            .map(|a| a.is_object())
+            .unwrap_or(false)
+        {
+            obj["metadata"]["annotations"] = json!({});
+        }
         obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
             Value::String(manifest_json);
         match existing {
             None => {
                 let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
-                result_line(&def, &created, "created", opts);
+                result_line(def, &created, "created", opts);
             }
             Some(current) => {
                 let original: Value = current
@@ -608,7 +692,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
                 let patched = client
                     .merge_patch(&def.gvr, ns.as_deref(), &name, patch)
                     .await?;
-                result_line(&def, &patched, "configured", opts);
+                result_line(def, &patched, "configured", opts);
             }
         }
     }
@@ -625,21 +709,26 @@ pub(crate) async fn prune_applied(
 ) -> Result<()> {
     // Delete objects matching the selector whose kind/name/namespace
     // is not in the applied set, per resource type present.
-    let mut kinds: Vec<ResourceDef> = Vec::new();
+    // Prune scope is each applied object's own namespace, never
+    // the -n/context namespace alone: manifests pinned to prod
+    // must not prune selector matches in default. Distinct
+    // group/version/resource triples are distinct kinds even when
+    // the plural collides.
+    let mut kinds: Vec<(ResourceDef, Option<String>)> = Vec::new();
     let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
     for manifest in manifests {
         if let Ok(def) = def_for_object(client, manifest).await {
+            let ns = object_ns(opts, client, &def, manifest);
             keep.insert(format!(
-                "{}/{}/{}",
+                "{}/{}/{}/{}/{}",
+                def.gvr.group,
+                def.gvr.version,
                 def.gvr.resource,
-                object_ns(opts, &def, manifest).unwrap_or_default(),
+                ns.clone().unwrap_or_default(),
                 obj_name(manifest)
             ));
-            if !kinds
-                .iter()
-                .any(|k: &ResourceDef| k.gvr.resource == def.gvr.resource)
-            {
-                kinds.push(def);
+            if !kinds.iter().any(|(k, kns)| k.gvr == def.gvr && *kns == ns) {
+                kinds.push((def, ns));
             }
         }
     }
@@ -661,7 +750,7 @@ pub(crate) async fn prune_applied(
         "poddisruptionbudgets",
         "networkpolicies",
     ];
-    for def in kinds {
+    for (def, ns) in kinds {
         if !PRUNE_ALLOWLIST.contains(&def.gvr.resource.as_str()) {
             eprintln!(
                 "warning: skipping prune for {} (not in allowlist)",
@@ -669,11 +758,12 @@ pub(crate) async fn prune_applied(
             );
             continue;
         }
-        let ns = scope_ns(opts, &def).map(|s| s.to_string());
         let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
         for obj in objects {
             let key = format!(
-                "{}/{}/{}",
+                "{}/{}/{}/{}/{}",
+                def.gvr.group,
+                def.gvr.version,
                 def.gvr.resource,
                 obj_namespace(&obj),
                 obj_name(&obj)
@@ -727,7 +817,8 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
     let force = args.force;
     for mut obj in load_manifests(opts)? {
         let def = def_for_object(&client, &obj).await?;
-        let ns = object_ns(opts, &def, &obj);
+        check_manifest_namespace(opts, &def, &obj)?;
+        let ns = object_ns(opts, &client, &def, &obj);
         if let Some(ns) = &ns {
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
@@ -777,58 +868,130 @@ pub(crate) fn delete_target_namespace(
     }
 }
 
+/// `--grace-period` must be a non-negative integer and must be
+/// honored on a real delete, not silently dropped (only the
+/// server-dry-run path used to send it). `--force` means grace 0.
+pub(crate) fn parse_delete_grace(grace: Option<&str>, force: bool) -> Result<Option<i64>> {
+    let parsed = match grace {
+        Some(value) => {
+            let secs: i64 = value
+                .parse()
+                .map_err(|_| anyhow::anyhow!("error: invalid --grace-period value \"{value}\""))?;
+            if secs < 0 {
+                bail!("error: --grace-period must be >= 0");
+            }
+            Some(secs)
+        }
+        None => None,
+    };
+    Ok(if force { Some(0) } else { parsed })
+}
+
+/// Group delete positionals by type: `pod a b`, `pod/a svc/b`,
+/// `pod,svc` (with --all/selector), and mixes. A bare token after
+/// a type is a name of that type; a `type/name` token switches type.
+pub(crate) fn delete_positional_groups(positional: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for arg in positional {
+        if let Some((ty, name)) = arg.split_once('/') {
+            if let Some(existing) = groups.iter_mut().find(|(t, _)| t == ty) {
+                existing.1.push(name.to_string());
+            } else {
+                groups.push((ty.to_string(), vec![name.to_string()]));
+            }
+        } else if arg.contains(',') && groups.is_empty() {
+            for ty in arg.split(',').filter(|t| !t.is_empty()) {
+                groups.push((ty.to_string(), Vec::new()));
+            }
+        } else if let Some(last) = groups.last_mut() {
+            last.1.push(arg.clone());
+        } else {
+            groups.push((arg.clone(), Vec::new()));
+        }
+    }
+    groups
+}
+
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Delete(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    // Validate before connecting/deleting anything.
+    let grace = parse_delete_grace(args.grace_period.as_deref(), args.force)?;
+    let positional = positionals(&opts.rest);
+    let has_selector = opts
+        .selector
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || opts
+            .field_selector
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    if !opts.filename.is_empty() && !positional.is_empty() {
+        bail!("error: -f/--filename and resource names cannot be specified together");
+    }
+    if !opts.filename.is_empty() && has_selector {
+        bail!("error: -f/--filename and a selector cannot be specified together");
+    }
     let client = connect(opts).await?;
     let ignore_not_found = opts.ignore_not_found;
-    let grace = args.grace_period.clone();
-    let force = args.force;
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
     if !opts.filename.is_empty() {
-        for obj in load_manifests(opts)? {
-            let def = def_for_object(&client, &obj).await?;
-            let ns = object_ns(opts, &def, &obj);
-            targets.push((def, ns, obj_name(&obj).to_string()));
+        let manifests = load_manifests(opts)?;
+        if manifests.is_empty() {
+            bail!("error: no objects passed to delete");
         }
-    } else if !opts.rest.is_empty() {
-        let positional = positionals(&opts.rest);
-        if positional.is_empty() {
-            bail!("error: You must specify the type of resource to delete.");
-        }
-        let (ty, names) = parse_type_names(&positional);
-        let def = resolve_def(&client, &ty).await?;
-        let ns = scope_ns(opts, &def).map(|s| s.to_string());
-        if names.is_empty() {
-            // kubectl requires --all or a selector; never delete a
-            // whole collection on a bare `delete <type>`.
-            let has_selector = opts
-                .selector
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-                || opts
-                    .field_selector
-                    .as_deref()
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-            if !has_selector && !args.all {
+        for obj in &manifests {
+            let def = def_for_object(&client, obj).await?;
+            check_manifest_namespace(opts, &def, obj)?;
+            if obj_name(obj).is_empty() {
                 bail!(
-                    "error: resource(s) were provided, but no name, label selector, or --all flag specified"
+                    "error: {} object has no metadata.name",
+                    obj.get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("manifest")
                 );
             }
-            let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
-            for obj in objects {
-                targets.push((
-                    def.clone(),
-                    delete_target_namespace(&def, &obj, ns.as_deref()),
-                    obj_name(&obj).to_string(),
-                ));
-            }
-        } else {
-            for name in names {
-                targets.push((def.clone(), ns.clone(), name));
+            let ns = object_ns(opts, &client, &def, obj);
+            targets.push((def, ns, obj_name(obj).to_string()));
+        }
+    } else if !positional.is_empty() {
+        for (ty, names) in delete_positional_groups(&positional) {
+            let def = resolve_def(&client, &ty).await?;
+            let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+            if names.is_empty() {
+                // kubectl requires --all or a selector; never delete
+                // a whole collection on a bare `delete <type>`.
+                if !has_selector && !args.all {
+                    bail!(
+                        "error: resource(s) were provided, but no name, label selector, or --all flag specified"
+                    );
+                }
+                let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
+                for obj in objects {
+                    targets.push((
+                        def.clone(),
+                        delete_target_namespace(&def, &obj, ns.as_deref()),
+                        obj_name(&obj).to_string(),
+                    ));
+                }
+            } else {
+                if args.all {
+                    bail!("error: --all and resource names cannot be specified together");
+                }
+                if has_selector {
+                    // Ignoring the selector would delete the named
+                    // objects even when they do not match it.
+                    bail!("error: a selector and resource names cannot be specified together");
+                }
+                for name in names {
+                    if name.is_empty() {
+                        bail!("error: resource name must not be empty");
+                    }
+                    targets.push((def.clone(), ns.clone(), name));
+                }
             }
         }
     }
@@ -845,35 +1008,31 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
             println!("{}/{name} deleted (dry run)", def.kind.to_lowercase());
             continue;
         }
-        let result = if is_server_dry(opts) {
-            // DELETE with dryRun=All: apiserver validates (existence,
-            // finalizers, admission) without deleting.
+        let result = {
             let mut body = json!({
                 "kind": "DeleteOptions",
                 "apiVersion": "v1",
                 "propagationPolicy": "Background",
-                "dryRun": ["All"]
             });
-            if force || grace.as_deref() == Some("0") {
-                body["gracePeriodSeconds"] = json!(0);
-            } else if let Some(secs) = grace.as_deref().and_then(|g| g.parse::<i64>().ok()) {
+            if let Some(secs) = grace {
                 body["gracePeriodSeconds"] = json!(secs);
+            }
+            if is_server_dry(opts) {
+                body["dryRun"] = json!(["All"]);
             }
             // Cluster-scoped targets collected via list may carry an
             // empty namespace; never emit `namespaces//`.
             let delete_ns = ns.as_deref().filter(|s| !s.is_empty());
+            let path = def.gvr.object_path(delete_ns, &name);
+            let path = if is_server_dry(opts) {
+                format!("{path}?dryRun=All")
+            } else {
+                path
+            };
             client
-                .raw_request(
-                    "DELETE",
-                    &format!("{}?dryRun=All", def.gvr.object_path(delete_ns, &name)),
-                    Some(body),
-                )
+                .raw_request("DELETE", &path, Some(body))
                 .await
                 .map(|_| ())
-        } else if force || grace.as_deref() == Some("0") {
-            client.kill(&def.gvr, ns.as_deref(), &name).await
-        } else {
-            client.delete(&def.gvr, ns.as_deref(), &name).await
         };
         match result {
             Ok(()) => println!(
@@ -882,7 +1041,9 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                 dry_verb(opts, "deleted")
             ),
             Err(e) => {
-                if ignore_not_found && format!("{e}").contains("not found") {
+                if ignore_not_found
+                    && (format!("{e}").contains("not found") || is_not_found(&format!("{e}")))
+                {
                     continue;
                 }
                 return Err(e);
@@ -997,16 +1158,19 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
 }
 
 pub fn flag_value(rest: &[String], flag: &str) -> Option<String> {
+    // pflag semantics: last occurrence wins.
+    let mut result = None;
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         if arg == flag {
-            return iter.next().cloned();
-        }
-        if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
-            return Some(v.to_string());
+            if let Some(value) = iter.next() {
+                result = Some(value.clone());
+            }
+        } else if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
+            result = Some(v.to_string());
         }
     }
-    None
+    result
 }
 
 pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
@@ -1016,7 +1180,7 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let patch_text = args
         .patch
         .clone()
@@ -1065,7 +1229,7 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let replicas: i64 = args
         .replicas
         .as_deref()
@@ -1100,7 +1264,7 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
         .into_iter()
         .partition(|a| !a.contains('=') && !a.ends_with('-'));
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let field = if annotate { "annotations" } else { "labels" };
     let mut patch_map = serde_json::Map::new();
     for pair in &pairs {
@@ -1269,7 +1433,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     }
     let (ty, names) = parse_type_names(positional);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
         match sub {
             "status" => {
@@ -1351,7 +1515,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                     .collect();
                 revisions.sort();
                 for (rev, cause) in revisions {
-                    println!("{rev}         {cause}");
+                    println!("{rev}         {}", crate::ui::clean_text(&cause));
                 }
             }
             "restart" => {
@@ -1480,7 +1644,7 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
     let (names, pairs): (Vec<String>, Vec<String>) =
         rest.into_iter().partition(|a| !a.contains('='));
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
         let mut obj = client.get(&def.gvr, ns.as_deref(), name).await?;
         // Pod spec location: spec.template.spec for workloads, spec for pods.
@@ -1537,18 +1701,18 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                         && let Some(containers) = obj
                             .pointer_mut(&format!("{pod_spec_ptr}/containers"))
                             .and_then(|v| v.as_array_mut())
-                        {
-                            for c in containers.iter_mut() {
-                                if !c.is_object() {
-                                    continue;
-                                }
-                                for pair in spec.split(',') {
-                                    if let Some((k, v)) = pair.split_once('=') {
-                                        c["resources"][field][k] = Value::String(v.into());
-                                    }
+                    {
+                        for c in containers.iter_mut() {
+                            if !c.is_object() {
+                                continue;
+                            }
+                            for pair in spec.split(',') {
+                                if let Some((k, v)) = pair.split_once('=') {
+                                    c["resources"][field][k] = Value::String(v.into());
                                 }
                             }
                         }
+                    }
                 }
             }
             other => bail!("error: unknown set subcommand \"{other}\" (image|env|resources)"),
@@ -1581,7 +1745,7 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let port: i64 = args
         .port
         .as_deref()
@@ -1657,7 +1821,7 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
         "spec": {"restartPolicy": restart, "containers": [container]}
     });
     let def = resolve_def(&client, "pods").await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), pod).await?;
     result_line(
         &def,
@@ -1679,7 +1843,7 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let min: i64 = args
         .min
         .as_deref()
@@ -1723,7 +1887,7 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     if names.is_empty() {
         bail!("error: You must specify a resource name to wait on.");
     }
@@ -1827,7 +1991,7 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
     }
     for obj in load_manifests(opts)? {
         let def = def_for_object(&client, &obj).await?;
-        let ns = object_ns(opts, &def, &obj);
+        let ns = object_ns(opts, &client, &def, &obj);
         let name = obj_name(&obj).to_string();
         let live = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         let live_yaml = live
@@ -1882,7 +2046,7 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let editor = std::env::var("KUBE_EDITOR")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".into());
@@ -1973,6 +2137,52 @@ mod tests {
             delete_target_namespace(&def(true), &obj, Some("staging")).as_deref(),
             Some("staging")
         );
+    }
+
+    #[test]
+    fn delete_grace_and_positional_groups() {
+        assert_eq!(parse_delete_grace(None, false).unwrap(), None);
+        assert_eq!(parse_delete_grace(Some("30"), false).unwrap(), Some(30));
+        assert_eq!(parse_delete_grace(Some("30"), true).unwrap(), Some(0));
+        assert!(parse_delete_grace(Some("banana"), false).is_err());
+        assert!(parse_delete_grace(Some("-1"), false).is_err());
+        let groups = |args: &[&str]| {
+            delete_positional_groups(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            groups(&["pod", "a", "b"]),
+            [("pod".into(), vec!["a".into(), "b".into()])]
+        );
+        // `delete pod/a svc/b` must not delete a pod named "svc/b".
+        assert_eq!(
+            groups(&["pod/a", "svc/b", "pod/c"]),
+            [
+                ("pod".into(), vec!["a".into(), "c".into()]),
+                ("svc".into(), vec!["b".into()]),
+            ]
+        );
+        assert_eq!(
+            groups(&["pod,svc"]),
+            [("pod".into(), vec![]), ("svc".into(), vec![])]
+        );
+    }
+
+    #[test]
+    fn manifest_namespace_mismatch_rejected() {
+        let def = def(true);
+        let obj = json!({"metadata": {"name": "web", "namespace": "prod"}});
+        let opts = GlobalOpts {
+            namespace: Some("staging".into()),
+            ..Default::default()
+        };
+        assert!(check_manifest_namespace(&opts, &def, &obj).is_err());
+        let opts = GlobalOpts {
+            namespace: Some("prod".into()),
+            ..Default::default()
+        };
+        assert!(check_manifest_namespace(&opts, &def, &obj).is_ok());
+        // No -n: manifest namespace wins over context, no error.
+        assert!(check_manifest_namespace(&GlobalOpts::default(), &def, &obj).is_ok());
     }
 
     #[test]

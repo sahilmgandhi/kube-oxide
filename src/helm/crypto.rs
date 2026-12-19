@@ -390,40 +390,112 @@ pub(crate) fn parse_semver(text: &str) -> (u64, u64, u64) {
     )
 }
 
+/// Masterminds/semver constraint check (Helm's semverCompare):
+/// comma/space AND, `||` OR, `!=`, wildcards (`1.2.x`, `1.x`,
+/// `*`), partial versions (`1.2` := `>=1.2.0 <1.3.0`), tilde and
+/// caret (including the 0.x caret rules), hyphen ranges.
 pub(crate) fn semver_satisfies(constraint: &str, version: &str) -> bool {
     let actual = parse_semver(version);
+    constraint
+        .split("||")
+        .any(|alternative| semver_alternative(alternative.trim(), actual))
+}
+
+fn semver_alternative(constraint: &str, actual: (u64, u64, u64)) -> bool {
+    if constraint.is_empty() || constraint == "*" {
+        return true;
+    }
+    // Hyphen range: "1.2.3 - 2.3.4" (spaces around the hyphen).
+    if let Some((low, high)) = constraint.split_once(" - ") {
+        return actual >= parse_semver(low.trim()) && actual <= parse_semver(high.trim());
+    }
+    // Split AND terms on commas, then whitespace that precedes an
+    // operator or a version (">=1.2 <1.5").
+    let mut terms: Vec<String> = Vec::new();
     for part in constraint.split(',') {
-        let part = part.trim();
-        let (op, target) = if let Some(rest) = part.strip_prefix(">=") {
-            (">=", rest)
-        } else if let Some(rest) = part.strip_prefix("<=") {
-            ("<=", rest)
-        } else if let Some(rest) = part.strip_prefix('>') {
-            (">", rest)
-        } else if let Some(rest) = part.strip_prefix('<') {
-            ("<", rest)
-        } else if let Some(rest) = part.strip_prefix('^') {
-            ("^", rest)
-        } else if let Some(rest) = part.strip_prefix('~') {
-            ("~", rest)
-        } else {
-            ("=", part.trim_start_matches('='))
-        };
-        let want = parse_semver(target.trim());
-        let ok = match op {
-            ">=" => actual >= want,
-            "<=" => actual <= want,
-            ">" => actual > want,
-            "<" => actual < want,
-            "^" => actual >= want && actual.0 == want.0,
-            "~" => actual >= want && actual.0 == want.0 && actual.1 == want.1,
-            _ => actual == want,
-        };
-        if !ok {
-            return false;
+        let mut current = String::new();
+        for token in part.split_whitespace() {
+            let starts_term = token.starts_with(['>', '<', '=', '!', '^', '~'])
+                || token
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == 'v');
+            if starts_term && !current.is_empty() {
+                terms.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(token);
+        }
+        if !current.is_empty() {
+            terms.push(current);
         }
     }
-    true
+    terms.iter().all(|term| semver_term(term.trim(), actual))
+}
+
+fn semver_term(term: &str, actual: (u64, u64, u64)) -> bool {
+    let (op, target) = [">=", "<=", "!=", ">", "<", "=", "^", "~"]
+        .into_iter()
+        .find_map(|op| term.strip_prefix(op).map(|rest| (op, rest.trim())))
+        .unwrap_or(("", term));
+    // Wildcard / partial target: count specified numeric parts.
+    let cleaned = target.trim().trim_start_matches('v');
+    let core = cleaned.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    let specified = parts
+        .iter()
+        .take_while(|part| part.chars().all(|c| c.is_ascii_digit()) && !part.is_empty())
+        .count();
+    let want = parse_semver(target);
+    // Range implied by a partial/wildcard target: [floor, ceiling).
+    let ceiling = match specified {
+        0 => return true, // "*" / "x"
+        1 => (want.0 + 1, 0, 0),
+        2 => (want.0, want.1 + 1, 0),
+        _ => (want.0, want.1, want.2 + 1),
+    };
+    match op {
+        ">=" => actual >= want,
+        "<=" => {
+            if specified >= 3 {
+                actual <= want
+            } else {
+                actual < ceiling
+            }
+        }
+        ">" => {
+            if specified >= 3 {
+                actual > want
+            } else {
+                actual >= ceiling
+            }
+        }
+        "<" => actual < want,
+        "!=" => !(actual >= want && actual < ceiling),
+        "^" => {
+            // Caret: leftmost non-zero component is fixed.
+            let upper = if want.0 > 0 || specified == 1 {
+                (want.0 + 1, 0, 0)
+            } else if want.1 > 0 || specified == 2 {
+                (0, want.1 + 1, 0)
+            } else {
+                (0, 0, want.2 + 1)
+            };
+            actual >= want && actual < upper
+        }
+        "~" => {
+            let upper = if specified <= 1 {
+                (want.0 + 1, 0, 0)
+            } else {
+                (want.0, want.1 + 1, 0)
+            };
+            actual >= want && actual < upper
+        }
+        // Bare / "=": exact for full versions, range for partials.
+        _ => actual >= want && actual < ceiling,
+    }
 }
 
 pub(crate) fn sha1_hex(input: &[u8]) -> String {

@@ -141,6 +141,45 @@ pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     Ok(re)
 }
 
+/// URL safe for error messages / display: scheme + host[:port]
+/// only. Userinfo, path, query, and fragment can all carry
+/// credentials or signed tokens (repo URLs, chart download URLs,
+/// kubeconfig `server:`/`proxy-url:`), so none of them are echoed.
+pub fn redact_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<url>".to_string();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return "<url>".to_string();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip userinfo (everything up to the last '@').
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return format!("{scheme}://<host>");
+    }
+    format!("{scheme}://{host}")
+}
+
+/// Strip userinfo/query/fragment from a URL but keep
+/// scheme://host[:port]/path (kubeconfig `server:` display).
+pub fn strip_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    format!("{scheme}://{host}{path}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +195,21 @@ mod tests {
         assert_eq!(parse_memory_bytes("1Gi"), 1073741824.0);
         assert!(cached_regex("^a+$").unwrap().is_match("aaa"));
         assert!(cached_regex("^a+$").unwrap().is_match("aa"));
+    }
+
+    #[test]
+    fn redact_url_strips_credentials_and_query() {
+        assert_eq!(
+            redact_url("https://user:p%40ss@charts.example.com:8443/repo/index.yaml?token=abc#x"),
+            "https://charts.example.com:8443"
+        );
+        assert_eq!(redact_url("https://[::1]:6443/path"), "https://[::1]:6443");
+        assert_eq!(redact_url("not a url"), "<url>");
+        assert_eq!(redact_url("https:///path"), "https://<host>");
+        assert_eq!(
+            strip_url_userinfo("https://user:pass@host:6443/k8s?token=x"),
+            "https://host:6443/k8s"
+        );
+        assert_eq!(strip_url_userinfo("https://host:6443"), "https://host:6443");
     }
 }

@@ -10,7 +10,7 @@ isn't there yet. Start there.
 ```sh
 cargo build --release
 cargo test
-./target/release/k9s-oxide --demo -A   # no cluster needed
+./target/release/kube-oxide k9s --demo -A   # no cluster needed
 ```
 
 Demo mode runs against built-in fake data and covers most of the UI.

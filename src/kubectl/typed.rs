@@ -330,7 +330,28 @@ fn b(o: &GlobalOpts, aliases: &[&str]) -> bool {
     aliases.iter().any(|a| o.has(a))
 }
 fn v(o: &GlobalOpts, aliases: &[&str]) -> Option<String> {
-    aliases.iter().find_map(|a| o.flag(a))
+    // pflag semantics: the last occurrence in argv order wins,
+    // regardless of which alias spelled it.
+    let mut result = None;
+    let mut iter = o.rest.iter();
+    while let Some(arg) = iter.next() {
+        if aliases.contains(&arg.as_str()) {
+            if let Some(value) = iter.next() {
+                result = Some(value.clone());
+            }
+        } else if let Some((flag, value)) = arg.split_once('=')
+            && aliases.contains(&flag)
+        {
+            result = Some(value.to_string());
+        } else if let Some(alias) = aliases
+            .iter()
+            .find(|a| a.len() == 2 && arg.starts_with(*a) && arg.len() > 2)
+        {
+            // Attached short value: -cfoo.
+            result = Some(arg[alias.len()..].to_string());
+        }
+    }
+    result
 }
 fn vs(o: &GlobalOpts, name: &str) -> Vec<String> {
     o.flag_all(name)
@@ -829,9 +850,9 @@ typed_args!(ExecArgs, "kubectl-oxide exec", CommonArgs, |o| {
     #[arg(short, long)]
     container: Option<String> = v(o, &["-c", "--container"]),
     #[arg(short = 'i', long)]
-    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]) || o.rest.iter().any(|a| a.starts_with("--stdin=")),
+    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]),
     #[arg(short, long)]
-    tty: bool = o.rest.iter().any(|a| matches!(a.as_str(), "-t" | "--tty" | "-it" | "-ti")),
+    tty: bool = b(o, &["-t", "--tty", "-it", "-ti"]),
     args: Vec<String> = pos(o),
     #[arg(last = true)]
     command_args: Vec<String> = after(o),
@@ -840,9 +861,9 @@ typed_args!(AttachArgs, "kubectl-oxide attach", CommonArgs, |o| {
     #[arg(short, long)]
     container: Option<String> = v(o, &["-c", "--container"]),
     #[arg(short = 'i', long)]
-    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]) || o.rest.iter().any(|a| a.starts_with("--stdin=")),
+    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]),
     #[arg(short, long)]
-    tty: bool = o.rest.iter().any(|a| matches!(a.as_str(), "-t" | "--tty" | "-it" | "-ti")),
+    tty: bool = b(o, &["-t", "--tty", "-it", "-ti"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(PortForwardArgs, "kubectl-oxide port-forward", CommonArgs, |o| {
@@ -861,9 +882,9 @@ typed_args!(DebugArgs, "kubectl-oxide debug", CommonArgs, |o| {
     #[arg(short, long)]
     container: Option<String> = v(o, &["-c", "--container"]),
     #[arg(short = 'i', long)]
-    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]) || o.rest.iter().any(|a| a.starts_with("--stdin=")),
+    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]),
     #[arg(short, long)]
-    tty: bool = o.rest.iter().any(|a| matches!(a.as_str(), "-t" | "--tty" | "-it" | "-ti")),
+    tty: bool = b(o, &["-t", "--tty", "-it", "-ti"]),
     args: Vec<String> = pos(o),
     #[arg(last = true)]
     command_args: Vec<String> = after(o),
@@ -1930,7 +1951,9 @@ impl KrewCommand {
 
 /// The typed form of a parsed command. `Unknown` is a kubectl
 /// plugin (or no command): its flags belong to the plugin.
-#[allow(dead_code)]
+// One per invocation, parsed once: boxing every variant for size
+// would add indirection at every dispatch site for no gain.
+#[allow(dead_code, clippy::large_enum_variant)]
 #[derive(Debug, Clone, Default)]
 pub enum TypedCommand {
     #[default]

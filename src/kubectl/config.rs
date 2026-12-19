@@ -7,6 +7,17 @@ mod subcommands;
 #[allow(unused_imports)]
 pub(crate) use subcommands::*;
 
+pub(crate) fn config_entry_exists(config: &Value, section: &str, name: &str) -> bool {
+    config
+        .get(section)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let paths = kubeconfig_paths(opts);
@@ -56,15 +67,40 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             | "set-credentials"
             | "unset"
     );
+    // Merged view for existence validation; `config` below may be
+    // reloaded from a single file for the actual mutation.
+    let merged = config.clone();
+    let merged_current = config
+        .get("current-context")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let mut save_path = path.clone();
     if mutating && paths.len() > 1 {
+        // current-context is read first-file-wins, so use-context
+        // must write it to the first file even when the context is
+        // defined in a later one, or the switch is shadowed.
         let section = match sub.as_str() {
             "set-cluster" => Some("clusters"),
             "set-credentials" => Some("users"),
-            "use-context" | "set-context" | "delete-context" | "rename-context" => Some("contexts"),
+            "set-context" | "delete-context" | "rename-context" => Some("contexts"),
+            "unset" => match opts
+                .rest
+                .get(1)
+                .and_then(|k| k.split_once('.'))
+                .map(|(section, _)| section)
+            {
+                Some(section @ ("contexts" | "clusters" | "users")) => Some(section),
+                _ => None,
+            },
             _ => None,
         };
-        let entry_name = if sub == "set-context" && opts.has("--current") {
+        let entry_name = if sub == "unset" {
+            opts.rest
+                .get(1)
+                .and_then(|k| k.split_once('.'))
+                .map(|(_, name)| name.to_string())
+                .unwrap_or_default()
+        } else if sub == "set-context" && opts.has("--current") {
             config
                 .get("current-context")
                 .and_then(|v| v.as_str())
@@ -89,25 +125,22 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 }
             }
         }
-        // Keep merged current-context for --current resolution, but
-        // don't write it into a file that didn't define it.
-        let merged_current = config
-            .get("current-context")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
         config = load_kubeconfig(&save_path)?;
         if sub == "set-context"
             && opts.has("--current")
             && config.get("current-context").is_none()
-            && let Some(current) = merged_current
+            && let Some(current) = &merged_current
         {
-            config["current-context"] = Value::String(current);
+            config["current-context"] = Value::String(current.clone());
         }
     }
     let save_config = |config: &Value| save_kubeconfig(&save_path, config);
     match sub.as_str() {
         "view" => config_cmd_view(opts, &mut config, &save_path, &path)?,
         "current-context" => {
+            if opts.rest.len() > 1 {
+                bail!("error: unexpected argument \"{}\"", opts.rest[1]);
+            }
             println!(
                 "{}",
                 config
@@ -119,6 +152,12 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         "get-contexts" => config_cmd_get_contexts(opts, &mut config, &save_path, &path)?,
         "use-context" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
+            if name.is_empty() || name.starts_with('-') || opts.rest.len() > 2 {
+                bail!("error: you must specify a context name");
+            }
+            if !config_entry_exists(&merged, "contexts", &name) {
+                bail!("error: no context exists with the name \"{name}\"");
+            }
             config["current-context"] = Value::String(name.clone());
             save_config(&config)?;
             println!("Switched to context \"{name}\".");
@@ -126,17 +165,32 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         "set-context" => config_cmd_set_context(opts, &mut config, &save_path, &path)?,
         "delete-context" => {
             let name = opts.rest.get(1).cloned().unwrap_or_default();
+            if name.is_empty() || opts.rest.len() > 2 {
+                bail!("error: you must specify a context name");
+            }
+            if !config_entry_exists(&merged, "contexts", &name) {
+                bail!("error: no context exists with the name \"{name}\"");
+            }
             if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                 arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
             }
             save_config(&config)?;
-            println!("Deleted context {name} from {path}");
+            println!("Deleted context {name} from {save_path}");
         }
         "rename-context" => {
             let (old, new) = (
                 opts.rest.get(1).cloned().unwrap_or_default(),
                 opts.rest.get(2).cloned().unwrap_or_default(),
             );
+            if old.is_empty() || new.is_empty() || new.starts_with('-') || opts.rest.len() > 3 {
+                bail!("error: you must specify the old and new context names");
+            }
+            if !config_entry_exists(&merged, "contexts", &old) {
+                bail!("error: no context exists with the name \"{old}\"");
+            }
+            if config_entry_exists(&merged, "contexts", &new) {
+                bail!("error: context \"{new}\" already exists");
+            }
             if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                 for c in arr.iter_mut() {
                     if c.get("name").and_then(|v| v.as_str()) == Some(old.as_str()) {
@@ -148,23 +202,56 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 config["current-context"] = Value::String(new.clone());
             }
             save_config(&config)?;
+            // The effective current-context is first-file-wins; if
+            // the renamed context was current and its entry lives
+            // in a later file, update the first file too or the
+            // merged view still points at the old name.
+            if merged_current.as_deref() == Some(old.as_str()) && save_path != path {
+                let mut first = load_kubeconfig(&path)?;
+                first["current-context"] = Value::String(new.clone());
+                save_kubeconfig(&path, &first)?;
+            }
             println!("Context \"{old}\" renamed to \"{new}\".");
         }
         "set-cluster" => config_cmd_set_cluster(opts, &mut config, &save_path, &path)?,
         "set-credentials" => config_cmd_set_credentials(opts, &mut config, &save_path, &path)?,
         "unset" => {
             let key = opts.rest.get(1).cloned().unwrap_or_default();
+            if key.is_empty() || opts.rest.len() > 2 {
+                bail!("error: you must specify a property to unset");
+            }
             // current-context, contexts.NAME, clusters.NAME, users.NAME
             if key == "current-context" {
-                if let Some(map) = config.as_object_mut() {
-                    map.remove("current-context");
+                if paths.len() > 1 {
+                    // Remove from every file defining it, or a later
+                    // file's value resurfaces in the merged view.
+                    for file_path in &paths {
+                        let mut file_config = load_kubeconfig(file_path)?;
+                        if let Some(map) = file_config.as_object_mut()
+                            && map.remove("current-context").is_some()
+                        {
+                            save_kubeconfig(file_path, &file_config)?;
+                        }
+                    }
+                } else {
+                    if let Some(map) = config.as_object_mut() {
+                        map.remove("current-context");
+                    }
+                    save_config(&config)?;
                 }
             } else if let Some((section, name)) = key.split_once('.')
-                && let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut())
+                && ["contexts", "clusters", "users"].contains(&section)
             {
-                arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
+                if !config_entry_exists(&merged, section, name) {
+                    bail!("error: no {section} entry exists with the name \"{name}\"");
+                }
+                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                    arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
+                }
+                save_config(&config)?;
+            } else {
+                bail!("error: unknown property \"{key}\"");
             }
-            save_config(&config)?;
             println!("Property \"{key}\" unset.");
         }
         other => bail!("error: unknown config subcommand \"{other}\""),
@@ -300,12 +387,26 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
     } else {
         config
     };
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    // Serialize first so a failure never leaves a credential
+    // temp file behind; clean the temp up on any later failure.
+    let text = crate::yaml::to_string(config)?;
     let tmp = format!(
         "{path}.tmp-{}-{}",
         std::process::id(),
         now_unix() % 1_000_000
     );
-    {
+    let write_tmp = || -> Result<()> {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -315,11 +416,19 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(crate::yaml::to_string(config)?.as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    std::fs::rename(&tmp, &target)?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -345,7 +454,11 @@ pub(crate) fn read_previous(opts: &GlobalOpts, kind: &str) -> Option<String> {
 }
 
 pub(crate) fn write_previous(opts: &GlobalOpts, kind: &str, value: &str) {
-    let _ = std::fs::write(previous_file(opts, kind), value);
+    // Atomic + symlink-safe: this file sits next to the kubeconfig.
+    let _ = crate::fsutil::atomic_write_private(
+        std::path::Path::new(&previous_file(opts, kind)),
+        value.as_bytes(),
+    );
 }
 
 /// All contexts across KUBECONFIG files (first file wins on duplicates),
@@ -389,5 +502,86 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(kubeconfig_paths(&o), ["/tmp/a", "/tmp/b"]);
+    }
+
+    #[tokio::test]
+    async fn config_validation_and_multifile_current_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-config-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::write(
+            &first,
+            "apiVersion: v1\nkind: Config\ncurrent-context: alpha\ncontexts:\n- name: alpha\n  context: {cluster: c1, user: u1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &second,
+            "apiVersion: v1\nkind: Config\ncontexts:\n- name: beta\n  context: {cluster: c2, user: u2}\n",
+        )
+        .unwrap();
+        let kubeconfig = format!("{}:{}", first.display(), second.display());
+        let run = |args: &[&str]| {
+            let opts = parse_args_for(
+                "config",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let mut opts = opts;
+            opts.kubeconfig = Some(kubeconfig.clone());
+            async move { cmd_config(&opts).await }
+        };
+        // Bogus names error instead of silently "succeeding".
+        assert!(run(&["use-context", "nope"]).await.is_err());
+        assert!(run(&["delete-context", "nope"]).await.is_err());
+        assert!(run(&["rename-context", "alpha", "beta"]).await.is_err());
+        assert!(run(&["rename-context", "nope", "gamma"]).await.is_err());
+        assert!(run(&["unset", "contexts.nope"]).await.is_err());
+        assert!(run(&["unset", "bogus"]).await.is_err());
+        assert!(
+            run(&["set-cluster", "--server", "https://x"])
+                .await
+                .is_err()
+        );
+        assert!(run(&["get-contexts", "nope"]).await.is_err());
+        // beta lives in the second file; the switch must land in
+        // the first file or first-file-wins merging shadows it.
+        run(&["use-context", "beta"]).await.unwrap();
+        let first_cfg = load_kubeconfig(first.to_str().unwrap()).unwrap();
+        assert_eq!(first_cfg["current-context"], "beta");
+        // Rename the current context (entry in second file):
+        // first file's current-context follows.
+        run(&["rename-context", "beta", "gamma"]).await.unwrap();
+        let first_cfg = load_kubeconfig(first.to_str().unwrap()).unwrap();
+        assert_eq!(first_cfg["current-context"], "gamma");
+        let second_cfg = load_kubeconfig(second.to_str().unwrap()).unwrap();
+        assert!(config_entry_exists(&second_cfg, "contexts", "gamma"));
+        // Unset an entry defined in the second file.
+        run(&["unset", "contexts.gamma"]).await.unwrap();
+        let second_cfg = load_kubeconfig(second.to_str().unwrap()).unwrap();
+        assert!(!config_entry_exists(&second_cfg, "contexts", "gamma"));
+        // set-cluster --insecure-skip-tls-verify=false clears true.
+        run(&[
+            "set-cluster",
+            "c1",
+            "--server",
+            "https://x",
+            "--insecure-skip-tls-verify=true",
+        ])
+        .await
+        .unwrap();
+        run(&["set-cluster", "c1", "--insecure-skip-tls-verify=false"])
+            .await
+            .unwrap();
+        let first_cfg = load_kubeconfig(first.to_str().unwrap()).unwrap();
+        assert_eq!(
+            first_cfg.pointer("/clusters/0/cluster/insecure-skip-tls-verify"),
+            Some(&json!(false))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

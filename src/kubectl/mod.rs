@@ -478,7 +478,12 @@ pub async fn run(args: Vec<String>) -> i32 {
                 match args.get(idx) {
                     Some(value)
                         if !(flag == "--color"
-                            && !matches!(value.as_str(), "always" | "never" | "auto")) =>
+                            && !matches!(value.as_str(), "always" | "never" | "auto"))
+                            && !(flag == "--dry-run"
+                                && !matches!(
+                                    value.as_str(),
+                                    "client" | "server" | "none" | "true" | "false"
+                                )) =>
                     {
                         if needs_value
                             && value.starts_with('-')
@@ -592,7 +597,11 @@ pub async fn run(args: Vec<String>) -> i32 {
                         for entry in entries.flatten() {
                             let name = entry.file_name().to_string_lossy().to_string();
                             if name.starts_with("kubectl-") && seen.insert(name.clone()) {
-                                println!("{}/{}", dir.display(), name);
+                                println!(
+                                    "{}/{}",
+                                    crate::ui::clean_text(&dir.display().to_string()),
+                                    crate::ui::clean_text(&name)
+                                );
                             }
                         }
                     }
@@ -607,7 +616,15 @@ pub async fn run(args: Vec<String>) -> i32 {
             } else {
                 // Spec: hyphens -> underscores; multi-word joins with '-'.
                 let mut candidates = vec![(format!("kubectl-{}", other.replace('-', "_")), 1usize)];
-                if args.len() > 1 && !args[1].starts_with('-') {
+                // args[1] becomes part of the executable name: a
+                // slash/dot there would turn PATH lookup into
+                // executing an arbitrary relative path.
+                if args.len() > 1
+                    && !args[1].starts_with('-')
+                    && args[1]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
                     candidates.push((format!("kubectl-{other}-{}", args[1]), 2));
                     candidates.push((
                         format!(
@@ -643,7 +660,7 @@ pub async fn run(args: Vec<String>) -> i32 {
                 return code;
             }
             let message = e.to_string();
-            eprintln!("{}", format_api_error(&message));
+            eprintln!("{}", crate::ui::clean_lines(&format_api_error(&message)));
             if message.starts_with("error: unknown")
                 || message.starts_with("error: flag")
                 || message.contains("needs a value")
@@ -764,6 +781,74 @@ mod tests {
             parse_args_for("logs", &["pod".into(), "--all-containers=false".into()]).unwrap();
         assert!(matches!(&opts.typed, typed::TypedCommand::Logs(a) if !a.all_containers));
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn dry_run_space_none_and_ignored_commands() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // Space form consumes the value (pflag), it is not a
+        // positional resource name.
+        let opts = parse("delete", &["pod", "web", "--dry-run", "server"]).unwrap();
+        assert_eq!(opts.dry_run.as_deref(), Some("server"));
+        assert_eq!(opts.rest, ["pod", "web"]);
+        // --dry-run=none after =client really turns it off.
+        let opts = parse(
+            "apply",
+            &["-f", "x.yaml", "--dry-run=client", "--dry-run=none"],
+        )
+        .unwrap();
+        assert_eq!(opts.dry_run, None);
+        // Commands that cannot honor --dry-run must reject it
+        // instead of silently executing (exec/cp/config mutate).
+        for (cmd, args) in [
+            (
+                "exec",
+                &["pod", "--dry-run=client", "--", "rm", "-rf", "/"][..],
+            ),
+            ("cp", &["pod:/tmp/a", "./a", "--dry-run=client"][..]),
+            ("config", &["use-context", "prod", "--dry-run=client"][..]),
+            ("get", &["pods", "--dry-run=client"][..]),
+            ("rollout", &["status", "deploy/web", "--dry-run=client"][..]),
+            ("create", &["token", "sa", "--dry-run=client"][..]),
+            ("edit", &["pod/web", "--dry-run=client"][..]),
+            ("debug", &["pod/web", "--dry-run=client"][..]),
+        ] {
+            assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
+        }
+        // Honoring commands still accept it.
+        assert!(parse("drain", &["node1", "--dry-run=server"]).is_ok());
+        assert!(parse("rollout", &["restart", "deploy/web", "--dry-run=client"]).is_ok());
+    }
+
+    #[test]
+    fn exec_stdin_tty_equals_and_repeated_value_last_wins() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        let opts = parse("exec", &["pod", "--stdin=false", "--tty=true", "--", "sh"]);
+        assert!(
+            matches!(&opts.typed, typed::TypedCommand::Exec(a) if !a.stdin && a.tty),
+            "{:?}",
+            opts.typed
+        );
+        // pflag: the last occurrence of a value flag wins.
+        let opts = parse(
+            "delete",
+            &["pod", "web", "--grace-period=0", "--grace-period=30"],
+        );
+        assert!(
+            matches!(&opts.typed, typed::TypedCommand::Delete(a) if a.grace_period.as_deref() == Some("30")),
+            "{:?}",
+            opts.typed
+        );
+        let opts = parse("exec", &["pod", "-c", "a", "-c", "b", "--", "sh"]);
+        assert!(
+            matches!(&opts.typed, typed::TypedCommand::Exec(a) if a.container.as_deref() == Some("b")),
+            "{:?}",
+            opts.typed
+        );
     }
 
     #[test]

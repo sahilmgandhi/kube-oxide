@@ -32,8 +32,20 @@ pub(crate) fn drain_pod_action(
     {
         return DrainAction::Skip("mirror pod");
     }
-    let owner_kind = pod
-        .pointer("/metadata/ownerReferences/0/kind")
+    // The controller owner decides, not whichever reference is
+    // listed first (a DaemonSet controller behind another owner
+    // reference is still DaemonSet-managed).
+    let owners = pod
+        .pointer("/metadata/ownerReferences")
+        .and_then(|v| v.as_array());
+    let owner_kind = owners
+        .and_then(|owners| {
+            owners
+                .iter()
+                .find(|o| o.get("controller").and_then(|v| v.as_bool()) == Some(true))
+                .or_else(|| owners.first())
+        })
+        .and_then(|o| o.get("kind"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if owner_kind == "DaemonSet" {
@@ -187,6 +199,9 @@ pub(crate) fn csr_condition(approve: bool, now: &str) -> Value {
 }
 
 pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
+    if positionals(&opts.rest).is_empty() {
+        bail!("error: You must specify a node name.");
+    }
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
     for name in positionals(&opts.rest) {
@@ -214,10 +229,19 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Drain(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    // `--timeout=5m` must parse as 300s, not silently fall back
-    // (#61); explicit 0 means no timeout. One deadline is shared
-    // by every pod/node below, not reset per pod.
-    let timeout = parse_timeout_flag(opts, Some(120.0))?;
+    // `--timeout=5m` must parse as 300s (#61). kubectl's default
+    // is 0 = no timeout; a hidden 120s cap would fail slow but
+    // healthy drains (PDB waits, long termination grace). One
+    // deadline is shared by every pod/node, not reset per pod.
+    if positionals(&opts.rest).is_empty() {
+        bail!("error: You must specify a node name.");
+    }
+    if opts.selector.is_some() || opts.field_selector.is_some() {
+        // Node/pod selector drain is not implemented; ignoring it
+        // would drain every pod on the named node.
+        bail!("error: --selector/--field-selector is not supported for drain");
+    }
+    let timeout = parse_timeout_flag(opts, None)?;
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     let client = connect(opts).await?;
     let node_def = resolve_def(&client, "nodes").await?;
@@ -284,7 +308,11 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                     &format!("error: timed out draining node {node}"),
                     client.raw_request(
                         "POST",
-                        &format!("/api/v1/namespaces/{ns}/pods/{name}/eviction?dryRun=All"),
+                        &format!(
+                            "/api/v1/namespaces/{}/pods/{}/eviction?dryRun=All",
+                            crate::resource::encode_segment(ns),
+                            crate::resource::encode_segment(name)
+                        ),
                         Some(json!({
                             "kind": "Eviction",
                             "apiVersion": "policy/v1",
@@ -439,7 +467,8 @@ pub(crate) async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
             continue;
         }
         let path = format!(
-            "/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}/approval{}",
+            "/apis/certificates.k8s.io/v1/certificatesigningrequests/{}/approval{}",
+            crate::resource::encode_segment(name),
             if is_server_dry(opts) {
                 "?dryRun=All"
             } else {
@@ -490,6 +519,23 @@ mod tests {
             drain_pod_action(&pod(Some("ReplicaSet"), "Failed"), false, false, false),
             DrainAction::Skip("terminal phase")
         );
+    }
+
+    #[test]
+    fn drain_controller_owner_decides_not_first_reference() {
+        let mut p = pod(Some("ReplicaSet"), "Running");
+        p["metadata"]["ownerReferences"] = json!([
+            {"kind": "ReplicaSet", "name": "rs"},
+            {"kind": "DaemonSet", "name": "ds", "controller": true},
+        ]);
+        assert_eq!(
+            drain_pod_action(&p, true, false, false),
+            DrainAction::Skip("DaemonSet-managed")
+        );
+        assert!(matches!(
+            drain_pod_action(&p, false, false, false),
+            DrainAction::Blocked(_)
+        ));
     }
 
     #[test]
@@ -547,11 +593,9 @@ mod tests {
             parse_timeout_flag(&opts, Some(120.0)).unwrap(),
             Some(std::time::Duration::from_secs(300))
         );
+        // No --timeout: kubectl default is no timeout, not 120s.
         let opts = parse_args_for("drain", &["node1".into()]).unwrap();
-        assert_eq!(
-            parse_timeout_flag(&opts, Some(120.0)).unwrap(),
-            Some(std::time::Duration::from_secs(120))
-        );
+        assert_eq!(parse_timeout_flag(&opts, None).unwrap(), None);
         let opts = parse_args_for("drain", &["node1".into(), "--timeout=banana".into()]).unwrap();
         assert!(parse_timeout_flag(&opts, Some(120.0)).is_err());
     }

@@ -235,7 +235,10 @@ pub(crate) async fn helm_cmd_template(
             continue;
         }
         if let Some(dir) = &output_dir {
-            let out_path = std::path::Path::new(dir).join(&chart.name).join(&path);
+            // chart.name and template paths come from the chart
+            // (untrusted): confine writes to the output dir.
+            let chart_dir = crate::fsutil::join_contained(std::path::Path::new(dir), &chart.name)?;
+            let out_path = crate::fsutil::join_contained(&chart_dir, &path)?;
             if let Some(parent) = out_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }

@@ -35,14 +35,25 @@ pub(crate) fn collect_glob(
 }
 
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((prefix, suffix)) => {
-            text.starts_with(prefix)
-                && text.ends_with(suffix)
-                && text.len() >= prefix.len() + suffix.len()
+    // `*` matches any run, `?` one char; multiple stars allowed
+    // (e.g. `*_linux_*` in files: mappings). DP, so a hostile
+    // pattern cannot backtrack exponentially.
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let mut dp = vec![vec![false; text.len() + 1]; pattern.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pattern.len() {
+        dp[i][0] = pattern[i - 1] == b'*' && dp[i - 1][0];
+    }
+    for i in 1..=pattern.len() {
+        for j in 1..=text.len() {
+            dp[i][j] = match pattern[i - 1] {
+                b'*' => dp[i - 1][j] || dp[i][j - 1],
+                b'?' => dp[i - 1][j - 1],
+                c => c == text[j - 1] && dp[i - 1][j - 1],
+            };
         }
     }
+    dp[pattern.len()][text.len()]
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -85,18 +96,32 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
         }
         "install" => krew_cmd_install(opts, &args, &root, &index_dir).await,
         "uninstall" => {
-            let name = args.first().cloned().unwrap_or_default();
-            if !valid_name(&name) {
-                bail!("error: invalid plugin name");
+            if args.is_empty() {
+                bail!("error: usage: krew uninstall <plugin>...");
             }
-            if !root.join(format!("receipts/{name}.yaml")).exists() {
-                bail!("error: plugin \"{name}\" is not installed");
+            for name in &args {
+                if !valid_name(name) {
+                    bail!("error: invalid plugin name");
+                }
+                if !root.join(format!("receipts/{name}.yaml")).exists() {
+                    bail!("error: plugin \"{name}\" is not installed");
+                }
+                // A symlinked store must not turn uninstall into
+                // deleting the link target's contents.
+                let store = root.join(format!("store/{name}"));
+                if let Ok(meta) = std::fs::symlink_metadata(&store)
+                    && meta.file_type().is_symlink()
+                {
+                    std::fs::remove_file(&store)?;
+                } else if store.exists() {
+                    std::fs::remove_dir_all(&store)?;
+                }
+                let _ = std::fs::remove_file(
+                    root.join(format!("bin/kubectl-{}", name.replace('-', "_"))),
+                );
+                std::fs::remove_file(root.join(format!("receipts/{name}.yaml")))?;
+                println!("Uninstalled plugin: {name}");
             }
-            let _ =
-                std::fs::remove_file(root.join(format!("bin/kubectl-{}", name.replace('-', "_"))));
-            let _ = std::fs::remove_dir_all(root.join(format!("store/{name}")));
-            let _ = std::fs::remove_file(root.join(format!("receipts/{name}.yaml")));
-            println!("Uninstalled plugin: {name}");
             Ok(())
         }
         "upgrade" => krew_cmd_upgrade(opts, &args, &root, &index_dir).await,
@@ -266,7 +291,9 @@ pub(crate) fn krew_platform_matches(
         let values: Vec<&str> = expr.values.iter().map(String::as_str).collect();
         let ok = match op {
             "In" => label(key).map(|v| values.contains(&v)).unwrap_or(false),
-            "NotIn" => label(key).map(|v| !values.contains(&v)).unwrap_or(false),
+            // Kubernetes selector semantics: NotIn matches when
+            // the key is absent.
+            "NotIn" => label(key).map(|v| !values.contains(&v)).unwrap_or(true),
             "Exists" => label(key).is_some(),
             "DoesNotExist" => label(key).is_none(),
             _ => false,

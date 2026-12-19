@@ -69,6 +69,18 @@ pub(crate) async fn helm_load_chart_ref(
         if !full_url.starts_with("https://") {
             bail!("Error: chart URL must be https");
         }
+        // Validate the digest shape before fetching: an index
+        // entry without one must not trigger a request at all.
+        let digest = entry
+            .digest
+            .as_deref()
+            .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Error: chart index entry for {chart_ref} has no valid sha256 digest"
+                )
+            })?
+            .to_string();
         // In-process download (#83); digest verified below
         // before unpacking from the in-memory buffer.
         let response = crate::http_client::get_follow(
@@ -90,15 +102,6 @@ pub(crate) async fn helm_load_chart_ref(
             );
         }
         let bytes = response.body;
-        let digest = entry
-            .digest
-            .as_deref()
-            .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Error: chart index entry for {chart_ref} has no valid sha256 digest"
-                )
-            })?;
         let actual = sha256_hex(&bytes);
         if actual != digest.to_lowercase() {
             bail!("Error: chart digest verification failed for {chart_ref}");

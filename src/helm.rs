@@ -18,6 +18,18 @@ pub(crate) mod oci;
 mod parse;
 mod render;
 mod vars;
+
+/// Arguments shared by the four `eval_call_fns*` Sprig groups.
+pub(crate) struct CallArgs<'a> {
+    pub head: &'a str,
+    pub parts: &'a [&'a str],
+    pub args: &'a [Value],
+    pub eff_args: &'a [Value],
+    pub last: &'a Value,
+    pub piped: &'a Option<Value>,
+    pub ctx: &'a Value,
+    pub root: &'a Value,
+}
 pub(crate) use crypto::decode_release_payload;
 #[allow(unused_imports)]
 pub(crate) use crypto::*;
@@ -74,17 +86,31 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
         let tmp = tmp_guard.path().to_path_buf();
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
         let mut tar = tar::Archive::new(gz);
+        // Cap decompressed size / entry count: a crafted chart
+        // must not gzip-bomb the temp dir (krew uses the same cap).
+        let mut extracted: u64 = 0;
+        let mut entries: usize = 0;
         for entry in tar.entries()? {
             let mut entry = entry?;
+            entries += 1;
+            if entries > 100_000 {
+                bail!("error: chart archive has too many entries");
+            }
             let entry_path = entry.path()?.to_path_buf();
             if entry_path.is_absolute() || entry_path.components().any(|c| c.as_os_str() == "..") {
                 bail!("error: unsafe path in chart archive");
             }
             let kind = entry.header().entry_type();
-            if kind.is_symlink() || kind.is_hard_link() {
-                bail!("error: links not allowed in chart archive");
+            if !kind.is_file() && !kind.is_dir() {
+                bail!("error: non-regular entry in chart archive");
             }
-            entry.unpack_in(&tmp)?;
+            extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
+            if extracted > 512 * 1024 * 1024 {
+                bail!("error: chart archive too large");
+            }
+            if !entry.unpack_in(&tmp)? {
+                bail!("error: unsafe path in chart archive");
+            }
         }
         // chart root is the single top-level dir
         let mut roots: Vec<PathBuf> = std::fs::read_dir(&tmp)?
@@ -344,7 +370,7 @@ pub struct Renderer {
     /// the chart-name-prefixed and bare keys share one parse.
     parsed_files: BTreeMap<String, Rc<Vec<Node>>>,
     /// AST cache for tpl/render of repeated template strings.
-    ast_cache: std::cell::RefCell<std::collections::HashMap<u64, Rc<Vec<Node>>>>,
+    ast_cache: std::cell::RefCell<std::collections::HashMap<String, Rc<Vec<Node>>>>,
     /// Root context after template mutations ($.Values...), shared
     /// across template files of one chart like Helm's values map.
     /// Rc: handing the root to each template file is a refcount
@@ -437,6 +463,7 @@ mod tests {
                 "d": {"a": 1},
                 "emptyMap": {},
                 "items": [{"name": "a"}, {"name": "b"}],
+                "self": "{{ tpl .Values.self . }}",
             }}),
         )
     }
@@ -730,6 +757,21 @@ mod tests {
         }
         assert!(oci_validate_url("http://127.0.0.1:5000/v2/", true).is_ok());
         assert!(oci_validate_url("https://8.8.8.8/v2/", false).is_ok());
+        // Private/ULA/CGNAT literals are internal too: previously
+        // only loopback/link-local were listed here, and the HTTP
+        // layer then skipped DNS vetting for literal internal
+        // hosts, so a realm/redirect could reach the LAN.
+        for bad in [
+            "https://192.168.1.1/v2/",
+            "https://10.0.0.5/v2/",
+            "https://172.16.0.9/v2/",
+            "https://100.64.0.1/v2/",
+            "https://[fd00::1]/v2/",
+            "https://[::ffff:192.168.1.1]/v2/",
+            "https://0X7f000001/v2/",
+        ] {
+            assert!(oci_validate_url(bad, false).is_err(), "{bad}");
+        }
         // #70 realm trust.
         assert!(oci_realm_trusted(
             "registry-1.docker.io",
@@ -791,10 +833,43 @@ mod tests {
         assert_eq!(r.host, "localhost:5000");
         assert_eq!(r.repository, "charts/web");
         assert_eq!(r.reference, None);
-        let r = parse_oci_ref("oci://ghcr.io/foo/bar@sha256:abc123").unwrap();
-        assert_eq!(r.reference.as_deref(), Some("sha256:abc123"));
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let r = parse_oci_ref(&format!("oci://ghcr.io/foo/bar@{digest}")).unwrap();
+        assert_eq!(r.reference.as_deref(), Some(digest.as_str()));
         assert!(parse_oci_ref("oci://ghcr.io/Foo/Bar").is_err());
         assert!(parse_oci_ref("oci://ghcr.io").is_err());
+        // Repository/tag/digest are interpolated into request
+        // paths with credentials attached: traversal and query
+        // injection shapes must not parse.
+        for bad in [
+            "oci://ghcr.io/../../admin",
+            "oci://ghcr.io/foo/../bar",
+            "oci://ghcr.io/foo//bar",
+            "oci://ghcr.io/foo/bar:../../tags",
+            "oci://ghcr.io/foo/bar:v1?x=1",
+            "oci://ghcr.io/foo/bar@sha256:../../blobs",
+            "oci://ghcr.io/foo/bar@sha256:abc123",
+            "oci://user@ghcr.io/foo/bar",
+            "oci://ghcr.io:badport/foo/bar",
+        ] {
+            assert!(parse_oci_ref(bad).is_err(), "{bad}");
+        }
+        // Query escaping is over UTF-8 bytes, not codepoints.
+        assert_eq!(url_query_escape("a é/"), "a%20%C3%A9%2F");
+        // Challenge params: case-insensitive names, and a quoted
+        // value containing `realm="..."` must not spoof the field.
+        assert_eq!(
+            oci_challenge_field("Bearer Realm=\"https://auth.example.com\"", "realm").as_deref(),
+            Some("https://auth.example.com")
+        );
+        assert_eq!(
+            oci_challenge_field(
+                "Bearer error=\"x realm=\\\"https://evil.example.com\\\"\", realm=\"https://auth.example.com\"",
+                "realm"
+            )
+            .as_deref(),
+            Some("https://auth.example.com")
+        );
     }
 
     #[test]
@@ -1047,5 +1122,91 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
             render(r#"{{- $d := dict -}}{{- $d = set $d "b" 2 -}}{{$d.b}}"#).unwrap(),
             "2"
         );
+    }
+
+    #[test]
+    fn adversarial_template_semantics() {
+        // Go comparisons: numeric types compare across int/float,
+        // eq takes any number of candidates, strings order.
+        assert_eq!(render(r#"{{ eq 1 1.0 }}"#).unwrap(), "true");
+        assert_eq!(render(r#"{{ ne 1 1.0 }}"#).unwrap(), "false");
+        assert_eq!(render(r#"{{ eq "a" "b" "a" }}"#).unwrap(), "true");
+        assert_eq!(
+            render(r#"{{ gt "b" "a" }} {{ lt "a" "b" }}"#).unwrap(),
+            "true true"
+        );
+        assert_eq!(
+            render(r#"{{ ge 2.0 2 }} {{ le 2 2.0 }}"#).unwrap(),
+            "true true"
+        );
+        // Sprig arithmetic casts operands (floats truncate, numeric
+        // strings parse) and must not panic on overflow / div-zero.
+        assert_eq!(render(r#"{{ add 1.5 2 }} {{ add "1" 2 }}"#).unwrap(), "3 3");
+        assert!(render(r#"{{ add 9223372036854775807 1 }}"#).is_err());
+        assert!(render(r#"{{ mul 9223372036854775807 2 }}"#).is_err());
+        assert!(render(r#"{{ div 5 0 }}"#).is_err());
+        assert!(render(r#"{{ mod 5 0 }}"#).is_err());
+        // printf format specifiers charts actually use.
+        assert_eq!(
+            render(r#"{{ printf "%05d|%-8s|%.2f|%q|%t|%x|%%" 42 "hi" 3.14159 "a\"b" true 255 }}"#)
+                .unwrap(),
+            "00042|hi      |3.14|\"a\\\"b\"|true|ff|%"
+        );
+        assert_eq!(render(r#"{{ printf "%s-%d" "web" 3 }}"#).unwrap(), "web-3");
+        // Block-scoped declarations do not leak; reassignment of an
+        // outer variable inside a block still persists.
+        assert_eq!(
+            render(r#"{{- $x := 1 }}{{- if true }}{{- $x := 2 }}{{ end }}{{ $x }}"#).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            render(r#"{{- $x := 1 }}{{- if true }}{{- $x = 2 }}{{ end }}{{ $x }}"#).unwrap(),
+            "2"
+        );
+        // Range variables go out of scope at {{ end }}.
+        assert!(render(r#"{{- range $v := list "a" }}{{ end }}{{ $v }}"#).is_err());
+        assert!(render(r#"{{ $undefined }}"#).is_err());
+        // Malformed templates error instead of rendering partial.
+        assert!(render(r#"{{ if true }}unclosed"#).is_err());
+        assert!(render(r#"{{ end }}"#).is_err());
+        assert!(render(r#"{{ else }}"#).is_err());
+        assert_eq!(
+            render(
+                r#"{{- $x := "outer" }}{{- range list 1 }}{{- $x := "inner" }}{{ end }}{{ $x }}"#
+            )
+            .unwrap(),
+            "outer"
+        );
+        // break/continue inside an included template or tpl must
+        // not truncate the caller (FLOW is per-template state).
+        assert_eq!(
+            render_with_defines(
+                r#"{{- range list 1 2 }}{{ include "b" . }}{{ . }}{{ end }}"#,
+                &[("b", "{{ break }}")],
+            )
+            .unwrap(),
+            "12"
+        );
+        assert_eq!(
+            render(r#"{{ tpl "{{ break }}" . }}after"#).unwrap(),
+            "after"
+        );
+        // Recursive tpl and deeply nested blocks error, not abort
+        // the process with a stack overflow.
+        assert!(render(r#"{{ tpl .Values.self . }}"#).is_err());
+        let nested = format!(
+            "{}x{}",
+            "{{ if true }}".repeat(2000),
+            "{{ end }}".repeat(2000)
+        );
+        assert!(render(&nested).is_err());
+        // Masterminds semver constraints used for kubeVersion.
+        assert!(semver_satisfies("1.2.x", "1.2.9"));
+        assert!(semver_satisfies(">=1.2,<1.5 || >=2.0", "2.1.0"));
+        assert!(!semver_satisfies("^0.2.3", "0.3.0"));
+        assert!(semver_satisfies("^0.2.3", "0.2.9"));
+        assert!(semver_satisfies("!=1.2.3", "1.2.4"));
+        assert!(semver_satisfies("1.2", "1.2.9"));
+        assert!(!semver_satisfies("1.2", "1.3.0"));
     }
 }

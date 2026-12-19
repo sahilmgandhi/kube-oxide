@@ -26,6 +26,85 @@ pub(crate) struct OciRef {
     pub(crate) reference: Option<String>, // tag or sha256:digest
 }
 
+/// A tag (`v1.2.3`, max 128 chars) or `sha256:<64 hex>` digest.
+/// Both are interpolated into credentialed request paths, so
+/// traversal/query shapes are refused outright.
+pub(crate) fn oci_validate_reference(reference: &str) -> Result<()> {
+    if let Some(hex) = reference.strip_prefix("sha256:") {
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(());
+        }
+        bail!("Error: invalid OCI digest reference: {reference}");
+    }
+    let valid = !reference.is_empty()
+        && reference.len() <= 128
+        && reference
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && reference
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !valid {
+        bail!("Error: invalid OCI tag reference: {reference}");
+    }
+    Ok(())
+}
+
+fn oci_validate_repository(repository: &str) -> Result<()> {
+    // Each component: lowercase alnum start/end, `._-` inside.
+    // Empty/`.`/`..` components would steer the credentialed
+    // /v2/<repo>/... request to another path on the registry.
+    let valid = !repository.is_empty()
+        && repository.split('/').all(|component| {
+            !component.is_empty()
+                && component
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+                && component
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && component
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        });
+    if !valid {
+        bail!("Error: invalid OCI repository: {repository}");
+    }
+    Ok(())
+}
+
+fn oci_validate_host_port(host: &str) -> Result<()> {
+    let Some(normalized) = oci_normalize_host(host) else {
+        bail!("Error: invalid OCI registry host: {host}");
+    };
+    let port = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            bail!("Error: invalid OCI registry host: {host}");
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("Error: invalid OCI registry host: {host}");
+        }
+        after.strip_prefix(':')
+    } else {
+        host.split_once(':').map(|(_, port)| port)
+    };
+    if let Some(port) = port
+        && port.parse::<u16>().map(|p| p == 0).unwrap_or(true)
+    {
+        bail!("Error: invalid OCI registry port: {host}");
+    }
+    if normalized
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || ".-_:".contains(c)))
+    {
+        bail!("Error: invalid OCI registry host: {host}");
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_oci_ref(chart_ref: &str) -> Result<OciRef> {
     let rest = chart_ref
         .strip_prefix("oci://")
@@ -36,33 +115,23 @@ pub(crate) fn parse_oci_ref(chart_ref: &str) -> Result<OciRef> {
     if host.is_empty() || path.is_empty() {
         bail!("Error: invalid OCI reference: {chart_ref}");
     }
+    oci_validate_host_port(host)?;
     // Digest form: repo@sha256:<hex>
-    if let Some((repo, digest)) = path.split_once('@') {
-        if repo.is_empty() || !digest.starts_with("sha256:") {
-            bail!("Error: invalid OCI digest reference: {chart_ref}");
+    let (repository, reference) = if let Some((repo, digest)) = path.split_once('@') {
+        (repo.to_string(), Some(digest.to_string()))
+    } else {
+        // Tag form: repo:tag — the colon must be after the last
+        // slash so a registry port is not mistaken for a tag.
+        match path.rfind(':') {
+            Some(idx) if idx > path.rfind('/').unwrap_or(0) => {
+                (path[..idx].to_string(), Some(path[idx + 1..].to_string()))
+            }
+            _ => (path.to_string(), None),
         }
-        return Ok(OciRef {
-            host: host.to_string(),
-            repository: repo.to_string(),
-            reference: Some(digest.to_string()),
-        });
-    }
-    // Tag form: repo:tag — the colon must be after the last slash so a
-    // registry port (host:5000/repo) is not mistaken for a tag. The host
-    // was already split off, so any colon in `path` after its last '/'
-    // is a tag.
-    let (repository, reference) = match path.rfind(':') {
-        Some(idx) if idx > path.rfind('/').unwrap_or(0) => {
-            (path[..idx].to_string(), Some(path[idx + 1..].to_string()))
-        }
-        _ => (path.to_string(), None),
     };
-    if repository.is_empty()
-        || repository
-            .chars()
-            .any(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || "._-/".contains(c)))
-    {
-        bail!("Error: invalid OCI repository in reference: {chart_ref}");
+    oci_validate_repository(&repository)?;
+    if let Some(reference) = &reference {
+        oci_validate_reference(reference)?;
     }
     Ok(OciRef {
         host: host.to_string(),
@@ -124,7 +193,8 @@ pub(crate) fn oci_host_ip(host: &str) -> Option<std::net::IpAddr> {
     }
     let mut values = Vec::new();
     for part in &parts {
-        let value = if let Some(hex) = part.strip_prefix("0x") {
+        let value = if part.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x")) {
+            let hex = &part[2..];
             u64::from_str_radix(hex, 16).ok()?
         } else if part.len() > 1 && part.starts_with('0') {
             if !part.chars().all(|c| c.is_ascii_digit()) {
@@ -191,15 +261,24 @@ pub(crate) fn oci_host_is_internal(host: &str) -> bool {
     };
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()          // 127.0.0.0/8
+                || v4.is_private()    // RFC 1918 LAN
                 || v4.is_unspecified() // 0.0.0.0
-                || v4.octets()[0] == 0 // 0.0.0.0/8 "this host"
+                || o[0] == 0          // 0.0.0.0/8 "this host"
                 || v4.is_link_local() // 169.254.0.0/16 incl. IMDS/ECS
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT
+                || (o[0] == 198 && (18..20).contains(&o[1])) // benchmarking
+                || o[0] >= 240 // reserved
         }
         std::net::IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
+                || (v6.segments()[0] & 0xffc0) == 0xfec0 // site-local
                 || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
         }
     }
@@ -216,10 +295,16 @@ pub(crate) fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
         lower.starts_with("https://")
     };
     if !ok {
-        bail!("Error: refusing non-HTTPS OCI URL: {url}");
+        bail!(
+            "Error: refusing non-HTTPS OCI URL: {}",
+            crate::util::redact_url(url)
+        );
     }
     let Some(host) = oci_url_host(url) else {
-        bail!("Error: refusing OCI URL with malformed/userinfo host: {url}");
+        bail!(
+            "Error: refusing OCI URL with malformed/userinfo host: {}",
+            crate::util::redact_url(url)
+        );
     };
     // #80: reject inet_aton shorthand/hex/octal IPv4 outright.
     if oci_host_is_nonstandard_numeric(&host) {
@@ -272,6 +357,18 @@ pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
         "fly.dev",
         "workers.dev",
         "r2.dev",
+        "appspot.com",
+        "run.app",
+        "web.app",
+        "firebaseapp.com",
+        "pages.dev",
+        "azurecontainer.io",
+        "cloudfunctions.net",
+        "deno.dev",
+        "repl.co",
+        "glitch.me",
+        "ngrok-free.app",
+        "trycloudflare.com",
     ];
     let multi_tenant = |host: &str| {
         MULTI_TENANT
@@ -341,13 +438,16 @@ pub(crate) async fn oci_http_get_proto(
 }
 
 pub(crate) fn url_query_escape(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => vec![c],
-            _ => format!("%{:02X}", c as u32).chars().collect(),
-        })
-        .collect()
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// Stored registry credentials from `helm registry login`
@@ -381,22 +481,52 @@ pub(crate) async fn oci_stored_auth(host: &str) -> Option<String> {
 /// whitespace/comma/semicolon) so `xrealm=` cannot spoof `realm=`
 /// (#80).
 pub(crate) fn oci_challenge_field(challenge: &str, name: &str) -> Option<String> {
+    // Scan parameters, skipping quoted strings so a value like
+    // error="x realm=\"https://evil\"" cannot spoof a field.
+    // Parameter names are case-insensitive (RFC 9110).
     let bytes = challenge.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip to a parameter boundary.
-        if i > 0 && !matches!(bytes[i - 1], b' ' | b'\t' | b',' | b';') {
+        if bytes[i] == b'"' {
             i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
             continue;
         }
-        let rest = &challenge[i..];
-        if let Some(after_name) = rest.strip_prefix(name) {
-            let after_name = after_name.trim_start_matches([' ', '\t']);
-            if let Some(quoted) = after_name.strip_prefix('=') {
-                let quoted = quoted.trim_start_matches([' ', '\t']);
-                if let Some(value) = quoted.strip_prefix('"') {
-                    let end = value.find('"')?;
-                    return Some(value[..end].to_string());
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b',' | b';');
+        if at_boundary {
+            let rest = &challenge[i..];
+            if rest.len() > name.len()
+                && rest
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                && !rest[name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                let after = rest[name.len()..].trim_start_matches([' ', '\t']);
+                if let Some(quoted) = after.strip_prefix('=') {
+                    let quoted = quoted.trim_start_matches([' ', '\t']);
+                    if let Some(value) = quoted.strip_prefix('"') {
+                        let mut out = String::new();
+                        let mut chars = value.chars();
+                        loop {
+                            match chars.next()? {
+                                '\\' => out.push(chars.next()?),
+                                '"' => return Some(out),
+                                c => out.push(c),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -498,6 +628,8 @@ impl OciClient {
             let Some(location) = resp.header("location") else {
                 return Ok(resp);
             };
+            // Registries also emit relative Location headers.
+            let location = crate::http_client::resolve_redirect(url, &location)?;
             oci_validate_url(&location, self.plain_http)?;
             resp = oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)
                 .await?;
@@ -538,6 +670,9 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         basic,
         plain_http: plain,
     };
+    if let Some(version) = &opts.version {
+        oci_validate_reference(version)?;
+    }
     let reference = match opts.version.clone().or(parsed.reference) {
         Some(reference) => reference,
         None => {
@@ -545,7 +680,7 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             // resolving the latest chart version.
             let url = format!("{}/tags/list?n=1000", client.base);
             let resp = client
-                .get(&url, "application/json", 4 * 1024 * 1024)
+                .get_follow(&url, "application/json", 4 * 1024 * 1024)
                 .await?;
             if resp.status != 200 {
                 bail!(
@@ -590,7 +725,7 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         }
         let url = format!("{}/manifests/{manifest_ref}", client.base);
         let resp = client
-            .get(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)
+            .get_follow(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)
             .await?;
         if resp.status != 200 {
             bail!(
@@ -603,7 +738,21 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             .map_err(|e| anyhow::anyhow!("Error: parsing OCI manifest: {e}"))?;
         if let Some(manifests) = json.get("manifests").and_then(|v| v.as_array()) {
             let digest = manifests
-                .first()
+                .iter()
+                .find(|m| {
+                    let attestation = m
+                        .get("annotations")
+                        .and_then(|a| a.get("vnd.docker.reference.type"))
+                        .and_then(|v| v.as_str())
+                        == Some("attestation-manifest");
+                    let unknown_platform = m
+                        .get("platform")
+                        .and_then(|p| p.get("architecture"))
+                        .and_then(|v| v.as_str())
+                        == Some("unknown");
+                    !attestation && !unknown_platform
+                })
+                .or_else(|| manifests.first())
                 .and_then(|m| m.get("digest"))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("Error: OCI index has no manifests"))?;

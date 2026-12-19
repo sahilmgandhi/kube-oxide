@@ -94,6 +94,80 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replace `path` with `contents` via a private
+/// (0o600, create_new, unpredictable name) sibling temp file +
+/// rename. A pre-planted symlink at the temp path is refused, the
+/// destination symlink (if any) is replaced rather than followed,
+/// and the temp file is removed on failure so credential-bearing
+/// contents never linger. Parent dir must already exist.
+pub fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    for _ in 0..16 {
+        let tmp_name = format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            random_suffix()
+        );
+        let tmp = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
+        match write_private_file(&tmp, contents) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    // fsync before rename so a crash can't leave a
+                    // torn credential file behind.
+                    if let Ok(file) = std::fs::File::open(&tmp) {
+                        let _ = file.sync_all();
+                    }
+                }
+                return std::fs::rename(&tmp, path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::Error::new(e).context(format!("replacing {}", path.display()))
+                });
+            }
+            Err(e)
+                if e.root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    bail!("error: could not create a private temp file")
+}
+
+/// Join an untrusted relative path under `base`, refusing absolute
+/// paths and `..` traversal (chart names, template paths, repo
+/// names from files/archives). Lexical only: a pre-existing symlink
+/// inside `base` is the caller's responsibility.
+pub fn join_contained(base: &Path, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                any = true;
+            }
+            std::path::Component::CurDir => {}
+            _ => bail!("error: unsafe path {rel:?}"),
+        }
+    }
+    if !any {
+        bail!("error: unsafe path {rel:?}");
+    }
+    Ok(out)
+}
+
 /// Ensure `path` is a private (0o700) directory we can write to:
 /// create it 0o700 if missing; if it already exists, refuse symlinks
 /// and tighten permissions. A directory pre-created by another user
@@ -187,6 +261,51 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn atomic_write_private_replaces_symlink_not_target() {
+        let dir = private_temp_dir("kube-oxide-test").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"original").unwrap();
+        let link = dir.path().join("config");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        atomic_write_private(&link, b"secret").unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            // Target untouched; link replaced by a 0o600 file.
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&link).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(
+                !std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        // No temp leftovers.
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+    }
+
+    #[test]
+    fn join_contained_blocks_traversal() {
+        let base = Path::new("/tmp/out");
+        assert_eq!(
+            join_contained(base, "chart/templates/a.yaml").unwrap(),
+            Path::new("/tmp/out/chart/templates/a.yaml")
+        );
+        for bad in ["../evil", "a/../../evil", "/etc/passwd", "", ".", ".."] {
+            assert!(join_contained(base, bad).is_err(), "{bad}");
         }
     }
 

@@ -132,7 +132,7 @@ pub async fn run() -> i32 {
                 if let Some(code) = crate::exit_code_of(&e) {
                     return code;
                 }
-                eprintln!("Error: {e:#}");
+                eprintln!("Error: {}", crate::ui::clean_lines(&format!("{e:#}")));
                 1
             }
         },

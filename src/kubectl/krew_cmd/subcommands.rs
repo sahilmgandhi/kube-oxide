@@ -201,20 +201,23 @@ pub(crate) async fn krew_cmd_info(
     let Some(manifest) = krew_plugin_in_index(root, index_name.as_deref(), &name) else {
         bail!("error: plugin \"{name}\" does not exist in the plugin index");
     };
-    println!("NAME: {name}");
-    println!("VERSION: {}", manifest.version());
+    // Index-controlled text: strip terminal escapes.
+    println!("NAME: {}", crate::ui::clean_text(&name));
+    println!("VERSION: {}", crate::ui::clean_text(manifest.version()));
     println!(
         "HOMEPAGE: {}",
-        manifest.spec.homepage.as_deref().unwrap_or("")
+        crate::ui::clean_text(manifest.spec.homepage.as_deref().unwrap_or(""))
     );
     println!("DESCRIPTION:");
     println!(
         "{}",
-        manifest
-            .spec
-            .description
-            .as_deref()
-            .unwrap_or_else(|| manifest.spec.short_description.as_deref().unwrap_or(""))
+        crate::ui::clean_lines(
+            manifest
+                .spec
+                .description
+                .as_deref()
+                .unwrap_or_else(|| manifest.spec.short_description.as_deref().unwrap_or(""))
+        )
     );
     Ok(())
 }
@@ -226,7 +229,24 @@ pub(crate) async fn krew_cmd_install(
     root: &std::path::Path,
     index_dir: &std::path::Path,
 ) -> Result<()> {
-    let raw = args.first().cloned().unwrap_or_default();
+    if args.is_empty() {
+        bail!("error: usage: krew install <plugin>...");
+    }
+    // Upstream installs every named plugin, not just the first.
+    for raw in args {
+        krew_install_one(opts, raw, root, index_dir).await?;
+    }
+    Ok(())
+}
+
+#[allow(unused_variables)]
+async fn krew_install_one(
+    opts: &GlobalOpts,
+    raw: &str,
+    root: &std::path::Path,
+    index_dir: &std::path::Path,
+) -> Result<()> {
+    let raw = raw.to_string();
     let (index_name, name) = match raw.split_once('/') {
         Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
         None => (None, raw),
@@ -246,11 +266,23 @@ pub(crate) async fn krew_cmd_install(
     let platforms = &manifest.spec.platforms;
     let os = if cfg!(target_os = "macos") {
         "darwin"
+    } else if cfg!(target_os = "windows") {
+        "windows"
     } else {
         "linux"
     };
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else if cfg!(target_arch = "x86") {
+        "386"
+    } else if cfg!(target_arch = "riscv64") {
+        "riscv64"
+    } else if cfg!(target_arch = "powerpc64") {
+        "ppc64le"
+    } else if cfg!(target_arch = "s390x") {
+        "s390x"
     } else {
         "amd64"
     };
@@ -263,8 +295,16 @@ pub(crate) async fn krew_cmd_install(
     let uri = platform.uri.as_deref().unwrap_or("");
     let sha = platform.sha256.as_deref().unwrap_or("");
     let bin = platform.bin.as_deref().unwrap_or(&name).to_string();
-    if !uri.starts_with("https://") {
+    if !uri
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
         bail!("error: plugin URI must be https");
+    }
+    // Validate the checksum shape before fetching: a manifest
+    // without one must not trigger a request at all.
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("error: plugin \"{name}\" has no valid sha256 checksum");
     }
     println!("Installing plugin: {name}");
     // In-process download (#83); checksum verified
@@ -276,7 +316,9 @@ pub(crate) async fn krew_cmd_install(
             max_bytes: 512 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(120),
             allow_http: false,
-            block_private_dns: false,
+            // The URI comes from the index, not the user: a
+            // manifest must not steer the download at the LAN.
+            block_private_dns: true,
         },
     )
     .await
@@ -288,124 +330,216 @@ pub(crate) async fn krew_cmd_install(
         );
     }
     let archive_bytes = response.body;
-    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("error: plugin \"{name}\" has no valid sha256 checksum");
-    }
     let actual = sha256_hex(&archive_bytes);
     if actual != sha.to_lowercase() {
         bail!("error: checksum verification failed for plugin \"{name}\"");
     }
-    let store = root.join(format!("store/{name}"));
-    std::fs::create_dir_all(&store)?;
-    if uri.ends_with(".zip") {
-        // Unpack from the verified buffer (#76).
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&archive_bytes))
-            .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
-        let mut extracted: u64 = 0;
-        for i in 0..zip.len() {
-            let mut entry = zip.by_index(i)?;
-            let Some(path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                bail!("error: unsafe path in plugin archive");
-            };
-            if entry.is_symlink() {
-                bail!("error: links not allowed in plugin archive");
+    krew_install_archive(
+        root,
+        &name,
+        index_name.as_deref(),
+        platform,
+        &bin,
+        uri,
+        &archive_bytes,
+        manifest,
+    )?;
+    println!("Installed plugin: {name}");
+    println!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
+    println!("These plugins are not audited for security by the Krew maintainers.");
+    Ok(())
+}
+
+/// Extract a checksum-verified plugin archive into a staging
+/// store and swap it into place. Split from the download path
+/// so install semantics are testable without a network.
+#[allow(clippy::too_many_arguments)]
+fn krew_install_archive(
+    root: &std::path::Path,
+    name: &str,
+    index_name: Option<&str>,
+    platform: &crate::types::KrewPlatform,
+    bin: &str,
+    uri: &str,
+    archive_bytes: &[u8],
+    manifest: &crate::types::KrewPlugin,
+) -> Result<()> {
+    let final_store = root.join(format!("store/{name}"));
+    if let Ok(meta) = std::fs::symlink_metadata(&final_store)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        bail!("error: plugin store {name} is not a directory");
+    }
+    std::fs::create_dir_all(root.join("store"))?;
+    // Extract into a fresh staging dir (never over a previous
+    // install: stale files, planted symlinks, and a half-written
+    // store on failure all came from extracting in place).
+    let staging = root.join(format!(
+        "store/.staging-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir(&staging)?;
+    let store = staging.clone();
+    let install_result = (|| -> Result<()> {
+        let uri_path = uri.split(['?', '#']).next().unwrap_or(uri);
+        if uri_path.to_ascii_lowercase().ends_with(".zip") {
+            // Unpack from the verified buffer (#76).
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive_bytes))
+                .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
+            if zip.len() > 100_000 {
+                bail!("error: plugin archive has too many entries");
             }
-            let dest = store.join(&path);
-            if entry.is_dir() {
-                std::fs::create_dir_all(&dest)?;
-            } else {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
+            let mut extracted: u64 = 0;
+            for i in 0..zip.len() {
+                let mut entry = zip.by_index(i)?;
+                let Some(path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                    bail!("error: unsafe path in plugin archive");
+                };
+                if entry.is_symlink() {
+                    bail!("error: links not allowed in plugin archive");
                 }
-                let mut out = std::fs::File::create(&dest)?;
-                // Track actual bytes copied; entry.size() is
-                // untrusted and may under/overstate.
-                let remaining = 512 * 1024 * 1024 - extracted;
-                let mut limited = std::io::Read::take(&mut entry, remaining + 1);
-                let copied = std::io::copy(&mut limited, &mut out)?;
-                if copied > remaining {
+                let dest = store.join(&path);
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&dest)?;
+                } else {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out = std::fs::File::create(&dest)?;
+                    // Track actual bytes copied; entry.size() is
+                    // untrusted and may under/overstate.
+                    let remaining = 512 * 1024 * 1024 - extracted;
+                    let mut limited = std::io::Read::take(&mut entry, remaining + 1);
+                    let copied = std::io::copy(&mut limited, &mut out)?;
+                    if copied > remaining {
+                        bail!("error: plugin archive too large");
+                    }
+                    extracted += copied;
+                    // Preserve executable bits (helper binaries in
+                    // the archive), stripping setuid/setgid.
+                    #[cfg(unix)]
+                    if let Some(mode) = entry.unix_mode() {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &dest,
+                            std::fs::Permissions::from_mode(mode & 0o777),
+                        );
+                    }
+                }
+            }
+        } else {
+            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
+            let mut tar = tar::Archive::new(gz);
+            let mut extracted: u64 = 0;
+            let mut entries: usize = 0;
+            for entry in tar.entries()? {
+                let mut entry = entry?;
+                entries += 1;
+                if entries > 100_000 {
+                    bail!("error: plugin archive has too many entries");
+                }
+                let path = entry.path()?.to_path_buf();
+                if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
+                    bail!("error: unsafe path in plugin archive");
+                }
+                let kind = entry.header().entry_type();
+                if !kind.is_file() && !kind.is_dir() {
+                    bail!("error: non-regular entry in plugin archive");
+                }
+                extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
+                if extracted > 512 * 1024 * 1024 {
                     bail!("error: plugin archive too large");
                 }
-                extracted += copied;
+                if !entry.unpack_in(&store)? {
+                    bail!("error: unsafe path in plugin archive");
+                }
             }
         }
-    } else {
-        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&archive_bytes));
-        let mut tar = tar::Archive::new(gz);
-        let mut extracted: u64 = 0;
-        for entry in tar.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-            if path.is_absolute() || path.components().any(|c| c.as_os_str() == "..") {
-                bail!("error: unsafe path in plugin archive");
-            }
-            let kind = entry.header().entry_type();
-            if kind.is_symlink() || kind.is_hard_link() {
-                bail!("error: links not allowed in plugin archive");
-            }
-            extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
-            if extracted > 512 * 1024 * 1024 {
-                bail!("error: plugin archive too large");
-            }
-            entry.unpack_in(&store)?;
-        }
-    }
-    let bin_dir = root.join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
-    let link = bin_dir.join(format!("kubectl-{}", name.replace('-', "_")));
-    let _ = std::fs::remove_file(&link);
-    // Honor files: from/to mappings (glob * in from).
-    {
+        // Honor files: from/to mappings (glob * in from) inside the
+        // staging store, before bin validation.
         for mapping in &platform.files {
             let from = mapping.from.as_deref().unwrap_or("");
             let to = mapping.to.as_deref().unwrap_or(".");
-            if from.contains("..") || to.contains("..") || to.starts_with('/') {
-                continue;
+            let unsafe_path =
+                |path: &str| path.starts_with('/') || path.split('/').any(|c| c == "..");
+            if unsafe_path(from) || unsafe_path(to) {
+                bail!("error: unsafe files mapping in plugin manifest");
             }
             let mut matches = Vec::new();
             collect_glob(&store, from, &mut matches);
             for matched in matches {
                 let dest_dir = store.join(to);
-                let _ = std::fs::create_dir_all(&dest_dir);
+                std::fs::create_dir_all(&dest_dir)?;
                 if let Some(file_name) = matched.file_name() {
                     let dest = dest_dir.join(file_name);
                     if matched != dest {
-                        let _ = std::fs::rename(&matched, &dest)
-                            .or_else(|_| std::fs::copy(&matched, &dest).map(|_| ()));
+                        std::fs::rename(&matched, &dest)
+                            .or_else(|_| std::fs::copy(&matched, &dest).map(|_| ()))?;
                     }
                 }
             }
         }
+        if bin.is_empty() || bin.starts_with('/') || bin.split('/').any(|c| c == "..") {
+            bail!("error: invalid plugin bin path");
+        }
+        let staged_target = store.join(bin);
+        let canonical_store = store.canonicalize().unwrap_or_else(|_| store.clone());
+        let canonical_target = staged_target
+            .canonicalize()
+            .map_err(|_| anyhow::anyhow!("error: plugin bin \"{bin}\" not found in archive"))?;
+        if !canonical_target.starts_with(&canonical_store) || !canonical_target.is_file() {
+            bail!("error: plugin bin escapes plugin store or is not a file");
+        }
+        Ok(())
+    })();
+    if let Err(e) = install_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    if bin.starts_with('/') || bin.split('/').any(|c| c == "..") {
-        bail!("error: invalid plugin bin path");
+    // Swap staging into place; keep the old store until the new
+    // one is in, and restore it if the swap fails.
+    let backup = root.join(format!("store/.backup-{name}-{}", std::process::id()));
+    let had_old = final_store.exists();
+    if had_old {
+        std::fs::rename(&final_store, &backup)?;
     }
-    let target = store.join(&bin);
-    let canonical_store = store.canonicalize().unwrap_or_else(|_| store.clone());
-    let canonical_target = target
-        .canonicalize()
-        .map_err(|_| anyhow::anyhow!("error: plugin bin \"{bin}\" not found in archive"))?;
-    if !canonical_target.starts_with(&canonical_store) {
-        bail!("error: plugin bin escapes plugin store");
+    if let Err(e) = std::fs::rename(&staging, &final_store) {
+        if had_old {
+            let _ = std::fs::rename(&backup, &final_store);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.into());
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link)?;
+    if had_old {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let link = bin_dir.join(format!("kubectl-{}", name.replace('-', "_")));
+    let target = final_store.join(bin);
+    // Absolute canonical target: a relative KREW_ROOT would make
+    // a relative symlink resolve from bin/ and break.
+    let canonical_target = target.canonicalize().unwrap_or(target);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&canonical_target, std::fs::Permissions::from_mode(0o755));
     }
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&canonical_target, &link)?;
     let receipts = root.join("receipts");
     std::fs::create_dir_all(&receipts)?;
     let mut receipt: crate::types::KrewReceipt = manifest.clone();
-    receipt.set_source_index(index_name.as_deref().unwrap_or("default"));
-    std::fs::write(
-        receipts.join(format!("{name}.yaml")),
-        crate::yaml::to_string(&receipt)?,
+    receipt.set_source_index(index_name.unwrap_or("default"));
+    crate::fsutil::atomic_write_private(
+        &receipts.join(format!("{name}.yaml")),
+        crate::yaml::to_string(&receipt)?.as_bytes(),
     )?;
-    println!("Installed plugin: {name}");
-    println!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
-    println!("These plugins are not audited for security by the Krew maintainers.");
     Ok(())
 }
 
@@ -426,7 +560,10 @@ pub(crate) async fn krew_cmd_upgrade(
             Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
             None => (None, raw.clone()),
         };
-        if !root.join(format!("receipts/{name}.yaml")).exists() {
+        if !valid_name(&name)
+            || index_name.as_deref().is_some_and(|i| !valid_name(i))
+            || !root.join(format!("receipts/{name}.yaml")).exists()
+        {
             bail!("error: plugin \"{name}\" is not installed");
         }
         let receipt = krew_receipt(root, &name);
@@ -454,4 +591,80 @@ pub(crate) async fn krew_cmd_upgrade(
         Box::pin(cmd_krew(&upgrade_opts)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plugin_tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (path, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, *content).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn install_archive_swaps_store_and_preserves_old_on_failure() {
+        let root = crate::fsutil::private_temp_dir("krew-install-test").unwrap();
+        let platform = crate::types::KrewPlatform::default();
+        let manifest = crate::types::KrewPlugin::default();
+        let install = |bin: &str, bytes: &[u8]| {
+            krew_install_archive(
+                root.path(),
+                "foo",
+                None,
+                &platform,
+                bin,
+                "https://example.com/foo.tar.gz",
+                bytes,
+                &manifest,
+            )
+        };
+        install(
+            "kubectl-foo",
+            &plugin_tgz(&[("kubectl-foo", b"v1"), ("stale.txt", b"old")]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            b"v1"
+        );
+        // Upgrade: stale files from v1 must not survive.
+        install("kubectl-foo", &plugin_tgz(&[("kubectl-foo", b"v2")])).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            b"v2"
+        );
+        assert!(!root.path().join("store/foo/stale.txt").exists());
+        assert_eq!(
+            std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+            b"v2"
+        );
+        // Failed upgrade (bin missing / empty bin): previous
+        // install, symlink, and receipt stay intact.
+        assert!(install("kubectl-foo", &plugin_tgz(&[("other", b"x")])).is_err());
+        assert!(install("", &plugin_tgz(&[("kubectl-foo", b"v3")])).is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+            b"v2"
+        );
+        assert!(root.path().join("receipts/foo.yaml").exists());
+        // No staging/backup dirs leak.
+        let leftovers: Vec<String> = std::fs::read_dir(root.path().join("store"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
 }

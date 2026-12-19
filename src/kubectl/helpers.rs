@@ -107,11 +107,25 @@ pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<R
     }
 }
 
-pub(crate) fn scope_ns<'a>(opts: &'a GlobalOpts, def: &ResourceDef) -> Option<&'a str> {
+/// Namespace scope for a namespaced resource: explicit `-n` wins,
+/// else the kubeconfig context's namespace (via the client), not a
+/// hardcoded "default" — `kubectl config set-context --current
+/// --namespace=prod` must affect delete/apply/exec/... alike.
+pub(crate) fn scope_ns<'a>(
+    opts: &'a GlobalOpts,
+    client: &'a KubeClient,
+    def: &ResourceDef,
+) -> Option<&'a str> {
     if !def.namespaced || opts.all_namespaces {
         None
     } else {
-        Some(opts.namespace.as_deref().unwrap_or("default"))
+        Some(opts.namespace.as_deref().unwrap_or_else(|| {
+            if client.default_namespace.is_empty() {
+                "default"
+            } else {
+                &client.default_namespace
+            }
+        }))
     }
 }
 
@@ -894,5 +908,30 @@ mod tests {
         let obj = serde_json::json!({"metadata":{"name":"x"}});
         assert!(field_matches("metadata.name=x", &obj));
         assert!(!field_matches("metadata.name=y", &obj));
+    }
+
+    #[tokio::test]
+    async fn scope_ns_uses_context_namespace() {
+        // Context namespace=prod (client default), no -n: scope is
+        // prod, not hardcoded "default". Explicit -n and -A win.
+        let client = KubeClient::from_url("http://127.0.0.1:9", "prod").unwrap();
+        let def = ResourceDef {
+            gvr: Gvr::new("", "v1", "pods"),
+            kind: "Pod".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        let opts = GlobalOpts::default();
+        assert_eq!(scope_ns(&opts, &client, &def), Some("prod"));
+        let opts = GlobalOpts {
+            namespace: Some("staging".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_ns(&opts, &client, &def), Some("staging"));
+        let opts = GlobalOpts {
+            all_namespaces: true,
+            ..Default::default()
+        };
+        assert_eq!(scope_ns(&opts, &client, &def), None);
     }
 }

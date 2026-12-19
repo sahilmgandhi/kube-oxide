@@ -129,19 +129,6 @@ where
     })
 }
 
-fn de_string_map<'de, D>(d: D) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(match Value::deserialize(d)? {
-        Value::Object(map) => map
-            .into_iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-            .collect(),
-        _ => BTreeMap::new(),
-    })
-}
-
 /// Annotation-style map: values coerced like `value_to_string`
 /// (null -> `""`, numbers/bools stringified).
 /// Map keeping non-string values as `None` entries, for
@@ -1046,10 +1033,6 @@ pub struct Deployment<'a> {
 }
 parse_or_default!(Deployment);
 
-/// Back-compat aliases for the pre-#85 names.
-pub type DeploymentSpec = ReplicaSpec;
-pub type DeploymentStatus = ReplicaStatus;
-
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StatefulSet<'a> {
@@ -1488,31 +1471,6 @@ pub struct RoleBinding<'a> {
     pub role_ref: Option<ObjectRef<'a>>,
 }
 parse_or_default!(RoleBinding);
-
-/// Server-side `as=Table` response projection.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Table {
-    pub column_definitions: Vec<TableColumn>,
-    pub rows: Vec<TableRow>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TableColumn {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub format: String,
-    pub priority: i64,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TableRow {
-    pub cells: Vec<Value>,
-    pub object: Option<Value>,
-}
 
 // ---------- k9s config files (owned) ----------
 

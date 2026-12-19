@@ -4,6 +4,7 @@
 use super::*;
 
 impl Renderer {
+    #[cfg(test)]
     pub fn new(chart: &Chart) -> Self {
         Self::new_with_values(chart, &chart.values)
     }
@@ -13,18 +14,21 @@ impl Renderer {
         Self::collect_files(chart, values, &mut files, 0);
         // Parse each unique template body once: collect_files keys
         // every file twice (bare + chart-prefixed) for include lookup.
-        let mut by_content: std::collections::HashMap<u64, Rc<Vec<Node>>> =
+        // Keyed by full content: a bare 64-bit hash key would let
+        // a crafted chart render one template in place of another
+        // on a hash collision.
+        let mut by_content: std::collections::HashMap<String, Rc<Vec<Node>>> =
             std::collections::HashMap::new();
         let mut parsed_files: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
         for (path, content) in &files {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            content.hash(&mut hasher);
-            let key = hasher.finish();
-            let nodes = by_content.entry(key).or_insert_with(|| {
+            let nodes = by_content.entry(content.clone()).or_insert_with(|| {
                 let tokens = tokenize(content);
                 let mut pos = 0;
-                Rc::new(parse_nodes(&tokens, &mut pos).0)
+                let (nodes, terminator) = parse_nodes(&tokens, &mut pos);
+                Rc::new(match terminator {
+                    Some(term) => vec![Node::Action(format!("fail \"unexpected {term}\""))],
+                    None => nodes,
+                })
             });
             parsed_files.insert(path.clone(), Rc::clone(nodes));
         }
@@ -109,18 +113,20 @@ impl Renderer {
         ctx: &Value,
         ctx_abs: Option<String>,
     ) -> Result<String> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        template.hash(&mut hasher);
-        let key = hasher.finish();
-        let cached = self.ast_cache.borrow().get(&key).cloned();
+        let cached = self.ast_cache.borrow().get(template).cloned();
         let nodes = match cached {
             Some(nodes) => nodes,
             None => {
                 let tokens = tokenize(template);
                 let mut pos = 0;
-                let nodes = Rc::new(parse_nodes(&tokens, &mut pos).0);
-                self.ast_cache.borrow_mut().insert(key, Rc::clone(&nodes));
+                let (parsed, terminator) = parse_nodes(&tokens, &mut pos);
+                let nodes = Rc::new(match terminator {
+                    Some(term) => vec![Node::Action(format!("fail \"unexpected {term}\""))],
+                    None => parsed,
+                });
+                self.ast_cache
+                    .borrow_mut()
+                    .insert(template.to_string(), Rc::clone(&nodes));
                 nodes
             }
         };
@@ -139,13 +145,23 @@ impl Renderer {
             d.set(v);
             v
         });
+        if depth > 50 {
+            // Recursive tpl must error, not overflow the stack.
+            RENDER_DEPTH.with(|d| d.set(d.get() - 1));
+            bail!("error: template tpl depth exceeded");
+        }
         let top = depth == 1;
+        // break/continue state is per-template: a break inside
+        // tpl must not truncate the caller or the next file.
+        let saved_flow = FLOW.with(|f| f.replace(0));
         if top {
             ALIASES.with(|a| a.borrow_mut().clear());
             CTX_PATH.with(|c| c.borrow_mut().clear());
             WRITE_LOG.with(|l| l.borrow_mut().clear());
             DECLARED.with(|d| d.borrow_mut().clear());
             SAVED_FRAMES.with(|f| f.borrow_mut().clear());
+            SCOPES.with(|scopes| scopes.borrow_mut().clear());
+            SAVED_SCOPES.with(|saved| saved.borrow_mut().clear());
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
@@ -191,6 +207,7 @@ impl Renderer {
             end_frame(saved, mark);
         }
         ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        FLOW.with(|f| f.set(saved_flow));
         RENDER_DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
@@ -255,12 +272,14 @@ impl Renderer {
                         let old = take_var(&v);
                         (v, old)
                     });
-                    let value = self.eval_decl(cond, ctx, root)?;
-                    let result = if truthy(&value) {
-                        self.render_nodes(then, ctx, root, out)
-                    } else {
-                        self.render_nodes(els, ctx, root, out)
+                    begin_scope();
+                    let value = self.eval_decl(cond, ctx, root);
+                    let result = match value {
+                        Ok(value) if truthy(&value) => self.render_nodes(then, ctx, root, out),
+                        Ok(_) => self.render_nodes(els, ctx, root, out),
+                        Err(e) => Err(e),
                     };
+                    end_scope();
                     if let Some((var, old)) = shadowed {
                         break_var_aliases(&var);
                         restore_var(&var, old);
@@ -314,7 +333,9 @@ impl Renderer {
                     };
                     let mut result = Ok(());
                     if items.is_empty() {
+                        begin_scope();
                         result = self.render_nodes(els, ctx, root, out);
+                        end_scope();
                     }
                     for (key, item, item_abs) in &items {
                         if result.is_err() {
@@ -326,6 +347,7 @@ impl Renderer {
                             .as_ref()
                             .and_then(|abs| read_path(abs))
                             .unwrap_or_else(|| item.clone());
+                        begin_scope();
                         if range_vars.len() == 2 {
                             break_var_aliases(&range_vars[0]);
                             declare_var(&range_vars[0], key.clone());
@@ -345,6 +367,7 @@ impl Renderer {
                         }
                         CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
                         result = self.render_nodes(body, &item, root, out);
+                        end_scope();
                         CTX_PATH.with(|c| {
                             c.borrow_mut().pop();
                         });
@@ -361,6 +384,7 @@ impl Renderer {
                         let old = take_var(&v);
                         (v, old)
                     });
+                    begin_scope();
                     let value = self.eval_decl(expr, ctx, root)?;
                     let result = if truthy(&value) {
                         let inner_expr = match expr.split_once(":=") {
@@ -378,6 +402,7 @@ impl Renderer {
                     } else {
                         self.render_nodes(els, ctx, root, out)
                     };
+                    end_scope();
                     if let Some((var, old)) = shadowed {
                         break_var_aliases(&var);
                         restore_var(&var, old);
@@ -402,6 +427,24 @@ impl Renderer {
     }
 
     pub(crate) fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+        thread_local! {
+            static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let depth = EVAL_DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        if depth > 100 {
+            EVAL_DEPTH.with(|d| d.set(d.get() - 1));
+            bail!("error: template expression nested too deep");
+        }
+        let result = self.eval_inner(expr, ctx, root);
+        EVAL_DEPTH.with(|d| d.set(d.get() - 1));
+        result
+    }
+
+    fn eval_inner(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
         let expr = expr.trim();
         if expr.starts_with('(') {
             // (expr), (expr).field.subfield, and either form as the
@@ -480,6 +523,7 @@ impl Renderer {
             bail!("error: template include depth exceeded");
         }
         let mut out = String::new();
+        let saved_flow = FLOW.with(|f| f.replace(0));
         let (saved, mark) = begin_frame();
         let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
         CTX_PATH.with(|c| c.borrow_mut().push(abs));
@@ -489,6 +533,7 @@ impl Renderer {
         });
         cleanup_synthetic(&synthetic);
         end_frame(saved, mark);
+        FLOW.with(|f| f.set(saved_flow));
         DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
@@ -509,6 +554,7 @@ impl Renderer {
             return Ok(Value::String(atom[1..atom.len() - 1].to_string()));
         }
         if atom.starts_with('.') || atom.starts_with('$') {
+            check_defined_var(atom)?;
             return Ok(lookup(atom, ctx, root));
         }
         if let Ok(n) = atom.parse::<i64>() {

@@ -80,11 +80,17 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             }
             let index = fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await?;
             let _: Value = crate::yaml::from_str(&index).map_err(|_| {
-                anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
+                anyhow::anyhow!(
+                    "Error: looks like \"{}\" is not a valid chart repository",
+                    crate::util::redact_url(&url)
+                )
             })?;
             let cache = helm_cache_dir();
             std::fs::create_dir_all(&cache)?;
-            std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
+            crate::fsutil::atomic_write_private(
+                &cache.join(format!("{name}-index.yaml")),
+                index.as_bytes(),
+            )?;
             // repositories: null / {} in an existing file reads
             // as an empty list in the typed struct (#66).
             repos
@@ -95,7 +101,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 url: Some(url.clone()),
                 ..Default::default()
             });
-            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
+            crate::fsutil::atomic_write_private(&file, crate::yaml::to_string(&repos)?.as_bytes())?;
             println!("\"{name}\" has been added to your repositories");
             Ok(())
         }
@@ -136,9 +142,19 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 for repo in &repos.repositories {
                     let name = repo.name.as_deref().unwrap_or("");
                     let url = repo.url.as_deref().unwrap_or("");
+                    // Name comes from repositories.yaml (may be
+                    // crafted/shared): never let it traverse out
+                    // of the cache dir on write.
+                    if !valid_name(name) {
+                        println!("...Skipping repository with invalid name \"{name}\"");
+                        continue;
+                    }
                     match fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await {
                         Ok(index) => {
-                            std::fs::write(cache.join(format!("{name}-index.yaml")), index)?;
+                            crate::fsutil::atomic_write_private(
+                                &cache.join(format!("{name}-index.yaml")),
+                                index.as_bytes(),
+                            )?;
                             println!(
                                 "...Successfully got an update from the \"{name}\" chart repository"
                             );
@@ -164,7 +180,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
             repos
                 .repositories
                 .retain(|r| r.name.as_deref() != Some(&name));
-            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
+            crate::fsutil::atomic_write_private(&file, crate::yaml::to_string(&repos)?.as_bytes())?;
             println!("\"{name}\" has been removed from your repositories");
             Ok(())
         }
@@ -262,9 +278,13 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
         },
     )
     .await
-    .map_err(|e| anyhow::anyhow!("error: fetching {url}: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("error: fetching {}: {e}", crate::util::redact_url(url)))?;
     if response.status != 200 {
-        bail!("error: fetching {url}: HTTP {}", response.status);
+        bail!(
+            "error: fetching {}: HTTP {}",
+            crate::util::redact_url(url),
+            response.status
+        );
     }
     Ok(String::from_utf8_lossy(&response.body).to_string())
 }

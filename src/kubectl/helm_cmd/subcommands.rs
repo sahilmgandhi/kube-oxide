@@ -372,9 +372,18 @@ pub(crate) async fn helm_cmd_pull(
         .helm()
         .destination()
         .unwrap_or_else(|| ".".into());
+    // Chart name/version are chart-controlled; they become file
+    // paths below, so validate like `helm package` does.
+    if !valid_name(&chart.name)
+        || chart.version.is_empty()
+        || chart.version.contains(['/', '\\'])
+        || chart.version.contains("..")
+    {
+        bail!("error: invalid chart name or version");
+    }
     std::fs::create_dir_all(&dest)?;
     if opts.typed.helm().untar() {
-        let out = std::path::Path::new(&dest).join(&chart.name);
+        let out = crate::fsutil::join_contained(std::path::Path::new(&dest), &chart.name)?;
         std::fs::create_dir_all(out.join("templates"))?;
         std::fs::write(out.join("Chart.yaml"), &chart.chart_yaml)?;
         std::fs::write(
@@ -382,7 +391,7 @@ pub(crate) async fn helm_cmd_pull(
             crate::yaml::to_string(&chart.values).unwrap_or_default(),
         )?;
         for (path, content) in &chart.templates {
-            let target = out.join(path);
+            let target = crate::fsutil::join_contained(&out, path)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }

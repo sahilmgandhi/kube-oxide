@@ -5,9 +5,14 @@ kube-oxide ports k9s, kubectl, Helm, and Krew to Rust
 They talk to your Kubernetes API server with your
 kubeconfig credentials and can change cluster resources (delete,
 scale, edit, exec, port-forward) when you ask them to. In the TUI,
-`--readonly` turns all of that off. The CLI subcommands and the
-MCP server are read-only too unless you pass `--write`, and Secret
-values are redacted in their output unless you opt in.
+`--readonly` turns all of that off (enforced at action dispatch,
+including plugins and benchmarks, and hot-reloaded from config).
+The CLI subcommands and the MCP server are read-only too unless
+you pass `--write`, and Secret values are redacted in their
+output — including Secrets nested inside other objects — unless
+you opt in. Credential-bearing URLs are never echoed in error
+messages, and cluster/index-controlled text is stripped of
+terminal escape and bidi-spoofing characters before printing.
 
 kubectl-oxide follows kubectl's safety defaults: deleting a whole
 collection requires `--all` or a selector, server-side apply only

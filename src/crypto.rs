@@ -20,6 +20,9 @@
 /// re-checks the already-installed provider instead of failing.
 /// The provider selected by the `ring`/`fips` feature, for
 /// explicit `ClientConfig::builder_with_provider` use.
+// ring is the deliberate non-FIPS provider (no PQ support); the
+// fips feature swaps in aws-lc-rs. Silence rustls's deprecation.
+#[allow(deprecated)]
 pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "fips")]
     {

@@ -385,36 +385,15 @@ pub(crate) async fn load_special_pulses(app: &mut App, runtime: &mut Runtime, ns
     ];
     // Gateway API alongside Ingress (k9s #4271); absent CRDs
     // list empty and are omitted.
-    let gateways = list_or_demo(
-        runtime,
-        "gateway.networking.k8s.io",
-        "v1",
-        "gateways",
-        ns,
-    )
-    .await;
+    let gateways = list_or_demo(runtime, "gateway.networking.k8s.io", "v1", "gateways", ns).await;
     if !gateways.is_empty() {
         rows.push(vec!["Gateways".into(), format!("{}", gateways.len())]);
     }
-    let routes = list_or_demo(
-        runtime,
-        "gateway.networking.k8s.io",
-        "v1",
-        "httproutes",
-        ns,
-    )
-    .await;
+    let routes = list_or_demo(runtime, "gateway.networking.k8s.io", "v1", "httproutes", ns).await;
     if !routes.is_empty() {
         rows.push(vec!["HTTPRoutes".into(), format!("{}", routes.len())]);
     }
-    let ingresses = list_or_demo(
-        runtime,
-        "networking.k8s.io",
-        "v1",
-        "ingresses",
-        ns,
-    )
-    .await;
+    let ingresses = list_or_demo(runtime, "networking.k8s.io", "v1", "ingresses", ns).await;
     if !ingresses.is_empty() {
         rows.push(vec!["Ingresses".into(), format!("{}", ingresses.len())]);
     }

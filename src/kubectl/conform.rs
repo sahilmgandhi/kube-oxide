@@ -461,22 +461,8 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
     }
     let yaml = crate::yaml::to_string(&merged)?;
     if let Some(path) = output {
-        // Credentials: write 0600, atomically via temp + rename.
-        let tmp = format!("{path}.tmp-{}", std::process::id());
-        {
-            use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp)?;
-            file.write_all(yaml.as_bytes())?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp, &path)?;
+        // Credentials: 0600 atomic write, temp cleaned on failure.
+        crate::fsutil::atomic_write_private(std::path::Path::new(&path), yaml.as_bytes())?;
         eprintln!("merged kubeconfig written to {path}");
     } else {
         eprintln!("warning: merged kubeconfig below includes credentials; treat stdout as secret");

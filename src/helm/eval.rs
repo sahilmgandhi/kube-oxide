@@ -86,27 +86,36 @@ impl Renderer {
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
+        let call = CallArgs {
+            head,
+            parts: &parts,
+            args: &args,
+            eff_args: &eff_args,
+            last: &last,
+            piped: &piped,
+            ctx,
+            root,
+        };
         let mut result = None;
         if result.is_none() {
-            result =
-                self.eval_call_fns1(head, &parts, &args, &eff_args, &last, &piped, ctx, root)?;
+            result = self.eval_call_fns1(&call)?;
         }
         if result.is_none() {
-            result =
-                self.eval_call_fns2(head, &parts, &args, &eff_args, &last, &piped, ctx, root)?;
+            result = self.eval_call_fns2(&call)?;
         }
         if result.is_none() {
-            result =
-                self.eval_call_fns3(head, &parts, &args, &eff_args, &last, &piped, ctx, root)?;
+            result = self.eval_call_fns3(&call)?;
         }
         if result.is_none() {
-            result =
-                self.eval_call_fns4(head, &parts, &args, &eff_args, &last, &piped, ctx, root)?;
+            result = self.eval_call_fns4(&call)?;
         }
         let result = match result {
             Some(value) => Ok(value),
             None => match head {
-                _ if head.starts_with('.') || head.starts_with('$') => Ok(lookup(head, ctx, root)),
+                _ if head.starts_with('.') || head.starts_with('$') => {
+                    check_defined_var(head)?;
+                    Ok(lookup(head, ctx, root))
+                }
                 _ if parts.len() == 1 && piped.is_none() => {
                     // Bare word that is not a literal/zero-arg function is an
                     // unknown function in Go templates, not a string.
@@ -158,17 +167,17 @@ impl Renderer {
     }
 
     #[allow(unused_variables)]
-    pub(crate) fn eval_call_fns1(
-        &self,
-        head: &str,
-        parts: &[&str],
-        args: &[Value],
-        eff_args: &[Value],
-        last: &Value,
-        piped: &Option<Value>,
-        ctx: &Value,
-        root: &Value,
-    ) -> Result<Option<Value>> {
+    pub(crate) fn eval_call_fns1(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args,
+            last,
+            piped,
+            ctx,
+            root,
+        } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
@@ -294,18 +303,18 @@ impl Renderer {
                 Ok(Value::Object(map))
             }
             "list" | "tuple" => Ok(Value::Array(args.to_vec())),
-            "gt" => Ok(Value::Bool(
-                arg(0).as_f64().unwrap_or(0.0) > last.as_f64().unwrap_or(0.0),
-            )),
-            "lt" => Ok(Value::Bool(
-                arg(0).as_f64().unwrap_or(0.0) < last.as_f64().unwrap_or(0.0),
-            )),
-            "ge" => Ok(Value::Bool(
-                arg(0).as_f64().unwrap_or(0.0) >= last.as_f64().unwrap_or(0.0),
-            )),
-            "le" => Ok(Value::Bool(
-                arg(0).as_f64().unwrap_or(0.0) <= last.as_f64().unwrap_or(0.0),
-            )),
+            "gt" | "lt" | "ge" | "le" => {
+                let ordering = compare_values(&arg(0), &last).ok_or_else(|| {
+                    anyhow::anyhow!("error: {head} requires comparable numbers or strings")
+                })?;
+                use std::cmp::Ordering;
+                Ok(Value::Bool(match head {
+                    "gt" => ordering == Ordering::Greater,
+                    "lt" => ordering == Ordering::Less,
+                    "ge" => ordering != Ordering::Less,
+                    _ => ordering != Ordering::Greater,
+                }))
+            }
             "fail" => bail!("error: {}", value_to_string(&arg(0))),
             "sha256sum" => {
                 use sha2::Digest;
@@ -503,39 +512,44 @@ impl Renderer {
     }
 
     #[allow(unused_variables)]
-    pub(crate) fn eval_call_fns2(
-        &self,
-        head: &str,
-        parts: &[&str],
-        args: &[Value],
-        eff_args: &[Value],
-        last: &Value,
-        piped: &Option<Value>,
-        ctx: &Value,
-        root: &Value,
-    ) -> Result<Option<Value>> {
+    pub(crate) fn eval_call_fns2(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args,
+            last,
+            piped,
+            ctx,
+            root,
+        } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
-            "add" | "add1" => Ok(json!(
-                args.iter().filter_map(|a| a.as_i64()).sum::<i64>()
-                    + if head == "add1" { 1 } else { 0 }
-            )),
-            "sub" => Ok(json!(
-                arg(0).as_i64().unwrap_or(0) - arg(1).as_i64().unwrap_or(0)
-            )),
-            "mul" => Ok(json!(
-                args.iter().filter_map(|a| a.as_i64()).product::<i64>()
-            )),
-            "div" => Ok(json!(
-                arg(0).as_i64().unwrap_or(0) / arg(1).as_i64().unwrap_or(1).max(1)
-            )),
-            "int" | "int64" => {
-                Ok(json!(last.as_i64().unwrap_or_else(|| {
-                    value_to_string(&last).parse().unwrap_or(0)
-                })))
+            "add" | "add1" | "sub" | "mul" | "div" => {
+                // Piped value is the final operand.
+                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
+                let result = match head {
+                    "add" => operands.iter().try_fold(0i64, |acc, n| acc.checked_add(*n)),
+                    "add1" => operands.first().copied().unwrap_or(0).checked_add(1),
+                    "sub" => match operands.as_slice() {
+                        [a, b, ..] => a.checked_sub(*b),
+                        _ => bail!("error: sub requires two arguments"),
+                    },
+                    "mul" => operands.iter().try_fold(1i64, |acc, n| acc.checked_mul(*n)),
+                    _ => match operands.as_slice() {
+                        [_, 0, ..] => bail!("error: division by zero"),
+                        [a, b, ..] => a.checked_div(*b),
+                        _ => bail!("error: div requires two arguments"),
+                    },
+                };
+                match result {
+                    Some(n) => Ok(json!(n)),
+                    None => bail!("error: {head} overflow"),
+                }
             }
-            "float64" => Ok(json!(last.as_f64().unwrap_or(0.0))),
+            "int" | "int64" => Ok(json!(to_i64_cast(&last))),
+            "float64" => Ok(json!(to_f64_cast(&last))),
             "toString" => Ok(Value::String(value_to_string(&last))),
             "ternary" => Ok(if truthy(&last) { arg(0) } else { arg(1) }),
             "empty" => Ok(Value::Bool(!truthy(&last))),

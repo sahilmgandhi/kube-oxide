@@ -9,7 +9,10 @@ pub(crate) async fn resolve_pod(
     target: &str,
 ) -> Result<(String, String)> {
     // pod name, or deploy/name, svc/name, job/name -> a pod behind it.
-    let ns = opts.namespace.as_deref().unwrap_or("default").to_string();
+    let ns = opts
+        .namespace
+        .clone()
+        .unwrap_or_else(|| client.default_namespace.clone());
     if let Some((ty, name)) = target.split_once('/') {
         let def = resolve_def(client, ty).await?;
         if def.gvr.resource == "pods" {
@@ -266,7 +269,23 @@ pub(crate) fn status_exit_code(
 pub(crate) async fn run_attached(
     mut attached: kube::api::AttachedProcess,
     stdin_enabled: bool,
+    tty: bool,
 ) -> Result<i32> {
+    // A TTY session needs the local terminal in raw mode, or the
+    // local line discipline echoes input, buffers it until Enter,
+    // and Ctrl-C kills kubectl instead of reaching the container.
+    struct RawGuard(bool);
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
+        }
+    }
+    let _raw = RawGuard(
+        tty && std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && crossterm::terminal::enable_raw_mode().is_ok(),
+    );
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stdin = attached.stdin();
     let mut stdout = attached.stdout();
@@ -389,7 +408,7 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
         .exec_command(&ns, &pod, container.as_deref(), &command, tty)
         .await?;
     let stdin_enabled = tty || args.stdin;
-    let code = run_attached(attached, stdin_enabled).await?;
+    let code = run_attached(attached, stdin_enabled, tty).await?;
     if code != 0 {
         return Err(crate::util::ExitError(code).into());
     }
@@ -410,7 +429,7 @@ pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
     let container = args.container.clone();
     let container = default_container(&client, &ns, &pod, container).await?;
     let attached = client.attach(&ns, &pod, container.as_deref()).await?;
-    let code = run_attached(attached, true).await?;
+    let code = run_attached(attached, true, true).await?;
     if code != 0 {
         return Err(crate::util::ExitError(code).into());
     }
@@ -433,7 +452,10 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
     if let Some((ty, name)) = target.split_once('/')
         && matches!(ty, "svc" | "service" | "services")
     {
-        let ns = opts.namespace.as_deref().unwrap_or("default");
+        let ns = opts
+            .namespace
+            .as_deref()
+            .unwrap_or(&client.default_namespace);
         let svc = client
             .get(&Gvr::new("", "v1", "services"), Some(ns), name)
             .await?;
@@ -599,40 +621,76 @@ pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Parse a `pod:path` / `ns/pod:path` cp operand. A local path
+/// with a colon only counts as remote if the part before ':' has
+/// no '.' or '/' beyond ns/pod (so ./a:b and file.txt:x stay
+/// local-ish; kubectl uses the same heuristic).
+pub(crate) fn parse_cp_remote(s: &str, default_ns: &str) -> Option<(String, String, String)> {
+    let (left, path) = s.split_once(':')?;
+    if left.is_empty() || left.starts_with('.') || left.starts_with('/') {
+        return None;
+    }
+    match left.split_once('/') {
+        Some((ns, pod)) if !pod.contains('/') && !ns.is_empty() && !pod.is_empty() => {
+            Some((ns.into(), pod.into(), path.into()))
+        }
+        Some(_) => None,
+        None => Some((default_ns.into(), left.into(), path.into())),
+    }
+}
+
+/// Remote directory + final name for an upload: `pod:/` and
+/// `pod:/tmp/` keep the local basename inside that directory;
+/// `pod:/tmp/name` renames to `name`. Empty/dot destinations are
+/// errors, not a silent `mv` into the parent.
+pub(crate) fn cp_upload_target(remote_path: &str, base: &str) -> Result<(String, String)> {
+    if remote_path.is_empty() {
+        bail!("error: invalid remote path {remote_path}");
+    }
+    if remote_path.ends_with('/') {
+        let dir = remote_path.trim_end_matches('/');
+        return Ok((
+            if dir.is_empty() {
+                "/".into()
+            } else {
+                dir.into()
+            },
+            base.into(),
+        ));
+    }
+    let dest_name = remote_path.rsplit('/').next().unwrap_or("");
+    if dest_name.is_empty() || dest_name == "." || dest_name == ".." {
+        bail!("error: invalid remote path {remote_path}");
+    }
+    let dir = match remote_path.rsplit_once('/') {
+        Some((p, _)) if !p.is_empty() => p.to_string(),
+        Some(_) => "/".to_string(),
+        None => ".".to_string(),
+    };
+    Ok((dir, dest_name.to_string()))
+}
+
 pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Cp(args) = &opts.typed else {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
     let positional = &args.args;
-    if positional.len() < 2 {
+    if positional.len() != 2 {
         bail!("error: You must specify source and destination.");
     }
     let container = args.container.clone();
     let (src, dst) = (&positional[0], &positional[1]);
-    // pod:path forms, optionally ns/pod:path. A local path with a colon
-    // only counts as remote if the part before ':' has no '.' or '/'
-    // beyond ns/pod (so ./a:b and file.txt:x stay local-ish; kubectl
-    // uses the same heuristic).
-    let parse_remote = |s: &str| -> Option<(String, String, String)> {
-        let (left, path) = s.split_once(':')?;
-        if left.is_empty() || left.starts_with('.') || left.starts_with('/') {
-            return None;
-        }
-        match left.split_once('/') {
-            Some((ns, pod)) if !pod.contains('/') => Some((ns.into(), pod.into(), path.into())),
-            Some(_) => None,
-            None => Some((
-                opts.namespace
-                    .as_deref()
-                    .unwrap_or(&client.default_namespace)
-                    .into(),
-                left.into(),
-                path.into(),
-            )),
-        }
-    };
-    if let Some((ns, pod, remote_path)) = parse_remote(src) {
+    let default_ns = opts
+        .namespace
+        .as_deref()
+        .unwrap_or(&client.default_namespace);
+    let src_remote = parse_cp_remote(src, default_ns);
+    let dst_remote = parse_cp_remote(dst, default_ns);
+    if src_remote.is_some() && dst_remote.is_some() {
+        bail!("error: one of source/destination must be a local path");
+    }
+    if let Some((ns, pod, remote_path)) = src_remote {
         // Download: tar the basename from its parent so members are
         // relative (real-remote.txt, rdir/sub/f.txt), like kubectl.
         let container = default_container(&client, &ns, &pod, container.clone()).await?;
@@ -739,7 +797,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         })?;
         drop(tmp_guard);
         println!("copied {remote_path} to {dst}");
-    } else if let Some((ns, pod, remote_path)) = parse_remote(dst) {
+    } else if let Some((ns, pod, remote_path)) = dst_remote {
         // Upload: tar basename from local parent, extract into remote
         // parent (or into remote_path itself if it ends with '/').
         let container = default_container(&client, &ns, &pod, container.clone()).await?;
@@ -772,22 +830,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             }
             buf
         };
-        let remote_dir = if remote_path.ends_with('/') {
-            remote_path.trim_end_matches('/').to_string()
-        } else {
-            match remote_path.rsplit_once('/') {
-                Some((p, _)) if !p.is_empty() => p.to_string(),
-                Some(_) => "/".to_string(),
-                None => ".".to_string(),
-            }
-        };
-        // If dest is an explicit file path with a different name, rename
-        // after extract; kubectl cp does the same via tar member naming.
-        let dest_name = if remote_path.ends_with('/') {
-            base.clone()
-        } else {
-            remote_path.rsplit('/').next().unwrap_or(&base).to_string()
-        };
+        let (remote_dir, dest_name) = cp_upload_target(&remote_path, &base)?;
         let script = format!(
             "mkdir -p {dir} && tar xf - -C {dir}{rename}",
             dir = shell_quote(&remote_dir),
@@ -895,7 +938,11 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         "name": format!("debugger-{}", now_unix() % 100000),
         "image": image, "command": command, "stdin": true, "tty": true
     }]}});
-    let path = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/ephemeralcontainers");
+    let path = format!(
+        "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",
+        crate::resource::encode_segment(&ns),
+        crate::resource::encode_segment(&pod_name)
+    );
     client
         .patch_typed(
             &path,
@@ -1065,6 +1112,41 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cp_remote_and_upload_target() {
+        assert_eq!(
+            parse_cp_remote("web:/tmp/a", "prod"),
+            Some(("prod".into(), "web".into(), "/tmp/a".into()))
+        );
+        assert_eq!(
+            parse_cp_remote("ns1/web:/tmp/a", "prod"),
+            Some(("ns1".into(), "web".into(), "/tmp/a".into()))
+        );
+        assert_eq!(parse_cp_remote("./a:b", "prod"), None);
+        assert_eq!(parse_cp_remote("/tmp/a:b", "prod"), None);
+        assert_eq!(parse_cp_remote("a/b/c:/tmp", "prod"), None);
+        // `cp file pod:/` lands at /file, not mkdir -p ''.
+        assert_eq!(
+            cp_upload_target("/", "file").unwrap(),
+            ("/".into(), "file".into())
+        );
+        assert_eq!(
+            cp_upload_target("/tmp/", "file").unwrap(),
+            ("/tmp".into(), "file".into())
+        );
+        assert_eq!(
+            cp_upload_target("/tmp/name", "file").unwrap(),
+            ("/tmp".into(), "name".into())
+        );
+        assert_eq!(
+            cp_upload_target("name", "file").unwrap(),
+            (".".into(), "name".into())
+        );
+        assert!(cp_upload_target("", "file").is_err());
+        assert!(cp_upload_target("/tmp/..", "file").is_err());
+        assert!(cp_upload_target("/tmp/.", "file").is_err());
+    }
+
     #[test]
     fn container_names() {
         let pod = serde_json::json!({"spec":{"containers":[{"name":"a"},{"name":"b"},{}]}});

@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// Actions that mutate the cluster, exec into it, forward ports,
+/// run local commands, or fire traffic at a target. Read-only
+/// mode blocks all of them here, at dispatch, so a key/mouse/
+/// plugin path that forgets its own check cannot bypass it.
+/// (StopForward/Copy/ScreenDump/SaveLogs stay allowed: they only
+/// tear down or copy what is already on screen.)
+pub(crate) fn readonly_blocked(action: &Action) -> Option<&'static str> {
+    Some(match action {
+        Action::DeleteSelected => "delete",
+        Action::Shell { .. } => "shell",
+        Action::Attach { .. } => "attach",
+        Action::PortForward { .. } => "port-forward",
+        Action::Mutate(_) => "mutation",
+        Action::RunPlugin(_) => "plugins (they can mutate)",
+        Action::BulkDelete => "delete",
+        Action::NodeShell => "node shell",
+        Action::Benchmark(_) => "benchmark",
+        Action::HelmRollback => "helm rollback",
+        Action::EditSelected => "edit",
+        Action::ScaleSelected(_) => "scale",
+        Action::WorkloadRestart { .. } => "restart",
+        _ => return None,
+    })
+}
+
 /// Returns true when the app should quit.
 pub(crate) async fn handle_action(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -10,6 +35,12 @@ pub(crate) async fn handle_action(
     runtime: &mut Runtime,
     action: Action,
 ) -> Result<bool> {
+    if app.readonly
+        && let Some(what) = readonly_blocked(&action)
+    {
+        app.status = format!("read-only mode: {what} disabled");
+        return Ok(false);
+    }
     match action {
         Action::None => Ok(false),
         Action::Quit => Ok(true),
@@ -397,4 +428,46 @@ pub(crate) async fn action_scale_selected(
         load(app, runtime).await;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+
+    #[test]
+    fn readonly_gate_covers_mutating_actions() {
+        for action in [
+            Action::DeleteSelected,
+            Action::Shell { container: None },
+            Action::Attach { container: None },
+            Action::PortForward {
+                local: 8080,
+                remote: 80,
+            },
+            Action::RunPlugin(0),
+            Action::BulkDelete,
+            Action::NodeShell,
+            Action::Benchmark("http://svc/".into()),
+            Action::HelmRollback,
+            Action::EditSelected,
+            Action::ScaleSelected(2),
+            Action::WorkloadRestart {
+                resource: "deployments".into(),
+                namespace: "default".into(),
+                name: "web".into(),
+            },
+        ] {
+            assert!(readonly_blocked(&action).is_some(), "{action:?}");
+        }
+        for action in [
+            Action::Load,
+            Action::StopForward,
+            Action::Copy("x".into()),
+            Action::ScreenDump,
+            Action::SaveLogs,
+            Action::Quit,
+        ] {
+            assert!(readonly_blocked(&action).is_none(), "{action:?}");
+        }
+    }
 }

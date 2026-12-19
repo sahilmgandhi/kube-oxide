@@ -367,17 +367,18 @@ pub(crate) async fn print_info(cli: &Cli) {
     } else {
         println!("Contexts:");
         for ctx in contexts {
+            // Kubeconfig-controlled names: strip terminal escapes.
             println!(
                 "  {}{} cluster={} user={} namespace={}",
                 if ctx.current { "* " } else { "  " },
-                ctx.name,
-                ctx.cluster,
-                ctx.user,
-                if ctx.namespace.is_empty() {
+                crate::ui::clean_text(&ctx.name),
+                crate::ui::clean_text(&ctx.cluster),
+                crate::ui::clean_text(&ctx.user),
+                crate::ui::clean_text(if ctx.namespace.is_empty() {
                     "default"
                 } else {
                     &ctx.namespace
-                }
+                })
             );
         }
     }

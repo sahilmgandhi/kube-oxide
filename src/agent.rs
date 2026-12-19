@@ -41,6 +41,19 @@ fn now_secs() -> i64 {
 /// Secret data/stringData values unless opted in: an agent with read
 /// access to the cluster should not silently exfiltrate credentials.
 fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
+    // Recurse: a Secret nested inside another object (List items,
+    // a CR embedding a Secret manifest, ...) must not slip past
+    // redaction just because the top-level kind differs.
+    match obj {
+        Value::Array(items) => {
+            for item in items {
+                clean_with(item, show_secrets, false);
+            }
+            return;
+        }
+        Value::Object(_) => {}
+        _ => return,
+    }
     let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         meta.remove("managedFields");
@@ -62,6 +75,16 @@ fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
                     *value = json!(format!("<redacted {len} bytes>"));
                 }
             }
+        }
+    }
+    if let Value::Object(map) = obj {
+        for (key, value) in map.iter_mut() {
+            // data/stringData of a redacted Secret are already
+            // replaced; don't walk the placeholders.
+            if is_secret && !show_secrets && matches!(key.as_str(), "data" | "stringData") {
+                continue;
+            }
+            clean_with(value, show_secrets, false);
         }
     }
 }
@@ -831,10 +854,14 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
                     None => Err((-32602, "missing or non-string tool name".to_string())),
                     Some(name) => {
                         let restore = agent.show_secrets;
-                        if args
-                            .get("show_secrets")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
+                        // Per-call reveal only on the tools whose
+                        // schema advertises it (list/get), and only
+                        // with --write and non-readonly.
+                        if matches!(name, "list" | "get")
+                            && args
+                                .get("show_secrets")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
                             && agent.write
                             && !agent.readonly
                         {
@@ -971,6 +998,35 @@ mod tests {
                 .unwrap()
                 .starts_with("<redacted")
         );
+    }
+
+    #[test]
+    fn nested_secrets_redacted() {
+        // Secret inside a List / embedded in another object: the
+        // top-level kind is not Secret, values must still redact.
+        let mut obj = json!({
+            "kind": "List",
+            "items": [{
+                "kind": "Secret",
+                "metadata": {"name": "s", "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"token\":\"c2VjcmV0\"}}"
+                }},
+                "data": {"token": "c2VjcmV0"},
+                "stringData": {"pw": "hunter2"}
+            }],
+            "spec": {"template": {"kind": "Secret", "data": {"k": "dmFsdWU="}}}
+        });
+        clean_with(&mut obj, false, false);
+        let text = obj.to_string();
+        assert!(!text.contains("c2VjcmV0"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("dmFsdWU="), "{text}");
+        assert!(text.contains("<redacted"), "{text}");
+        // Opt-in still reveals.
+        let mut obj = json!({"kind": "List", "items": [
+            {"kind": "Secret", "data": {"token": "c2VjcmV0"}}]});
+        clean_with(&mut obj, true, false);
+        assert_eq!(obj["items"][0]["data"]["token"], "c2VjcmV0");
     }
 
     #[tokio::test]

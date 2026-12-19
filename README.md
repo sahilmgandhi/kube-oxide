@@ -9,7 +9,7 @@ The Kubernetes tools you use every day, rewritten in Rust:
 plus a handful of smaller tools, in one small crate. Same
 keybindings, same config files, one much smaller, faster binary.
 
-| Binary | Short | What it is |
+| Tool (symlink name) | Short | What it is |
 |---|---|---|
 | `k9s-oxide` | `k9so` | k9s terminal UI port |
 | `kubectl-oxide` | `ko-ctl` | kubectl port, plus extra tools below |
@@ -52,11 +52,14 @@ Against a real cluster everything uses your kubeconfig, same as
 kubectl:
 
 ```sh
-k9s-oxide -A                              # all namespaces
-kubectl-oxide get pods -A
-helm-oxide template my-release ./chart
-krew-oxide search ctx
+kube-oxide k9s -A                         # all namespaces
+kube-oxide kubectl get pods -A
+kube-oxide helm template my-release ./chart
+kube-oxide krew search ctx
 ```
+
+(With the release-tarball/Homebrew/Docker symlinks installed, those
+are `k9s-oxide -A`, `kubectl-oxide get pods -A`, and so on.)
 
 `k9s-oxide --readonly` is worth knowing about. It turns off
 everything that changes the cluster: delete, scale, edit, shell,

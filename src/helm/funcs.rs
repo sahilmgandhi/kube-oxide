@@ -333,6 +333,60 @@ pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Value {
     Value::Null
 }
 
+/// Sprig/cast-style int64 conversion: floats truncate, numeric
+/// strings parse, bools are 1/0, anything else is 0.
+pub(crate) fn to_i64_cast(value: &Value) -> i64 {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .unwrap_or_else(|| n.as_f64().map(|f| f as i64).unwrap_or(0)),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| s.trim().parse::<f64>().map(|f| f as i64).unwrap_or(0)),
+        Value::Bool(b) => i64::from(*b),
+        _ => 0,
+    }
+}
+
+pub(crate) fn to_f64_cast(value: &Value) -> f64 {
+    match value {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.trim().parse().unwrap_or(0.0),
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        _ => 0.0,
+    }
+}
+
+/// Go template equality: numeric types compare by value across
+/// int/float (`eq 1 1.0` is true); other types structurally.
+pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
+    if a.is_number() && b.is_number() {
+        if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+            return x == y;
+        }
+        if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+            return x == y;
+        }
+        return a.as_f64() == b.as_f64();
+    }
+    a == b
+}
+
+/// Ordering for gt/lt/ge/le: numbers (cross-type) and strings.
+pub(crate) fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    if a.is_number() && b.is_number() {
+        if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+            return Some(x.cmp(&y));
+        }
+        return a.as_f64()?.partial_cmp(&b.as_f64()?);
+    }
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
 pub fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -360,27 +414,193 @@ pub fn value_to_string(value: &Value) -> String {
     }
 }
 
+/// Go fmt.Sprintf subset charts use: flags (-, +, space, #, 0),
+/// width, precision, explicit argument indexes, and the
+/// s/d/i/f/e/E/g/G/q/v/t/x/X/o/c/% verbs.
 pub(crate) fn printf(format: &str, args: &[Value]) -> String {
+    let chars: Vec<char> = format.chars().collect();
     let mut out = String::new();
-    let mut chars = format.chars().peekable();
-    let mut idx = 0;
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            match chars.next() {
-                Some('%') => out.push('%'),
-                Some(_) => {
-                    if let Some(arg) = args.get(idx) {
-                        out.push_str(&value_to_string(arg));
-                    }
-                    idx += 1;
-                }
-                None => out.push('%'),
-            }
-        } else {
-            out.push(c);
+    let mut idx = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
         }
+        i += 1;
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        // Explicit argument index: %[2]s
+        let mut explicit = None;
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            let mut n = String::new();
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                n.push(chars[j]);
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ']' && !n.is_empty() {
+                explicit = n.parse::<usize>().ok().map(|v| v.saturating_sub(1));
+                i = j + 1;
+            }
+        }
+        let mut flags = String::new();
+        while i < chars.len() && "-+ #0".contains(chars[i]) {
+            flags.push(chars[i]);
+            i += 1;
+        }
+        let mut width = String::new();
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            width.push(chars[i]);
+            i += 1;
+        }
+        let mut precision = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            let mut digits = String::new();
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                digits.push(chars[i]);
+                i += 1;
+            }
+            precision = Some(digits.parse::<usize>().unwrap_or(0));
+        }
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        let verb = chars[i];
+        i += 1;
+        if verb == '%' {
+            out.push('%');
+            continue;
+        }
+        let arg = explicit
+            .and_then(|n| args.get(n))
+            .or_else(|| args.get(idx))
+            .cloned()
+            .unwrap_or(Value::Null);
+        match explicit {
+            Some(n) => idx = n + 1,
+            None => idx += 1,
+        }
+        let width: usize = width.parse().unwrap_or(0);
+        let rendered = format_verb(verb, &arg, &flags, precision);
+        out.push_str(&pad_formatted(rendered, &flags, width, verb));
     }
     out
+}
+
+fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -> String {
+    match verb {
+        's' | 'v' => {
+            let text = value_to_string(arg);
+            match precision {
+                Some(p) => text.chars().take(p).collect(),
+                None => text,
+            }
+        }
+        'q' => {
+            let text = value_to_string(arg);
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t")
+                .replace('\r', "\\r");
+            format!("\"{escaped}\"")
+        }
+        'd' | 'i' => {
+            let n = to_i64_cast(arg);
+            let sign = if n < 0 {
+                "-"
+            } else if flags.contains('+') {
+                "+"
+            } else if flags.contains(' ') {
+                " "
+            } else {
+                ""
+            };
+            let digits = n.unsigned_abs().to_string();
+            let digits = match precision {
+                Some(p) if digits.len() < p => format!("{}{digits}", "0".repeat(p - digits.len())),
+                _ => digits,
+            };
+            format!("{sign}{digits}")
+        }
+        'x' | 'X' | 'o' => {
+            let n = to_i64_cast(arg);
+            let (prefix, digits) = if verb == 'o' {
+                (
+                    if flags.contains('#') { "0o" } else { "" },
+                    format!("{:o}", n.unsigned_abs()),
+                )
+            } else if verb == 'x' {
+                (
+                    if flags.contains('#') { "0x" } else { "" },
+                    format!("{:x}", n.unsigned_abs()),
+                )
+            } else {
+                (
+                    if flags.contains('#') { "0X" } else { "" },
+                    format!("{:X}", n.unsigned_abs()),
+                )
+            };
+            let sign = if n < 0 { "-" } else { "" };
+            format!("{sign}{prefix}{digits}")
+        }
+        'f' | 'F' => format!("{:.*}", precision.unwrap_or(6), to_f64_cast(arg)),
+        'e' => format!("{:.*e}", precision.unwrap_or(6), to_f64_cast(arg)),
+        'E' => format!("{:.*E}", precision.unwrap_or(6), to_f64_cast(arg)),
+        'g' | 'G' => {
+            let value = to_f64_cast(arg);
+            let text = match precision {
+                Some(p) => format!("{:.*}", p, value),
+                None => value.to_string(),
+            };
+            let text = if text.contains('.') {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                text
+            };
+            if verb == 'G' {
+                text.to_uppercase()
+            } else {
+                text
+            }
+        }
+        't' => truthy(arg).to_string(),
+        'c' => char::from_u32(to_i64_cast(arg) as u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
+        _ => value_to_string(arg),
+    }
+}
+
+fn pad_formatted(rendered: String, flags: &str, width: usize, verb: char) -> String {
+    let len = rendered.chars().count();
+    if len >= width {
+        return rendered;
+    }
+    let pad = width - len;
+    if flags.contains('-') {
+        format!("{rendered}{}", " ".repeat(pad))
+    } else if flags.contains('0') && "difFeEgGxXo".contains(verb) {
+        // Zero-pad after any sign/prefix.
+        let split = rendered
+            .find(|c: char| c.is_ascii_alphanumeric())
+            .unwrap_or(rendered.len());
+        format!(
+            "{}{}{}",
+            &rendered[..split],
+            "0".repeat(pad),
+            &rendered[split..]
+        )
+    } else {
+        format!("{}{rendered}", " ".repeat(pad))
+    }
 }
 
 pub fn b64_encode(data: &[u8]) -> String {

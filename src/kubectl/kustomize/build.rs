@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// Accumulators filled by `kustomize_load_components_resources`.
+#[derive(Default)]
+pub(crate) struct KustomizeLoad {
+    pub docs: Vec<Value>,
+    pub component_annotations: serde_json::Map<String, Value>,
+    pub component_labels: Vec<Value>,
+}
+
 pub(crate) fn kustomize_load_components_resources(
     kust: &Value,
     dir: &std::path::Path,
@@ -10,10 +18,13 @@ pub(crate) fn kustomize_load_components_resources(
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
     depth: usize,
     check_contained: &dyn Fn(&std::path::Path) -> Result<()>,
-    docs: &mut Vec<Value>,
-    component_annotations: &mut serde_json::Map<String, Value>,
-    component_labels: &mut Vec<Value>,
+    load: &mut KustomizeLoad,
 ) -> Result<()> {
+    let KustomizeLoad {
+        docs,
+        component_annotations,
+        component_labels,
+    } = load;
     // components: directories with kind: Component kustomizations;
     // their resources/patches merge into this build.
     if let Some(components) = kust.get("components").and_then(|v| v.as_array()) {
@@ -74,7 +85,7 @@ pub(crate) fn kustomize_load_components_resources(
 
 pub(crate) fn kustomize_apply_transforms(
     kust: &Value,
-    docs: &mut Vec<Value>,
+    docs: &mut [Value],
     component_labels: &[Value],
 ) -> (String, String, Option<String>) {
     let prefix = kust
@@ -431,7 +442,7 @@ pub(crate) fn kustomize_generators(
     Ok(())
 }
 
-pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut Vec<Value>) -> Result<()> {
+pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result<()> {
     // replacements: source field -> target fields
     if let Some(replacements) = kust.get("replacements").and_then(|v| v.as_array()) {
         for replacement in replacements {
@@ -495,7 +506,7 @@ pub(crate) fn kustomize_annotations_patches(
     kust: &Value,
     dir: &std::path::Path,
     check_contained: &dyn Fn(&std::path::Path) -> Result<()>,
-    docs: &mut Vec<Value>,
+    docs: &mut [Value],
     component_annotations: &serde_json::Map<String, Value>,
 ) -> Result<()> {
     // commonAnnotations (own + components), incl. pod template.

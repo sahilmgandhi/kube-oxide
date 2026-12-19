@@ -1310,6 +1310,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn encode_segment_blocks_path_and_query_injection() {
+        assert_eq!(encode_segment(".."), "%2E%2E");
+        assert_eq!(encode_segment("../secrets/x"), "..%2Fsecrets%2Fx");
+        assert_eq!(
+            encode_segment("a?watch=true&x=1"),
+            "a%3Fwatch%3Dtrue%26x%3D1"
+        );
+        assert_eq!(encode_segment("web-1"), "web-1");
+        let gvr = Gvr::new("", "v1", "pods");
+        assert_eq!(
+            gvr.object_path(Some("default"), "../secrets/api-token"),
+            "/api/v1/namespaces/default/pods/..%2Fsecrets%2Fapi-token"
+        );
+    }
+
+    #[test]
     fn resolves_aliases_and_gvr() {
         assert!(
             matches!(resolve("po", &[]), Some(Resolved::Resource(d)) if d.gvr.resource == "pods")

@@ -5,17 +5,17 @@ use super::*;
 
 impl Renderer {
     #[allow(unused_variables)]
-    pub(crate) fn eval_call_fns3(
-        &self,
-        head: &str,
-        parts: &[&str],
-        args: &[Value],
-        eff_args: &[Value],
-        last: &Value,
-        piped: &Option<Value>,
-        ctx: &Value,
-        root: &Value,
-    ) -> Result<Option<Value>> {
+    pub(crate) fn eval_call_fns3(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args,
+            last,
+            piped,
+            ctx,
+            root,
+        } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
@@ -200,11 +200,15 @@ impl Renderer {
                 Ok(Value::String(chars.into_iter().collect()))
             }
             "mod" => {
-                let divisor = arg(1).as_i64().unwrap_or(0);
-                if divisor == 0 {
-                    bail!("error: mod by zero");
+                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
+                match operands.as_slice() {
+                    [_, 0, ..] => bail!("error: mod by zero"),
+                    [a, b, ..] => match a.checked_rem(*b) {
+                        Some(n) => Ok(json!(n)),
+                        None => bail!("error: mod overflow"),
+                    },
+                    _ => bail!("error: mod requires two arguments"),
                 }
-                Ok(json!(arg(0).as_i64().unwrap_or(0) % divisor))
             }
             "floor" => Ok(json!(last.as_f64().unwrap_or(0.0).floor())),
             "ceil" => Ok(json!(last.as_f64().unwrap_or(0.0).ceil())),
@@ -327,17 +331,17 @@ impl Renderer {
     }
 
     #[allow(unused_variables)]
-    pub(crate) fn eval_call_fns4(
-        &self,
-        head: &str,
-        parts: &[&str],
-        args: &[Value],
-        eff_args: &[Value],
-        last: &Value,
-        piped: &Option<Value>,
-        ctx: &Value,
-        root: &Value,
-    ) -> Result<Option<Value>> {
+    pub(crate) fn eval_call_fns4(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args,
+            last,
+            piped,
+            ctx,
+            root,
+        } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
@@ -468,23 +472,47 @@ impl Renderer {
                     .collect(),
             )),
             "untilStep" => {
-                let start = arg(0).as_i64().unwrap_or(0);
-                let stop = arg(1).as_i64().unwrap_or(0);
-                let step = arg(2).as_i64().unwrap_or(1).max(1);
+                let start = to_i64_cast(&arg(0));
+                let stop = to_i64_cast(&arg(1));
+                let step = to_i64_cast(&arg(2));
+                if step == 0 {
+                    bail!("error: untilStep step must not be zero");
+                }
                 let mut out = Vec::new();
                 let mut i = start;
-                while i < stop && out.len() < 10000 {
+                while (if step > 0 { i < stop } else { i > stop }) && out.len() < 10000 {
                     out.push(json!(i));
-                    i += step;
+                    match i.checked_add(step) {
+                        Some(next) => i = next,
+                        None => break,
+                    }
                 }
                 Ok(Value::Array(out))
             }
-            "seq" => Ok(Value::String(
-                (1..=arg(0).as_i64().unwrap_or(0).clamp(0, 1000))
-                    .map(|i| i.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )),
+            "seq" => {
+                // Sprig/GNU forms: seq end | seq start end |
+                // seq start step end.
+                let nums: Vec<i64> = args.iter().map(to_i64_cast).collect();
+                let (start, step, stop) = match nums.as_slice() {
+                    [end] => (1, 1, *end),
+                    [start, end] => (*start, if end >= start { 1 } else { -1 }, *end),
+                    [start, step, end, ..] => (*start, *step, *end),
+                    _ => (1, 1, 0),
+                };
+                if step == 0 {
+                    bail!("error: seq step must not be zero");
+                }
+                let mut out = Vec::new();
+                let mut i = start;
+                while (if step > 0 { i <= stop } else { i >= stop }) && out.len() < 10000 {
+                    out.push(i.to_string());
+                    match i.checked_add(step) {
+                        Some(next) => i = next,
+                        None => break,
+                    }
+                }
+                Ok(Value::String(out.join(" ")))
+            }
             "trimAll" => Ok(Value::String(
                 value_to_string(&last)
                     .trim_matches(|c| value_to_string(&arg(0)).contains(c))
@@ -496,8 +524,22 @@ impl Renderer {
                 Value::String(s) => s.len(),
                 _ => 0,
             })),
-            "eq" => Ok(Value::Bool(arg(0) == last)),
-            "ne" => Ok(Value::Bool(arg(0) != last)),
+            "eq" => {
+                // Go: eq arg1 arg2... (piped value is last).
+                let candidates: Vec<&Value> = args.iter().chain(piped.iter()).collect();
+                Ok(Value::Bool(
+                    candidates.len() >= 2
+                        && candidates[1..]
+                            .iter()
+                            .any(|c| values_equal(candidates[0], c)),
+                ))
+            }
+            "ne" => {
+                let candidates: Vec<&Value> = args.iter().chain(piped.iter()).collect();
+                Ok(Value::Bool(
+                    candidates.len() >= 2 && !values_equal(candidates[0], candidates[1]),
+                ))
+            }
             "not" => Ok(Value::Bool(!truthy(&last))),
             // Go: `and` returns its first empty argument (or the
             // last), `or` its first non-empty argument (or the

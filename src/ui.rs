@@ -113,13 +113,29 @@ fn dim() -> Color {
 pub fn clean_text(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() && c != '\t' {
+            // C0/C1 controls (ESC, BEL, CR, ...) plus bidi/zero-width
+            // format characters that can visually spoof names,
+            // statuses, or prompts in a terminal.
+            let spoofing = matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            );
+            if (c.is_control() && c != '\t') || spoofing {
                 '\u{fffd}'
             } else {
                 c
             }
         })
         .collect()
+}
+
+/// `clean_text` per line, preserving newlines (descriptions).
+pub fn clean_lines(text: &str) -> String {
+    text.lines().map(clean_text).collect::<Vec<_>>().join("\n")
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -873,6 +889,16 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    #[test]
+    fn clean_text_strips_terminal_injection() {
+        let cleaned = clean_text("ok\x1b]52;c;AAAA\x07\r\n\u{202e}evil\u{200b}\tkeep");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\u{200b}'));
+        assert!(cleaned.contains('\t'));
+    }
 
     #[test]
     fn quantize_256_basics() {

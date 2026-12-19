@@ -72,9 +72,10 @@ impl Default for Options {
 /// One GET, redirects NOT followed (OCI handles 3xx itself so
 /// credentials are never forwarded to a redirect target).
 pub(crate) async fn get(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+    let redacted = crate::util::redact_url(url);
     tokio::time::timeout(opts.timeout, get_inner(url, headers, opts))
         .await
-        .map_err(|_| anyhow::anyhow!("Error: fetching {url}: timed out"))?
+        .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
 }
 
 /// GET following up to 5 redirects. `Authorization` is stripped
@@ -85,6 +86,7 @@ pub(crate) async fn get_follow(
     headers: &[(&str, &str)],
     opts: &Options,
 ) -> Result<Response> {
+    let redacted = crate::util::redact_url(url);
     tokio::time::timeout(opts.timeout, async {
         let initial_host = parse_url(url, opts.allow_http)?.host;
         let mut current = url.to_string();
@@ -112,15 +114,26 @@ pub(crate) async fn get_follow(
                     next_parsed.host
                 );
             }
-            if next_parsed.host != parse_url(&current, opts.allow_http)?.host {
-                current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            let current_parsed = parse_url(&current, opts.allow_http)?;
+            if (next_parsed.https, &next_parsed.host, next_parsed.port)
+                != (
+                    current_parsed.https,
+                    &current_parsed.host,
+                    current_parsed.port,
+                )
+            {
+                // Cross-origin (incl. https->http downgrade and
+                // port change): credentials must not follow.
+                current_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+                });
             }
             current = next;
         }
-        bail!("Error: too many redirects fetching {url}")
+        bail!("Error: too many redirects fetching {redacted}")
     })
     .await
-    .map_err(|_| anyhow::anyhow!("Error: fetching {url}: timed out"))?
+    .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
 }
 
 struct Parsed {
@@ -132,26 +145,27 @@ struct Parsed {
 }
 
 fn parse_url(url: &str, allow_http: bool) -> Result<Parsed> {
+    let redacted = crate::util::redact_url(url);
     if url.contains(['\r', '\n', '\0', ' ', '\t', '\\']) {
         bail!("Error: refusing malformed URL");
     }
     let uri: Uri = url
         .parse()
-        .map_err(|_| anyhow::anyhow!("Error: refusing malformed URL: {url}"))?;
+        .map_err(|_| anyhow::anyhow!("Error: refusing malformed URL: {redacted}"))?;
     let https = match uri.scheme_str() {
         Some("https") => true,
         Some("http") if allow_http => false,
-        Some("http") => bail!("Error: refusing non-HTTPS URL: {url}"),
-        _ => bail!("Error: refusing URL without http(s) scheme: {url}"),
+        Some("http") => bail!("Error: refusing non-HTTPS URL: {redacted}"),
+        _ => bail!("Error: refusing URL without http(s) scheme: {redacted}"),
     };
     let authority = uri
         .authority()
-        .ok_or_else(|| anyhow::anyhow!("Error: URL has no host: {url}"))?;
+        .ok_or_else(|| anyhow::anyhow!("Error: URL has no host: {redacted}"))?;
     if authority.as_str().contains('@') {
-        bail!("Error: refusing URL with userinfo host: {url}");
+        bail!("Error: refusing URL with userinfo host: {redacted}");
     }
     let host = normalize_host(authority.host())
-        .ok_or_else(|| anyhow::anyhow!("Error: refusing malformed host in URL: {url}"))?;
+        .ok_or_else(|| anyhow::anyhow!("Error: refusing malformed host in URL: {redacted}"))?;
     if host_is_nonstandard_numeric(&host) {
         bail!("Error: refusing URL with nonstandard numeric host: {host}");
     }
@@ -200,17 +214,36 @@ fn host_is_nonstandard_numeric(host: &str) -> bool {
 }
 
 fn host_ip(host: &str) -> Option<IpAddr> {
-    host.parse::<IpAddr>().ok().map(|ip| match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
+    host.parse::<IpAddr>().ok().map(normalize_ip)
+}
+
+/// IPv4-mapped (`::ffff:127.0.0.1`) and deprecated IPv4-compatible
+/// (`::127.0.0.1`) addresses reach the embedded IPv4 when
+/// connected to, so classify them as that IPv4. DNS answers get
+/// the same treatment as literal hosts.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let seg = v6.segments();
+            if seg[..6] == [0; 6] && v6 != std::net::Ipv6Addr::LOCALHOST && !v6.is_unspecified() {
+                return IpAddr::V4(std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                ));
+            }
+            IpAddr::V6(v6)
+        }
         v4 => v4,
-    })
+    }
 }
 
 fn ip_is_metadata(ip: IpAddr) -> bool {
-    match ip {
+    match normalize_ip(ip) {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => {
             (v6.segments()[0] & 0xffc0) == 0xfe80
@@ -224,19 +257,27 @@ fn host_is_metadata(host: &str) -> bool {
 }
 
 fn ip_is_internal(ip: IpAddr) -> bool {
-    match ip {
+    match normalize_ip(ip) {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 0
+                || o[0] == 0 // 0.0.0.0/8 "this host"
                 || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64/10
+                || (o[0] == 198 && (18..20).contains(&o[1])) // benchmarking 198.18/15
+                || o[0] >= 240 // reserved 240/4
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
+                || (v6.segments()[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
         }
     }
 }
@@ -248,9 +289,22 @@ fn host_is_internal(host: &str) -> bool {
         || host_ip(host).is_some_and(ip_is_internal)
 }
 
-fn resolve_redirect(current: &str, location: &str) -> Result<String> {
-    let location = location.trim();
-    if location.contains("://") {
+pub(crate) fn resolve_redirect(current: &str, location: &str) -> Result<String> {
+    // Fragments are client-side only and never sent on the wire.
+    let location = location.trim().split('#').next().unwrap_or("");
+    // Absolute URI only when it starts with a scheme; a relative
+    // reference may contain "://" in its query.
+    let has_scheme = location.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    if has_scheme {
         return Ok(location.to_string());
     }
     let parsed = parse_url(current, true)?;
@@ -258,13 +312,48 @@ fn resolve_redirect(current: &str, location: &str) -> Result<String> {
     if let Some(rest) = location.strip_prefix("//") {
         return Ok(format!("{scheme}://{rest}"));
     }
-    if location.starts_with('/') {
-        return Ok(format!("{scheme}://{}{location}", parsed.authority));
+    let (loc_path, loc_query) = match location.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (location, None),
+    };
+    let current_path = parsed.path_and_query.split('?').next().unwrap_or("/");
+    let merged = if loc_path.is_empty() {
+        current_path.to_string()
+    } else if loc_path.starts_with('/') {
+        loc_path.to_string()
+    } else {
+        let dir = current_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        format!("{dir}/{loc_path}")
+    };
+    let mut url = format!("{scheme}://{}{}", parsed.authority, normalize_path(&merged));
+    if let Some(query) = loc_query {
+        url.push('?');
+        url.push_str(query);
+    } else if loc_path.is_empty() && parsed.path_and_query.contains('?') {
+        // Empty reference keeps the current query.
+        url.push_str(&parsed.path_and_query[parsed.path_and_query.find('?').unwrap()..]);
     }
-    // Relative to the current path's directory.
-    let path = parsed.path_and_query.split('?').next().unwrap_or("/");
-    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    Ok(format!("{scheme}://{}{dir}/{location}", parsed.authority))
+    Ok(url)
+}
+
+/// RFC 3986 dot-segment removal for a merged redirect path.
+fn normalize_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = format!("/{}", parts.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 // ---- proxy environment (curl semantics) ----
@@ -312,23 +401,30 @@ fn no_proxy_matches(host: &str, port: u16) -> bool {
     })
 }
 
-fn proxy_for(parsed: &Parsed) -> Option<Proxy> {
+fn proxy_for(parsed: &Parsed) -> Result<Option<Proxy>> {
     if no_proxy_matches(&parsed.host, parsed.port) {
-        return None;
+        return Ok(None);
     }
     let raw = if parsed.https {
         env_first(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
     } else {
         env_first(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
-    }?;
-    parse_proxy(&raw)
+    };
+    match raw {
+        // A set-but-unparseable proxy must not silently fall back
+        // to a direct connection the user did not ask for.
+        Some(raw) => parse_proxy(&raw)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("Error: invalid proxy in environment")),
+        None => Ok(None),
+    }
 }
 
 fn parse_proxy(raw: &str) -> Option<Proxy> {
     let raw = raw.trim();
     let (rest, unsupported) = match raw.split_once("://") {
-        Some(("http", rest)) => (rest, None),
-        Some((scheme, rest)) => (rest, Some(scheme.to_string())),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (rest, None),
+        Some((scheme, rest)) => (rest, Some(scheme.to_ascii_lowercase())),
         None => (raw, None),
     };
     let authority = rest.split('/').next().unwrap_or("");
@@ -413,9 +509,10 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
 }
 
 async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<TcpStream> {
-    if opts.block_private_dns && !host_is_internal(&parsed.host) {
+    if opts.block_private_dns {
         // Resolve ourselves so a public name cannot rebind to an
-        // internal address; connect to a vetted address.
+        // internal address (and a literal internal address is
+        // refused, not exempted); connect to a vetted address.
         let addrs: Vec<std::net::SocketAddr> =
             tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
                 .await
@@ -508,6 +605,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+    let redacted = crate::util::redact_url(url);
     let parsed = parse_url(url, opts.allow_http)?;
     for (name, value) in headers {
         if name.is_empty()
@@ -515,11 +613,20 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
             || value.contains(['\r', '\n', '\0'])
+            || [
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "proxy-authorization",
+            ]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
         {
             bail!("Error: refusing request with malformed header");
         }
     }
-    let proxy = proxy_for(&parsed);
+    let proxy = proxy_for(&parsed)?;
     if let Some(scheme) = proxy.as_ref().and_then(|p| p.unsupported.as_ref()) {
         bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
     }
@@ -556,7 +663,7 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
     }
     let request = builder
         .body(Full::new(Bytes::new()))
-        .map_err(|e| anyhow::anyhow!("Error: building request for {url}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Error: building request for {redacted}: {e}"))?;
 
     let response = if parsed.https {
         let connector = tokio_rustls::TlsConnector::from(tls_config()?);
@@ -585,11 +692,11 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
     let mut body = Vec::new();
     let mut incoming = response.into_body();
     while let Some(frame) = incoming.frame().await {
-        let frame = frame.map_err(|e| anyhow::anyhow!("Error: reading {url}: {e}"))?;
+        let frame = frame.map_err(|e| anyhow::anyhow!("Error: reading {redacted}: {e}"))?;
         if let Ok(data) = frame.into_data() {
             if body.len() as u64 + data.len() as u64 > opts.max_bytes {
                 bail!(
-                    "Error: response from {url} exceeds {} bytes",
+                    "Error: response from {redacted} exceeds {} bytes",
                     opts.max_bytes
                 );
             }
@@ -611,16 +718,17 @@ async fn send_request<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let redacted = crate::util::redact_url(url);
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| anyhow::anyhow!("Error: HTTP handshake for {url}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Error: HTTP handshake for {redacted}: {e}"))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
     sender
         .send_request(request)
         .await
-        .map_err(|e| anyhow::anyhow!("Error: fetching {url}: {e}"))
+        .map_err(|e| anyhow::anyhow!("Error: fetching {redacted}: {e}"))
 }
 
 #[cfg(test)]
@@ -642,6 +750,17 @@ mod tests {
             parse_url("https://EXAMPLE.com./x", false).unwrap().host,
             "example.com"
         );
+        // Uppercase 0X is still inet_aton hex (getaddrinfo parses
+        // 0X7f000001 as 127.0.0.1).
+        assert!(parse_url("https://0X7f000001/x", false).is_err());
+        assert!(parse_url("https://0X7F.0.0.1/x", false).is_err());
+        // IPv4-mapped IPv6 must classify as the embedded IPv4:
+        // connecting to ::ffff:127.0.0.1 reaches loopback.
+        assert!(ip_is_internal("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(ip_is_internal("::ffff:192.168.1.1".parse().unwrap()));
+        assert!(ip_is_metadata("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(ip_is_internal("100.64.0.1".parse().unwrap())); // CGNAT
+        assert!(ip_is_internal("fd00::1".parse().unwrap())); // ULA
     }
 
     #[test]
@@ -661,6 +780,69 @@ mod tests {
         assert_eq!(
             resolve_redirect("https://a.example/x", "https://b.example/y").unwrap(),
             "https://b.example/y"
+        );
+        // A relative reference whose query contains "://" is not
+        // an absolute URL.
+        assert_eq!(
+            resolve_redirect("https://a.example/dir/x", "y?next=https://b.example/").unwrap(),
+            "https://a.example/dir/y?next=https://b.example/"
+        );
+        // Fragments are never sent to the server; dot segments
+        // resolve against the current directory.
+        assert_eq!(
+            resolve_redirect("https://a.example/dir/x", "../y#frag").unwrap(),
+            "https://a.example/y"
+        );
+        assert_eq!(
+            resolve_redirect("https://a.example/dir/x?old=1", "?new=2").unwrap(),
+            "https://a.example/dir/x?new=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_strips_authorization_cross_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Target server records whether Authorization arrived.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            let (mut sock, _) = target.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            request
+        });
+        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_port = source.local_addr().unwrap().port();
+        let source_task = tokio::spawn(async move {
+            let (mut sock, _) = source.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        let opts = Options {
+            allow_http: true,
+            ..Default::default()
+        };
+        let resp = get_follow(
+            &format!("http://127.0.0.1:{source_port}/start"),
+            &[("Authorization", "Bearer secret")],
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        source_task.await.unwrap();
+        let request = target_task.await.unwrap();
+        assert!(
+            !request.to_ascii_lowercase().contains("authorization"),
+            "auth leaked cross-port: {request}"
         );
     }
 

@@ -159,9 +159,7 @@ pub(crate) fn kustomize_build_inner(
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("error: no kustomization file in {}", dir.display()))?;
     let kust: Value = crate::yaml::from_str(&std::fs::read_to_string(kust_path)?)?;
-    let mut docs = Vec::new();
-    let mut component_annotations = serde_json::Map::new();
-    let mut component_labels: Vec<Value> = Vec::new();
+    let mut load = KustomizeLoad::default();
     kustomize_load_components_resources(
         &kust,
         dir,
@@ -169,10 +167,13 @@ pub(crate) fn kustomize_build_inner(
         visited,
         depth,
         &check_contained,
-        &mut docs,
-        &mut component_annotations,
-        &mut component_labels,
+        &mut load,
     )?;
+    let KustomizeLoad {
+        mut docs,
+        component_annotations,
+        component_labels,
+    } = load;
     let (prefix, suffix, namespace) =
         kustomize_apply_transforms(&kust, &mut docs, &component_labels);
     kustomize_generators(
@@ -519,7 +520,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             .or_else(|| from.strip_prefix("cj/"))
             .ok_or_else(|| anyhow::anyhow!("error: --from must be cronjob/<name>"))?;
         let def = resolve_def(&client, "cronjobs").await?;
-        let ns = scope_ns(opts, &def).map(|s| s.to_string());
+        let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
         let cj = client.get(&def.gvr, ns.as_deref(), cj_name).await?;
         let spec = cj
             .pointer("/spec/jobTemplate/spec")
@@ -633,7 +634,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         }
     };
     let def = resolve_def(&client, resource).await?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let created = create_maybe_dry(opts, &client, &def, ns.as_deref(), obj).await?;
     result_line(
         &def,

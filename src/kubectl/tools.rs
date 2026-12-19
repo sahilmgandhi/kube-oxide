@@ -234,7 +234,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: specify a resource name"))?;
-    let ns = scope_ns(opts, &def).map(|s| s.to_string());
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let root = client.get(&def.gvr, ns.as_deref(), &name).await?;
     // Collect candidates via discovery (EndpointSlice, CRDs, ...),
     // not a hardcoded kind list.

@@ -980,6 +980,7 @@ fn canonical_key_for_action(action: &str) -> Option<&'static str> {
 }
 
 /// All bundled skin names.
+#[cfg(test)]
 pub fn bundled_skin_names() -> Vec<&'static str> {
     vec![
         "ayu-dark",

@@ -134,10 +134,11 @@ pub(crate) fn keyword_split<'a>(content: &'a str, keyword: &str) -> Option<&'a s
     }
 }
 
-pub(crate) fn parse_else(
+fn parse_else_depth(
     tokens: &[(bool, String, bool, bool)],
     pos: &mut usize,
     terminator: Option<String>,
+    depth: usize,
 ) -> Vec<Node> {
     let Some(term) = terminator.as_deref() else {
         return Vec::new();
@@ -147,11 +148,21 @@ pub(crate) fn parse_else(
     };
     if let Some(cond) = keyword_split(rest, "if") {
         let cond = cond.to_string();
-        let (then, term2) = parse_nodes(tokens, pos);
-        let els = parse_else(tokens, pos, term2);
+        let (then, term2) = parse_nodes_depth(tokens, pos, depth);
+        if term2.is_none() {
+            return vec![Node::Action(
+                "fail \"unexpected EOF: unclosed if\"".to_string(),
+            )];
+        }
+        let els = parse_else_depth(tokens, pos, term2, depth + 1);
         vec![Node::If { cond, then, els }]
     } else {
-        let (els, _) = parse_nodes(tokens, pos);
+        let (els, terminator) = parse_nodes_depth(tokens, pos, depth);
+        if terminator.is_none() {
+            return vec![Node::Action(
+                "fail \"unexpected EOF: unclosed else\"".to_string(),
+            )];
+        }
         els
     }
 }
@@ -160,6 +171,24 @@ pub(crate) fn parse_nodes(
     tokens: &[(bool, String, bool, bool)],
     pos: &mut usize,
 ) -> (Vec<Node>, Option<String>) {
+    parse_nodes_depth(tokens, pos, 0)
+}
+
+fn parse_nodes_depth(
+    tokens: &[(bool, String, bool, bool)],
+    pos: &mut usize,
+    depth: usize,
+) -> (Vec<Node>, Option<String>) {
+    // Deeply nested blocks recurse in both parser and renderer;
+    // a hostile chart must error, not overflow the stack.
+    if depth > 100 {
+        return (
+            vec![Node::Action(
+                "fail \"template nesting too deep\"".to_string(),
+            )],
+            None,
+        );
+    }
     let mut nodes = Vec::new();
     while *pos < tokens.len() {
         let (is_action, content, _, _) = &tokens[*pos];
@@ -178,8 +207,16 @@ pub(crate) fn parse_nodes(
         if let Some((keyword, expr)) = block {
             let expr = expr.to_string();
             *pos += 1;
-            let (body, terminator) = parse_nodes(tokens, pos);
-            let els = parse_else(tokens, pos, terminator);
+            let (body, terminator) = parse_nodes_depth(tokens, pos, depth + 1);
+            if terminator.is_none() {
+                // Unclosed block: Go templates fail to parse; do
+                // not silently render the partial body.
+                nodes.push(Node::Action(format!(
+                    "fail \"unexpected EOF: unclosed {keyword}\""
+                )));
+                break;
+            }
+            let els = parse_else_depth(tokens, pos, terminator, depth + 1);
             nodes.push(match keyword {
                 "if" => Node::If {
                     cond: expr,
@@ -192,7 +229,13 @@ pub(crate) fn parse_nodes(
         } else if let Some(rest) = keyword_split(content, "define") {
             let name = rest.trim().trim_matches('"').to_string();
             *pos += 1;
-            let (body, _) = parse_nodes(tokens, pos);
+            let (body, terminator) = parse_nodes_depth(tokens, pos, depth + 1);
+            if terminator.is_none() {
+                nodes.push(Node::Action(
+                    "fail \"unexpected EOF: unclosed define\"".to_string(),
+                ));
+                break;
+            }
             nodes.push(Node::Define { name, body });
         } else if let Some(rest) = keyword_split(content, "block") {
             // {{block "name" pipeline}}body{{end}}: define + execute.
@@ -203,7 +246,13 @@ pub(crate) fn parse_nodes(
                 .unwrap_or_default();
             let pipeline = parts.get(1).copied().unwrap_or(".");
             *pos += 1;
-            let (body, _) = parse_nodes(tokens, pos);
+            let (body, terminator) = parse_nodes_depth(tokens, pos, depth + 1);
+            if terminator.is_none() {
+                nodes.push(Node::Action(
+                    "fail \"unexpected EOF: unclosed block\"".to_string(),
+                ));
+                break;
+            }
             nodes.push(Node::Define {
                 name: name.clone(),
                 body,

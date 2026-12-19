@@ -3,8 +3,16 @@
 
 use super::*;
 
+pub(crate) type ScopeStack = Vec<BTreeMap<String, Option<Value>>>;
+
 thread_local! {
     pub(crate) static FLOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; // 1=break 2=continue
+    /// Block scopes (if/with/range bodies): variable name ->
+    /// value before its first declaration in the scope, restored
+    /// on exit so `:=` inside a block does not leak (Go rules),
+    /// while `=` reassignment of outer variables persists.
+    pub(crate) static SCOPES: std::cell::RefCell<Vec<BTreeMap<String, Option<Value>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static VARS: std::cell::RefCell<std::collections::BTreeMap<String, Value>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
@@ -36,6 +44,19 @@ pub(crate) fn declared_var(expr: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Go templates reject references to undeclared variables at
+/// parse time; silently rendering empty hides chart bugs (and
+/// scope leaks). `$`/`$.Field` (root) are always defined.
+pub(crate) fn check_defined_var(atom: &str) -> Result<()> {
+    if atom.starts_with('$') && atom != "$" && !atom.starts_with("$.") {
+        let var = atom.split(['.', '[']).next().unwrap_or(atom);
+        if get_var(var).is_none() {
+            bail!("error: undefined variable {var}");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn get_var(name: &str) -> Option<Value> {
@@ -74,6 +95,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static RENDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SYNTHETIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SAVED_SCOPES: std::cell::RefCell<Vec<ScopeStack>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn ctx_path() -> Option<String> {
@@ -478,7 +501,28 @@ pub(crate) fn propagate_write(dest: &str, value: &Value) {
     }
 }
 
+pub(crate) fn begin_scope() {
+    SCOPES.with(|scopes| scopes.borrow_mut().push(BTreeMap::new()));
+}
+
+pub(crate) fn end_scope() {
+    let scope = SCOPES.with(|scopes| scopes.borrow_mut().pop());
+    if let Some(scope) = scope {
+        for (var, old) in scope {
+            break_var_aliases(&var);
+            restore_var(&var, old);
+        }
+    }
+}
+
 pub(crate) fn declare_var(name: &str, value: Value) {
+    SCOPES.with(|scopes| {
+        if let Some(scope) = scopes.borrow_mut().last_mut()
+            && !scope.contains_key(name)
+        {
+            scope.insert(name.to_string(), get_var(name));
+        }
+    });
     DECLARED.with(|frames| {
         if let Some(frame) = frames.borrow_mut().last_mut() {
             frame.insert(name.to_string());
@@ -590,6 +634,13 @@ pub(crate) fn cleanup_synthetic(name: &Option<String>) {
 /// caller's scope afterwards; define-local declarations are not.
 pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
     DECLARED.with(|frames| frames.borrow_mut().push(Default::default()));
+    // Included templates declare in their own scope stack; the
+    // caller's block scopes must not record their declarations.
+    SAVED_SCOPES.with(|saved| {
+        saved
+            .borrow_mut()
+            .push(SCOPES.with(|scopes| std::mem::take(&mut *scopes.borrow_mut())))
+    });
     let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
     SAVED_FRAMES.with(|frames| frames.borrow_mut().push(saved.keys().cloned().collect()));
     let mark = WRITE_LOG.with(|log| log.borrow().len());
@@ -597,6 +648,11 @@ pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
 }
 
 pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
+    SAVED_SCOPES.with(|saved| {
+        if let Some(scopes) = saved.borrow_mut().pop() {
+            SCOPES.with(|current| *current.borrow_mut() = scopes);
+        }
+    });
     let declared = DECLARED
         .with(|frames| frames.borrow_mut().pop())
         .unwrap_or_default();

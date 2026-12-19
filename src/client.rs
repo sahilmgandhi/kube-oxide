@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cli::Cli;
-use crate::resource::Gvr;
+use crate::resource::{Gvr, encode_segment};
 
 /// Consistent User-Agent for audit-log attribution across all binaries.
 pub fn user_agent() -> String {
@@ -350,7 +350,8 @@ impl KubeClient {
             config.auth_info.client_key = Some(path.clone());
         }
         resolve_exec_auth_once(&mut config)?;
-        let cluster_url = config.cluster_url.to_string();
+        // Display/cache form only: never keep userinfo credentials.
+        let cluster_url = crate::util::strip_url_userinfo(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config).context("building kubernetes client")?;
 
@@ -379,7 +380,7 @@ impl KubeClient {
         Ok(Self {
             client,
             context_name: "test".into(),
-            cluster_url: url.to_string(),
+            cluster_url: crate::util::strip_url_userinfo(url),
             default_namespace: namespace.to_string(),
             kubeconfig_path: None,
         })
@@ -643,7 +644,7 @@ impl KubeClient {
         let path = format!(
             "{}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
             gvr.collection_path(namespace),
-            resource_version
+            url_encode(resource_version)
         );
         let req = Request::builder()
             .method(Method::GET)
@@ -702,10 +703,9 @@ impl KubeClient {
         namespace: Option<&str>,
         selector: &str,
     ) -> Result<Vec<Value>> {
-        let encoded = selector.replace('=', "%3D").replace(',', "%2C");
         self.list_paginated(
             &gvr.collection_path(namespace),
-            &format!("fieldSelector={encoded}"),
+            &format!("fieldSelector={}", url_encode(selector)),
         )
         .await
     }
@@ -716,10 +716,9 @@ impl KubeClient {
         namespace: Option<&str>,
         selector: &str,
     ) -> Result<Vec<Value>> {
-        let encoded = selector.replace('=', "%3D").replace(',', "%2C");
         self.list_paginated(
             &gvr.collection_path(namespace),
-            &format!("labelSelector={encoded}"),
+            &format!("labelSelector={}", url_encode(selector)),
         )
         .await
     }
@@ -754,7 +753,11 @@ impl KubeClient {
             "apiVersion": "policy/v1",
             "metadata": {"name": pod, "namespace": namespace}
         });
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod}/eviction");
+        let path = format!(
+            "/api/v1/namespaces/{}/pods/{}/eviction",
+            encode_segment(namespace),
+            encode_segment(pod)
+        );
         self.request_json(Method::POST, &path, Some(body)).await?;
         Ok(())
     }
@@ -840,10 +843,12 @@ impl KubeClient {
         timestamps: bool,
     ) -> Result<String> {
         let mut path = format!(
-            "/api/v1/namespaces/{namespace}/pods/{pod}/log?tailLines={tail_lines}&timestamps={timestamps}"
+            "/api/v1/namespaces/{}/pods/{}/log?tailLines={tail_lines}&timestamps={timestamps}",
+            encode_segment(namespace),
+            encode_segment(pod)
         );
         if let Some(c) = container {
-            path.push_str(&format!("&container={c}"));
+            path.push_str(&format!("&container={}", url_encode(c)));
         }
         if previous {
             path.push_str("&previous=true");
@@ -876,10 +881,12 @@ impl KubeClient {
         since_seconds: Option<u64>,
     ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
         let mut path = format!(
-            "/api/v1/namespaces/{namespace}/pods/{pod}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}"
+            "/api/v1/namespaces/{}/pods/{}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}",
+            encode_segment(namespace),
+            encode_segment(pod)
         );
         if let Some(c) = container {
-            path.push_str(&format!("&container={c}"));
+            path.push_str(&format!("&container={}", url_encode(c)));
         }
         if let Some(since) = since_seconds {
             path.push_str(&format!("&sinceSeconds={since}"));
@@ -1276,7 +1283,11 @@ impl KubeClient {
                     .map(|r| r.gvr.resource.clone())
                     .collect();
                 for version in versions {
-                    let path = format!("/apis/{name}/{version}");
+                    let path = format!(
+                        "/apis/{}/{}",
+                        encode_segment(name),
+                        encode_segment(&version)
+                    );
                     if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
                         let mut tmp = Vec::new();
                         collect_discovery(&doc, name, &version, &mut tmp);
@@ -1580,13 +1591,16 @@ fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::P
 /// `http::Uri` formats cluster URLs with a trailing `/`, raw
 /// kubeconfig `server:` usually has none (#81) — normalize so the
 /// warm-cache lookup and the writer agree on one identity.
-fn normalize_cluster_url(cluster_url: &str) -> &str {
-    cluster_url.trim_end_matches('/')
+fn normalize_cluster_url(cluster_url: &str) -> String {
+    // Also strip userinfo: the cache file must never persist
+    // credentials embedded in a kubeconfig server URL.
+    crate::util::strip_url_userinfo(cluster_url.trim_end_matches('/'))
 }
 
 fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
     let cluster_url = normalize_cluster_url(cluster_url);
     let host: String = cluster_url
+        .as_str()
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .chars()
@@ -1635,11 +1649,9 @@ fn write_discovery_cache(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Write-then-rename so a concurrent reader never sees a torn file.
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec(&doc)?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    // Atomic private write: predictable tmp names + fs::write
+    // would follow a pre-planted symlink in the cache dir.
+    crate::fsutil::atomic_write_private(path, &serde_json::to_vec(&doc)?)
 }
 
 fn read_discovery_cache(
@@ -1654,7 +1666,8 @@ fn read_discovery_cache(
             .get("cluster")
             .and_then(Value::as_str)
             .map(normalize_cluster_url)
-            != Some(normalize_cluster_url(cluster_url))
+            .as_deref()
+            != Some(normalize_cluster_url(cluster_url).as_str())
         || doc.get("context").and_then(Value::as_str) != Some(context)
     {
         return None;

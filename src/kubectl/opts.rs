@@ -31,6 +31,9 @@ pub struct GlobalOpts {
     pub impersonate_groups: Vec<String>,
     pub token: Option<String>,
     pub insecure: bool,
+    /// `--insecure-skip-tls-verify` was given explicitly (config
+    /// set-cluster must tell `=false` from unset).
+    pub insecure_set: bool,
     pub server: Option<String>,
     pub rest: Vec<String>,
     /// Helm values files in CLI order (-f/--values interleaved).
@@ -139,9 +142,24 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 opts.filename.push(v);
             }
             "--dry-run" => {
-                let value = inline_val.clone().unwrap_or_else(|| "client".into());
+                // pflag string flag: `--dry-run server` consumes the
+                // value; a bare `--dry-run` before a flag/positional
+                // defaults to client (helm-style). Only a recognized
+                // value is consumed, so `--dry-run pod web` keeps
+                // `pod` as the resource type.
+                let value = match &inline_val {
+                    Some(v) => v.clone(),
+                    None => match args.get(i + 1).map(|s| s.as_str()) {
+                        Some(v @ ("client" | "server" | "none" | "true" | "false")) => {
+                            i += 1;
+                            v.to_string()
+                        }
+                        _ => "client".into(),
+                    },
+                };
                 match value.as_str() {
-                    "none" | "false" => {}
+                    // Explicit none/false clears an earlier --dry-run.
+                    "none" | "false" => opts.dry_run = None,
                     "client" | "server" | "true" => opts.dry_run = Some(value),
                     other => {
                         bail!("error: invalid --dry-run value \"{other}\" (client|server|none)")
@@ -168,7 +186,8 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             }
             "--server" | "-s" => opts.server = Some(take(&opts)?),
             "--insecure-skip-tls-verify" => {
-                opts.insecure = parse_bool(&flag, inline_val.as_deref())?
+                opts.insecure = parse_bool(&flag, inline_val.as_deref())?;
+                opts.insecure_set = true;
             }
             "--" => {
                 opts.after_dashdash.extend_from_slice(&args[i + 1..]);
@@ -391,7 +410,7 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
             "current-context" | "get-contexts" | "delete-context" | "rename-context" | "unset" => {
                 NO_FLAGS
             }
-            "use-context" => spec(&["--current"], &[], "", ""),
+            "use-context" => NO_FLAGS,
             "set-context" => spec(&["--current"], &[], "", ""),
             "set-cluster" => spec(
                 &["--embed-certs"],
@@ -595,6 +614,48 @@ fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
         ("--token", opts.token.is_some()),
         ("--server", opts.server.is_some()),
     ];
+    // --dry-run is a per-command flag in kubectl, not a global:
+    // commands that cannot honor it must reject it rather than
+    // silently execute/mutate (exec, cp, config, debug, edit...).
+    if opts.dry_run.is_some() {
+        const DRY_RUN_OK: &[&str] = &[
+            "create",
+            "apply",
+            "delete",
+            "replace",
+            "patch",
+            "scale",
+            "rollout",
+            "set",
+            "expose",
+            "run",
+            "autoscale",
+            "label",
+            "annotate",
+            "cordon",
+            "uncordon",
+            "drain",
+            "taint",
+            "certificate",
+            "kustomize",
+            "helm",
+        ];
+        let sub = opts.rest.first().map(|s| s.as_str()).unwrap_or("");
+        let ignored_sub = (command == "rollout" && matches!(sub, "status" | "history"))
+            || (command == "create" && sub == "token")
+            // Helm subcommands that write local files/config and
+            // ignore --dry-run (repo add, package, pull, create,
+            // dependency update/build) must not silently execute.
+            || (command == "helm"
+                && matches!(
+                    sub,
+                    "repo" | "package" | "pull" | "create" | "plugin" | "registry"
+                        | "dependency" | "dependencies"
+                ));
+        if !DRY_RUN_OK.contains(&command) || ignored_sub {
+            bail!("error: unknown flag: --dry-run for {command}");
+        }
+    }
     // Which globals each non-kubectl surface honors.
     let allowed: &[&str] = match command {
         "krew" => &[],

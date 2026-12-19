@@ -428,6 +428,16 @@ async fn event_loop(
             app.workload_resources = cfg.workload_resources.clone();
             app.palette = cfg.palette;
             runtime.fast_forwards = cfg.fast_forwards.clone();
+            // readOnly must hot-reload too: flipping it in config
+            // is a lockdown action, not a restart-required one.
+            // CLI --write/--readonly still win over config.
+            app.readonly = if runtime.cli.write {
+                false
+            } else if runtime.cli.readonly {
+                true
+            } else {
+                cfg.read_only
+            };
             app.set_toast("config reloaded".into());
         }
         // Pane/window title for multiplexers (tmux, cmux, Rex):
