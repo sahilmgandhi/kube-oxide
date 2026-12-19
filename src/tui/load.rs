@@ -336,14 +336,14 @@ pub(crate) async fn edit_selected(
         }
     }
 
-    if tokio::fs::metadata(&path)
-        .await
-        .is_ok_and(|m| m.len() > 4 * 1024 * 1024)
-    {
-        app.error = Some("edited YAML too large (>4 MiB); no changes applied".into());
+    // Capped, FIFO-safe read: the editor (or anything with write
+    // access to the temp dir) must not swap in a huge file, a
+    // FIFO, or a symlink to /dev/zero between the size check and
+    // the read.
+    let Some(edited) = crate::fsutil::read_text_capped(&path, 4 * 1024 * 1024) else {
+        app.error = Some("edited YAML too large or unreadable (>4 MiB); no changes applied".into());
         return Ok(());
-    }
-    let edited = tokio::fs::read_to_string(&path).await?;
+    };
     drop(dir_guard);
     if edited == yaml {
         app.status = "no changes".into();

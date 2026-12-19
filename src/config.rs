@@ -15,6 +15,11 @@
 
 use std::path::PathBuf;
 
+/// Cap parsed config collections: files are already size-capped,
+/// but tens of thousands of plugins/hotkeys/aliases would be
+/// scanned on every keypress/render.
+const MAX_CONFIG_ENTRIES: usize = 1000;
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub refresh_rate_secs: f64,
@@ -159,20 +164,10 @@ pub fn config_watch_files() -> Vec<PathBuf> {
 /// config/plugins/skin file must not OOM the TUI at startup or
 /// on hot-reload. Oversized files read as absent.
 fn read_config_file(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-    const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-    // Regular files only: a FIFO/device in the config dir would
-    // block startup/hot-reload on open/read.
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let mut text = String::new();
-    file.take(MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() as u64 <= MAX_CONFIG_BYTES).then_some(text)
+    // Regular files only, size-capped, FIFO-safe open: a planted
+    // FIFO/device in the config dir must not block startup or
+    // hot-reload (fsutil::read_bytes_capped).
+    crate::fsutil::read_text_capped(path, 4 * 1024 * 1024)
 }
 
 fn dedup(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -218,6 +213,48 @@ pub fn all_dirs() -> Vec<PathBuf> {
 
 fn first_existing(dirs: &[PathBuf], file: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(file)).find(|p| p.exists())
+}
+
+/// Best-effort `readOnly: true` scan for a config that failed to
+/// parse. Covers the spellings YAML allows for the same setting
+/// (quoted key, space before the colon, flow mapping, trailing
+/// comment, `!!bool` tag) so a syntax error elsewhere cannot
+/// silently drop the lockdown; a commented-out line does not count.
+fn malformed_config_readonly(text: &str) -> bool {
+    for line in text.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(idx) = rest.find("readOnly") {
+            let before_ok = idx == 0
+                || !rest[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+            let after = rest[idx + "readOnly".len()..]
+                .trim_start_matches(['"', '\''])
+                .trim_start();
+            if before_ok && let Some(value) = after.strip_prefix(':') {
+                let value = value.trim_start();
+                let value = value
+                    .strip_prefix("!!bool")
+                    .map(str::trim_start)
+                    .unwrap_or(value)
+                    .trim_start_matches(['"', '\'']);
+                let word: String = value
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if matches!(word.as_str(), "true" | "1" | "yes" | "on") {
+                    return true;
+                }
+            }
+            rest = &rest[idx + "readOnly".len()..];
+        }
+    }
+    false
 }
 
 impl AppConfig {
@@ -335,18 +372,7 @@ impl AppConfig {
         let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sConfigFile>(text) else {
             // Fail closed on readOnly: a syntax error elsewhere in
             // the file must not silently drop a lockdown setting.
-            if text.lines().any(|line| {
-                let line = line.trim();
-                line.strip_prefix("readOnly:").is_some_and(|v| {
-                    matches!(
-                        v.trim()
-                            .trim_matches(|c| c == '"' || c == '\'')
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "true" | "1" | "yes" | "on"
-                    )
-                })
-            }) {
+            if malformed_config_readonly(text) {
                 self.read_only = true;
             }
             return;
@@ -368,10 +394,12 @@ impl AppConfig {
         if let Some(v) = k9s.default_view {
             self.default_view = v;
         }
-        if let Some(list) = k9s.favorite_namespaces {
+        if let Some(mut list) = k9s.favorite_namespaces {
+            list.truncate(MAX_CONFIG_ENTRIES);
             self.favorite_namespaces = list;
         }
-        if let Some(list) = k9s.workloads {
+        if let Some(mut list) = k9s.workloads {
+            list.truncate(MAX_CONFIG_ENTRIES);
             self.workload_resources = list;
         }
         if let Some(v) = k9s.default_namespace {
@@ -429,6 +457,7 @@ pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
         })
         .collect();
     out.sort();
+    out.truncate(MAX_CONFIG_ENTRIES);
     out
 }
 
@@ -556,6 +585,22 @@ k9s:
     }
 
     #[test]
+    fn config_collections_are_capped() {
+        let mut text = String::from("plugins:\n");
+        for i in 0..2000 {
+            text.push_str(&format!(
+                "  p{i}:\n    shortCut: Shift-X\n    command: dive\n"
+            ));
+        }
+        assert_eq!(parse_plugins(&text).len(), MAX_CONFIG_ENTRIES);
+        let mut text = String::from("aliases:\n");
+        for i in 0..2000 {
+            text.push_str(&format!("  a{i}: pods\n"));
+        }
+        assert_eq!(parse_aliases(&text).len(), MAX_CONFIG_ENTRIES);
+    }
+
+    #[test]
     fn parses_aliases() {
         let aliases = parse_aliases("aliases:\n  dp: deployments\n  sec: v1/secrets\n");
         assert_eq!(
@@ -607,6 +652,24 @@ k9s:
         // And a malformed file without readOnly leaves it off.
         let mut cfg = AppConfig::default();
         cfg.apply_yaml("k9s:\n  ui: [unclosed\n");
+        assert!(!cfg.read_only);
+        // Other spellings of the same lockdown must fail closed
+        // too: quoted key, space before colon, flow mapping,
+        // trailing comment, YAML tag.
+        for yaml in [
+            "k9s:\n  \"readOnly\": true\n  ui: [unclosed\n",
+            "k9s:\n  readOnly : true\n  ui: [unclosed\n",
+            "k9s: {readOnly: true, ui: [unclosed}\n",
+            "k9s:\n  readOnly: true # lockdown\n  ui: [unclosed\n",
+            "k9s:\n  readOnly: !!bool true\n  ui: [unclosed\n",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_yaml(yaml);
+            assert!(cfg.read_only, "{yaml}");
+        }
+        // A commented-out readOnly must not lock the TUI.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  # readOnly: true\n  ui: [unclosed\n");
         assert!(!cfg.read_only);
     }
 
@@ -991,6 +1054,7 @@ pub fn parse_plugins(text: &str) -> Vec<Plugin> {
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.truncate(MAX_CONFIG_ENTRIES);
     out
 }
 
@@ -1025,6 +1089,7 @@ pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
         })
         .collect();
     out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.truncate(MAX_CONFIG_ENTRIES);
     out
 }
 
@@ -1048,10 +1113,12 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
     };
     file.into_entries()
         .into_iter()
+        .take(MAX_CONFIG_ENTRIES)
         .map(|(key, spec)| {
             let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
                 .columns
                 .iter()
+                .take(64)
                 .map(|s| {
                     // k9s: `NAME:.metadata.name`, `AGE|R` (modifier).
                     let (head, expr) = match s.split_once(':') {
@@ -1100,6 +1167,7 @@ pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
     };
     file.into_specs()
         .into_iter()
+        .take(MAX_CONFIG_ENTRIES)
         .filter_map(|item| {
             Some(FastForward {
                 namespace: item.namespace.unwrap_or_else(|| "default".to_string()),
@@ -1132,6 +1200,7 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
             }
         }
         out.sort();
+        out.truncate(MAX_CONFIG_ENTRIES);
         return out;
     }
     let entries = match file.key_bindings {
@@ -1156,6 +1225,7 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
         })
         .collect();
     out.sort();
+    out.truncate(MAX_CONFIG_ENTRIES);
     out
 }
 

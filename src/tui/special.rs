@@ -37,7 +37,9 @@ pub(crate) async fn load_special(app: &mut App, runtime: &mut Runtime) {
             let dir = screen_dump_dir(&runtime.cli);
             let mut rows = Vec::new();
             if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
-                while let Ok(Some(entry)) = entries.next_entry().await {
+                while rows.len() < 10_000
+                    && let Ok(Some(entry)) = entries.next_entry().await
+                {
                     rows.push(vec![
                         entry.file_name().to_string_lossy().into_owned(),
                         entry.path().display().to_string(),
@@ -96,6 +98,9 @@ pub(crate) async fn load_special(app: &mut App, runtime: &mut Runtime) {
 }
 
 pub(crate) fn collect_refs(value: &serde_json::Value, rows: &mut Vec<Vec<String>>) {
+    if rows.len() >= 10_000 {
+        return;
+    }
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map {

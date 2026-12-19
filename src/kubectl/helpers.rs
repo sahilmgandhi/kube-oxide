@@ -944,6 +944,152 @@ pub(crate) fn list_value(objects: &[Value]) -> Value {
     })
 }
 
+/// Document for json/yaml output over mixed kinds: the object
+/// itself for a single result, else a v1 List (kubectl get/delete
+/// -f with several objects). managedFields are stripped unless
+/// --show-managed-fields, matching `print_objects`.
+pub(crate) fn mixed_document(opts: &GlobalOpts, objects: &[Value], single: bool) -> Value {
+    let objects: Vec<Value> = if opts.show_managed_fields {
+        objects.to_vec()
+    } else {
+        objects
+            .iter()
+            .map(|obj| {
+                let mut obj = obj.clone();
+                if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    meta.remove("managedFields");
+                }
+                obj
+            })
+            .collect()
+    };
+    if single && objects.len() == 1 {
+        objects.into_iter().next().unwrap()
+    } else {
+        list_value(&objects)
+    }
+}
+
+/// `kind/name` lines for mixed kinds (`-o name`): each object's
+/// own kind, never the first type's.
+pub(crate) fn mixed_name_lines(items: &[(ResourceDef, Value)]) -> Vec<String> {
+    items
+        .iter()
+        .map(|(def, obj)| {
+            format!(
+                "{}/{}",
+                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(obj_name(obj))
+            )
+        })
+        .collect()
+}
+
+/// Print objects of possibly several kinds (get/delete -f,
+/// delete by selector across types). Table/wide output groups by
+/// kind in first-appearance order; every other format is one
+/// document/stream over all objects.
+pub(crate) fn print_objects_mixed(
+    opts: &GlobalOpts,
+    items: &[(ResourceDef, Value)],
+    single: bool,
+) -> Result<()> {
+    if items.is_empty() {
+        // Keep print_objects' empty semantics (empty List for
+        // json/yaml, "No resources found" for tables, nothing
+        // for a named --ignore-not-found miss).
+        let def = ResourceDef {
+            gvr: Gvr::new("", "v1", "pods"),
+            kind: "Pod".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        return print_objects(opts, &def, &[], single);
+    }
+    // List items from the server often omit kind/apiVersion;
+    // kubectl's printer fills them from the mapping.
+    let objects: Vec<Value> = items
+        .iter()
+        .map(|(def, obj)| {
+            let mut obj = obj.clone();
+            if obj.get("kind").is_none() {
+                obj["kind"] = Value::String(def.kind.clone());
+            }
+            if obj.get("apiVersion").is_none() {
+                obj["apiVersion"] = Value::String(if def.gvr.group.is_empty() {
+                    def.gvr.version.clone()
+                } else {
+                    format!("{}/{}", def.gvr.group, def.gvr.version)
+                });
+            }
+            obj
+        })
+        .collect();
+    match opts.output.as_deref() {
+        Some("json") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&mixed_document(opts, &objects, single))?
+            );
+            Ok(())
+        }
+        Some("yaml") => {
+            print!(
+                "{}",
+                crate::yaml::to_string(&mixed_document(opts, &objects, single))?
+            );
+            Ok(())
+        }
+        Some("name") => {
+            for line in mixed_name_lines(items) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        None | Some("wide") => {
+            // Group by GVR+kind, first-appearance order.
+            let mut groups: Vec<(ResourceDef, Vec<Value>)> = Vec::new();
+            for (def, obj) in items {
+                if let Some((_, group)) = groups
+                    .iter_mut()
+                    .find(|(d, _)| d.gvr == def.gvr && d.kind == def.kind)
+                {
+                    group.push(obj.clone());
+                } else {
+                    groups.push((def.clone(), vec![obj.clone()]));
+                }
+            }
+            let multiple = groups.len() > 1;
+            for (i, (def, group)) in groups.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                let mut group = group.clone();
+                sort_objects(opts, &mut group);
+                if multiple && opts.output.is_none() {
+                    // kubectl prefixes NAME with kind/ for
+                    // several types in one invocation.
+                    for obj in &mut group {
+                        if let Some(name) = obj
+                            .pointer_mut("/metadata/name")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            obj["metadata"]["name"] =
+                                Value::String(format!("{}/{name}", def.kind.to_lowercase()));
+                        }
+                    }
+                }
+                print_objects(opts, def, &group, false)?;
+            }
+            Ok(())
+        }
+        // jsonpath/go-template/custom-columns operate on the
+        // objects themselves; the def only feeds name/table.
+        _ => print_objects(opts, &items[0].0, &objects, single),
+    }
+}
+
 pub(crate) fn print_objects(
     opts: &GlobalOpts,
     def: &ResourceDef,
@@ -1455,5 +1601,42 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(scope_ns(&opts, &client, &def), None);
+    }
+
+    #[test]
+    fn mixed_objects_name_and_document() {
+        let pod = ResourceDef {
+            gvr: Gvr::new("", "v1", "pods"),
+            kind: "Pod".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        let svc = ResourceDef {
+            gvr: Gvr::new("", "v1", "services"),
+            kind: "Service".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        let items = vec![
+            (
+                pod,
+                json!({"kind": "Pod", "metadata": {"name": "web", "managedFields": [{}]}}),
+            ),
+            (svc, json!({"kind": "Service", "metadata": {"name": "web"}})),
+        ];
+        assert_eq!(mixed_name_lines(&items), ["pod/web", "service/web"]);
+        let objects: Vec<Value> = items.iter().map(|(_, o)| o.clone()).collect();
+        let doc = mixed_document(&GlobalOpts::default(), &objects, false);
+        assert_eq!(doc["kind"], "List");
+        assert_eq!(doc["items"].as_array().unwrap().len(), 2);
+        // managedFields stripped by default, kept on request.
+        assert!(doc["items"][0]["metadata"].get("managedFields").is_none());
+        let opts = GlobalOpts {
+            show_managed_fields: true,
+            ..Default::default()
+        };
+        let doc = mixed_document(&opts, &objects[..1], true);
+        assert_eq!(doc["kind"], "Pod");
+        assert!(doc["metadata"].get("managedFields").is_some());
     }
 }

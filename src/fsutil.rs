@@ -16,12 +16,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// or simply huge; never read one whole without bound.
 pub(crate) fn read_bytes_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
+    // O_NONBLOCK so a planted FIFO/device cannot block the open
+    // itself (metadata-after-open is too late); the fstat below
+    // then refuses anything that is not a regular file. Symlinks
+    // to regular files still work (kubeconfig/config symlinks).
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > max_bytes {
         return None;
     }
@@ -480,6 +498,32 @@ mod tests {
         let path = a.path().to_path_buf();
         drop(a);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn read_capped_refuses_fifo_without_blocking() {
+        // A planted FIFO where a config/cache/index file is
+        // expected must read as absent, not block on open.
+        let dir = private_temp_dir("kube-oxide-test").unwrap();
+        let fifo = dir.path().join("config.yaml");
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(read_bytes_capped(&fifo, 1024).is_none());
+            assert!(read_text_capped(&fifo, 1024).is_none());
+            // A symlink to a regular file still reads.
+            let real = dir.path().join("real.yaml");
+            std::fs::write(&real, b"k9s: {}\n").unwrap();
+            let link = dir.path().join("link.yaml");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(read_text_capped(&link, 1024).unwrap(), "k9s: {}\n");
+            // Directories read as absent too.
+            assert!(read_bytes_capped(dir.path(), 1024).is_none());
+        }
     }
 
     #[test]

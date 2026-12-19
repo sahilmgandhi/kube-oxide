@@ -33,9 +33,16 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
                         "authorization",
                         "bearer",
                         "keydata",
+                        "accesskey",
+                        "passphrase",
+                        "session",
+                        "cookie",
+                        "signature",
+                        "private",
                     ]
                     .iter()
                     .any(|needle| norm.contains(needle))
+                    || matches!(norm.as_str(), "key" | "cert" | "auth" | "pwd")
                 {
                     *v = Value::String("REDACTED".into());
                 } else if matches!(k.as_str(), "server" | "proxy-url")
@@ -522,12 +529,26 @@ mod redact_tests {
             }}],
             "users": [{"name": "u", "user": {
                 "authorization": "Bearer abc", "credential": "c1",
-                "key-data": "kdata"
+                "key-data": "kdata", "access-key": "ak1",
+                "passphrase": "pp1", "session-cookie": "sc1",
+                "signature": "sig1", "key": "k9", "auth": "a9"
             }}]
         });
         redact_kubeconfig(&mut view);
         let text = view.to_string();
-        for leaked in ["querysecret", "fragsecret", "Bearer abc", "\"c1\"", "kdata"] {
+        for leaked in [
+            "querysecret",
+            "fragsecret",
+            "Bearer abc",
+            "\"c1\"",
+            "kdata",
+            "ak1",
+            "pp1",
+            "sc1",
+            "sig1",
+            "\"k9\"",
+            "\"a9\"",
+        ] {
             assert!(!text.contains(leaked), "leaked {leaked}: {text}");
         }
     }

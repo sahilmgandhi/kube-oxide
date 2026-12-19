@@ -4,10 +4,82 @@
 
 use super::*;
 
+/// `kubectl get -f FILE|- |DIR|URL [-R]`: fetch the objects the
+/// manifest names from the cluster and print them in the
+/// requested format. Namespace: the manifest's own namespace
+/// wins, an explicit `-n` must match it (upstream errors on a
+/// conflict rather than overriding), `-n` applies when the
+/// manifest omits one, else the context namespace/default.
+pub(crate) async fn cmd_get_filename(
+    opts: &GlobalOpts,
+    args: &super::typed::GetArgs,
+) -> Result<()> {
+    if !args.resources.is_empty() {
+        bail!("error: -f/--filename and resource names cannot be specified together");
+    }
+    if opts.watch {
+        bail!("error: --watch cannot be specified with -f/--filename");
+    }
+    // Read/parse the manifest before connecting: a bad file is
+    // a usage error, not masked by a cluster error.
+    let manifests = load_manifests_async(opts).await?;
+    if manifests.is_empty() {
+        bail!("error: no objects passed to get");
+    }
+    let single = manifests.len() == 1;
+    let client = connect(opts).await?;
+    let items = fetch_manifest_objects(&client, opts, &manifests).await?;
+    print_objects_mixed(opts, &items, single)
+}
+
+/// Preflight every manifest object (kind resolves, name present,
+/// namespace conflict) before fetching any, then GET each from
+/// the cluster. Selector/field-selector filter the fetched
+/// objects; --ignore-not-found skips missing ones.
+pub(crate) async fn fetch_manifest_objects(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    manifests: &[Value],
+) -> Result<Vec<(ResourceDef, Value)>> {
+    let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
+    for obj in manifests {
+        let def = def_for_object(client, obj).await?;
+        check_manifest_namespace(opts, &def, obj)?;
+        if obj_name(obj).is_empty() {
+            bail!(
+                "error: {} object has no metadata.name",
+                obj.get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("manifest")
+            );
+        }
+        let ns = object_ns(opts, client, &def, obj);
+        targets.push((def, ns, obj_name(obj).to_string()));
+    }
+    let mut items = Vec::new();
+    for (def, ns, name) in targets {
+        match client.get(&def.gvr, ns.as_deref(), &name).await {
+            Ok(obj) => {
+                if !filter_objects(opts, vec![obj.clone()]).is_empty() {
+                    items.push((def, obj));
+                }
+            }
+            Err(e)
+                if opts.ignore_not_found
+                    && (e.to_string().contains("NotFound") || e.to_string().contains("404")) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(items)
+}
+
 pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Get(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if !opts.filename.is_empty() {
+        return cmd_get_filename(opts, args).await;
+    }
     if args.resources.is_empty() {
         bail!("error: You must specify the type of resource to get.");
     }
@@ -530,6 +602,106 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
     }
 }
 
+/// Headers/rows for `api-resources`: filters (--namespaced,
+/// --api-group, --verbs=all-must-match), ordering (core group
+/// first, then group, then name; --sort-by=name|kind overrides),
+/// and the VERBS column `-o wide` adds upstream. Verbs are
+/// sorted/deduped for display. (Upstream wide also has a
+/// CATEGORIES column; discovery categories are not retained by
+/// the client yet — see README known gaps.)
+pub(crate) fn api_resource_table(
+    discovered: &[crate::client::DiscoveredResource],
+    args: &super::typed::ApiResourcesArgs,
+    sort_by: Option<&str>,
+    wide: bool,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut resources: Vec<&crate::client::DiscoveredResource> = discovered
+        .iter()
+        .filter(|res| {
+            args.namespaced.is_none_or(|want| res.namespaced == want)
+                && args
+                    .api_group
+                    .as_deref()
+                    .is_none_or(|group| res.gvr.group == group)
+                && args
+                    .verbs
+                    .iter()
+                    .all(|verb| res.verbs.iter().any(|v| v == verb))
+        })
+        .collect();
+    match sort_by {
+        Some("name") => resources.sort_by(|a, b| {
+            a.gvr
+                .resource
+                .cmp(&b.gvr.resource)
+                .then_with(|| a.gvr.group.cmp(&b.gvr.group))
+                .then_with(|| a.gvr.version.cmp(&b.gvr.version))
+        }),
+        Some("kind") => resources.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.gvr.resource.cmp(&b.gvr.resource))
+                .then_with(|| a.gvr.group.cmp(&b.gvr.group))
+        }),
+        // kubectl order: core group first, then groups, name within.
+        _ => resources.sort_by(|a, b| {
+            (
+                !a.gvr.group.is_empty(),
+                &a.gvr.group,
+                &a.gvr.resource,
+                &a.gvr.version,
+            )
+                .cmp(&(
+                    !b.gvr.group.is_empty(),
+                    &b.gvr.group,
+                    &b.gvr.resource,
+                    &b.gvr.version,
+                ))
+        }),
+    }
+    let mut seen = std::collections::HashSet::new();
+    resources.retain(|res| {
+        seen.insert((
+            res.gvr.group.clone(),
+            res.gvr.version.clone(),
+            res.gvr.resource.clone(),
+        ))
+    });
+    let mut headers: Vec<String> = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]
+        .iter()
+        .map(|h| h.to_string())
+        .collect();
+    if wide {
+        headers.push("VERBS".into());
+    }
+    let rows = resources
+        .iter()
+        .map(|res| {
+            let mut row = vec![
+                res.gvr.resource.clone(),
+                // Shortnames exactly as discovery returns them
+                // (#75); no synthetic registry fallback.
+                res.shortnames.join(","),
+                if res.gvr.group.is_empty() {
+                    res.gvr.version.clone()
+                } else {
+                    format!("{}/{}", res.gvr.group, res.gvr.version)
+                },
+                if res.namespaced { "true" } else { "false" }.into(),
+                res.kind.clone(),
+            ];
+            if wide {
+                let mut verbs = res.verbs.clone();
+                verbs.sort();
+                verbs.dedup();
+                row.push(verbs.join(","));
+            }
+            row
+        })
+        .collect();
+    (headers, rows)
+}
+
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
     // Aggregated discovery + disk cache (#54); --cached=false
     // forces a refetch, like kubectl.
@@ -538,7 +710,7 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
     };
     let use_cache = args.cached;
     // #75: warm cache must not invoke exec auth plugin
-    let discovered = match use_cache
+    let mut discovered = match use_cache
         .then(|| crate::client::cached_discovery(&make_cli(opts)))
         .flatten()
     {
@@ -550,83 +722,40 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
                 .await?
         }
     };
-    let registry_defs = registry();
-    // Shortnames come from discovery (core events -> ev, CRD
-    // shortNames, ...). The built-in registry is only a fallback
-    // for servers that omit shortNames.
-    // #75: shortnames exactly as server returns; no synthetic fallback
-    let shortnames_for = |_gvr: &Gvr, discovered: &[String]| -> String { discovered.join(",") };
-    let mut rows: Vec<Vec<String>> = discovered
-        .iter()
-        .map(|res| {
-            vec![
-                res.gvr.resource.clone(),
-                shortnames_for(&res.gvr, &res.shortnames),
-                if res.gvr.group.is_empty() {
-                    res.gvr.version.clone()
-                } else {
-                    format!("{}/{}", res.gvr.group, res.gvr.version)
-                },
-                if res.namespaced { "true" } else { "false" }.into(),
-                res.kind.clone(),
-            ]
-        })
-        .collect();
-    if rows.is_empty() {
-        rows = registry_defs
-            .iter()
-            .map(|def| {
-                vec![
-                    def.gvr.resource.clone(),
-                    shortnames_for(&def.gvr, &[]),
-                    if def.gvr.group.is_empty() {
-                        def.gvr.version.clone()
-                    } else {
-                        format!("{}/{}", def.gvr.group, def.gvr.version)
-                    },
-                    if def.namespaced { "true" } else { "false" }.into(),
-                    def.kind.clone(),
-                ]
+    if discovered.is_empty() {
+        // Server returned nothing usable: built-in registry as a
+        // last resort (verbs/shortnames unknown, hence empty).
+        discovered = registry()
+            .into_iter()
+            .map(|def| crate::client::DiscoveredResource {
+                gvr: def.gvr,
+                namespaced: def.namespaced,
+                kind: def.kind,
+                shortnames: Vec::new(),
+                verbs: Vec::new(),
             })
             .collect();
     }
-    // kubectl order: core group first, then groups, name within.
-    rows.sort_by(|a, b| {
-        let group_of = |row: &Vec<String>| {
-            if row[2].contains('/') {
-                row[2].clone()
-            } else {
-                String::new()
-            }
-        };
-        group_of(a)
-            .cmp(&group_of(b))
-            .then_with(|| a[0].cmp(&b[0]))
-            .then_with(|| a[2].cmp(&b[2]))
-    });
-    rows.dedup();
+    let wide = opts.output.as_deref() == Some("wide");
+    let (headers, rows) = api_resource_table(&discovered, args, opts.sort_by.as_deref(), wide);
     if opts.output.as_deref() == Some("name") {
         for row in &rows {
             // kubectl -o name: plural.group for grouped resources.
             let api = &row[2];
             match api.split_once('/') {
-                Some((group, _)) => println!("{}.{}", row[0], group),
-                None => println!("{}", row[0]),
+                Some((group, _)) => {
+                    println!(
+                        "{}.{}",
+                        crate::ui::clean_text(&row[0]),
+                        crate::ui::clean_text(group)
+                    )
+                }
+                None => println!("{}", crate::ui::clean_text(&row[0])),
             }
         }
         return Ok(());
     }
-    print_table(
-        &[
-            "NAME".into(),
-            "SHORTNAMES".into(),
-            "APIVERSION".into(),
-            "NAMESPACED".into(),
-            "KIND".into(),
-        ],
-        &rows,
-        opts.no_headers,
-    );
+    print_table(&headers, &rows, opts.no_headers);
     Ok(())
 }
 
@@ -1372,5 +1501,205 @@ mod tests {
         assert!(yaml.contains("gitVersion:"), "{yaml}");
         let with_server = version_value(Some(json!({"gitVersion": "v1.30.0"})));
         assert_eq!(with_server["serverVersion"]["gitVersion"], "v1.30.0");
+    }
+
+    fn discovered(
+        group: &str,
+        version: &str,
+        resource: &str,
+        kind: &str,
+        namespaced: bool,
+        verbs: &[&str],
+    ) -> crate::client::DiscoveredResource {
+        crate::client::DiscoveredResource {
+            gvr: Gvr::new(group, version, resource),
+            namespaced,
+            kind: kind.into(),
+            shortnames: vec![],
+            verbs: verbs.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn api_resources_wide_verbs_and_filters() {
+        let all = vec![
+            discovered(
+                "apps",
+                "v1",
+                "deployments",
+                "Deployment",
+                true,
+                &["watch", "get", "list", "get"],
+            ),
+            discovered("", "v1", "pods", "Pod", true, &["get", "list", "watch"]),
+            discovered("", "v1", "nodes", "Node", false, &["get", "list"]),
+            discovered(
+                "apps",
+                "v1",
+                "daemonsets",
+                "DaemonSet",
+                true,
+                &["get", "list"],
+            ),
+        ];
+        let args = |rest: &[&str]| {
+            let opts = parse_args_for(
+                "api-resources",
+                &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let super::typed::TypedCommand::ApiResources(args) = opts.typed else {
+                unreachable!()
+            };
+            args
+        };
+        // Wide adds VERBS (sorted, deduped); core group first.
+        let (headers, rows) = api_resource_table(&all, &args(&["-o", "wide"]), None, true);
+        assert_eq!(
+            headers,
+            [
+                "NAME",
+                "SHORTNAMES",
+                "APIVERSION",
+                "NAMESPACED",
+                "KIND",
+                "VERBS"
+            ]
+        );
+        assert_eq!(rows[0][0], "nodes");
+        assert_eq!(rows[1][0], "pods");
+        assert_eq!(rows[2][0], "daemonsets");
+        assert_eq!(rows[3][5], "get,list,watch");
+        // Filters: namespaced=false, api-group, verbs all-match.
+        let (_, rows) = api_resource_table(&all, &args(&["--namespaced=false"]), None, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], "nodes");
+        let (_, rows) = api_resource_table(&all, &args(&["--api-group=apps"]), None, false);
+        assert_eq!(rows.len(), 2);
+        let (_, rows) = api_resource_table(&all, &args(&["--verbs=list,watch"]), None, false);
+        assert_eq!(
+            rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+            ["pods", "deployments"]
+        );
+        // --sort-by=name|kind.
+        let (_, rows) = api_resource_table(&all, &args(&[]), Some("name"), false);
+        assert_eq!(rows[0][0], "daemonsets");
+        let (_, rows) = api_resource_table(&all, &args(&[]), Some("kind"), false);
+        assert_eq!(rows[0][4], "DaemonSet");
+    }
+
+    #[tokio::test]
+    async fn get_filename_fetches_manifest_objects_from_cluster() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let (status, body) = if path.contains("/configmaps/cm1") {
+                        (
+                            "200 OK",
+                            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                                   "metadata": {"name": "cm1", "namespace": "prod",
+                                                "labels": {"app": "web"}},
+                                   "data": {"live": "yes"}}),
+                        )
+                    } else if path.contains("/services/svc") {
+                        (
+                            "200 OK",
+                            json!({"apiVersion": "v1", "kind": "Service",
+                                   "metadata": {"name": "svc", "namespace": "ctxns"}}),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            json!({"kind": "Status", "reason": "NotFound",
+                                   "message": "not found"}),
+                        )
+                    };
+                    let body = body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let client = KubeClient::from_url(&format!("http://{addr}"), "ctxns").unwrap();
+        // Multi-doc incl. manifest namespace (prod), no namespace
+        // (context ctxns), and a missing object skipped via
+        // --ignore-not-found. Live object wins over manifest data.
+        let manifests = vec![
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                   "metadata": {"name": "cm1", "namespace": "prod"}}),
+            json!({"apiVersion": "v1", "kind": "Service",
+                   "metadata": {"name": "svc"}}),
+            json!({"apiVersion": "v1", "kind": "Pod",
+                   "metadata": {"name": "ghost", "namespace": "prod"}}),
+        ];
+        let opts = GlobalOpts {
+            ignore_not_found: true,
+            ..Default::default()
+        };
+        let items = fetch_manifest_objects(&client, &opts, &manifests)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].1["data"]["live"], "yes");
+        assert_eq!(items[1].0.kind, "Service");
+        let seen = paths.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|p| p == "/api/v1/namespaces/prod/configmaps/cm1"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|p| p == "/api/v1/namespaces/ctxns/services/svc"),
+            "{seen:?}"
+        );
+        // -n conflicting with the manifest namespace errors
+        // before any fetch (upstream), it does not override.
+        let before = paths.lock().unwrap().len();
+        let opts = GlobalOpts {
+            namespace: Some("staging".into()),
+            ..Default::default()
+        };
+        assert!(
+            fetch_manifest_objects(&client, &opts, &manifests[..1])
+                .await
+                .is_err()
+        );
+        assert_eq!(paths.lock().unwrap().len(), before);
+        // -n matching / filling in is accepted; selector filters.
+        let opts = GlobalOpts {
+            namespace: Some("prod".into()),
+            selector: Some("app=db".into()),
+            ..Default::default()
+        };
+        let items = fetch_manifest_objects(&client, &opts, &manifests[..1])
+            .await
+            .unwrap();
+        assert!(items.is_empty());
+        // Nameless manifest object is a preflight error.
+        let bad = vec![json!({"apiVersion": "v1", "kind": "Pod", "metadata": {}})];
+        assert!(
+            fetch_manifest_objects(&client, &GlobalOpts::default(), &bad)
+                .await
+                .is_err()
+        );
     }
 }

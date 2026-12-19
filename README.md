@@ -30,12 +30,15 @@ Known gaps: Helm three-way merge on upgrade (existing objects are
 replaced wholesale, so out-of-band edits are not preserved);
 template integers do not distinguish Go `int` literals from
 `int64` values (`typeOf 1` reports `int64`, Helm reports `int`);
-`helm verify` needs a `gpg` binary for the signature check, and
-installed Helm plugins cannot be invoked as `helm <plugin>`;
+`helm verify` needs a `gpg` binary for the signature check;
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization
-is wired in release.sh but untested without a cert.
+is wired in release.sh but untested without a cert. kubectl gaps:
+`describe -f`, `get -k`/`delete -k`, `get -f --watch`, `-f` glob
+patterns, `delete --cascade/--wait/--timeout`, and
+`api-resources --categories` / `-o json|yaml` (wide shows VERBS
+but not CATEGORIES).
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 

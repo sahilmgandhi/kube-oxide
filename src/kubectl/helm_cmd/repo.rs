@@ -358,11 +358,29 @@ pub(crate) fn repo_url_allows_http(url: &str) -> bool {
 }
 
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
+    fetch_text_auth(url, None).await
+}
+
+/// `fetch_text` with optional Basic credentials (dependency
+/// `--username/--password` or repositories.yaml creds).
+/// `get_follow` strips Authorization on cross-origin redirects,
+/// so credentials never follow to another host.
+pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) -> Result<String> {
     // An https repo must not redirect-downgrade to http (#65); an
     // explicitly http repo stays http-capable.
+    let authorization = auth.map(|(username, password)| {
+        format!(
+            "Basic {}",
+            base64_encode(format!("{username}:{password}").as_bytes())
+        )
+    });
+    let headers: Vec<(&str, &str)> = authorization
+        .as_deref()
+        .map(|value| vec![("Authorization", value)])
+        .unwrap_or_default();
     let response = crate::http_client::get_follow(
         url,
-        &[],
+        &headers,
         &crate::http_client::Options {
             max_bytes: 64 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(30),

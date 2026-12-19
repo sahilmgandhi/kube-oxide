@@ -91,11 +91,64 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     );
     let sub = opts.typed.helm().subcommand().to_string();
     let mut args: Vec<String> = opts.typed.helm().args().to_vec();
+    // Plugin dispatch: a non-builtin first word is an installed
+    // plugin (`helm <plugin> [args...]`, args verbatim from raw
+    // argv — the typed layer maps unknown words to template).
+    // Builtins shadow plugins of the same name. Unknown words
+    // keep the subcommand-listing error.
+    if let Some(raw_sub) = opts.rest.first().map(|s| s.as_str())
+        && !HELM_BUILTIN_SUBCOMMANDS.contains(&raw_sub)
+        && !raw_sub.starts_with('-')
+    {
+        let namespace = opts
+            .namespace
+            .clone()
+            .unwrap_or_else(|| context_namespace(opts).unwrap_or_else(|| "default".into()));
+        return match find_plugin(&helm_plugins_dir(), raw_sub) {
+            Some((meta, dir)) => {
+                let code = run_plugin(&meta, &dir, &opts.rest[1..], &namespace)?;
+                if code != 0 {
+                    // Propagate the plugin's exit code exactly.
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            None => {
+                let plugins = list_plugins(&helm_plugins_dir());
+                let plugin_list = if plugins.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; installed plugins: {}",
+                        plugins
+                            .iter()
+                            .map(|(meta, _)| meta.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                bail!(
+                    "error: unknown helm subcommand \"{raw_sub}\" (template, lint, show, \
+                     install, upgrade, uninstall, list, history, status, get, rollback, \
+                     repo, search, package, pull, create, env, dependency, test, registry, \
+                     plugin, verify, completion, help){plugin_list}"
+                )
+            }
+        };
+    }
     if sub == "registry" {
         // Typed positionals do not know `-u` takes a value, so
         // `registry login HOST -u alice` counted alice as a
         // positional. Rebuild from raw argv for this subcommand.
-        const VALUE_FLAGS: &[&str] = &["--username", "-u", "--password", "-p"];
+        const VALUE_FLAGS: &[&str] = &[
+            "--username",
+            "-u",
+            "--password",
+            "-p",
+            "--ca-file",
+            "--cert-file",
+            "--key-file",
+        ];
         let mut cleaned = Vec::new();
         let mut iter = opts.rest.iter().skip(1);
         while let Some(arg) = iter.next() {
@@ -184,6 +237,21 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             println!(
                 "helm-oxide: Rust port of Helm (compatible subset)\n\nCommands:\n  template, lint, show, install, upgrade, uninstall, list, history,\n  status, get, rollback, repo, search, package, version, env,\n  create, pull, dependency, test, registry, plugin, verify,\n  completion, help"
             );
+            let plugins = list_plugins(&helm_plugins_dir());
+            if !plugins.is_empty() {
+                println!("\nPlugins:");
+                for (meta, _) in &plugins {
+                    println!(
+                        "  {}{}",
+                        meta.name,
+                        if meta.description.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" - {}", crate::ui::clean_text(&meta.description))
+                        }
+                    );
+                }
+            }
             Ok(())
         }
         "completion" => {
@@ -214,6 +282,54 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
+/// Local-input validation that must precede fetching a remote
+/// chart: a bad values file / `--set` / `--output-dir` / show
+/// target is a usage error and must not be masked by (or wait
+/// on) a network fetch.
+fn validate_template_inputs(opts: &GlobalOpts, sub: &str, args: &[String]) -> Result<()> {
+    if sub == "show" {
+        let what = if args.len() > 1 {
+            args[0].as_str()
+        } else {
+            "chart"
+        };
+        if !matches!(what, "chart" | "values" | "readme" | "crds" | "all") {
+            bail!("Error: unknown command \"{what}\" for \"helm show\"");
+        }
+        return Ok(());
+    }
+    helm_values_precheck(opts)?;
+    if let Some(dir) = opts.typed.helm().output_dir() {
+        // The dir is created at write time; here only refuse a
+        // target that can never be a directory.
+        let mut ancestor = std::path::Path::new(&dir);
+        loop {
+            match std::fs::metadata(ancestor) {
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        bail!("Error: --output-dir {dir} is not a directory");
+                    }
+                    break;
+                }
+                Err(_) => match ancestor.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent,
+                    _ => break,
+                },
+            }
+        }
+    }
+    if opts
+        .typed
+        .helm()
+        .show_only()
+        .iter()
+        .any(|path| path.trim().is_empty())
+    {
+        bail!("Error: --show-only requires a template path");
+    }
+    Ok(())
+}
+
 pub(crate) async fn helm_cmd_template(
     opts: &GlobalOpts,
     sub: &str,
@@ -222,6 +338,7 @@ pub(crate) async fn helm_cmd_template(
 ) -> Result<()> {
     let namespace = namespace.to_string();
     let chart_path = args.last().cloned().unwrap_or_default();
+    validate_template_inputs(opts, sub, args)?;
     let chart = helm_load_chart_ref(&chart_path, opts).await?;
     if sub == "show" {
         let what = if args.len() > 1 {
@@ -552,6 +669,9 @@ pub(crate) async fn helm_cmd_install(
     } else {
         bail!("error: helm {sub} requires RELEASE CHART");
     };
+    // Same fail-fast as template: bad local values input errors
+    // before a remote chart is fetched.
+    helm_values_precheck(opts)?;
     let chart = helm_load_chart_ref(&chart_path, opts).await?;
     // `--dry-run=client` renders offline: no kubeconfig needed
     // (lookup returns {}, like `helm template`). A real

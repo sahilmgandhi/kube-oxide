@@ -329,6 +329,22 @@ impl From<&GlobalOpts> for NoCommonArgs {
 fn b(o: &GlobalOpts, aliases: &[&str]) -> bool {
     aliases.iter().any(|a| o.has(a))
 }
+/// Optional bool flag: None when never given (api-resources
+/// --namespaced distinguishes unset=all from =true/=false).
+fn ob(o: &GlobalOpts, name: &str) -> Option<bool> {
+    let mut result = None;
+    for a in &o.rest {
+        if a == name {
+            result = Some(true);
+        } else if let Some(v) = a.strip_prefix(&format!("{name}=")) {
+            result = Some(!matches!(
+                v,
+                "false" | "False" | "FALSE" | "f" | "F" | "0" | "no"
+            ));
+        }
+    }
+    result
+}
 fn v(o: &GlobalOpts, aliases: &[&str]) -> Option<String> {
     // pflag semantics: the last occurrence in argv order wins,
     // regardless of which alias spelled it.
@@ -397,16 +413,29 @@ macro_rules! typed_args {
 // ---- kubectl read commands ----
 
 typed_args!(GetArgs, "kubectl-oxide get", CommonArgs, |o| {
-    /// TYPE [NAME...] positionals.
+    /// TYPE [NAME...] positionals (empty for `get -f FILE`).
     resources: Vec<String> = pos(o),
+    #[arg(short = 'R', long)]
+    recursive: bool = b(o, &["--recursive", "-R"]),
 });
 typed_args!(DescribeArgs, "kubectl-oxide describe", CommonArgs, |o| {
     args: Vec<String> = pos(o),
 });
 typed_args!(ApiResourcesArgs, "kubectl-oxide api-resources", CommonArgs, |o| {
-    /// Discovery cache use; `--cached=false|0|no` disables it.
+    /// Discovery cache use; `--cached=false` disables it.
     #[arg(long)]
-    cached: bool = !o.rest.iter().any(|a| matches!(a.as_str(), "--cached=false" | "--cached=0" | "--cached=no")),
+    cached: bool = ob(o, "--cached").unwrap_or(true),
+    /// --namespaced[=true|false]: unset lists both scopes.
+    #[arg(long)]
+    namespaced: Option<bool> = ob(o, "--namespaced"),
+    #[arg(long = "api-group")]
+    api_group: Option<String> = v(o, &["--api-group"]),
+    /// --verbs list,get (repeatable): all must be supported.
+    #[arg(long)]
+    verbs: Vec<String> = vs(o, "--verbs")
+        .iter()
+        .flat_map(|v| v.split(',').map(str::to_string).collect::<Vec<_>>())
+        .collect(),
     args: Vec<String> = pos(o),
 });
 typed_args!(ApiVersionsArgs, "kubectl-oxide api-versions", CommonArgs, |o| {
@@ -601,6 +630,8 @@ typed_args!(DeleteArgs, "kubectl-oxide delete", CommonArgs, |o| {
     force: bool = b(o, &["--force"]),
     #[arg(long = "grace-period")]
     grace_period: Option<String> = v(o, &["--grace-period"]),
+    #[arg(short = 'R', long)]
+    recursive: bool = b(o, &["--recursive", "-R"]),
     resources: Vec<String> = pos(o),
 });
 typed_args!(ReplaceArgs, "kubectl-oxide replace", CommonArgs, |o| {
@@ -2143,10 +2174,13 @@ impl TypedCommand {
         }
     }
 
-    /// `-R/--recursive` (apply; shared load_manifests helper).
+    /// `-R/--recursive` (apply/get/delete -f DIR; shared
+    /// load_manifests helper).
     pub fn recursive(&self) -> bool {
         match self {
             Self::Apply(a) => a.recursive,
+            Self::Get(a) => a.recursive,
+            Self::Delete(a) => a.recursive,
             Self::Explain(a) => a.recursive,
             _ => false,
         }

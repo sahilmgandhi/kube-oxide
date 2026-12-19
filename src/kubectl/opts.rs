@@ -61,6 +61,20 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        // Helm plugin dispatch (`helm <plugin> [args...]`): once
+        // a non-builtin first word is seen, every remaining arg
+        // belongs to the plugin verbatim (flags included, like
+        // upstream DisableFlagParsing) — global-flag parsing
+        // must not eat e.g. the plugin's own `-f`/`-n`.
+        if command == "helm"
+            && let Some(first) = opts.rest.first()
+            && !super::HELM_BUILTIN_SUBCOMMANDS.contains(&first.as_str())
+            && !first.starts_with('-')
+        {
+            opts.rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
         let (flag, inline_val) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") || (f.starts_with('-') && f.len() == 2) => {
                 (f.to_string(), Some(v.to_string()))
@@ -360,9 +374,16 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
     let sub2 = rest.get(1).map(|s| s.as_str()).unwrap_or("");
     Ok(match command {
         // Read commands: globals only, plus their own switches.
-        "get" | "describe" | "events" | "api-versions" | "cluster-info" | "cordon" | "uncordon"
+        "describe" | "events" | "api-versions" | "cluster-info" | "cordon" | "uncordon"
         | "completion" | "kustomize" | "edit" | "diff" | "tree" | "plugin" => NO_FLAGS,
-        "api-resources" => spec(&["--cached"], &[], "", ""),
+        // get -f DIR -R: process the -f directory recursively.
+        "get" => spec(&["--recursive"], &[], "R", ""),
+        "api-resources" => spec(
+            &["--cached", "--namespaced"],
+            &["--api-group", "--verbs"],
+            "",
+            "",
+        ),
         "version" => spec(&["--client"], &[], "", ""),
         "top" => spec(&["--containers"], &[], "", ""),
         "explain" => spec(&["--recursive"], &[], "", ""),
@@ -415,7 +436,12 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
             "R",
             "k",
         ),
-        "delete" => spec(&["--all", "--force"], &["--grace-period"], "", ""),
+        "delete" => spec(
+            &["--all", "--force", "--recursive"],
+            &["--grace-period"],
+            "R",
+            "",
+        ),
         "replace" => spec(&["--force"], &[], "", ""),
         "patch" => spec(&[], &["--patch", "--type"], "", "p"),
         "scale" => spec(&[], &["--replicas"], "", ""),
@@ -622,20 +648,35 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "d",
             ),
             "create" | "env" | "version" | "completion" | "help" => NO_FLAGS,
-            "dependency" | "dependencies" => {
-                if !matches!(sub2, "list" | "update" | "build") {
-                    bail!("error: unknown helm dependency subcommand \"{sub2}\"");
-                }
-                NO_FLAGS
-            }
+            "dependency" | "dependencies" => match sub2 {
+                "list" => NO_FLAGS,
+                "update" | "build" => spec(
+                    &["--skip-refresh", "--verify"],
+                    &["--username", "--password", "--keyring"],
+                    "",
+                    "",
+                ),
+                _ => bail!("error: unknown helm dependency subcommand \"{sub2}\""),
+            },
             "registry" => match sub2 {
                 "login" => spec(
-                    &["--password-stdin", "--plain-http"],
-                    &["--username", "--password"],
+                    &["--password-stdin", "--plain-http", "--insecure"],
+                    &[
+                        "--username",
+                        "--password",
+                        "--ca-file",
+                        "--cert-file",
+                        "--key-file",
+                    ],
                     "",
                     "up",
                 ),
-                "logout" => NO_FLAGS,
+                "logout" => spec(
+                    &["--insecure"],
+                    &["--ca-file", "--cert-file", "--key-file"],
+                    "",
+                    "",
+                ),
                 other => {
                     bail!("error: unknown helm registry subcommand \"{other}\" (login|logout)")
                 }
@@ -758,6 +799,14 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
             if pos.is_empty() && opts.filename.is_empty() {
                 bail!("error: You must specify the type of resource to {command}.");
             }
+            if command == "get" && !pos.is_empty() && !opts.filename.is_empty() {
+                // Upstream: get (-f FILENAME | TYPE [NAME...]).
+                // Mixing them must not silently ignore the file.
+                bail!("error: -f/--filename and resource names cannot be specified together");
+            }
+            if command == "get" && !opts.filename.is_empty() && opts.watch {
+                bail!("error: --watch cannot be specified with -f/--filename");
+            }
             for arg in &pos {
                 // TYPE, TYPE/NAME, TYPE,TYPE or NAME: empty
                 // segments (pod/, /web, pod,,svc) are usage errors.
@@ -778,7 +827,25 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
                 int_flag("--port", 1, 65535)?;
             }
         }
-        "api-resources" => at_most(0)?,
+        "api-resources" => {
+            at_most(0)?;
+            if let Some(sort_by) = &opts.sort_by
+                && !matches!(sort_by.as_str(), "name" | "kind")
+            {
+                bail!("error: invalid --sort-by value \"{sort_by}\" (name|kind)");
+            }
+            if flag("--api-group").as_deref() == Some("") {
+                bail!("error: flag --api-group needs a value");
+            }
+            for verbs in opts.flag_all("--verbs") {
+                if verbs
+                    .split(',')
+                    .any(|v| v.is_empty() || !v.chars().all(|c| c.is_ascii_lowercase()))
+                {
+                    bail!("error: invalid --verbs value \"{verbs}\"");
+                }
+            }
+        }
         "top" => {
             // top pods|nodes [NAME]
             if let Some(what) = pos.first()
@@ -887,6 +954,9 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
             int_flag("--grace-period", 0, i64::MAX)?;
             if !opts.filename.is_empty() {
                 at_most(0)?;
+                if opts.has("--all") {
+                    bail!("error: --all and -f/--filename cannot be specified together");
+                }
             } else if pos.is_empty() {
                 bail!("error: You must specify the type of resource to delete.");
             }
@@ -1366,9 +1436,9 @@ fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
         "create" | "apply" | "replace" | "patch" | "scale" | "set" | "expose" | "run"
         | "autoscale" | "label" | "annotate" | "edit" | "cordon" | "uncordon" | "taint"
         | "certificate" => matches!(output, "json" | "yaml" | "name"),
-        // delete prints kind/name only; -o json/yaml would need
-        // the deleted object, which we do not fetch.
-        "delete" => output == "name",
+        // delete prints the deleted object(s): every generic
+        // format except wide (upstream has no wide for delete).
+        "delete" => output != "wide",
         "rollout" => {
             matches!(sub, "restart" | "pause" | "resume" | "undo")
                 && matches!(output, "json" | "yaml" | "name")
@@ -1698,6 +1768,17 @@ pub(crate) fn validate_flags(command: &str, opts: &GlobalOpts) -> Result<()> {
     // Unknown commands go to kubectl plugin discovery; their flags
     // belong to the plugin, not us.
     if !KNOWN_COMMANDS.contains(&command) {
+        return Ok(());
+    }
+    // Helm plugin dispatch: a non-builtin first word may be an
+    // installed plugin; its flags belong to the plugin (the
+    // dispatch in cmd_helm errors listing subcommands when no
+    // such plugin exists).
+    if command == "helm"
+        && let Some(first) = opts.rest.first()
+        && !super::HELM_BUILTIN_SUBCOMMANDS.contains(&first.as_str())
+        && !first.starts_with('-')
+    {
         return Ok(());
     }
     validate_globals(command, opts)?;
@@ -2056,7 +2137,8 @@ mod tests {
             ("describe", &["pod", "-o", "json"][..]),
             ("config", &["view", "-o", "wide"][..]),
             ("config", &["get-contexts", "-o", "json"][..]),
-            ("delete", &["pod/web", "-o", "json"][..]),
+            ("delete", &["pod/web", "-o", "wide"][..]),
+            ("delete", &["pod/web", "-o", "bogus"][..]),
             ("capacity", &["-o", "yaml"][..]),
         ] {
             assert!(parse(cmd, args).is_err(), "{cmd} {args:?}");
@@ -2109,6 +2191,73 @@ mod tests {
             ("top", &["pods", "web-abc"][..]),
         ] {
             assert!(parse(cmd, args).is_ok(), "{cmd} {args:?}");
+        }
+    }
+
+    #[test]
+    fn get_filename_delete_output_and_api_resources_flags_parse() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        // get -f: file, stdin, directory+recursive, URL; no
+        // positional type mixed in (upstream: -f | TYPE).
+        for args in [
+            &["-f", "pod.yaml"][..],
+            &["-f", "-"][..],
+            &["-f", "dir/", "-R"][..],
+            &["--filename=https://example.com/pod.yaml", "-o", "json"][..],
+            &["-f", "a.yaml", "-f", "b.yaml", "-n", "prod"][..],
+        ] {
+            assert!(parse("get", args).is_ok(), "get {args:?}");
+        }
+        assert!(parse("get", &["pods", "-f", "pod.yaml"]).is_err());
+        assert!(parse("get", &["-f", "pod.yaml", "-w"]).is_err());
+        // delete -o: object formats, but not wide (upstream).
+        for fmt in [
+            "name",
+            "json",
+            "yaml",
+            "jsonpath={.metadata.name}",
+            "go-template={{.metadata.name}}",
+            "custom-columns=NAME:.metadata.name",
+        ] {
+            assert!(
+                parse("delete", &["pod/web", "-o", fmt]).is_ok(),
+                "delete -o {fmt}"
+            );
+            assert!(
+                parse("delete", &["-f", "pod.yaml", "-o", fmt, "-R"]).is_ok(),
+                "delete -f -o {fmt}"
+            );
+        }
+        assert!(parse("delete", &["pod/web", "-o", "wide"]).is_err());
+        // api-resources filters.
+        for args in [
+            &["-o", "wide"][..],
+            &["-o", "name", "--namespaced=false"][..],
+            &["--namespaced"][..],
+            &["--api-group=apps"][..],
+            &["--api-group", "apps", "--verbs=list,get"][..],
+            &["--verbs", "list", "--verbs=get", "--sort-by=kind"][..],
+            &["--sort-by=name", "--cached=false"][..],
+        ] {
+            assert!(
+                parse("api-resources", args).is_ok(),
+                "api-resources {args:?}"
+            );
+        }
+        for args in [
+            &["--sort-by=banana"][..],
+            &["--verbs="][..],
+            &["--verbs=list,,get"][..],
+            &["--api-group="][..],
+            &["--namespaced=banana"][..],
+            &["extra"][..],
+        ] {
+            assert!(
+                parse("api-resources", args).is_err(),
+                "api-resources {args:?}"
+            );
         }
     }
 }

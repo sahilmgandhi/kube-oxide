@@ -20,6 +20,20 @@ pub(crate) fn parse_stern_since(v: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("error: invalid --since value: {v}"))
 }
 
+/// Cap stern fan-out: one log stream (and, in follow mode, one
+/// connection + task) per matched container, so a broad query
+/// over a huge cluster must not exhaust fds/tasks.
+const MAX_STERN_STREAMS: usize = 512;
+
+fn check_stern_match_count(matched: usize) -> Result<()> {
+    if matched > MAX_STERN_STREAMS {
+        bail!(
+            "error: stern query matches {matched} containers (max {MAX_STERN_STREAMS}); narrow the query or selector"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     // stern: tail logs from all pods matching a regex query/selector.
     // Follows by default like upstream; --no-follow to exit after tail.
@@ -139,6 +153,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     if matched.is_empty() {
         bail!("error: no pods match");
     }
+    check_stern_match_count(matched.len())?;
     if follow {
         let mut handles = Vec::new();
         for (i, (pod_ns, name, container)) in matched.into_iter().enumerate() {
@@ -612,7 +627,10 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         _ => unreachable!("dispatch"),
     };
     if let Some(arg) = invalid_flag {
-        bail!("error: unknown flag {arg} for {tool}");
+        bail!(
+            "error: unknown flag {} for {tool}",
+            crate::ui::clean_text(&arg)
+        );
     }
     if positional.len() > 1 {
         bail!("error: expected at most one argument");
@@ -655,15 +673,24 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                     return save_kubeconfig(&path, &config);
                 }
             }
-            bail!("error: context \"{current}\" not found in kubeconfig")
+            bail!(
+                "error: context \"{}\" not found in kubeconfig",
+                crate::ui::clean_text(&current)
+            )
         };
         if unset {
             set_namespace(None)?;
-            println!("Namespace unset for context \"{current}\".");
+            println!(
+                "Namespace unset for context \"{}\".",
+                crate::ui::clean_text(&current)
+            );
             return Ok(());
         }
         if current_flag {
-            println!("{}", current_ns.as_deref().unwrap_or("default"));
+            println!(
+                "{}",
+                crate::ui::clean_text(current_ns.as_deref().unwrap_or("default"))
+            );
             return Ok(());
         }
         if let Some(ns) = positional.first() {
@@ -678,13 +705,18 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
             client
                 .get(&Gvr::new("", "v1", "namespaces"), None, &ns)
                 .await
-                .map_err(|_| anyhow::anyhow!("error: namespace \"{ns}\" not found"))?;
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "error: namespace \"{}\" not found",
+                        crate::ui::clean_text(&ns)
+                    )
+                })?;
             let prev = current_ns.as_deref().unwrap_or("default");
             if prev != ns {
                 write_previous(opts, "namespace", prev);
             }
             set_namespace(Some(&ns))?;
-            println!("Active namespace is \"{ns}\".");
+            println!("Active namespace is \"{}\".", crate::ui::clean_text(&ns));
             return Ok(());
         }
         let client = connect(opts).await?;
@@ -716,11 +748,18 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                         map.remove("current-context");
                     }
                     save_kubeconfig(&path, &config)?;
-                    println!("Deleted context {name} from {path}");
+                    println!(
+                        "Deleted context {} from {}",
+                        crate::ui::clean_text(name),
+                        crate::ui::clean_text(&path)
+                    );
                 }
             }
             if !removed {
-                bail!("error: no context exists with the name: \"{name}\"");
+                bail!(
+                    "error: no context exists with the name: \"{}\"",
+                    crate::ui::clean_text(name)
+                );
             }
         }
         return Ok(());
@@ -740,7 +779,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
     let (contexts, current) = merged_contexts(opts)?;
     if current_flag {
         match &current {
-            Some(name) => println!("{name}"),
+            Some(name) => println!("{}", crate::ui::clean_text(name)),
             None => bail!("error: no current-context set"),
         }
         return Ok(());
@@ -755,7 +794,10 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 .iter()
                 .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(new))
             {
-                bail!("error: context \"{new}\" already exists");
+                bail!(
+                    "error: context \"{}\" already exists",
+                    crate::ui::clean_text(new)
+                );
             }
             let mut renamed = false;
             for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
@@ -778,9 +820,16 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 }
             }
             if !renamed {
-                bail!("error: no context exists with the name: \"{old}\"");
+                bail!(
+                    "error: no context exists with the name: \"{}\"",
+                    crate::ui::clean_text(old)
+                );
             }
-            println!("Context \"{old}\" renamed to \"{new}\".");
+            println!(
+                "Context \"{}\" renamed to \"{}\".",
+                crate::ui::clean_text(old),
+                crate::ui::clean_text(new)
+            );
             return Ok(());
         }
         let target = if arg == "-" {
@@ -793,7 +842,10 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
             .iter()
             .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(target.as_str()))
         {
-            bail!("error: no context exists with the name: \"{target}\"");
+            bail!(
+                "error: no context exists with the name: \"{}\"",
+                crate::ui::clean_text(&target)
+            );
         }
         if let Some(prev) = &current
             && prev != &target
@@ -809,12 +861,17 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         let mut config = load_kubeconfig(&first)?;
         config["current-context"] = Value::String(target.clone());
         save_kubeconfig(&first, &config)?;
-        println!("Switched to context \"{target}\".");
+        println!(
+            "Switched to context \"{}\".",
+            crate::ui::clean_text(&target)
+        );
         return Ok(());
     }
     for entry in &contexts {
-        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if Some(name) == current.as_deref() {
+        let raw_name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        // Kubeconfig-controlled: strip terminal escapes/bidi.
+        let name = crate::ui::clean_text(raw_name);
+        if Some(raw_name) == current.as_deref() {
             if opts.color {
                 println!("\x1b[32m* {name}\x1b[0m");
             } else {
@@ -830,14 +887,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
 /// Pinned = digest reference, or a tag after the last path segment
 /// (so `localhost:5000/app` with no tag is unpinned, `app:1.2` is pinned).
 pub(crate) fn image_is_pinned(image: &str) -> bool {
-    if image.contains('@') {
-        return true;
-    }
-    let last_segment = image.rsplit('/').next().unwrap_or(image);
-    match last_segment.rsplit_once(':') {
-        Some((_, tag)) => !tag.is_empty() && tag != "latest",
-        None => false,
-    }
+    crate::util::image_is_pinned(image)
 }
 
 pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
@@ -1126,6 +1176,8 @@ mod tests {
         assert_eq!(parse_stern_since("90").unwrap(), 90);
         assert!(parse_stern_since("18446744073709551615d").is_err());
         assert!(parse_stern_since("banana").is_err());
+        assert!(check_stern_match_count(MAX_STERN_STREAMS).is_ok());
+        assert!(check_stern_match_count(MAX_STERN_STREAMS + 1).is_err());
     }
 
     #[test]

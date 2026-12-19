@@ -1122,9 +1122,27 @@ pub(crate) fn extract_cp_tar(
     base: &str,
 ) -> Result<()> {
     let mut archive = tar::Archive::new(data);
+    let mut members = 0usize;
+    let mut total_bytes = 0u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        members += 1;
+        total_bytes = total_bytes.saturating_add(entry.header().size().unwrap_or(0));
+        // Member/depth/total caps: a hostile pod's tarball must
+        // not exhaust inodes, stack (copy_dir recursion), or disk
+        // beyond the download cap.
+        if members > 100_000 || total_bytes > MAX_CP_DOWNLOAD_BYTES {
+            bail!(
+                "error: refusing oversized tar download ({members} members, {total_bytes} bytes)"
+            );
+        }
         let path = entry.path()?.into_owned();
+        if path.components().count() > 128 {
+            bail!(
+                "error: refusing too-deep tar member {}",
+                crate::ui::clean_text(&path.display().to_string())
+            );
+        }
         let mut components = path
             .components()
             .filter(|c| !matches!(c, std::path::Component::CurDir));
@@ -1828,6 +1846,17 @@ mod tests {
                 extract_cp_tar(tar.as_slice(), &dir, "file").is_err(),
                 "{name}"
             );
+        }
+        // Too-deep member paths are refused (copy_dir recursion).
+        {
+            let deep = format!("file/{}leaf", "a/".repeat(150));
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, &deep, &b"x"[..]).unwrap();
+            let tar = builder.into_inner().unwrap();
+            assert!(extract_cp_tar(tar.as_slice(), &dir, "file").is_err());
         }
         // Placement: file-over-directory errors instead of
         // recursively deleting the directory; dir-over-dir merges.

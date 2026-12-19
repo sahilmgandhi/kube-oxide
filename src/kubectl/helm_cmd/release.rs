@@ -182,55 +182,119 @@ pub(crate) fn parse_values_overlay(file: &str, text: &str) -> Result<Value> {
     }
 }
 
-pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
-    let mut values = json!({});
-    let empty = crate::kubectl::typed::HelmChartArgs::default();
-    let chart = opts.typed.helm().chart().unwrap_or(&empty);
-    // -f/--values in CLI order (later files win).
-    let files = if chart.values.is_empty() {
+/// `-f/--values` files in CLI order (later files win).
+fn user_values_files(
+    opts: &GlobalOpts,
+    chart: &crate::kubectl::typed::HelmChartArgs,
+) -> Vec<String> {
+    if chart.values.is_empty() {
         chart
             .values_flag
             .iter()
             .cloned()
             .chain(opts.filename.iter().cloned())
-            .collect::<Vec<_>>()
+            .collect()
     } else {
         chart.values.clone()
-    };
-    for file in files {
+    }
+}
+
+/// Split one `--set`-family argument into validated
+/// (key, value) pairs. A pair without `=` (or with an empty
+/// key) used to be silently dropped, rendering with default
+/// values the user thought they had overridden.
+fn validated_set_pairs(flag: &str, pair: &str) -> Result<Vec<(String, String)>> {
+    split_set_pairs(pair)
+        .into_iter()
+        .map(|item| match item.split_once('=') {
+            Some((key, value)) if !key.trim().is_empty() => {
+                Ok((key.to_string(), value.to_string()))
+            }
+            _ => bail!("Error: {flag}: expected key=value, got {item:?}"),
+        })
+        .collect()
+}
+
+fn is_stdin_path(file: &str) -> bool {
+    file == "-" || file == "/dev/stdin" || file.starts_with("/dev/fd/")
+}
+
+/// Validate user values inputs (files exist and parse, `--set`
+/// pairs well-formed, `--set-json` parses, `--set-file` files
+/// readable) without needing the chart, so template/install
+/// can fail on bad local input before fetching a remote chart.
+/// Stdin-backed files are skipped: reading them here would
+/// consume them before the real values load.
+pub(crate) fn helm_values_precheck(opts: &GlobalOpts) -> Result<()> {
+    let empty = crate::kubectl::typed::HelmChartArgs::default();
+    let chart = opts.typed.helm().chart().unwrap_or(&empty);
+    for file in user_values_files(opts, chart) {
+        if is_stdin_path(&file) {
+            continue;
+        }
+        let text = read_user_text_capped(&file)?;
+        parse_values_overlay(&file, &text)?;
+    }
+    for (flag, pairs) in [
+        ("--set", &chart.set),
+        ("--set-string", &chart.set_string),
+        ("--set-literal", &chart.set_literal),
+    ] {
+        for pair in pairs {
+            validated_set_pairs(flag, pair)?;
+        }
+    }
+    for pair in &chart.set_json {
+        for (_, value) in validated_set_pairs("--set-json", pair)? {
+            let _: Value = serde_json::from_str(&value)
+                .map_err(|_| anyhow::anyhow!("Error: --set-json: invalid JSON value"))?;
+        }
+    }
+    for pair in &chart.set_file {
+        for (_, file) in validated_set_pairs("--set-file", pair)? {
+            if !is_stdin_path(&file) {
+                read_user_text_capped(&file)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
+    let mut values = json!({});
+    let empty = crate::kubectl::typed::HelmChartArgs::default();
+    let chart = opts.typed.helm().chart().unwrap_or(&empty);
+    for file in user_values_files(opts, chart) {
         let text = read_user_text_capped(&file)?;
         let overlay = parse_values_overlay(&file, &text)?;
         values = crate::helm::merge_values(&values, &overlay);
     }
     for pair in &chart.set {
-        for item in split_set_pairs(pair) {
-            if let Some((key, value)) = item.split_once('=') {
-                crate::helm::set_value_parsed(&mut values, key, parse_set_value(value));
-            }
+        for (key, value) in validated_set_pairs("--set", pair)? {
+            crate::helm::set_value_parsed(&mut values, &key, parse_set_value(&value));
         }
     }
-    for pair in chart.set_string.iter().chain(chart.set_literal.iter()) {
-        for item in split_set_pairs(pair) {
-            if let Some((key, value)) = item.split_once('=') {
-                crate::helm::set_value_parsed(&mut values, key, Value::String(value.into()));
+    for (flag, pairs) in [
+        ("--set-string", &chart.set_string),
+        ("--set-literal", &chart.set_literal),
+    ] {
+        for pair in pairs {
+            for (key, value) in validated_set_pairs(flag, pair)? {
+                crate::helm::set_value_parsed(&mut values, &key, Value::String(value));
             }
         }
     }
     for pair in &chart.set_json {
-        for item in split_set_pairs(pair) {
-            if let Some((key, value)) = item.split_once('=') {
-                let parsed: Value = serde_json::from_str(value)
-                    .map_err(|_| anyhow::anyhow!("Error: --set-json: invalid JSON value"))?;
-                crate::helm::set_value_parsed(&mut values, key, parsed);
-            }
+        for (key, value) in validated_set_pairs("--set-json", pair)? {
+            let parsed: Value = serde_json::from_str(&value)
+                .map_err(|_| anyhow::anyhow!("Error: --set-json: invalid JSON value"))?;
+            crate::helm::set_value_parsed(&mut values, &key, parsed);
         }
     }
     for pair in &chart.set_file {
-        for item in split_set_pairs(pair) {
-            if let Some((key, file)) = item.split_once('=') {
-                let content = read_user_text_capped(file)?;
-                crate::helm::set_value_parsed(&mut values, key, Value::String(content));
-            }
+        for (key, file) in validated_set_pairs("--set-file", pair)? {
+            let content = read_user_text_capped(&file)?;
+            crate::helm::set_value_parsed(&mut values, &key, Value::String(content));
         }
     }
     Ok(values)

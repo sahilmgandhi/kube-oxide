@@ -17,6 +17,17 @@ fn clean(text: &str) -> String {
     crate::ui::clean_text(text)
 }
 
+/// Cap describe output: a huge CR/spec/label set must not build
+/// an unbounded line vector for the TUI/agent/terminal.
+fn cap_lines(mut lines: Vec<String>) -> Vec<String> {
+    const MAX_DESCRIBE_LINES: usize = 20_000;
+    if lines.len() > MAX_DESCRIBE_LINES {
+        lines.truncate(MAX_DESCRIBE_LINES);
+        lines.push("... describe output truncated".into());
+    }
+    lines
+}
+
 /// String field or "" (the shape every describe layout reads).
 fn str_field<'a>(obj: &'a Value, key: &str) -> &'a str {
     obj.get(key).and_then(Value::as_str).unwrap_or("")
@@ -83,7 +94,7 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
             }
         }
     }
-    lines
+    cap_lines(lines)
 }
 
 pub(crate) fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&Value>) {
@@ -91,7 +102,7 @@ pub(crate) fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&
         lines.push(String::new());
         lines.push(format!("{title}:"));
         let yaml = crate::yaml::to_string(value).unwrap_or_default();
-        for line in yaml.lines() {
+        for line in yaml.lines().take(20_000) {
             lines.push(format!("  {}", clean(line)));
         }
     }
@@ -190,7 +201,7 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
         }
         _ => {}
     }
-    lines
+    cap_lines(lines)
 }
 
 pub(crate) fn kv_lines(pairs: &[(String, String)], width: usize) -> Vec<String> {
@@ -358,7 +369,7 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
             ));
         }
     }
-    lines
+    cap_lines(lines)
 }
 
 /// Conditions table shared by the deployment/pod/node kubectl
@@ -390,7 +401,7 @@ pub(crate) fn condition_lines(obj: &Value, type_width: usize, with_reason: bool)
             lines.push(format!("  {ty:<type_width$}{status}"));
         }
     }
-    lines
+    cap_lines(lines)
 }
 
 /// TUI/agent event block appended after a describe: blank line,
@@ -416,7 +427,7 @@ pub(crate) fn event_lines(events: &[Value]) -> Vec<String> {
             clean(message)
         ));
     }
-    lines
+    cap_lines(lines)
 }
 
 /// kubectl-describe event table (Type/Reason/Age/From/Message),
@@ -445,7 +456,7 @@ pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> 
             clean(str_field(event, "message")),
         ));
     }
-    lines
+    cap_lines(lines)
 }
 
 #[cfg(test)]
@@ -502,6 +513,17 @@ mod tests {
             "  Type                        Status"
         );
         assert!(condition_lines(&json!({}), 15, true).is_empty());
+    }
+
+    #[test]
+    fn describe_lines_are_capped() {
+        let (def, mut obj) = pod();
+        let labels: serde_json::Map<String, Value> =
+            (0..30_000).map(|i| (format!("k{i}"), json!("v"))).collect();
+        obj["metadata"]["labels"] = Value::Object(labels);
+        let lines = describe_lines(&def, &obj);
+        assert!(lines.len() <= 20_001, "{}", lines.len());
+        assert!(lines.last().unwrap().contains("truncated"));
     }
 
     #[test]

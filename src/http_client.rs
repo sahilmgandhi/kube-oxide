@@ -70,11 +70,59 @@ impl Default for Options {
     }
 }
 
+/// Per-request TLS overrides (`helm registry login --insecure /
+/// --ca-file / --cert-file / --key-file`). Kept out of `Options`
+/// so existing callers' struct literals do not change; pass via
+/// `get_with_tls`. PEM bytes are validated by
+/// `validate_tls_options` before any network use, and the key
+/// material is never logged or included in errors.
+#[derive(Clone, Default)]
+pub(crate) struct TlsOptions {
+    /// Skip server certificate verification (upstream
+    /// `--insecure`): the connection is still encrypted, but the
+    /// peer is unauthenticated.
+    pub(crate) insecure: bool,
+    /// PEM CA bundle replacing the system roots (upstream
+    /// `--ca-file` sets a custom root pool).
+    pub(crate) ca_pem: Option<Vec<u8>>,
+    /// PEM client certificate chain for mTLS (`--cert-file`).
+    pub(crate) cert_pem: Option<Vec<u8>>,
+    /// PEM client private key for mTLS (`--key-file`).
+    pub(crate) key_pem: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for TlsOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsOptions")
+            .field("insecure", &self.insecure)
+            .field("ca_pem", &self.ca_pem.as_ref().map(|_| "<pem>"))
+            .field("cert_pem", &self.cert_pem.as_ref().map(|_| "<pem>"))
+            .field("key_pem", &self.key_pem.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl TlsOptions {
+    pub(crate) fn is_default(&self) -> bool {
+        !self.insecure && self.ca_pem.is_none() && self.cert_pem.is_none() && self.key_pem.is_none()
+    }
+}
+
 /// One GET, redirects NOT followed (OCI handles 3xx itself so
 /// credentials are never forwarded to a redirect target).
 pub(crate) async fn get(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+    get_with_tls(url, headers, opts, None).await
+}
+
+/// `get` with per-request TLS overrides (registry login).
+pub(crate) async fn get_with_tls(
+    url: &str,
+    headers: &[(&str, &str)],
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+) -> Result<Response> {
     let redacted = crate::util::redact_url(url);
-    tokio::time::timeout(opts.timeout, get_inner(url, headers, opts))
+    tokio::time::timeout(opts.timeout, get_inner(url, headers, opts, tls))
         .await
         .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
 }
@@ -112,7 +160,7 @@ pub(crate) async fn get_follow(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let resp = get_inner(&current, &refs, &hop_opts).await?;
+            let resp = get_inner(&current, &refs, &hop_opts, None).await?;
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
             }
@@ -633,6 +681,190 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
         .map_err(|e| anyhow::anyhow!("Error: TLS setup: {e}"))
 }
 
+/// Extract DER bodies of PEM blocks with one of `labels`.
+/// Hand-rolled (no pemfile dependency): strict base64 via
+/// `util::base64_decode`, block count/size capped by the
+/// caller's file-size cap. Error messages name the expected
+/// label only, never file contents (key material).
+fn pem_blocks(pem: &[u8], labels: &[&str], what: &str) -> Result<Vec<Vec<u8>>> {
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| anyhow::anyhow!("Error: {what} file is not valid PEM (not UTF-8)"))?;
+    if text.contains("ENCRYPTED PRIVATE KEY") || text.contains("Proc-Type: 4,ENCRYPTED") {
+        bail!("Error: {what} file is encrypted; an unencrypted PEM is required");
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let after = &rest[start + "-----BEGIN ".len()..];
+        let Some(label_end) = after.find("-----") else {
+            bail!("Error: {what} file is not valid PEM");
+        };
+        let label = after[..label_end].trim();
+        let body = &after[label_end + "-----".len()..];
+        let end_marker = format!("-----END {label}-----");
+        let Some(end) = body.find(&end_marker) else {
+            bail!("Error: {what} file is not valid PEM (unterminated {label} block)");
+        };
+        if labels.contains(&label) {
+            // Legacy PEM headers (Key: Value lines before the
+            // base64) are not part of the DER body.
+            let encoded: String = body[..end]
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.contains(':'))
+                .collect();
+            let der = crate::util::base64_decode(&encoded)
+                .filter(|der| !der.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Error: {what} file has invalid base64"))?;
+            out.push(der);
+            if out.len() > 64 {
+                bail!("Error: {what} file has too many PEM blocks");
+            }
+        }
+        rest = &body[end + end_marker.len()..];
+    }
+    if out.is_empty() {
+        bail!(
+            "Error: {what} file contains no {} PEM block",
+            labels.join(" / ")
+        );
+    }
+    Ok(out)
+}
+
+/// `--insecure` verifier: accepts any server certificate but
+/// still checks the handshake signatures with the provider's
+/// algorithms (rustls' documented dangerous-verifier shape), so
+/// the peer must at least hold the key for the cert it presents.
+#[derive(Debug)]
+struct InsecureVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Build (and thereby validate) the client config for `tls`.
+/// Callers run this before any network I/O so a bad CA/cert/key
+/// file fails fast with a clear error.
+pub(crate) fn validate_tls_options(tls: &TlsOptions) -> Result<()> {
+    tls_config_for(Some(tls)).map(|_| ())
+}
+
+fn tls_config_for(tls: Option<&TlsOptions>) -> Result<Arc<rustls::ClientConfig>> {
+    let Some(tls) = tls.filter(|tls| !tls.is_default()) else {
+        return tls_config();
+    };
+    crate::crypto::install_crypto_provider()
+        .map_err(|e| anyhow::anyhow!("Error: TLS setup: {e}"))?;
+    let provider = crate::crypto::crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("Error: TLS setup: {e}"))?;
+    // A given CA file is parsed/validated even when --insecure
+    // makes it unused, so a bad file fails fast either way.
+    let ca_certs = match &tls.ca_pem {
+        Some(ca_pem) => Some(pem_blocks(ca_pem, &["CERTIFICATE"], "--ca-file")?),
+        None => None,
+    };
+    let builder = if tls.insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureVerifier(provider)))
+    } else if let Some(ca_certs) = ca_certs {
+        // Upstream --ca-file installs a custom root pool
+        // (replacing system roots for this connection).
+        let mut roots = rustls::RootCertStore::empty();
+        for der in ca_certs {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der))
+                .map_err(|_| anyhow::anyhow!("Error: --ca-file contains an invalid certificate"))?;
+        }
+        if roots.is_empty() {
+            bail!("Error: --ca-file contains no usable CA certificates");
+        }
+        builder.with_root_certificates(roots)
+    } else {
+        // mTLS without a custom CA: system roots, as default.
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            bail!("Error: TLS setup: no system root certificates found");
+        }
+        builder.with_root_certificates(roots)
+    };
+    let mut config = match (&tls.cert_pem, &tls.key_pem) {
+        (Some(cert_pem), Some(key_pem)) => {
+            let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+                pem_blocks(cert_pem, &["CERTIFICATE"], "--cert-file")?
+                    .into_iter()
+                    .map(rustls::pki_types::CertificateDer::from)
+                    .collect();
+            let keys = pem_blocks(
+                key_pem,
+                &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"],
+                "--key-file",
+            )?;
+            if keys.len() != 1 {
+                bail!("Error: --key-file must contain exactly one private key");
+            }
+            let key = rustls::pki_types::PrivateKeyDer::try_from(keys.into_iter().next().unwrap())
+                .map_err(|_| anyhow::anyhow!("Error: --key-file is not a supported private key"))?;
+            builder.with_client_auth_cert(chain, key).map_err(|_| {
+                anyhow::anyhow!(
+                    "Error: --cert-file/--key-file do not form a usable client credential"
+                )
+            })?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => bail!("Error: --cert-file and --key-file must be given together"),
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
 /// Vet a host against the private-DNS block: literal internal
 /// hosts are refused, and every DNS answer must be public.
 /// Runs even when a proxy is configured — otherwise the proxy
@@ -759,7 +991,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+async fn get_inner(
+    url: &str,
+    headers: &[(&str, &str)],
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+) -> Result<Response> {
     let redacted = crate::util::redact_url(url);
     let parsed = parse_url(url, opts.allow_http)?;
     for (name, value) in headers {
@@ -827,7 +1064,7 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
         .map_err(|e| anyhow::anyhow!("Error: building request for {redacted}: {e}"))?;
 
     let response = if parsed.https {
-        let connector = tokio_rustls::TlsConnector::from(tls_config()?);
+        let connector = tokio_rustls::TlsConnector::from(tls_config_for(tls)?);
         let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
             .map_err(|_| anyhow::anyhow!("Error: invalid TLS server name: {}", parsed.host))?;
         let tls = connector
@@ -1080,6 +1317,122 @@ mod tests {
             let parsed = parse_url(url, false).unwrap();
             assert!(vet_private_dns(&parsed).await.is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn tls_options_validation() {
+        // Garbage CA / unpaired cert-key / encrypted key fail
+        // before any network use, without echoing contents.
+        let bad_ca = TlsOptions {
+            ca_pem: Some(b"not a pem".to_vec()),
+            ..Default::default()
+        };
+        assert!(validate_tls_options(&bad_ca).is_err());
+        let unpaired = TlsOptions {
+            cert_pem: Some(
+                b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_vec(),
+            ),
+            ..Default::default()
+        };
+        let err = validate_tls_options(&unpaired).unwrap_err().to_string();
+        assert!(err.contains("together"), "{err}");
+        let encrypted = TlsOptions {
+            cert_pem: Some(b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".to_vec()),
+            key_pem: Some(
+                b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA==\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                    .to_vec(),
+            ),
+            ..Default::default()
+        };
+        assert!(
+            validate_tls_options(&encrypted)
+                .unwrap_err()
+                .to_string()
+                .contains("encrypted")
+        );
+        assert!(
+            validate_tls_options(&TlsOptions {
+                insecure: true,
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        // Debug never carries key material.
+        let debug = format!("{:?}", encrypted);
+        assert!(!debug.contains("AA=="), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn tls_custom_ca_insecure_and_mtls() {
+        // Self-signed server cert for 127.0.0.1: default roots
+        // refuse it, --ca-file (the cert itself) and --insecure
+        // accept it, and a client cert/key pair validates.
+        crate::crypto::install_crypto_provider().unwrap();
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_pem = cert.pem().into_bytes();
+        let key_pem = key_pair.serialize_pem().into_bytes();
+
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(crate::crypto::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+                    rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Three connections: default (handshake fails),
+            // ca-file, insecure.
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        let mut buf = [0u8; 4096];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let url = format!("https://127.0.0.1:{port}/v2/");
+        let opts = Options {
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        assert!(get(&url, &[], &opts).await.is_err());
+        let ca = TlsOptions {
+            ca_pem: Some(cert_pem.clone()),
+            ..Default::default()
+        };
+        let resp = get_with_tls(&url, &[], &opts, Some(&ca)).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let insecure_mtls = TlsOptions {
+            insecure: true,
+            cert_pem: Some(cert_pem),
+            key_pem: Some(key_pem),
+            ..Default::default()
+        };
+        validate_tls_options(&insecure_mtls).unwrap();
+        let resp = get_with_tls(&url, &[], &opts, Some(&insecure_mtls))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        server.abort();
     }
 
     #[test]

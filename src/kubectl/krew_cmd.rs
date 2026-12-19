@@ -12,17 +12,24 @@ pub(crate) fn collect_glob(
     out: &mut Vec<std::path::PathBuf>,
 ) {
     let parts: Vec<&str> = pattern.split('/').collect();
-    fn walk(dir: &std::path::Path, parts: &[&str], out: &mut Vec<std::path::PathBuf>) {
+    fn walk(
+        dir: &std::path::Path,
+        parts: &[&str],
+        out: &mut Vec<std::path::PathBuf>,
+        visited: &mut usize,
+    ) {
         // Bound the walk: a hostile pattern (`*/*/*/...`) over a
-        // branching archive must not explode matches or recursion.
-        if parts.is_empty() || parts.len() > 32 || out.len() >= 100_000 {
+        // branching archive must not explode matches, recursion,
+        // or directory scanning.
+        if parts.is_empty() || parts.len() > 32 || out.len() >= 100_000 || *visited >= 1_000_000 {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if out.len() >= 100_000 {
+            *visited += 1;
+            if out.len() >= 100_000 || *visited >= 1_000_000 {
                 return;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -34,39 +41,40 @@ pub(crate) fn collect_glob(
                     .map(|t| t.is_dir() && !t.is_symlink())
                     .unwrap_or(false)
                 {
-                    walk(&entry.path(), &parts[1..], out);
+                    walk(&entry.path(), &parts[1..], out, visited);
                 }
             }
         }
     }
-    walk(dir, &parts, out);
+    walk(dir, &parts, out, &mut 0);
 }
 
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    // DP table is pattern x text; cap both so a hostile manifest
-    // pattern cannot force a huge allocation.
+    // DP is pattern x text; cap both so a hostile manifest
+    // pattern cannot force a huge allocation or scan.
     if pattern.len() > 1024 || text.len() > 4096 {
         return false;
     }
     // `*` matches any run, `?` one char; multiple stars allowed
-    // (e.g. `*_linux_*` in files: mappings). DP, so a hostile
-    // pattern cannot backtrack exponentially.
+    // (e.g. `*_linux_*` in files: mappings). Two-row DP, so a
+    // hostile pattern cannot backtrack exponentially and each
+    // call allocates O(text), not O(pattern x text).
     let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
-    let mut dp = vec![vec![false; text.len() + 1]; pattern.len() + 1];
-    dp[0][0] = true;
+    let mut prev = vec![false; text.len() + 1];
+    let mut cur = vec![false; text.len() + 1];
+    prev[0] = true;
     for i in 1..=pattern.len() {
-        dp[i][0] = pattern[i - 1] == b'*' && dp[i - 1][0];
-    }
-    for i in 1..=pattern.len() {
+        cur[0] = pattern[i - 1] == b'*' && prev[0];
         for j in 1..=text.len() {
-            dp[i][j] = match pattern[i - 1] {
-                b'*' => dp[i - 1][j] || dp[i][j - 1],
-                b'?' => dp[i - 1][j - 1],
-                c => c == text[j - 1] && dp[i - 1][j - 1],
+            cur[j] = match pattern[i - 1] {
+                b'*' => prev[j] || cur[j - 1],
+                b'?' => prev[j - 1],
+                c => c == text[j - 1] && prev[j - 1],
             };
         }
+        std::mem::swap(&mut prev, &mut cur);
     }
-    dp[pattern.len()][text.len()]
+    prev[text.len()]
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -387,6 +395,12 @@ mod tests {
         ));
         assert!(glob_match("*_linux_*", "tool_linux_amd64"));
         assert!(!glob_match(&"*".repeat(5000), "tool"));
+        assert!(glob_match("", ""));
+        assert!(glob_match("***", "anything"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(!glob_match("*a*b*", "ba"));
+        assert!(glob_match("*a*b*", "xaybz"));
     }
 
     #[test]

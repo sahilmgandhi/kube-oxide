@@ -725,7 +725,67 @@ fn write_chart_lock(
     Ok(())
 }
 
-async fn fetch_chart_bytes(url: &str) -> Result<Vec<u8>> {
+/// `dependency update/build` flags (upstream Helm v3):
+/// repository credentials, index-cache refresh control, and
+/// provenance verification.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DepOpts {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub skip_refresh: bool,
+    pub verify: bool,
+    pub keyring: Option<std::path::PathBuf>,
+}
+
+impl DepOpts {
+    fn flag_auth(&self) -> Option<(String, String)> {
+        match (&self.username, &self.password) {
+            (Some(username), Some(password)) => Some((username.clone(), password.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Parse dependency flags from raw argv; validates the
+/// username/password pairing and keyring existence up front.
+pub(crate) fn parse_dependency_opts(rest: &[String]) -> Result<DepOpts> {
+    let username = rest_flag(rest, &["--username"]);
+    let password = rest_flag(rest, &["--password"]);
+    if username.is_some() != password.is_some() {
+        bail!("Error: --username and --password must be given together");
+    }
+    let keyring = resolve_keyring(rest_flag(rest, &["--keyring"]).as_deref())?;
+    Ok(DepOpts {
+        username,
+        password,
+        skip_refresh: rest_bool_flag(rest, &["--skip-refresh"]),
+        verify: rest_bool_flag(rest, &["--verify"]),
+        keyring,
+    })
+}
+
+/// Same scheme+authority? Credentials are only sent to the
+/// repository origin itself, never to a chart URL on another
+/// host (CDN mirrors in the index must not receive repo creds).
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| {
+        url.split_once("://").map(|(scheme, rest)| {
+            let authority = rest.split('/').next().unwrap_or("");
+            let authority = authority
+                .rsplit_once('@')
+                .map(|(_, host)| host)
+                .unwrap_or(authority);
+            format!(
+                "{}://{}",
+                scheme.to_ascii_lowercase(),
+                authority.to_ascii_lowercase()
+            )
+        })
+    };
+    origin(a).is_some() && origin(a) == origin(b)
+}
+
+async fn fetch_bytes_auth(url: &str, auth: Option<&(String, String)>) -> Result<Vec<u8>> {
     let allow_http = url.starts_with("http://") && !helm_block_private_dns();
     if url.starts_with("http://") && !allow_http {
         bail!(
@@ -734,9 +794,19 @@ async fn fetch_chart_bytes(url: &str) -> Result<Vec<u8>> {
             HELM_ALLOW_PRIVATE_REPOS_ENV
         );
     }
+    let authorization = auth.map(|(username, password)| {
+        format!(
+            "Basic {}",
+            base64_encode(format!("{username}:{password}").as_bytes())
+        )
+    });
+    let headers: Vec<(&str, &str)> = authorization
+        .as_deref()
+        .map(|value| vec![("Authorization", value)])
+        .unwrap_or_default();
     let response = crate::http_client::get_follow(
         url,
-        &[],
+        &headers,
         &crate::http_client::Options {
             max_bytes: 100 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(120),
@@ -762,10 +832,18 @@ async fn fetch_chart_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(response.body)
 }
 
-/// Resolve a dependency repository to a chart-repo base URL:
-/// `@name` / `alias:name` from repositories.yaml, or a direct
-/// http(s) URL.
-fn resolve_repo_url(repository: &str) -> Result<String> {
+/// A resolved dependency chart repository.
+struct RepoSource {
+    url: String,
+    /// Stored credentials from repositories.yaml, if any.
+    auth: Option<(String, String)>,
+    /// Repo name for the index cache (`@name` form only).
+    name: Option<String>,
+}
+
+/// Resolve a dependency repository: `@name` / `alias:name`
+/// from repositories.yaml, or a direct http(s) URL.
+fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
     if let Some(name) = repository
         .strip_prefix('@')
         .or_else(|| repository.strip_prefix("alias:"))
@@ -777,19 +855,39 @@ fn resolve_repo_url(repository: &str) -> Result<String> {
         .unwrap_or_default();
         let repos: crate::types::HelmRepositoriesFile =
             crate::yaml::from_str(&repos_text).unwrap_or_default();
-        return repos
+        let repo = repos
             .repositories
             .iter()
             .find(|r| r.name.as_deref() == Some(name))
-            .and_then(|r| r.url.clone())
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Error: repository \"{name}\" not found; run helm repo add {name} <url>"
                 )
-            });
+            })?;
+        let url = repo.url.clone().ok_or_else(|| {
+            anyhow::anyhow!("Error: repository \"{name}\" has no URL in repositories.yaml")
+        })?;
+        // `helm repo add --username/--password` stores creds in
+        // repositories.yaml; honor them for dependency fetches.
+        let stored = match (
+            repo.extra.get("username").and_then(Value::as_str),
+            repo.extra.get("password").and_then(Value::as_str),
+        ) {
+            (Some(username), Some(password)) => Some((username.to_string(), password.to_string())),
+            _ => None,
+        };
+        return Ok(RepoSource {
+            url,
+            auth: stored,
+            name: Some(name.to_string()),
+        });
     }
     if repository.starts_with("https://") || repository.starts_with("http://") {
-        return Ok(repository.trim_end_matches('/').to_string());
+        return Ok(RepoSource {
+            url: repository.trim_end_matches('/').to_string(),
+            auth: None,
+            name: None,
+        });
     }
     bail!("Error: unsupported dependency repository: {repository}")
 }
@@ -798,12 +896,46 @@ fn resolve_repo_url(repository: &str) -> Result<String> {
 /// highest version satisfying the constraint (or the exact
 /// lock version). Digest from the index is verified when present.
 async fn download_repo_dependency(
-    repo_url: &str,
+    repo: &RepoSource,
     name: &str,
     constraint: &str,
     exact: Option<&str>,
+    dep_opts: &DepOpts,
+    cache_dir: &std::path::Path,
 ) -> Result<(String, Vec<u8>)> {
-    let index_text = fetch_text(&format!("{}/index.yaml", repo_url.trim_end_matches('/'))).await?;
+    let (repo_url, repo_name, auth) = (repo.url.as_str(), repo.name.as_deref(), repo.auth.as_ref());
+    // Index cache (`<repo>-index.yaml`, shared with `repo
+    // add/update`): refresh fetches and rewrites it;
+    // --skip-refresh reads it without touching the network for
+    // the index (fetching only when no cache exists yet, and
+    // then without writing it).
+    let cache_path = repo_name
+        .filter(|repo_name| valid_name(repo_name))
+        .map(|repo_name| cache_dir.join(format!("{repo_name}-index.yaml")));
+    let cached = if dep_opts.skip_refresh {
+        cache_path
+            .as_ref()
+            .and_then(|path| read_text_capped(path, 64 * 1024 * 1024))
+    } else {
+        None
+    };
+    let index_text = match cached {
+        Some(index_text) => index_text,
+        None => {
+            let index_text = fetch_text_auth(
+                &format!("{}/index.yaml", repo_url.trim_end_matches('/')),
+                auth,
+            )
+            .await?;
+            if !dep_opts.skip_refresh
+                && let Some(path) = &cache_path
+            {
+                let _ = std::fs::create_dir_all(cache_dir);
+                let _ = crate::fsutil::atomic_write_private(path, index_text.as_bytes());
+            }
+            index_text
+        }
+    };
     let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)
         .map_err(|_| anyhow::anyhow!("Error: repository index at {repo_url} is invalid YAML"))?;
     let entries = index
@@ -829,10 +961,18 @@ async fn download_repo_dependency(
         .first()
         .ok_or_else(|| anyhow::anyhow!("Error: chart {name}-{version} has no download URL"))?;
     if let Some(oci_ref) = url.strip_prefix("oci://") {
+        if dep_opts.verify {
+            println!(
+                "Warning: --verify does not apply to OCI dependency {name}; \
+                 skipping provenance check"
+            );
+        }
         let bytes = crate::helm::fetch_oci_chart_bytes(
             &format!("oci://{oci_ref}"),
             &crate::helm::OciOpts {
                 version: Some(version.clone()),
+                username: dep_opts.username.clone(),
+                password: dep_opts.password.clone(),
                 ..Default::default()
             },
         )
@@ -848,7 +988,9 @@ async fn download_repo_dependency(
             url.trim_start_matches('/')
         )
     };
-    let bytes = fetch_chart_bytes(&full_url).await?;
+    // Repo credentials only go to the repo origin itself.
+    let chart_auth = auth.filter(|_| same_origin(repo_url, &full_url));
+    let bytes = fetch_bytes_auth(&full_url, chart_auth).await?;
     match entry.digest.as_deref() {
         Some(digest) if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) => {
             if sha256_hex(&bytes) != digest.to_ascii_lowercase() {
@@ -857,6 +999,35 @@ async fn download_repo_dependency(
         }
         Some(_) => bail!("Error: chart index entry for {name}-{version} has an invalid digest"),
         None => println!("Warning: no digest in index for {name}-{version}; skipping verification"),
+    }
+    if dep_opts.verify {
+        // Provenance sits beside the archive: <chart>.tgz.prov.
+        let prov_url = format!("{full_url}.prov");
+        let prov_bytes = fetch_bytes_auth(&prov_url, chart_auth).await.map_err(|e| {
+            anyhow::anyhow!("Error: --verify: fetching provenance for {name}-{version} failed: {e}")
+        })?;
+        if prov_bytes.len() > 16 * 1024 * 1024 {
+            bail!("Error: --verify: provenance file for {name}-{version} too large");
+        }
+        let prov_text = String::from_utf8(prov_bytes).map_err(|_| {
+            anyhow::anyhow!("Error: --verify: provenance for {name}-{version} is not UTF-8")
+        })?;
+        let file_name = format!("{name}-{version}.tgz");
+        let (signer, _, _) = verify_prov_bytes(
+            &bytes,
+            &file_name,
+            &prov_text,
+            None,
+            dep_opts.keyring.as_deref(),
+        )?;
+        println!(
+            "Verified {name}-{version}{}",
+            if signer.is_empty() {
+                String::new()
+            } else {
+                format!(" (signed by {signer})")
+            }
+        );
     }
     Ok((version, bytes))
 }
@@ -963,6 +1134,7 @@ async fn fetch_dependency(
     exact: Option<&str>,
     depth: usize,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    dep_opts: &DepOpts,
 ) -> Result<ResolvedDep> {
     let name = dep.name.clone().unwrap_or_default();
     if !valid_name(&name) {
@@ -1037,13 +1209,32 @@ async fn fetch_dependency(
                 rewrite_chart_name(&chart_yaml, alias),
             )?;
         }
+        if dep_opts.verify {
+            println!(
+                "Warning: --verify does not apply to local dependency {name}; \
+                 skipping provenance check"
+            );
+        }
         // Nested local dependencies resolve relative to the copy.
         if depth < 5 && !local_chart.meta().dependencies.is_empty() {
-            Box::pin(dependency_update_inner(&dest, false, depth + 1, visited)).await?;
+            Box::pin(dependency_update_inner(
+                &dest,
+                false,
+                depth + 1,
+                visited,
+                dep_opts,
+            ))
+            .await?;
         }
         return Ok(resolved);
     }
     if let Some(oci_path) = repository.strip_prefix("oci://") {
+        if dep_opts.verify {
+            println!(
+                "Warning: --verify does not apply to OCI dependency {name}; \
+                 skipping provenance check"
+            );
+        }
         let chart_ref = format!("oci://{}/{name}", oci_path.trim_end_matches('/'));
         let version = match exact {
             Some(exact) => exact.to_string(),
@@ -1053,8 +1244,15 @@ async fn fetch_dependency(
                 constraint.clone()
             }
             None => {
-                let tags = crate::helm::list_oci_tags(&chart_ref, &crate::helm::OciOpts::default())
-                    .await?;
+                let tags = crate::helm::list_oci_tags(
+                    &chart_ref,
+                    &crate::helm::OciOpts {
+                        username: dep_opts.username.clone(),
+                        password: dep_opts.password.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 select_version(tags.iter().map(|t| t.as_str()), &constraint, None).ok_or_else(
                     || anyhow::anyhow!("Error: no tag of {chart_ref} satisfies {constraint}"),
                 )?
@@ -1065,6 +1263,8 @@ async fn fetch_dependency(
             &chart_ref,
             &crate::helm::OciOpts {
                 version: Some(version.clone()),
+                username: dep_opts.username.clone(),
+                password: dep_opts.password.clone(),
                 ..Default::default()
             },
         )
@@ -1078,9 +1278,21 @@ async fn fetch_dependency(
         save_dependency_archive(chart_dir, &resolved, &bytes)?;
         return Ok(resolved);
     }
-    let repo_url = resolve_repo_url(&repository)?;
+    let mut repo = resolve_repo_url(&repository)?;
+    // Flag credentials override repositories.yaml credentials.
+    if let Some(auth) = dep_opts.flag_auth() {
+        repo.auth = Some(auth);
+    }
     println!("Downloading {name} from repo {repository}");
-    let (version, bytes) = download_repo_dependency(&repo_url, &name, &constraint, exact).await?;
+    let (version, bytes) = download_repo_dependency(
+        &repo,
+        &name,
+        &constraint,
+        exact,
+        dep_opts,
+        &helm_cache_dir(),
+    )
+    .await?;
     let resolved = ResolvedDep {
         name,
         alias: dep.alias.clone(),
@@ -1100,6 +1312,7 @@ async fn dependency_update_inner(
     build: bool,
     depth: usize,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    dep_opts: &DepOpts,
 ) -> Result<Vec<ResolvedDep>> {
     let canonical = std::fs::canonicalize(chart_dir).unwrap_or_else(|_| chart_dir.to_path_buf());
     if !visited.insert(canonical) {
@@ -1153,7 +1366,9 @@ async fn dependency_update_inner(
             }
             None => None,
         };
-        resolved.push(fetch_dependency(chart_dir, dep, exact.as_deref(), depth, visited).await?);
+        resolved.push(
+            fetch_dependency(chart_dir, dep, exact.as_deref(), depth, visited, dep_opts).await?,
+        );
     }
     if !build || lock.is_none() {
         write_chart_lock(chart_dir, &deps, &resolved)?;
@@ -1282,8 +1497,10 @@ pub(crate) async fn helm_cmd_dependency(
             Ok(())
         }
         "update" | "build" => {
+            let dep_opts = parse_dependency_opts(&opts.rest)?;
             let mut visited = std::collections::HashSet::new();
-            dependency_update_inner(&chart_dir, action == "build", 0, &mut visited).await?;
+            dependency_update_inner(&chart_dir, action == "build", 0, &mut visited, &dep_opts)
+                .await?;
             Ok(())
         }
         other => bail!("Error: unknown command \"{other}\" for \"helm dependency\""),
@@ -1334,6 +1551,49 @@ pub(crate) async fn helm_cmd_test(
 mod tests {
     use super::*;
     use crate::helm::{helmignore_ignored, parse_helmignore};
+
+    #[test]
+    fn dependency_opts_and_origin_scoping() {
+        let rest = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let opts = parse_dependency_opts(&rest(&[
+            "dependency",
+            "update",
+            "--username",
+            "alice",
+            "--password=s3cret",
+            "--skip-refresh",
+            "--verify",
+        ]))
+        .unwrap();
+        assert_eq!(opts.flag_auth(), Some(("alice".into(), "s3cret".into())));
+        assert!(opts.skip_refresh && opts.verify);
+        // Unpaired credentials and missing keyring fail fast.
+        assert!(parse_dependency_opts(&rest(&["--username", "alice"])).is_err());
+        assert!(parse_dependency_opts(&rest(&["--password", "x"])).is_err());
+        assert!(parse_dependency_opts(&rest(&["--keyring", "/nope/pubring.gpg"])).is_err());
+        assert!(
+            !parse_dependency_opts(&rest(&["--skip-refresh=false"]))
+                .unwrap()
+                .skip_refresh
+        );
+        // Credentials stay on the repo origin.
+        assert!(same_origin(
+            "https://charts.example.com/repo",
+            "https://charts.example.com/repo/chart-1.0.0.tgz"
+        ));
+        assert!(!same_origin(
+            "https://charts.example.com/repo",
+            "https://cdn.example.net/chart-1.0.0.tgz"
+        ));
+        assert!(!same_origin(
+            "https://charts.example.com/repo",
+            "http://charts.example.com/repo/chart.tgz"
+        ));
+        assert!(!same_origin(
+            "https://charts.example.com:8443/repo",
+            "https://charts.example.com/repo/chart.tgz"
+        ));
+    }
 
     #[test]
     fn helmignore_pattern_semantics() {

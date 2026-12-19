@@ -98,7 +98,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
         }
         [cmd] => match cmd.as_str() {
             "get" => {
-                "get TYPE [NAME...] [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
+                "get TYPE [NAME...] | get -f FILE|-|DIR|URL [-R] [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
             }
             "describe" => "describe TYPE [NAME...]",
             "create" => {
@@ -108,7 +108,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
                 "apply -f FILE|-k DIR [--server-side] [--prune -l selector] [--force-conflicts] [-R] [--dry-run=client|server]"
             }
             "delete" => {
-                "delete TYPE NAME... | delete -f FILE [--all] [--force] [--grace-period N] [--ignore-not-found]"
+                "delete TYPE NAME... | delete -f FILE|-|DIR|URL [-R] [--all] [-l selector] [--force] [--grace-period N] [-o name|json|yaml|jsonpath=...] [--ignore-not-found] [--dry-run=client|server]"
             }
             "edit" => "edit TYPE NAME",
             "patch" => "patch TYPE NAME -p PATCH [--type strategic|merge|json]",
@@ -154,7 +154,9 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             "top" => "top pods|nodes [-A]",
             "events" => "events [-A] [-w]",
             "explain" => "explain TYPE[.FIELD...] [--recursive]",
-            "api-resources" => "api-resources [--cached=false]",
+            "api-resources" => {
+                "api-resources [-o wide|name] [--api-group GROUP] [--namespaced[=true|false]] [--verbs list,get] [--sort-by=name|kind] [--cached=false] [--no-headers]"
+            }
             "api-versions" => "api-versions",
             "cluster-info" => "cluster-info",
             "version" => "version [--client]",
@@ -195,10 +197,28 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
                         "env",
                         "dependency",
                         "test",
+                        "registry",
+                        "plugin",
+                        "verify",
                         "version",
                         "completion",
                     ] {
                         println!("  {c}");
+                    }
+                    let plugins = list_plugins(&helm_plugins_dir());
+                    if !plugins.is_empty() {
+                        println!("\nPlugins:");
+                        for (meta, _) in &plugins {
+                            println!(
+                                "  {}{}",
+                                meta.name,
+                                if meta.description.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" - {}", crate::ui::clean_text(&meta.description))
+                                }
+                            );
+                        }
                     }
                     println!("\nRun `helm-oxide help <command>` for command usage.");
                     true
@@ -449,7 +469,15 @@ pub async fn run(args: Vec<String>) -> i32 {
                 }
             }
         }
-        if !leading.is_empty() {
+        // Helm plugin dispatch: leading globals belong to helm
+        // (e.g. `helm -n prod <plugin>` sets HELM_NAMESPACE) and
+        // must not be reordered after the plugin name, where
+        // they would become plugin args.
+        let helm_plugin = args[0] == "helm"
+            && args
+                .get(idx)
+                .is_some_and(|sub| !HELM_BUILTIN_SUBCOMMANDS.contains(&sub.as_str()));
+        if !leading.is_empty() && (!helm_plugin || idx >= args.len()) {
             if idx >= args.len() {
                 eprintln!(
                     "error: missing command (flags given: {})",
@@ -846,8 +874,10 @@ mod tests {
         assert!(parse("get", &["pods", "--all-namespaces=banana"]).is_err());
         assert!(parse("logs", &["pod", "--all-containers=banana"]).is_err());
         assert!(parse("apply", &["-f", "x.yaml", "--dry-run=banana"]).is_err());
-        // Unknown subcommands.
-        assert!(parse("helm", &["bogus"]).is_err());
+        // Unknown subcommands. (Helm: a non-builtin word may be
+        // an installed plugin, so it parses and cmd_helm errors
+        // listing subcommands when no such plugin exists.)
+        assert!(parse("helm", &["bogus", "--plugin-flag", "x"]).is_ok());
         assert!(parse("krew", &["bogus"]).is_err());
         assert!(parse("config", &["bogus"]).is_err());
         assert!(parse("rollout", &["bogus", "deploy/x"]).is_err());
@@ -862,6 +892,45 @@ mod tests {
             .is_ok()
         );
         assert!(parse("helm", &["--kube-context", "x", "list"]).is_ok());
+        assert!(
+            parse(
+                "helm",
+                &[
+                    "registry",
+                    "login",
+                    "reg.example.com",
+                    "-u",
+                    "alice",
+                    "--insecure",
+                    "--ca-file",
+                    "ca.pem",
+                    "--cert-file",
+                    "cert.pem",
+                    "--key-file",
+                    "key.pem"
+                ]
+            )
+            .is_ok()
+        );
+        assert!(
+            parse(
+                "helm",
+                &[
+                    "dependency",
+                    "update",
+                    "./chart",
+                    "--username",
+                    "alice",
+                    "--password",
+                    "s3cret",
+                    "--skip-refresh",
+                    "--verify",
+                    "--keyring",
+                    "pubring.gpg"
+                ]
+            )
+            .is_ok()
+        );
         assert!(parse("get", &["pods", "-A", "-ojson", "-lapp=web"]).is_ok());
         assert!(parse("conform", &["-summary", "-output", "json", "f.yaml"]).is_ok());
         assert!(parse("ctx", &["-d", "old"]).is_ok());

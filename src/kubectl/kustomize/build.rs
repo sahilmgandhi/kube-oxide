@@ -30,6 +30,16 @@ pub(crate) fn kustomize_load_components_resources(
     if let Some(components) = kust.get("components").and_then(|v| v.as_array()) {
         for component in components {
             if let Some(rel) = component.as_str() {
+                // Directory refs are relative (../base is fine);
+                // an absolute path would pull an arbitrary
+                // directory's resources/generated secrets into
+                // the build, outside the load restrictor.
+                if std::path::Path::new(rel).is_absolute() {
+                    bail!(
+                        "error: component path must be relative: {}",
+                        crate::ui::clean_text(rel)
+                    );
+                }
                 let path = dir.join(rel);
                 // Component fields (commonAnnotations etc.) apply to
                 // the whole build, not just component resources.
@@ -38,7 +48,7 @@ pub(crate) fn kustomize_load_components_resources(
                         .iter()
                         .map(|n| path.join(n))
                         .find(|p| p.exists())
-                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .and_then(|p| read_kustomize_text(&p).ok())
                         .and_then(|text| crate::yaml::from_str::<Value>(&text).ok())
                 {
                     if let Some(ann) = comp_kust
@@ -66,12 +76,18 @@ pub(crate) fn kustomize_load_components_resources(
             let Some(rel) = resource.as_str() else {
                 continue;
             };
+            if std::path::Path::new(rel).is_absolute() && dir.join(rel).is_dir() {
+                bail!(
+                    "error: resource path must be relative: {}",
+                    crate::ui::clean_text(rel)
+                );
+            }
             let path = dir.join(rel);
             if path.is_dir() {
                 docs.extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
             } else {
                 check_contained(&path)?;
-                let text = std::fs::read_to_string(&path)?;
+                let text = read_kustomize_text(&path)?;
                 for value in crate::yaml::from_str_multiple::<Value>(&text)? {
                     if !value.is_null() {
                         docs.push(value);
@@ -307,8 +323,7 @@ pub(crate) fn kustomize_generators(
                                 None => (file.to_string(), file.to_string()),
                             };
                             check_contained(&dir.join(&path))?;
-                            let content =
-                                std::fs::read_to_string(dir.join(&path)).unwrap_or_default();
+                            let content = read_kustomize_text(&dir.join(&path))?;
                             data.insert(key, Value::String(content));
                         }
                     }
@@ -317,7 +332,7 @@ pub(crate) fn kustomize_generators(
                     for env_file in envs {
                         if let Some(env_file) = env_file.as_str()
                             && check_contained(&dir.join(env_file)).is_ok()
-                            && let Ok(content) = std::fs::read_to_string(dir.join(env_file))
+                            && let Ok(content) = read_kustomize_text(&dir.join(env_file))
                         {
                             for line in content.lines() {
                                 if let Some((k, v)) = line.split_once('=') {
@@ -541,7 +556,7 @@ pub(crate) fn kustomize_annotations_patches(
     for spec in &patch_specs {
         let patch_text = if let Some(path) = spec.get("path").and_then(|v| v.as_str()) {
             check_contained(&dir.join(path))?;
-            std::fs::read_to_string(dir.join(path))?
+            read_kustomize_text(&dir.join(path))?
         } else {
             spec.get("patch")
                 .and_then(|v| v.as_str())

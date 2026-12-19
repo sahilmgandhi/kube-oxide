@@ -13,6 +13,26 @@ pub(crate) fn validate_schema(
     validate_schema_depth(value, schema, definitions, path, 0)
 }
 
+/// Validation state: a node budget (a self-branching `$ref`/
+/// `allOf` schema from a cluster must terminate) and a capped
+/// error list (a huge invalid manifest must not produce an
+/// unbounded report).
+struct ValidateState {
+    budget: usize,
+    errors: Vec<String>,
+    truncated: bool,
+}
+
+impl ValidateState {
+    fn push(&mut self, error: String) {
+        if self.errors.len() < 100 {
+            self.errors.push(error);
+        } else {
+            self.truncated = true;
+        }
+    }
+}
+
 pub(crate) fn validate_schema_depth(
     value: &Value,
     schema: &Value,
@@ -20,32 +40,89 @@ pub(crate) fn validate_schema_depth(
     path: &str,
     depth: usize,
 ) -> Vec<String> {
-    let mut errors = Vec::new();
+    let mut state = ValidateState {
+        budget: 100_000,
+        errors: Vec::new(),
+        truncated: false,
+    };
+    validate_inner(value, schema, definitions, path, depth, &mut state);
+    if state.truncated {
+        state.errors.push("... further errors truncated".into());
+    }
+    state.errors
+}
+
+fn validate_inner(
+    value: &Value,
+    schema: &Value,
+    definitions: &serde_json::Map<String, Value>,
+    path: &str,
+    depth: usize,
+    state: &mut ValidateState,
+) {
+    if state.budget == 0 {
+        state.push(format!("{path}: validation budget exceeded"));
+        return;
+    }
+    state.budget -= 1;
     if depth > 100 {
-        return errors;
+        state.push(format!("{path}: schema nesting too deep"));
+        return;
     }
     if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array())
         && !allowed.contains(value)
     {
-        errors.push(format!("{path}: value not in enum"));
+        state.push(format!("{path}: value not in enum"));
     }
     if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
         let key = reference.trim_start_matches("#/definitions/");
         if let Some(def) = definitions.get(key) {
-            return validate_schema_depth(value, def, definitions, path, depth + 1);
+            validate_inner(value, def, definitions, path, depth + 1, state);
         }
-        return errors;
+        return;
+    }
+    // Combinators actually validate (they used to pass anything):
+    // allOf = every branch, anyOf = at least one, oneOf = exactly
+    // one. Branch errors only surface via the summary line.
+    for (key, want) in [("allOf", None), ("anyOf", Some(1usize)), ("oneOf", Some(1))] {
+        if let Some(branches) = schema.get(key).and_then(|v| v.as_array()) {
+            let mut passed = 0usize;
+            for branch in branches {
+                let saved = std::mem::take(&mut state.errors);
+                let saved_truncated = state.truncated;
+                validate_inner(value, branch, definitions, path, depth + 1, state);
+                let branch_errors = std::mem::replace(&mut state.errors, saved);
+                state.truncated = saved_truncated;
+                if branch_errors.is_empty() {
+                    passed += 1;
+                } else if key == "allOf" {
+                    for error in branch_errors {
+                        state.push(error);
+                    }
+                }
+            }
+            match (key, want) {
+                ("anyOf", _) if passed == 0 => {
+                    state.push(format!("{path}: value matches no anyOf branch"));
+                }
+                ("oneOf", _) if passed != 1 => {
+                    state.push(format!(
+                        "{path}: value matches {passed} oneOf branches, expected 1"
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
     if value.is_null() {
-        return errors;
+        return;
     }
     if schema.get("x-kubernetes-int-or-string").is_some()
         || schema.get("format").and_then(|v| v.as_str()) == Some("int-or-string")
-        || schema.get("anyOf").is_some()
-        || schema.get("oneOf").is_some()
     {
-        return errors;
+        return;
     }
+    let shown_path = if path.is_empty() { "/" } else { path };
     if let Some(types) = schema.get("type").and_then(|v| v.as_array()) {
         let ok = types.iter().filter_map(|v| v.as_str()).any(|expected| {
             matches!(
@@ -59,11 +136,8 @@ pub(crate) fn validate_schema_depth(
                 || (expected == "number" && value.is_number())
         });
         if !ok {
-            errors.push(format!(
-                "{}: expected one of {types:?}",
-                if path.is_empty() { "/" } else { path }
-            ));
-            return errors;
+            state.push(format!("{shown_path}: expected one of {types:?}"));
+            return;
         }
     }
     if let Some(expected) = schema.get("type").and_then(|v| v.as_str()) {
@@ -77,55 +151,97 @@ pub(crate) fn validate_schema_depth(
             _ => true,
         };
         if !ok {
-            errors.push(format!(
-                "{}: expected {expected}",
-                if path.is_empty() { "/" } else { path }
-            ));
-            return errors;
+            state.push(format!("{shown_path}: expected {expected}"));
+            return;
+        }
+    }
+    // Scalar constraints k8s schemas actually carry.
+    if let Some(text) = value.as_str() {
+        if let Some(pattern) = schema.get("pattern").and_then(|v| v.as_str())
+            && let Ok(re) = crate::util::cached_regex(pattern)
+            && !re.is_match(text)
+        {
+            state.push(format!("{path}: value does not match pattern {pattern}"));
+        }
+        for (key, is_min) in [("minLength", true), ("maxLength", false)] {
+            if let Some(limit) = schema.get(key).and_then(|v| v.as_u64()) {
+                let len = text.chars().count() as u64;
+                if (is_min && len < limit) || (!is_min && len > limit) {
+                    state.push(format!("{path}: length {len} violates {key} {limit}"));
+                }
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        for (key, is_min) in [("minimum", true), ("maximum", false)] {
+            if let Some(limit) = schema.get(key).and_then(|v| v.as_f64())
+                && ((is_min && number < limit) || (!is_min && number > limit))
+            {
+                state.push(format!("{path}: value {number} violates {key} {limit}"));
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        for (key, is_min) in [("minItems", true), ("maxItems", false)] {
+            if let Some(limit) = schema.get(key).and_then(|v| v.as_u64()) {
+                let len = array.len() as u64;
+                if (is_min && len < limit) || (!is_min && len > limit) {
+                    state.push(format!("{path}: {len} items violates {key} {limit}"));
+                }
+            }
         }
     }
     if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
         for field in required.iter().filter_map(|v| v.as_str()) {
             if value.get(field).is_none() {
-                errors.push(format!("{path}/{field}: required field missing"));
+                state.push(format!("{path}/{field}: required field missing"));
             }
         }
     }
-    if let (Some(properties), Some(object)) = (
-        schema.get("properties").and_then(|v| v.as_object()),
-        value.as_object(),
-    ) {
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(|v| v.as_object());
+        let additional = schema.get("additionalProperties");
         for (key, child) in object {
-            if !properties.contains_key(key)
-                && (schema.get("additionalProperties") == Some(&Value::Bool(false))
-                    || (schema.get("additionalProperties").is_none()
-                        && !path.starts_with("values")))
-            {
-                errors.push(format!("{path}/{key}: unknown field"));
-            }
-            if let Some(child_schema) = properties.get(key) {
-                errors.extend(validate_schema_depth(
+            let child_path = format!("{path}/{key}");
+            match properties.and_then(|props| props.get(key)) {
+                Some(child_schema) => validate_inner(
                     child,
                     child_schema,
                     definitions,
-                    &format!("{path}/{key}"),
+                    &child_path,
                     depth + 1,
-                ));
+                    state,
+                ),
+                None => match additional {
+                    // additionalProperties as a schema validates
+                    // every extra field against it.
+                    Some(schema @ Value::Object(_)) => {
+                        validate_inner(child, schema, definitions, &child_path, depth + 1, state)
+                    }
+                    Some(Value::Bool(true)) => {}
+                    _ if properties.is_some()
+                        && (additional == Some(&Value::Bool(false))
+                            || !path.starts_with("values")) =>
+                    {
+                        state.push(format!("{child_path}: unknown field"));
+                    }
+                    _ => {}
+                },
             }
         }
     }
     if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
         for (i, item) in array.iter().enumerate() {
-            errors.extend(validate_schema_depth(
+            validate_inner(
                 item,
                 items,
                 definitions,
                 &format!("{path}[{i}]"),
                 depth + 1,
-            ));
+                state,
+            );
         }
     }
-    errors
 }
 
 pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
@@ -336,6 +452,31 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// One kubecm input, size-capped: a kubeconfig is credential
+/// material a user may be handed, and an unbounded stdin/file
+/// read (or a FIFO) must not OOM or hang the merge.
+fn read_kubecm_input(file: &str) -> Result<String> {
+    const MAX_KUBECONFIG_BYTES: u64 = 16 * 1024 * 1024;
+    if file == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .take(MAX_KUBECONFIG_BYTES + 1)
+            .read_to_string(&mut buf)?;
+        if buf.len() as u64 > MAX_KUBECONFIG_BYTES {
+            bail!("error: stdin kubeconfig exceeds {MAX_KUBECONFIG_BYTES} bytes");
+        }
+        return Ok(buf);
+    }
+    crate::fsutil::read_text_capped(std::path::Path::new(file), MAX_KUBECONFIG_BYTES)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "error: cannot read {} (missing, not a regular file, invalid UTF-8, or over {MAX_KUBECONFIG_BYTES} bytes)",
+                crate::ui::clean_text(file)
+            )
+        })
+}
+
 pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
     // kubecm: merge kubeconfig files.
     let super::typed::TypedCommand::Kubecm(super::typed::KubecmCommand::Merge(args)) = &opts.typed
@@ -380,7 +521,9 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
                     let mut renamed = entry.clone();
                     renamed["name"] = Value::String(candidate.clone());
                     eprintln!(
-                        "warning: duplicate {section} entry \"{name}\" renamed to \"{candidate}\""
+                        "warning: duplicate {section} entry \"{}\" renamed to \"{}\"",
+                        crate::ui::clean_text(&name),
+                        crate::ui::clean_text(&candidate)
                     );
                     target.push(renamed);
                     return candidate;
@@ -392,14 +535,7 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
         name
     }
     for file in &files {
-        let text = if file == "-" {
-            use std::io::Read;
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            buf
-        } else {
-            std::fs::read_to_string(file)?
-        };
+        let text = read_kubecm_input(file)?;
         let value: Value = crate::yaml::from_str(&text)?;
         if !value.is_object() {
             bail!("error: {file} is not a kubeconfig mapping");
@@ -410,6 +546,20 @@ pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
             {
                 bail!("error: {file}: {section} is not a list");
             }
+        }
+        // Entry-count cap: insert/rename is linear-scan per entry,
+        // so a crafted file with hundreds of thousands of tiny
+        // entries is a quadratic hang, not a kubeconfig.
+        let entry_count: usize = ["clusters", "contexts", "users"]
+            .iter()
+            .filter_map(|section| value.get(section).and_then(|v| v.as_array()))
+            .map(|entries| entries.len())
+            .sum();
+        if entry_count > 10_000 {
+            bail!(
+                "error: {} has {entry_count} entries (max 10000)",
+                crate::ui::clean_text(file)
+            );
         }
         // Clusters/users first, recording renames for contexts.
         let mut renames: std::collections::HashMap<(&str, String), String> =
@@ -483,5 +633,67 @@ mod tests {
         assert!(validate_schema(&serde_json::json!({"name":"x"}), &schema, &defs, "").is_empty());
         assert!(!validate_schema(&serde_json::json!({}), &schema, &defs, "").is_empty());
         assert!(!validate_schema(&serde_json::json!({"name":1}), &schema, &defs, "").is_empty());
+    }
+
+    #[test]
+    fn schema_combinators_depth_and_error_cap() {
+        let defs = serde_json::Map::new();
+        // anyOf/oneOf/allOf must actually validate, not pass.
+        let any = serde_json::json!({"anyOf":[{"type":"string"},{"type":"integer"}]});
+        assert!(validate_schema(&serde_json::json!(3), &any, &defs, "").is_empty());
+        assert!(!validate_schema(&serde_json::json!(true), &any, &defs, "").is_empty());
+        let one = serde_json::json!({"oneOf":[{"type":"number"},{"type":"integer"}]});
+        assert!(!validate_schema(&serde_json::json!(3), &one, &defs, "").is_empty());
+        let all = serde_json::json!({"allOf":[{"type":"object","required":["a"]},
+            {"type":"object","required":["b"]}]});
+        assert!(!validate_schema(&serde_json::json!({"a":1}), &all, &defs, "").is_empty());
+        // additionalProperties as a schema validates extra fields.
+        let addl = serde_json::json!({"type":"object","properties":{},
+            "additionalProperties":{"type":"string"}});
+        assert!(!validate_schema(&serde_json::json!({"x":1}), &addl, &defs, "").is_empty());
+        assert!(validate_schema(&serde_json::json!({"x":"y"}), &addl, &defs, "").is_empty());
+        // Self-branching $ref schema must terminate via budget,
+        // not hang or pass.
+        let mut defs2 = serde_json::Map::new();
+        defs2.insert(
+            "Node".into(),
+            serde_json::json!({"allOf":[
+            {"$ref":"#/definitions/Node"},{"$ref":"#/definitions/Node"}]}),
+        );
+        let errs = validate_schema(
+            &serde_json::json!(1),
+            &serde_json::json!({"$ref":"#/definitions/Node"}),
+            &defs2,
+            "",
+        );
+        assert!(!errs.is_empty());
+        // Error list is capped on a huge invalid object.
+        let big: serde_json::Map<String, Value> = (0..5000)
+            .map(|i| (format!("k{i}"), serde_json::json!(1)))
+            .collect();
+        let errs = validate_schema(&Value::Object(big), &addl, &defs, "");
+        assert!(errs.len() <= 101, "{}", errs.len());
+        // Scalar constraints: pattern/length/bounds/items.
+        let pat = serde_json::json!({"type":"string","pattern":"^[a-z]+$","maxLength":3});
+        assert!(!validate_schema(&serde_json::json!("ABC"), &pat, &defs, "").is_empty());
+        assert!(!validate_schema(&serde_json::json!("abcd"), &pat, &defs, "").is_empty());
+        assert!(validate_schema(&serde_json::json!("abc"), &pat, &defs, "").is_empty());
+        let num = serde_json::json!({"type":"integer","minimum":1,"maximum":5});
+        assert!(!validate_schema(&serde_json::json!(9), &num, &defs, "").is_empty());
+        let arr = serde_json::json!({"type":"array","minItems":1});
+        assert!(!validate_schema(&serde_json::json!([]), &arr, &defs, "").is_empty());
+    }
+
+    #[test]
+    fn kubecm_input_is_capped() {
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-kubecm-test").unwrap();
+        let path = dir.path().join("big.yaml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(17 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(read_kubecm_input(path.to_str().unwrap()).is_err());
+        std::fs::write(&path, "apiVersion: v1\n").unwrap();
+        assert!(read_kubecm_input(path.to_str().unwrap()).is_ok());
+        assert!(read_kubecm_input("/nonexistent/kubeconfig").is_err());
     }
 }

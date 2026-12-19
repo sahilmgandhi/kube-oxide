@@ -4,7 +4,15 @@
 install, upgrade, uninstall, list, history, status, get, rollback,
 repo add/list/update/remove, search repo/hub, package, pull, create,
 dependency list/update/build, registry login/logout, plugin, verify,
-test, env, completion, version.
+test, env, completion, version. Installed plugins run as
+`helm-oxide <plugin> [args...]` (args passed through verbatim,
+exit code propagated; builtins shadow plugin names), and
+`plugin install` accepts a directory, git URL, tarball, or zip
+archive. `registry login`/`logout` accept `--insecure`,
+`--ca-file`, `--cert-file`, and `--key-file` for private
+registries. `dependency update`/`build` accept `--username`/
+`--password`, `--skip-refresh` (use the cached repository
+index), and `--verify`/`--keyring` (chart provenance check).
 
 ```sh
 helm-oxide repo add ingress-nginx https://kubernetes.github.io/ingress-nginx

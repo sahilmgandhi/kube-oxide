@@ -4,15 +4,40 @@
 
 use super::*;
 
+/// Per-source manifest cap: a `-f` file/stdin/URL larger than
+/// this is refused instead of buffered whole (kubectl parity for
+/// real manifests, which are far smaller; CRD bundles included).
+const MANIFEST_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MANIFEST_MAX_SOURCES: usize = 10_000;
+
+fn read_manifest_capped(reader: impl std::io::Read, what: &str) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader.take(MANIFEST_MAX_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MANIFEST_MAX_BYTES {
+        bail!("error: manifest {what} exceeds {MANIFEST_MAX_BYTES} bytes");
+    }
+    String::from_utf8(buf).map_err(|_| anyhow::anyhow!("error: manifest {what} is not valid UTF-8"))
+}
+
+fn is_manifest_url(file: &str) -> bool {
+    file.starts_with("http://") || file.starts_with("https://")
+}
+
 pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
-    let mut docs = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     for file in &opts.filename {
         if file == "-" {
-            use std::io::Read;
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            sources.push(buf);
+            sources.push(read_manifest_capped(std::io::stdin(), "from stdin")?);
+        } else if is_manifest_url(file) {
+            // Sync callers (conform) cannot fetch; async kubectl
+            // paths use load_manifests_async. Never treat a URL
+            // as a literal path (confusing ENOENT) or fetch it
+            // without the SSRF-hardened client.
+            bail!(
+                "error: -f URL {} is not supported here (use a file or stdin)",
+                crate::util::redact_url(file)
+            );
         } else {
             let path = std::path::Path::new(file);
             if path.is_dir() {
@@ -44,6 +69,11 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
                             .unwrap_or(false)
                         {
                             out.push(entry_path);
+                            if out.len() > MANIFEST_MAX_SOURCES {
+                                bail!(
+                                    "error: manifest directory has more than {MANIFEST_MAX_SOURCES} files"
+                                );
+                            }
                         }
                     }
                     Ok(())
@@ -52,15 +82,73 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
                 collect(path, recursive, 0, &mut entries)?;
                 entries.sort();
                 for entry in entries {
-                    sources.push(std::fs::read_to_string(entry)?);
+                    let what = entry.display().to_string();
+                    sources.push(read_manifest_capped(std::fs::File::open(&entry)?, &what)?);
                 }
             } else {
-                sources.push(std::fs::read_to_string(path)?);
+                sources.push(read_manifest_capped(std::fs::File::open(path)?, file)?);
             }
         }
+        if sources.len() > MANIFEST_MAX_SOURCES {
+            bail!("error: more than {MANIFEST_MAX_SOURCES} manifest sources");
+        }
     }
+    parse_manifest_sources(&sources)
+}
+
+/// `load_manifests` plus `-f http(s)://...` (upstream kubectl
+/// filename semantics). Fetches go through the shared
+/// SSRF-hardened client: userinfo/metadata hosts refused,
+/// redirects re-vetted (no public->internal, no https->http
+/// downgrade), body capped. The initial URL is user-specified,
+/// so a private/localhost manifest server the user typed is
+/// allowed, exactly like kubectl; nothing is fetched that the
+/// user did not name.
+pub(crate) async fn load_manifests_async(opts: &GlobalOpts) -> Result<Vec<Value>> {
+    if !opts.filename.iter().any(|f| is_manifest_url(f)) {
+        return load_manifests(opts);
+    }
+    let mut docs = Vec::new();
+    for file in &opts.filename {
+        if is_manifest_url(file) {
+            let resp = crate::http_client::get_follow(
+                file,
+                &[],
+                &crate::http_client::Options {
+                    max_bytes: MANIFEST_MAX_BYTES,
+                    timeout: std::time::Duration::from_secs(30),
+                    allow_http: true,
+                    block_private_dns: false,
+                },
+            )
+            .await?;
+            if resp.status != 200 {
+                bail!(
+                    "error: fetching manifest {}: HTTP {}",
+                    crate::util::redact_url(file),
+                    resp.status
+                );
+            }
+            let text = String::from_utf8(resp.body).map_err(|_| {
+                anyhow::anyhow!(
+                    "error: manifest {} is not valid UTF-8",
+                    crate::util::redact_url(file)
+                )
+            })?;
+            docs.extend(parse_manifest_sources(&[text])?);
+        } else {
+            let mut single = opts.clone();
+            single.filename = vec![file.clone()];
+            docs.extend(load_manifests(&single)?);
+        }
+    }
+    Ok(docs)
+}
+
+fn parse_manifest_sources(sources: &[String]) -> Result<Vec<Value>> {
+    let mut docs = Vec::new();
     for source in sources {
-        for value in crate::yaml::from_str_multiple::<Value>(&source)? {
+        for value in crate::yaml::from_str_multiple::<Value>(source)? {
             if value.is_null() {
                 continue;
             }
@@ -72,10 +160,37 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
             {
                 bail!("error: manifest metadata is not an object");
             }
-            if value.get("kind").and_then(|v| v.as_str()) == Some("List") {
+            // List / PodList / ...: flatten items, inheriting
+            // apiVersion (and kind for typed lists) the items
+            // omit, as kubectl's builder does.
+            let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "List" || kind.strip_suffix("List").is_some_and(|k| !k.is_empty()) {
                 match value.get("items").and_then(|v| v.as_array()) {
-                    Some(items) => docs.extend(items.iter().cloned()),
-                    None => bail!("error: manifest List has no items array"),
+                    Some(items) => {
+                        for item in items {
+                            let mut item = item.clone();
+                            if item.is_object() {
+                                if item.get("apiVersion").is_none()
+                                    && let Some(api) = value.get("apiVersion")
+                                {
+                                    item["apiVersion"] = api.clone();
+                                }
+                                if item.get("kind").is_none()
+                                    && let Some(item_kind) = kind.strip_suffix("List")
+                                    && !item_kind.is_empty()
+                                {
+                                    item["kind"] = Value::String(item_kind.to_string());
+                                }
+                            }
+                            docs.push(item);
+                        }
+                    }
+                    None if kind == "List" => {
+                        bail!("error: manifest List has no items array")
+                    }
+                    // A real object whose kind merely ends in
+                    // List and has no items: keep it as-is.
+                    None => docs.push(value),
                 }
             } else {
                 docs.push(value);
@@ -510,7 +625,7 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
             other => bail!("error: unknown create type \"{other}\""),
         }
     }
-    let manifests = load_manifests(opts)?;
+    let manifests = load_manifests_async(opts).await?;
     if manifests.is_empty() {
         bail!("error: no objects passed to create");
     }
@@ -712,7 +827,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     let manifests = if let Some(dir) = &args.kustomize {
         kustomize_build(std::path::Path::new(&dir))?
     } else {
-        load_manifests(opts)?
+        load_manifests_async(opts).await?
     };
     if manifests.is_empty() {
         bail!("error: no objects passed to apply");
@@ -993,7 +1108,7 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Replace(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let manifests = load_manifests(opts)?;
+    let manifests = load_manifests_async(opts).await?;
     if manifests.is_empty() {
         bail!("error: no objects passed to replace");
     }
@@ -1116,11 +1231,60 @@ pub(crate) fn delete_positional_groups(positional: &[String]) -> Vec<(String, Ve
     groups
 }
 
+/// `-o` formats that print the deleted object itself (upstream
+/// delete: json|yaml|name|go-template|jsonpath|custom-columns,
+/// no wide). Anything else is rejected before any mutation,
+/// even for manually built opts that bypassed parse validation.
+pub(crate) fn delete_output_needs_object(output: Option<&str>) -> Result<bool> {
+    match output {
+        None | Some("name") => Ok(false),
+        Some("json" | "yaml") => Ok(true),
+        Some(other)
+            if [
+                "jsonpath=",
+                "jsonpath-as-json=",
+                "go-template=",
+                "go-template-file=",
+                "custom-columns=",
+                "custom-columns-file=",
+            ]
+            .iter()
+            .any(|prefix| other.starts_with(prefix) && other.len() > prefix.len()) =>
+        {
+            Ok(true)
+        }
+        Some(other) => bail!("error: output format \"{other}\" not recognized for delete"),
+    }
+}
+
+/// Fetch the live object for delete -o printing. Ok(None) is an
+/// --ignore-not-found miss (skip the delete entirely).
+async fn fetch_delete_object(
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    ignore_not_found: bool,
+) -> Result<Option<Value>> {
+    match client.get(&def.gvr, ns, name).await {
+        Ok(obj) => Ok(Some(obj)),
+        Err(e)
+            if ignore_not_found
+                && (format!("{e}").contains("not found") || is_not_found(&format!("{e}"))) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Delete(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    // Validate before connecting/deleting anything.
+    // Validate before connecting/deleting anything: an invalid
+    // -o must never delete first and fail at print time.
+    let needs_object = delete_output_needs_object(opts.output.as_deref())?;
     let grace = parse_delete_grace(args.grace_period.as_deref(), args.force)?;
     let positional = positionals(&opts.rest);
     let has_selector = opts
@@ -1139,13 +1303,20 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     if !opts.filename.is_empty() && has_selector {
         bail!("error: -f/--filename and a selector cannot be specified together");
     }
+    if !opts.filename.is_empty() && args.all {
+        bail!("error: --all and -f/--filename cannot be specified together");
+    }
     // Named/-f client dry-run previews offline; selector/--all
     // listing still needs a cluster (checked below).
     let client = connect_optional_client_dry(opts).await?;
     let ignore_not_found = opts.ignore_not_found;
-    let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
+    // (def, namespace, name, already-known object). The object is
+    // retained for -o json/yaml/...: selector/--all targets come
+    // from a list, -f targets from the manifest; named targets
+    // are fetched before deleting (below), like upstream.
+    let mut targets: Vec<(ResourceDef, Option<String>, String, Option<Value>)> = Vec::new();
     if !opts.filename.is_empty() {
-        let manifests = load_manifests(opts)?;
+        let manifests = load_manifests_async(opts).await?;
         if manifests.is_empty() {
             bail!("error: no objects passed to delete");
         }
@@ -1161,7 +1332,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                 );
             }
             let ns = object_ns_optional(opts, client.as_ref(), &def, obj);
-            targets.push((def, ns, obj_name(obj).to_string()));
+            targets.push((def, ns, obj_name(obj).to_string(), Some(obj.clone())));
         }
     } else if !positional.is_empty() {
         for (ty, names) in delete_positional_groups(&positional) {
@@ -1186,6 +1357,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                         def.clone(),
                         delete_target_namespace(&def, &obj, ns.as_deref()),
                         obj_name(&obj).to_string(),
+                        Some(obj),
                     ));
                 }
             } else {
@@ -1201,7 +1373,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                     if name.is_empty() {
                         bail!("error: resource name must not be empty");
                     }
-                    targets.push((def.clone(), ns.clone(), name));
+                    targets.push((def.clone(), ns.clone(), name, None));
                 }
             }
         }
@@ -1209,14 +1381,68 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     if targets.is_empty() {
         // #75: delete <type> -l <no-match> prints No resources found, exit 0
         if opts.selector.is_some() || opts.field_selector.is_some() || args.all {
-            println!("No resources found");
+            if needs_object {
+                // Upstream prints an empty List for -o json/yaml.
+                print_objects_mixed(opts, &[], false)?;
+            } else if opts.output.as_deref() != Some("name") {
+                println!("No resources found");
+            }
             return Ok(());
         }
         bail!("error: You must specify the type of resource to delete.");
     }
-    for (def, ns, name) in targets {
+    let single = targets.len() == 1;
+    let mut deleted: Vec<(ResourceDef, Value)> = Vec::new();
+    for (def, ns, name, known) in targets {
+        // Resolve the object to print before mutating: a failed
+        // fetch must not leave a deleted-but-unreported object.
+        // Live object when a client exists (named and -f alike;
+        // the manifest is not the live object); selector/--all
+        // targets already carry the listed object, and offline
+        // client dry-run previews the manifest / a stub identity.
+        let object = if needs_object {
+            let fetched = match (&known, client.as_ref()) {
+                (Some(_), Some(client)) if !opts.filename.is_empty() => Some(
+                    fetch_delete_object(client, &def, ns.as_deref(), &name, ignore_not_found).await,
+                ),
+                (Some(obj), _) => Some(Ok(Some(obj.clone()))),
+                (None, Some(client)) => Some(
+                    fetch_delete_object(client, &def, ns.as_deref(), &name, ignore_not_found).await,
+                ),
+                (None, None) => None,
+            };
+            match fetched {
+                Some(Ok(Some(obj))) => Some(obj),
+                Some(Ok(None)) => continue,
+                Some(Err(e)) => {
+                    if !deleted.is_empty() {
+                        let _ = print_objects_mixed(opts, &deleted, single);
+                    }
+                    return Err(e);
+                }
+                None => {
+                    let mut stub = json!({
+                        "apiVersion": if def.gvr.group.is_empty() {
+                            def.gvr.version.clone()
+                        } else {
+                            format!("{}/{}", def.gvr.group, def.gvr.version)
+                        },
+                        "kind": def.kind,
+                        "metadata": { "name": name },
+                    });
+                    if let Some(ns) = &ns {
+                        stub["metadata"]["namespace"] = Value::String(ns.clone());
+                    }
+                    Some(stub)
+                }
+            }
+        } else {
+            None
+        };
         if is_client_dry(opts) {
-            if opts.output.as_deref() == Some("name") {
+            if needs_object {
+                deleted.push((def, object.unwrap()));
+            } else if opts.output.as_deref() == Some("name") {
                 println!(
                     "{}/{}",
                     crate::ui::clean_text(&def.kind.to_lowercase()),
@@ -1261,26 +1487,40 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                 .map(|_| ())
         };
         match result {
-            Ok(()) if opts.output.as_deref() == Some("name") => println!(
-                "{}/{}",
-                crate::ui::clean_text(&def.kind.to_lowercase()),
-                crate::ui::clean_text(&name)
-            ),
-            Ok(()) => println!(
-                "{}/{} {}",
-                crate::ui::clean_text(&def.kind.to_lowercase()),
-                crate::ui::clean_text(&name),
-                dry_verb(opts, "deleted")
-            ),
+            Ok(()) => {
+                if needs_object {
+                    deleted.push((def, object.unwrap()));
+                } else if opts.output.as_deref() == Some("name") {
+                    println!(
+                        "{}/{}",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(&name)
+                    );
+                } else {
+                    println!(
+                        "{}/{} {}",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(&name),
+                        dry_verb(opts, "deleted")
+                    );
+                }
+            }
             Err(e) => {
                 if ignore_not_found
                     && (format!("{e}").contains("not found") || is_not_found(&format!("{e}")))
                 {
                     continue;
                 }
+                // Report what was already deleted before failing.
+                if needs_object && !deleted.is_empty() {
+                    let _ = print_objects_mixed(opts, &deleted, single);
+                }
                 return Err(e);
             }
         }
+    }
+    if needs_object && !deleted.is_empty() {
+        print_objects_mixed(opts, &deleted, single)?;
     }
     Ok(())
 }
@@ -1366,6 +1606,8 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "--tls-server-name",
         "--proxy-url",
         "--field-manager",
+        "--api-group",
+        "--verbs",
         "--kustomize",
         "-k",
         "--cascade",
@@ -2286,7 +2528,7 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         }
         clean
     }
-    for obj in load_manifests(opts)? {
+    for obj in load_manifests_async(opts).await? {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &client, &def, &obj);
         let name = obj_name(&obj).to_string();
@@ -2708,5 +2950,126 @@ mod tests {
         bad.kubeconfig = Some(dir.join("nope").to_string_lossy().to_string());
         assert!(cmd_create(&bad).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_output_formats_validated_before_mutation() {
+        assert!(!delete_output_needs_object(None).unwrap());
+        assert!(!delete_output_needs_object(Some("name")).unwrap());
+        for fmt in [
+            "json",
+            "yaml",
+            "jsonpath={.metadata.name}",
+            "go-template={{.metadata.name}}",
+            "custom-columns=NAME:.metadata.name",
+        ] {
+            assert!(delete_output_needs_object(Some(fmt)).unwrap(), "{fmt}");
+        }
+        // wide/bogus/empty-template are errors, never a delete
+        // followed by a print failure.
+        for fmt in ["wide", "bogus", "jsonpath=", ""] {
+            assert!(delete_output_needs_object(Some(fmt)).is_err(), "{fmt}");
+        }
+    }
+
+    #[test]
+    fn load_manifests_list_flattening_and_recursive_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-manifests-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            dir.join("list.yaml"),
+            "apiVersion: v1\nkind: List\nitems:\n- kind: ConfigMap\n  metadata: {name: a}\n- apiVersion: v1\n  kind: Secret\n  metadata: {name: b}\n---\napiVersion: apps/v1\nkind: DeploymentList\nitems:\n- metadata: {name: web}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sub.join("cm.yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: nested}\n",
+        )
+        .unwrap();
+        let opts = |args: &[&str]| {
+            parse_args_for(
+                "get",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let dir_s = dir.to_string_lossy().to_string();
+        // Non-recursive: only the top-level file, List flattened
+        // with apiVersion/kind inherited by items.
+        let docs = load_manifests(&opts(&["-f", &dir_s])).unwrap();
+        assert_eq!(docs.len(), 3);
+        assert_eq!(docs[0]["apiVersion"], "v1");
+        assert_eq!(docs[2]["kind"], "Deployment");
+        assert_eq!(docs[2]["apiVersion"], "apps/v1");
+        // -R recurses into sub/.
+        let docs = load_manifests(&opts(&["-f", &dir_s, "-R"])).unwrap();
+        assert_eq!(docs.len(), 4);
+        // A URL in the sync loader is a clear error, not ENOENT
+        // on a literal path.
+        let err = load_manifests(&opts(&["-f", "https://example.com/cm.yaml"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not supported"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_manifests_url_and_delete_dry_run_output() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: from-url}\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/cm.yaml");
+        let opts = parse_args_for(
+            "get",
+            &[
+                "-f".to_string(),
+                url.clone(),
+                "-o".to_string(),
+                "json".to_string(),
+            ],
+        )
+        .unwrap();
+        let docs = load_manifests_async(&opts).await.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["metadata"]["name"], "from-url");
+        // Delete client dry-run previews every -o format offline
+        // (named stub + manifest object), and -o wide is refused.
+        let parse = |args: &[&str]| {
+            parse_args_for(
+                "delete",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        for fmt in ["name", "json", "yaml", "jsonpath={.metadata.name}"] {
+            cmd_delete(&parse(&["configmap/cm1", "--dry-run=client", "-o", fmt]))
+                .await
+                .unwrap();
+        }
+        let mut bad = parse(&["configmap/cm1", "--dry-run=client"]);
+        bad.output = Some("wide".into());
+        assert!(cmd_delete(&bad).await.is_err());
     }
 }

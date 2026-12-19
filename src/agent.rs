@@ -96,27 +96,26 @@ fn contains_ascii_ci(text: &str, needle: &str) -> bool {
 /// block or flow style: `kind: Secret`, `"kind" : 'Secret'`,
 /// `- {kind: Secret, ...}`), return its raw value text.
 fn yaml_entry_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let mut rest = line.trim().trim_start_matches(['-', '{', ' ', '\t']);
-    // Flow entries after the first: `..., data: {...}`.
-    if let Some(idx) = rest.rfind(", ") {
-        let tail = &rest[idx + 2..];
-        if yaml_entry_value(tail, key).is_some() {
-            rest = tail;
-        }
-    }
-    for candidate in [key, &format!("\"{key}\""), &format!("'{key}'")] {
-        if let Some(after) = rest
-            .get(..candidate.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(candidate))
-            .map(|_| &rest[candidate.len()..])
-        {
-            let after = after.trim_start_matches([' ', '\t']);
-            if let Some(value) = after.strip_prefix(':') {
-                return Some(value.trim().trim_end_matches([',', '}']).trim());
+    // Iterative over flow segments (`{a: 1, kind: Secret, ...}`):
+    // recursing per `, ` let a long comma-filled string field
+    // overflow the stack during redaction.
+    let rest = line.trim().trim_start_matches(['-', '{', ' ', '\t']);
+    let mut segment = rest;
+    loop {
+        for candidate in [key, &format!("\"{key}\""), &format!("'{key}'")] {
+            if let Some(after) = segment
+                .get(..candidate.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(candidate))
+                .map(|_| &segment[candidate.len()..])
+            {
+                let after = after.trim_start_matches([' ', '\t']);
+                if let Some(value) = after.strip_prefix(':') {
+                    return Some(value.trim().trim_end_matches([',', '}']).trim());
+                }
             }
         }
+        segment = &segment[segment.find(", ")? + 2..];
     }
-    None
 }
 
 /// A string field embedding a whole Secret manifest (a ConfigMap
@@ -135,8 +134,18 @@ fn embeds_secret_manifest(text: &str) -> bool {
     if !plausible {
         return false;
     }
+    // Very large string fields: parsing each as YAML is a CPU
+    // sink, and a literal secret/stringData mention at that size
+    // fails closed; the line scan below still runs for the
+    // data+kind-only shape.
+    if text.len() > 256 * 1024
+        && (contains_ascii_ci(text, "secret") || contains_ascii_ci(text, "stringdata"))
+    {
+        return true;
+    }
     let trimmed = text.trim_start();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+    if text.len() <= 256 * 1024
+        && (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
         && contains_secret_manifest(&parsed)
     {
@@ -147,7 +156,8 @@ fn embeds_secret_manifest(text: &str) -> bool {
     // real kind, which a line scan cannot see. The parser's
     // budget caps anchor expansion; unparseable text falls
     // through to the line scan below.
-    if let Ok(docs) = crate::yaml::from_str_multiple::<Value>(text)
+    if text.len() <= 256 * 1024
+        && let Ok(docs) = crate::yaml::from_str_multiple::<Value>(text)
         && docs.iter().any(contains_secret_manifest)
     {
         return true;
@@ -309,14 +319,7 @@ fn clean_inner(obj: &mut Value, show_secrets: bool, force_secret: bool, strip_ma
 /// the final path segment. A registry port (`localhost:5000/app`)
 /// is not a tag.
 pub(crate) fn image_pinned(image: &str) -> bool {
-    if image.contains('@') {
-        return true;
-    }
-    let last = image.rsplit('/').next().unwrap_or(image);
-    match last.rsplit_once(':') {
-        Some((_, tag)) => !tag.is_empty() && tag != "latest",
-        None => false,
-    }
+    crate::util::image_is_pinned(image)
 }
 
 fn validate_name(what: &str, value: &str) -> Result<()> {
@@ -1787,6 +1790,16 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_secret_long_comma_line_no_stack_overflow() {
+        // 100k flow separators in one string field used to recurse
+        // per `, ` in yaml_entry_value and overflow the stack.
+        let text = format!("{}kind: Secret, data: {{token: abc}}", "x, ".repeat(20_000));
+        assert!(embeds_secret_manifest(&text));
+        let benign = format!("data kind {}hello world", "x, ".repeat(20_000));
+        assert!(!embeds_secret_manifest(&benign));
+    }
 
     #[test]
     fn embedded_secret_manifest_shapes() {

@@ -218,6 +218,12 @@ fn absolute_home(home: Option<std::ffi::OsString>) -> Option<std::path::PathBuf>
 /// Bounded compiled-regex cache (#89): dynamic patterns (helm
 /// regex*, filters, stern) compile once, not per call/row.
 pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    // Patterns come from filters/flags/chart values; a huge one
+    // must not force a huge compile or cache key. 16 KiB is far
+    // above any real filter.
+    if pattern.len() > 16 * 1024 {
+        return Err(regex::Error::CompiledTooBig(16 * 1024));
+    }
     static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -233,6 +239,20 @@ pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
         guard.insert(pattern.to_string(), re.clone());
     }
     Ok(re)
+}
+
+/// Pinned = digest reference, or a non-`latest` tag on the final
+/// path segment (a registry port, `localhost:5000/app`, is not a
+/// tag). One implementation for popeye/sanitize/agent.
+pub fn image_is_pinned(image: &str) -> bool {
+    if image.contains('@') {
+        return true;
+    }
+    let last_segment = image.rsplit('/').next().unwrap_or(image);
+    match last_segment.rsplit_once(':') {
+        Some((_, tag)) => !tag.is_empty() && tag != "latest",
+        None => false,
+    }
 }
 
 /// Split `scheme://rest`, rejecting a missing/invalid scheme.
@@ -368,5 +388,7 @@ mod tests {
         assert_eq!(base64_decode("aGVsb"), None);
         assert_eq!(base64_decode("a=b="), None);
         assert_eq!(base64_decode("aGVsbG8"), Some(b"hello".to_vec()));
+        // A huge pattern must not be compiled/cached unbounded.
+        assert!(cached_regex(&"a".repeat(100_000)).is_err());
     }
 }

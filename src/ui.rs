@@ -130,6 +130,12 @@ pub fn clean_text(text: &str) -> String {
                     | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
                     | '\u{3164}' | '\u{ffa0}'
                     | '\u{fff9}'..='\u{fffb}'
+                    // Soft hyphen, invisible operators, deprecated
+                    // format controls, and remaining specials.
+                    | '\u{00ad}'
+                    | '\u{2061}'..='\u{2064}'
+                    | '\u{206a}'..='\u{206f}'
+                    | '\u{fff0}'..='\u{fff8}'
                     | '\u{e0001}'
                     | '\u{e0020}'..='\u{e007f}'
             );
@@ -1014,6 +1020,17 @@ mod tests {
         let text = render(&app);
         assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
         assert!(!text.contains('\u{202e}'), "bidi leaked: {text:?}");
+    }
+
+    #[test]
+    fn clean_text_strips_invisible_format_chars() {
+        // Soft hyphen, invisible operators, deprecated format
+        // controls, and specials can spoof names/statuses.
+        let evil = "web\u{00ad}\u{2061}\u{2064}\u{206a}\u{206f}\u{fff0}\u{fff8}abc";
+        assert_eq!(
+            clean_text(evil),
+            "web\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}abc"
+        );
     }
 
     #[test]

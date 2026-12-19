@@ -116,6 +116,19 @@ pub(crate) fn set_field_path(doc: &mut Value, field: &str, value: Value) {
     }
 }
 
+/// Read a kustomization/resource/generator/patch file with a
+/// size cap and FIFO-safe open: an untrusted tree must not OOM
+/// or hang the build on a huge or planted non-regular file.
+pub(crate) fn read_kustomize_text(path: &std::path::Path) -> Result<String> {
+    const MAX_KUSTOMIZE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    crate::fsutil::read_text_capped(path, MAX_KUSTOMIZE_FILE_BYTES).ok_or_else(|| {
+        anyhow::anyhow!(
+            "error: cannot read {} (missing, not a regular file, invalid UTF-8, or over {MAX_KUSTOMIZE_FILE_BYTES} bytes)",
+            crate::ui::clean_text(&path.display().to_string())
+        )
+    })
+}
+
 pub(crate) fn kustomize_build(dir: &std::path::Path) -> Result<Vec<Value>> {
     let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let mut visited = std::collections::HashSet::new();
@@ -158,7 +171,7 @@ pub(crate) fn kustomize_build_inner(
         .map(|n| dir.join(n))
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("error: no kustomization file in {}", dir.display()))?;
-    let kust: Value = crate::yaml::from_str(&std::fs::read_to_string(kust_path)?)?;
+    let kust: Value = crate::yaml::from_str(&read_kustomize_text(&kust_path)?)?;
     let mut load = KustomizeLoad::default();
     kustomize_load_components_resources(
         &kust,
@@ -174,6 +187,12 @@ pub(crate) fn kustomize_build_inner(
         component_annotations,
         component_labels,
     } = load;
+    if docs.len() > 100_000 {
+        bail!(
+            "error: kustomization produces too many resources ({})",
+            docs.len()
+        );
+    }
     let (prefix, suffix, namespace) =
         kustomize_apply_transforms(&kust, &mut docs, &component_labels);
     kustomize_generators(
@@ -644,6 +663,36 @@ mod tests {
         assert!(doc.get("metadata").is_none());
         assert_eq!(doc["spec"]["replicas"], 3);
         assert!(doc["spec"].get("paused").is_none());
+    }
+
+    #[test]
+    fn absolute_directory_refs_rejected() {
+        // An untrusted kustomization must not pull in an arbitrary
+        // absolute directory (its resources/generated secrets would
+        // then be emitted); relative ../base stays allowed.
+        let root = crate::fsutil::private_temp_dir("kube-oxide-kust-test").unwrap();
+        let outside = crate::fsutil::private_temp_dir("kube-oxide-kust-out").unwrap();
+        std::fs::write(
+            outside.path().join("kustomization.yaml"),
+            "resources: [cm.yaml]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.path().join("cm.yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: leaked}\n",
+        )
+        .unwrap();
+        for field in ["resources", "components"] {
+            std::fs::write(
+                root.path().join("kustomization.yaml"),
+                format!("{field}: [{}]\n", outside.path().display()),
+            )
+            .unwrap();
+            assert!(
+                kustomize_build(root.path()).is_err(),
+                "{field} absolute ref must be rejected"
+            );
+        }
     }
 
     #[test]
