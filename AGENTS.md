@@ -6,10 +6,7 @@ ctx/ns, popeye, conform, kubecm) as kubectl-oxide subcommands.
 Binaries: `k9s-oxide`/`k9so`, `kubectl-oxide`/`ko-ctl`,
 `helm-oxide`/`h-o`, `krew-oxide`/`k-o` (crate and repo stay
 `kube-oxide`). Parity targets: k9s master and current
-kubectl/Helm/Krew behavior. `PARITY.md` (k9s) and
-`KUBECTL_PARITY.md` (kubectl/Helm/Krew/tools) are the source of
-truth for what is done, partial, and still to do — update them in
-the same commit as the work.
+kubectl/Helm/Krew behavior. Known gaps live in the README.
 
 ## Rules
 
@@ -30,13 +27,13 @@ the same commit as the work.
 ## Project constraints (from the owner)
 
 - No GitHub Actions for now. Tests run locally; real-cluster tests use
-  kind or a mock API server, documented in PARITY.md.
+  kind or a mock API server.
 - No real cluster is available for testing. `--demo` mode, the mock
   API server tests, `scripts/envtest.sh` (real etcd + kube-apiserver)
   and `scripts/kwok-test.sh` (fake kubelet) are the stand-ins.
-- Record every unimplemented upstream feature in PARITY.md or
-  KUBECTL_PARITY.md so later sessions can pick it up. Never
-  silently drop a feature.
+- Record every unimplemented upstream feature in the README
+  known-gaps list or a GitHub issue so later sessions can pick it
+  up. Never silently drop a feature.
 
 ## Layout
 

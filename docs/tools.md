@@ -19,7 +19,7 @@ in the same single `kube-oxide` binary as `helm-oxide` (`h-o`) and
 - `krew` — update/search/info/list/install/uninstall/upgrade,
   index add/list/remove; sha256-verified plugin installs
 
-Known gaps are tracked in [../KUBECTL_PARITY.md](../KUBECTL_PARITY.md).
+Known gaps are listed in the [README](../README.md).
 
 ## Benchmarks
 

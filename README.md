@@ -21,10 +21,13 @@ capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
 There's also a JSON CLI and MCP server for scripting and AI agents.
 
 This started as an experiment: how much of k9s can one generic engine
-cover, and what does that buy you? It kept growing. [PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/PARITY.md)
-and [KUBECTL_PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/KUBECTL_PARITY.md) track what's done, what's
-partial, and what isn't there yet, feature by feature. If something
-matters to you and isn't working here, those files will say so.
+cover, and what does that buy you? It kept growing.
+
+Known gaps: Helm ownership labels / three-way merge on upgrade;
+real-cluster-only verification (multi-node drain, TUI mutations, mTLS
+intermediates, macOS/ARM release builds); FIPS build is `cargo check`
+verified with no FIPS artifacts published; macOS signing/notarization
+is wired in release.sh but untested without a cert.
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 
@@ -95,8 +98,6 @@ Adopt in stages:
 - [Extra tools](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md) — stern, tree, capacity, ctx/ns,
   popeye, conform, kubecm
 - [Scripting and AI agents](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md) — JSON CLI and MCP server
-- [PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/PARITY.md) / [KUBECTL_PARITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/KUBECTL_PARITY.md) —
-  honest checklists of what's done and what isn't
 
 ## Development
 

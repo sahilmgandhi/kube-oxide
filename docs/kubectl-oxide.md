@@ -6,7 +6,7 @@ three-way and server-side)/delete/patch/scale/rollout/set/expose/
 run/autoscale/wait/diff/edit, logs/exec/attach/port-forward/cp/
 debug/proxy, cordon/drain/taint, config, completion, kustomize
 (patches, generators, replacements, components).
-[KUBECTL_PARITY.md](../KUBECTL_PARITY.md) tracks the remaining gaps.
+Known gaps are listed in the [README](../README.md).
 It is differential-tested against real kubectl on a real apiserver.
 
 ### kubectl benchmarks
