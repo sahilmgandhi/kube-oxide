@@ -174,6 +174,27 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     })
 }
 
+/// Subchart entries under `charts/`: unpacked directories and
+/// packaged `.tgz`/`.tar.gz` archives (what `helm dependency
+/// update` / `helm package` produce). Symlinks are not followed.
+pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(charts_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| !e.file_type().map(|t| t.is_symlink()).unwrap_or(true))
+        .map(|e| e.path())
+        .filter(|p| {
+            (p.is_dir() && p.join("Chart.yaml").exists())
+                || p.extension().map(|e| e == "tgz").unwrap_or(false)
+                || p.to_string_lossy().ends_with(".tar.gz")
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// .Files contents: everything except templates/ and charts/
 /// (those are loaded separately; re-reading them doubled chart IO).
 fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>) {
@@ -808,6 +829,28 @@ mod tests {
             "myreg.azurecr.io",
             "https://myreg.azurecr.io/token"
         ));
+        // Same domain, different port: a different service must
+        // not receive registry credentials.
+        assert!(!oci_realm_trusted(
+            "registry-1.docker.io",
+            "https://auth.docker.io:8443/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry-1.docker.io",
+            "https://auth.docker.io:443/token"
+        ));
+        assert!(!oci_realm_trusted(
+            "registry.example.com:5000",
+            "https://auth.example.com/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry.example.com:5000",
+            "https://auth.example.com:5000/token"
+        ));
+        assert!(!oci_realm_trusted(
+            "localhost:5000",
+            "http://localhost:2375/token"
+        ));
         // #80 challenge fields match only at parameter boundaries.
         assert_eq!(
             oci_challenge_field(
@@ -1208,5 +1251,63 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
         assert!(semver_satisfies("!=1.2.3", "1.2.4"));
         assert!(semver_satisfies("1.2", "1.2.9"));
         assert!(!semver_satisfies("1.2", "1.3.0"));
+    }
+
+    #[test]
+    fn packaged_tgz_subchart_renders() {
+        // `helm dependency update` leaves charts/<sub>-<ver>.tgz;
+        // it must render (and contribute defines) like a directory.
+        let root = std::env::temp_dir().join(format!("kube-oxide-tgzsub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Chart.yaml",
+            "apiVersion: v2\nname: parent\nversion: 1.0.0\n",
+        );
+        write("values.yaml", "sub:\n  msg: packaged\n");
+        write(
+            "templates/cm.yaml",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ include \"sub.who\" . }}\n",
+        );
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            for (path, content) in [
+                (
+                    "sub/Chart.yaml",
+                    "apiVersion: v2\nname: sub\nversion: 1.0.0\n",
+                ),
+                ("sub/values.yaml", "msg: default\n"),
+                (
+                    "sub/templates/_helpers.tpl",
+                    "{{- define \"sub.who\" -}}sub-helper{{- end -}}",
+                ),
+                (
+                    "sub/templates/svc.yaml",
+                    "apiVersion: v1\nkind: Service\nmetadata:\n  name: sub-svc-{{ .Values.msg }}\n",
+                ),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                tar.append_data(&mut header, path, content.as_bytes())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let tgz = root.join("charts/sub-1.0.0.tgz");
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        std::fs::write(&tgz, &tar_bytes).unwrap();
+        let chart = load_chart(&root).unwrap();
+        let rendered = render_chart(&chart, "rel", "ns", &chart.values.clone(), 1, false).unwrap();
+        let all: String = rendered.iter().map(|(_, c)| c.as_str()).collect();
+        assert!(all.contains("name: sub-helper"), "{all}");
+        assert!(all.contains("name: sub-svc-packaged"), "{all}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

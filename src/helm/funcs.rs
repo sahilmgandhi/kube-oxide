@@ -84,10 +84,28 @@ pub(crate) fn format_go_date(layout: &str, date: &str) -> String {
         "Friday",
         "Saturday",
     ];
-    // days since epoch -> weekday (1970-01-01 was Thursday)
+    // days since epoch -> weekday (1970-01-01 was Thursday).
+    // Saturating: a chart can pass an absurd year (e.g. a huge
+    // integer stringified by `date`), which must not overflow-panic.
     let days = {
-        let (yy, mm) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
-        365 * yy + yy / 4 - yy / 100 + yy / 400 + (153 * (mm - 3) + 2) / 5 + d - 719469
+        let (yy, mm) = if mo <= 2 {
+            (y.saturating_sub(1), mo.saturating_add(12))
+        } else {
+            (y, mo)
+        };
+        365i64
+            .saturating_mul(yy)
+            .saturating_add(yy / 4)
+            .saturating_sub(yy / 100)
+            .saturating_add(yy / 400)
+            .saturating_add(
+                (153i64
+                    .saturating_mul(mm.saturating_sub(3))
+                    .saturating_add(2))
+                    / 5,
+            )
+            .saturating_add(d)
+            .saturating_sub(719469)
     };
     let weekday = DAYS[((days % 7 + 7 + 4) % 7) as usize];
     let month = MONTHS[(mo.clamp(1, 12) - 1) as usize];
@@ -417,6 +435,9 @@ pub fn value_to_string(value: &Value) -> String {
 /// Go fmt.Sprintf subset charts use: flags (-, +, space, #, 0),
 /// width, precision, explicit argument indexes, and the
 /// s/d/i/f/e/E/g/G/q/v/t/x/X/o/c/% verbs.
+/// Max printf field width/precision honored (allocation guard).
+const PRINTF_MAX: usize = 100_000;
+
 pub(crate) fn printf(format: &str, args: &[Value]) -> String {
     let chars: Vec<char> = format.chars().collect();
     let mut out = String::new();
@@ -465,7 +486,11 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
                 digits.push(chars[i]);
                 i += 1;
             }
-            precision = Some(digits.parse::<usize>().unwrap_or(0));
+            // Cap width/precision: an uncapped %99999999s allocates
+            // ~100 MB (and huge float precision panics in core fmt).
+            // Float precision also panics in core fmt well below
+            // PRINTF_MAX, so cap it tighter.
+            precision = Some(digits.parse::<usize>().unwrap_or(0).min(10_000));
         }
         if i >= chars.len() {
             out.push('%');
@@ -483,10 +508,10 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
             .cloned()
             .unwrap_or(Value::Null);
         match explicit {
-            Some(n) => idx = n + 1,
-            None => idx += 1,
+            Some(n) => idx = n.saturating_add(1),
+            None => idx = idx.saturating_add(1),
         }
-        let width: usize = width.parse().unwrap_or(0);
+        let width: usize = width.parse().unwrap_or(0).min(PRINTF_MAX);
         let rendered = format_verb(verb, &arg, &flags, precision);
         out.push_str(&pad_formatted(rendered, &flags, width, verb));
     }
@@ -674,5 +699,14 @@ mod tests {
         assert!(!truthy(&json!(0)));
         assert_eq!(printf("%s-%d", &[json!("web"), json!(3)]), "web-3");
         assert_eq!(b64_decode(&b64_encode(b"hello")), b"hello");
+        // Fuzz regressions: huge width/precision and explicit index
+        // must not panic or allocate unboundedly.
+        assert!(printf("%99999999s", &[json!("a")]).len() <= PRINTF_MAX);
+        assert!(printf("%.99999999f", &[json!(1.5)]).len() <= PRINTF_MAX + 2);
+        assert!(printf("%.99999999d", &[json!(1)]).len() <= PRINTF_MAX);
+        let _ = printf("%[18446744073709551615]s %s", &[json!("a"), json!("b")]);
+        // Absurd years must not overflow-panic in date formatting.
+        let _ = format_go_date("2006-01-02 Mon", "9223372036854775807-01-01");
+        let _ = format_go_date("2006", "999999999999999999");
     }
 }

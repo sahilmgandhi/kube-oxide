@@ -813,15 +813,9 @@ pub fn render_chart_opts(
     let subchart_result = (|| -> Result<Vec<(String, String)>> {
         let mut sub_out = Vec::new();
         let charts_dir = chart.dir.join("charts");
-        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for subdir in subdirs {
-                if subdir.join("Chart.yaml").exists() {
+        {
+            for subdir in subchart_paths(&charts_dir) {
+                {
                     let subchart = load_chart(&subdir)?;
                     // dependencies condition/tags: redis-ha.enabled etc.
                     if dependency_disabled(chart, &subchart.name, values) {

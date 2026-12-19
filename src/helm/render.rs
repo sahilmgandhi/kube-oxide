@@ -72,14 +72,8 @@ impl Renderer {
             files.entry(path.clone()).or_insert_with(|| content.clone());
         }
         let charts_dir = chart.dir.join("charts");
-        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
-            let mut subdirs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir() && p.join("Chart.yaml").exists())
-                .collect();
-            subdirs.sort();
-            for subdir in subdirs {
+        {
+            for subdir in subchart_paths(&charts_dir) {
                 if let Ok(subchart) = load_chart(&subdir) {
                     // Disabled subcharts contribute no defines either:
                     // their _helpers.tpl must not shadow the parent's.

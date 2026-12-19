@@ -52,8 +52,9 @@ pub(crate) struct Options {
     /// Allow plain `http://` (initial URL and redirects). When
     /// false, only HTTPS is accepted, redirects included.
     pub(crate) allow_http: bool,
-    /// Refuse DNS answers in loopback/private/link-local space
-    /// (direct connections only; a proxy resolves remotely).
+    /// Refuse DNS answers in loopback/private/link-local space.
+    /// Vetted locally even when a proxy would resolve remotely,
+    /// so a proxy cannot be used to reach internal addresses.
     /// Used by OCI pulls outside `--plain-http` local registries.
     pub(crate) block_private_dns: bool,
 }
@@ -88,7 +89,7 @@ pub(crate) async fn get_follow(
 ) -> Result<Response> {
     let redacted = crate::util::redact_url(url);
     tokio::time::timeout(opts.timeout, async {
-        let initial_host = parse_url(url, opts.allow_http)?.host;
+        let initial_parsed = parse_url(url, opts.allow_http)?;
         let mut current = url.to_string();
         let mut current_headers: Vec<(String, String)> = headers
             .iter()
@@ -108,7 +109,14 @@ pub(crate) async fn get_follow(
             };
             let next = resolve_redirect(&current, &location)?;
             let next_parsed = parse_url(&next, opts.allow_http)?;
-            if !host_is_internal(&initial_host) && host_is_internal(&next_parsed.host) {
+            // Internal targets are only ever the initial origin
+            // itself (a plain-http local registry redirecting
+            // within itself); a redirect to any other internal
+            // host/port is SSRF, even from a loopback start.
+            if host_is_internal(&next_parsed.host)
+                && (next_parsed.host != initial_parsed.host
+                    || next_parsed.port != initial_parsed.port)
+            {
                 bail!(
                     "Error: refusing redirect to internal host: {}",
                     next_parsed.host
@@ -508,25 +516,55 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
         .map_err(|e| anyhow::anyhow!("Error: TLS setup: {e}"))
 }
 
+/// Vet a host against the private-DNS block: literal internal
+/// hosts are refused, and every DNS answer must be public.
+/// Runs even when a proxy is configured — otherwise the proxy
+/// resolves remotely and the block is bypassed entirely.
+async fn vet_private_dns(parsed: &Parsed) -> Result<Vec<std::net::SocketAddr>> {
+    vet_private_dns_via(parsed, false).await
+}
+
+async fn vet_private_dns_via(
+    parsed: &Parsed,
+    via_proxy: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    if host_is_internal(&parsed.host) {
+        bail!("Error: refusing {}: internal host", parsed.host);
+    }
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+            .await
+            .map_err(|e| anyhow::anyhow!("Error: resolving {}: {e}", parsed.host))?
+            .collect();
+    if addrs.is_empty() {
+        bail!("Error: resolving {}: no addresses", parsed.host);
+    }
+    // Fake-IP proxy DNS (Clash etc., and this VM) answers public
+    // names from the 198.18.0.0/15 benchmarking range and the
+    // proxy maps them back; that range holds no real services,
+    // so it does not count as internal when proxying. Loopback/
+    // private/link-local answers still block.
+    let internal = |ip: IpAddr| {
+        ip_is_internal(ip)
+            && !(via_proxy
+                && matches!(normalize_ip(ip), IpAddr::V4(v4)
+                    if v4.octets()[0] == 198 && (18..20).contains(&v4.octets()[1])))
+    };
+    if addrs.iter().any(|a| internal(a.ip())) {
+        bail!(
+            "Error: refusing {}: resolves to an internal address",
+            parsed.host
+        );
+    }
+    Ok(addrs)
+}
+
 async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<TcpStream> {
     if opts.block_private_dns {
         // Resolve ourselves so a public name cannot rebind to an
         // internal address (and a literal internal address is
         // refused, not exempted); connect to a vetted address.
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-                .await
-                .map_err(|e| anyhow::anyhow!("Error: resolving {}: {e}", parsed.host))?
-                .collect();
-        if addrs.is_empty() {
-            bail!("Error: resolving {}: no addresses", parsed.host);
-        }
-        if addrs.iter().any(|a| ip_is_internal(a.ip())) {
-            bail!(
-                "Error: refusing {}: resolves to an internal address",
-                parsed.host
-            );
-        }
+        let addrs = vet_private_dns(parsed).await?;
         let mut last_err = None;
         for addr in addrs {
             match TcpStream::connect(addr).await {
@@ -627,6 +665,11 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
         }
     }
     let proxy = proxy_for(&parsed)?;
+    if opts.block_private_dns && proxy.is_some() {
+        // The proxy would resolve remotely; vet locally first so
+        // it cannot be steered to internal addresses.
+        vet_private_dns_via(&parsed, true).await?;
+    }
     if let Some(scheme) = proxy.as_ref().and_then(|p| p.unsupported.as_ref()) {
         bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
     }
@@ -800,50 +843,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirect_strips_authorization_cross_origin() {
+    async fn redirect_to_other_loopback_port_refused() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Target server records whether Authorization arrived.
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_port = target.local_addr().unwrap().port();
-        let target_task = tokio::spawn(async move {
-            let (mut sock, _) = target.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await
-                .unwrap();
-            request
-        });
+        // Plain-http loopback start must not redirect to another
+        // loopback service (SSRF), credentials or not.
         let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source_port = source.local_addr().unwrap().port();
         let source_task = tokio::spawn(async move {
             let (mut sock, _) = source.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let _ = sock.read(&mut buf).await.unwrap();
-            let response = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:2375/version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
         });
         let opts = Options {
             allow_http: true,
             ..Default::default()
         };
-        let resp = get_follow(
+        let result = get_follow(
             &format!("http://127.0.0.1:{source_port}/start"),
             &[("Authorization", "Bearer secret")],
             &opts,
         )
-        .await
-        .unwrap();
-        assert_eq!(resp.status, 200);
+        .await;
+        assert!(result.is_err(), "{result:?}");
         source_task.await.unwrap();
-        let request = target_task.await.unwrap();
-        assert!(
-            !request.to_ascii_lowercase().contains("authorization"),
-            "auth leaked cross-port: {request}"
-        );
+    }
+
+    #[tokio::test]
+    async fn redirect_same_loopback_authority_ok() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let (mut sock, _) = server.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let opts = Options {
+            allow_http: true,
+            ..Default::default()
+        };
+        let resp = get_follow(&format!("http://127.0.0.1:{port}/start"), &[], &opts)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_dns_vet_refuses_internal_literal() {
+        // The vet runs before proxying too, so a proxy cannot be
+        // used to reach internal addresses by name or literal.
+        for url in [
+            "https://127.0.0.1/x",
+            "https://192.168.1.1/x",
+            "https://localhost/x",
+            "https://[::ffff:10.0.0.1]/x",
+        ] {
+            let parsed = parse_url(url, false).unwrap();
+            assert!(vet_private_dns(&parsed).await.is_err(), "{url}");
+        }
     }
 
     #[test]

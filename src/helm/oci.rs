@@ -325,12 +325,52 @@ pub(crate) fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
 /// Only the registry host itself or a sibling under the same
 /// registrable domain (registry-1.docker.io -> auth.docker.io).
 /// Anything else gets an anonymous token request (#70).
+/// Explicit or scheme-default port of a URL / host[:port].
+fn oci_authority_port(authority: &str, default: u16) -> Option<u16> {
+    let port = if let Some(rest) = authority.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        after.strip_prefix(':')
+    } else {
+        authority.split_once(':').map(|(_, port)| port)
+    };
+    match port {
+        Some(port) => port.parse().ok().filter(|p| *p != 0),
+        None => Some(default),
+    }
+}
+
 pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
     let (Some(registry), Some(realm)) =
         (oci_normalize_host(registry_host), oci_url_host(realm_url))
     else {
         return false;
     };
+    // Port must match too: a same-domain realm on another port
+    // is a different service and must not receive credentials.
+    // A registry without an explicit port means the scheme
+    // default, so the realm must use its own scheme default.
+    let realm_authority = realm_url
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    let realm_default = if realm_url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        443
+    } else {
+        80
+    };
+    let (Some(registry_port), Some(realm_port)) = (
+        oci_authority_port(registry_host, realm_default),
+        oci_authority_port(realm_authority, realm_default),
+    ) else {
+        return false;
+    };
+    if registry_port != realm_port {
+        return false;
+    }
     if registry == realm {
         return true;
     }
@@ -631,6 +671,23 @@ impl OciClient {
             // Registries also emit relative Location headers.
             let location = crate::http_client::resolve_redirect(url, &location)?;
             oci_validate_url(&location, self.plain_http)?;
+            // Plain-http local registries may redirect within
+            // themselves, never to another internal host/port
+            // (SSRF to other loopback/LAN services).
+            if let Some(host) = oci_url_host(&location)
+                && oci_host_is_internal(&host)
+            {
+                let authority = location
+                    .split("://")
+                    .nth(1)
+                    .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+                    .unwrap_or("");
+                let same = oci_normalize_host(&self.host).as_deref() == Some(host.as_str())
+                    && oci_authority_port(&self.host, 80) == oci_authority_port(authority, 80);
+                if !same {
+                    bail!("Error: refusing OCI redirect to internal host: {host}");
+                }
+            }
             resp = oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)
                 .await?;
         }
