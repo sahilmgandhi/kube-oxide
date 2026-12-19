@@ -50,6 +50,8 @@ tokio = { version = "1", features = ["full"] }
 # never links ring for cert signing either.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-parser"] }
 time = { version = "0.3", default-features = false, features = ["std"] }
+# Sprig bcrypt/htpasswd password hashing (helm/crypto.rs).
+bcrypt = "0.17"
 
 [features]
 default = ["ring"]

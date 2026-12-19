@@ -301,6 +301,35 @@ pub(crate) async fn helm_rollback_release(
     Ok(())
 }
 
+/// Opt-in for chart repositories on private/loopback addresses
+/// (internal ChartMuseum/Harbor, local dev repos). Default off:
+/// repo index and chart downloads refuse hosts resolving to
+/// internal addresses, so a public index (or a rebinding DNS
+/// answer) cannot steer the download at LAN/loopback services.
+/// The opt-in only covers the initial URL — redirects leaving
+/// that origin stay private-DNS vetted in `http_client`.
+pub(crate) const HELM_ALLOW_PRIVATE_REPOS_ENV: &str = "KUBE_OXIDE_HELM_ALLOW_PRIVATE_REPOS";
+
+pub(crate) fn helm_allow_private_repos_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn helm_block_private_dns() -> bool {
+    !helm_allow_private_repos_from(std::env::var(HELM_ALLOW_PRIVATE_REPOS_ENV).ok().as_deref())
+}
+
+/// Append the opt-in hint when a download was refused for
+/// resolving to an internal address, so a legitimate private
+/// repo is one env var away instead of a mystery failure.
+pub(crate) fn helm_private_dns_hint(error: &anyhow::Error) -> &'static str {
+    if helm_block_private_dns() && error.to_string().contains("internal") {
+        " (private/loopback chart repositories are blocked by default; \
+         set KUBE_OXIDE_HELM_ALLOW_PRIVATE_REPOS=1 to allow them)"
+    } else {
+        ""
+    }
+}
+
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
     // An https repo must not redirect-downgrade to http (#65); an
     // explicitly http repo stays http-capable.
@@ -311,11 +340,17 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
             max_bytes: 64 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(30),
             allow_http: !url.starts_with("https://"),
-            block_private_dns: false,
+            block_private_dns: helm_block_private_dns(),
         },
     )
     .await
-    .map_err(|e| anyhow::anyhow!("error: fetching {}: {e}", crate::util::redact_url(url)))?;
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "error: fetching {}: {e}{}",
+            crate::util::redact_url(url),
+            helm_private_dns_hint(&e)
+        )
+    })?;
     if response.status != 200 {
         bail!(
             "error: fetching {}: HTTP {}",
@@ -405,6 +440,34 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_repo_opt_in_parsing() {
+        for yes in ["1", "true", "TRUE", " yes "] {
+            assert!(helm_allow_private_repos_from(Some(yes)), "{yes}");
+        }
+        for no in [None, Some(""), Some("0"), Some("false"), Some("off")] {
+            assert!(!helm_allow_private_repos_from(no), "{no:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_index_fetch_blocks_private_by_default() {
+        if !helm_block_private_dns() {
+            return; // developer opted in via env; nothing to assert
+        }
+        // Literal loopback and a name resolving to it are both
+        // refused before any connection, with the opt-in hint.
+        for url in [
+            "https://127.0.0.1:1/index.yaml",
+            "http://127.0.0.1:1/index.yaml",
+            "https://localhost:1/index.yaml",
+        ] {
+            let err = fetch_text(url).await.unwrap_err().to_string();
+            assert!(err.contains("internal"), "{url}: {err}");
+            assert!(err.contains(HELM_ALLOW_PRIVATE_REPOS_ENV), "{url}: {err}");
+        }
+    }
 
     #[test]
     fn display_repo_url_strips_credentials() {

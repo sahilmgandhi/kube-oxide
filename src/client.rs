@@ -45,6 +45,167 @@ pub const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/json;g=apidiscovery.k
 /// kubectl's cached-discovery TTL.
 const DISCOVERY_CACHE_TTL_SECS: u64 = 600;
 
+/// Largest single watch event accepted. A watch event is one
+/// object; anything past this is a broken/hostile server, and
+/// buffering it unbounded (the old `lines()` behavior) is an OOM
+/// waiting for a newline that may never come. Exceeding it ends
+/// the watch with an error, and callers relist.
+pub const MAX_WATCH_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest single log line kept for the TUI/agent surfaces
+/// (matches the caps those surfaces already applied after the
+/// fact; now enforced before the line is buffered whole).
+pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+/// Largest single log line kept for CLI `logs`/`stern` output:
+/// generous for structured JSON logs, still bounded.
+pub const MAX_CLI_LOG_LINE_BYTES: usize = 1024 * 1024;
+
+/// What to do when a line exceeds its cap: watch events are
+/// machine-read, so an oversized one is an error (relist);
+/// log lines are human-read, so truncate and keep following.
+#[derive(Clone, Copy, PartialEq)]
+enum LineCap {
+    Error,
+    Truncate,
+}
+
+/// Split a byte stream into lines, never buffering more than
+/// `max + one read chunk` for a single line. Replaces
+/// `AsyncBufReadExt::lines()`, which accumulates until newline
+/// with no bound. Invalid UTF-8 is lossy-decoded (log output);
+/// for watch JSON that surfaces as a parse failure / relist,
+/// same as the old UTF-8 error ending the stream.
+fn capped_lines<R>(
+    reader: R,
+    max: usize,
+    cap: LineCap,
+) -> impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static
+where
+    R: futures::io::AsyncRead + Send + Unpin + 'static,
+{
+    struct State<R> {
+        reader: R,
+        /// Bytes of the current line not yet emitted (<= max + chunk).
+        buf: Vec<u8>,
+        /// `buf[..scanned]` is known to contain no newline, so a
+        /// long line is not rescanned from the start per chunk.
+        scanned: usize,
+        /// Discarding the rest of an over-cap (truncated) line.
+        discarding: bool,
+        done: bool,
+        max: usize,
+        cap: LineCap,
+    }
+    fn emit(bytes: &[u8], truncated: bool, max: usize) -> String {
+        const MARKER: &str = "…[truncated]";
+        let mut line = String::from_utf8_lossy(bytes).into_owned();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+        if truncated {
+            // Keep the whole emitted line within the cap so
+            // downstream per-line caps don't cut the marker off.
+            while line.len() + MARKER.len() > max {
+                line.pop();
+            }
+            line.push_str(MARKER);
+        }
+        line
+    }
+    let state = State {
+        reader,
+        buf: Vec::new(),
+        scanned: 0,
+        discarding: false,
+        done: false,
+        max,
+        cap,
+    };
+    // Boxed so the stream is Unpin for `StreamExt::next` callers.
+    Box::pin(futures::stream::unfold(state, |mut st| async move {
+        use futures::io::AsyncReadExt;
+        loop {
+            if st.done {
+                return None;
+            }
+            if let Some(pos) = st.buf[st.scanned..].iter().position(|b| *b == b'\n') {
+                let end = st.scanned + pos;
+                let line: Vec<u8> = st.buf.drain(..=end).collect();
+                st.scanned = 0;
+                if st.discarding {
+                    st.discarding = false;
+                    continue;
+                }
+                let line = &line[..line.len() - 1];
+                if line.len() > st.max {
+                    match st.cap {
+                        LineCap::Error => {
+                            st.done = true;
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("line exceeds {} byte cap; aborting stream", st.max),
+                                )),
+                                st,
+                            ));
+                        }
+                        LineCap::Truncate => {
+                            return Some((Ok(emit(&line[..st.max], true, st.max)), st));
+                        }
+                    }
+                }
+                return Some((Ok(emit(line, false, st.max)), st));
+            }
+            st.scanned = st.buf.len();
+            if st.discarding {
+                // No newline in this chunk either; drop it whole.
+                st.buf.clear();
+                st.scanned = 0;
+            } else if st.buf.len() > st.max {
+                match st.cap {
+                    LineCap::Error => {
+                        st.done = true;
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("line exceeds {} byte cap; aborting stream", st.max),
+                            )),
+                            st,
+                        ));
+                    }
+                    LineCap::Truncate => {
+                        let head: Vec<u8> = st.buf.drain(..st.max).collect();
+                        st.buf.clear();
+                        st.scanned = 0;
+                        st.discarding = true;
+                        return Some((Ok(emit(&head, true, st.max)), st));
+                    }
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            match st.reader.read(&mut chunk).await {
+                Ok(0) => {
+                    st.done = true;
+                    if st.discarding || st.buf.is_empty() {
+                        return None;
+                    }
+                    let line = std::mem::take(&mut st.buf);
+                    return Some((Ok(emit(&line, false, st.max)), st));
+                }
+                Ok(n) => st.buf.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    st.done = true;
+                    return Some((Err(e), st));
+                }
+            }
+        }
+    }))
+}
+
+/// Oldest stale entry served when a refetch fails. Beyond this a
+/// (possibly planted or long-obsolete) mapping of names to GVRs
+/// is not trusted over an honest connection error.
+const DISCOVERY_CACHE_MAX_STALE_SECS: u64 = 24 * 60 * 60;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableColumn {
     pub name: String,
@@ -133,38 +294,103 @@ pub fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
 /// ~1s+ per extra `aws eks get-token` run (issue #8).
 /// Trade-off: the token is not auto-refreshed on expiry in a
 /// long-running process; restart/reconnect after it expires.
+/// Non-interactive exec plugins get this long to produce a
+/// credential; a hung plugin must not hang every command forever.
+/// Interactive plugins (a human may be typing a login/MFA
+/// prompt) get the longer cap below — generous, but still
+/// bounded: the default `IfAvailable` mode with a terminal is
+/// the common case, and exempting it would leave the usual
+/// invocation with no timeout at all.
+const EXEC_PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const EXEC_PLUGIN_INTERACTIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Run an exec credential plugin, returning stdout capped at
 /// 1 MiB (an ExecCredential is a token or a PEM pair; anything
 /// larger is a runaway/malicious plugin, not a credential).
-fn run_exec_plugin(cmd: &mut std::process::Command, command: &str) -> Result<Vec<u8>> {
+/// With `timeout`, the child is killed on expiry. Stdout is read
+/// on a side thread so a plugin that never closes stdout (or
+/// never exits) is still bounded by the deadline; the reader
+/// thread is detached rather than joined on the kill path, since
+/// a grandchild inheriting the pipe could otherwise keep it —
+/// and us — blocked past the deadline.
+fn run_exec_plugin(
+    cmd: &mut std::process::Command,
+    command: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<u8>> {
     use std::io::Read;
     const MAX_EXEC_CREDENTIAL_BYTES: u64 = 1024 * 1024;
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
-    let mut stdout = Vec::new();
-    let read_result = match child.stdout.take() {
-        Some(out) => out
-            .take(MAX_EXEC_CREDENTIAL_BYTES + 1)
-            .read_to_end(&mut stdout),
-        None => Ok(0),
-    };
-    if read_result.is_err() || stdout.len() as u64 > MAX_EXEC_CREDENTIAL_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(anyhow!(
-            "auth exec command '{command}' produced oversized or unreadable output"
-        ));
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+    match child.stdout.take() {
+        Some(out) => {
+            std::thread::spawn(move || {
+                let mut stdout = Vec::new();
+                let result = out
+                    .take(MAX_EXEC_CREDENTIAL_BYTES + 1)
+                    .read_to_end(&mut stdout)
+                    .map(|_| stdout);
+                let _ = tx.send(result);
+            });
+        }
+        None => {
+            let _ = tx.send(Ok(Vec::new()));
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
-    if !status.success() {
-        return Err(anyhow!(
-            "auth exec command '{command}' failed with status {status}"
-        ));
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut stdout: Option<Vec<u8>> = None;
+    let mut status: Option<std::process::ExitStatus> = None;
+    loop {
+        if stdout.is_none() {
+            match rx.try_recv() {
+                Ok(Ok(bytes)) if bytes.len() as u64 > MAX_EXEC_CREDENTIAL_BYTES => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "auth exec command '{command}' produced oversized output \
+                         (>{MAX_EXEC_CREDENTIAL_BYTES} bytes)"
+                    ));
+                }
+                Ok(Ok(bytes)) => stdout = Some(bytes),
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "auth exec command '{command}' produced unreadable output"
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(s)) => status = Some(s),
+                Ok(None) => {}
+                Err(e) => return Err(anyhow!("unable to run auth exec {command}: {e}")),
+            }
+        }
+        if let (Some(bytes), Some(status)) = (stdout.take(), status) {
+            if !status.success() {
+                return Err(anyhow!(
+                    "auth exec command '{command}' failed with status {status}"
+                ));
+            }
+            return Ok(bytes);
+        }
+        if let Some(deadline) = deadline
+            && std::time::Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!(
+                "auth exec command '{command}' timed out after {:?} and was killed",
+                timeout.unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    Ok(stdout)
 }
 
 fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
@@ -211,10 +437,18 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
     // (prompts/diagnostics, like kubectl) instead of being
     // captured and discarded; stdout is the credential channel
     // and is size-capped so a runaway plugin cannot OOM us.
-    let interactive = !matches!(
-        exec.interactive_mode,
-        Some(kube::config::ExecInteractiveMode::Never)
-    );
+    // A plugin is only treated as interactive when a human can
+    // actually answer it: Always, or IfAvailable (the default)
+    // with a terminal on stdin. Non-interactive runs get a
+    // timeout so a hung plugin cannot hang the command forever;
+    // interactive ones get a long but finite cap for MFA/login
+    // prompts.
+    use std::io::IsTerminal;
+    let interactive = match exec.interactive_mode {
+        Some(kube::config::ExecInteractiveMode::Never) => false,
+        Some(kube::config::ExecInteractiveMode::Always) => true,
+        _ => std::io::stdin().is_terminal(),
+    };
     cmd.stdin(if interactive {
         std::process::Stdio::inherit()
     } else {
@@ -222,7 +456,12 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
     });
     cmd.stderr(std::process::Stdio::inherit());
     cmd.stdout(std::process::Stdio::piped());
-    let stdout = run_exec_plugin(&mut cmd, &command)?;
+    let timeout = Some(if interactive {
+        EXEC_PLUGIN_INTERACTIVE_TIMEOUT
+    } else {
+        EXEC_PLUGIN_TIMEOUT
+    });
+    let stdout = run_exec_plugin(&mut cmd, &command, timeout)?;
     let cred: Value = serde_json::from_slice(&stdout)
         .map_err(|e| anyhow!("failed to parse exec credential output: {e}"))?;
     if let Some(kind) = cred.get("kind").and_then(Value::as_str)
@@ -783,14 +1022,18 @@ impl KubeClient {
         Ok((items, rv))
     }
 
-    /// Watch a collection from a resourceVersion. Yields newline-delimited
-    /// JSON watch events (`{"type":"ADDED|MODIFIED|DELETED|ERROR",...}`).
+    /// Watch a collection from a resourceVersion. Yields one
+    /// JSON watch event per item
+    /// (`{"type":"ADDED|MODIFIED|DELETED|ERROR",...}`), each
+    /// capped at `MAX_WATCH_EVENT_BYTES`: an oversized event is
+    /// an `Err` item ending the stream, and callers relist
+    /// instead of buffering it unbounded.
     pub async fn watch_stream(
         &self,
         gvr: &Gvr,
         namespace: Option<&str>,
         resource_version: &str,
-    ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
         let path = format!(
             "{}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
             gvr.collection_path(namespace),
@@ -807,7 +1050,7 @@ impl KubeClient {
             .request_stream(req)
             .await
             .map_err(|e| anyhow!("watch {}: {e}", gvr.resource))?;
-        Ok(stream)
+        Ok(capped_lines(stream, MAX_WATCH_EVENT_BYTES, LineCap::Error))
     }
 
     /// The underlying kube-rs client, for typed subresources (exec/attach).
@@ -962,7 +1205,10 @@ impl KubeClient {
         Ok(value)
     }
 
-    /// Pod logs (tail, one-shot).
+    /// Pod logs (tail, one-shot) for TUI/agent surfaces: lines
+    /// capped at `MAX_LOG_LINE_BYTES` and the whole body at
+    /// 16 MiB, enforced while streaming rather than after
+    /// buffering the response whole.
     pub async fn pod_logs(
         &self,
         namespace: &str,
@@ -972,7 +1218,7 @@ impl KubeClient {
         previous: bool,
         since_seconds: Option<u64>,
     ) -> Result<String> {
-        self.pod_logs_ts(
+        self.pod_logs_capped(
             namespace,
             pod,
             container,
@@ -980,10 +1226,15 @@ impl KubeClient {
             previous,
             since_seconds,
             false,
+            MAX_LOG_LINE_BYTES,
+            Some(16 * 1024 * 1024),
         )
         .await
     }
 
+    /// Pod logs (tail, one-shot) for CLI output: lines capped at
+    /// `MAX_CLI_LOG_LINE_BYTES`; total size is the caller's
+    /// `--tail` choice, as with kubectl.
     #[allow(clippy::too_many_arguments)]
     pub async fn pod_logs_ts(
         &self,
@@ -995,6 +1246,34 @@ impl KubeClient {
         since_seconds: Option<u64>,
         timestamps: bool,
     ) -> Result<String> {
+        self.pod_logs_capped(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            timestamps,
+            MAX_CLI_LOG_LINE_BYTES,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pod_logs_capped(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+        max_line_bytes: usize,
+        max_total_bytes: Option<usize>,
+    ) -> Result<String> {
+        use futures::StreamExt;
         let mut path = format!(
             "/api/v1/namespaces/{}/pods/{}/log?tailLines={tail_lines}&timestamps={timestamps}",
             encode_segment(namespace),
@@ -1015,15 +1294,32 @@ impl KubeClient {
             .header("accept", "application/json")
             .header("user-agent", user_agent())
             .body(Vec::new())?;
-        let text = self
+        let stream = self
             .client
-            .request_text(req)
+            .request_stream(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+        let mut lines = capped_lines(stream, max_line_bytes, LineCap::Truncate);
+        let mut text = String::new();
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+            if let Some(max_total) = max_total_bytes
+                && text.len() + line.len() + 1 > max_total
+            {
+                text.push_str("…[log output truncated]\n");
+                break;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
         Ok(text)
     }
 
-    /// Streaming pod logs (follow). Lines arrive as they are written.
+    /// Streaming pod logs (follow). Lines arrive as they are
+    /// written, each truncated at `max_line_bytes` (see
+    /// `MAX_LOG_LINE_BYTES` / `MAX_CLI_LOG_LINE_BYTES`) instead
+    /// of being buffered until a newline however far away.
+    #[allow(clippy::too_many_arguments)]
     pub async fn pod_logs_stream(
         &self,
         namespace: &str,
@@ -1032,7 +1328,8 @@ impl KubeClient {
         tail_lines: u32,
         timestamps: bool,
         since_seconds: Option<u64>,
-    ) -> Result<impl futures::io::AsyncBufRead + Send + Unpin + 'static> {
+        max_line_bytes: usize,
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
         let mut path = format!(
             "/api/v1/namespaces/{}/pods/{}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}",
             encode_segment(namespace),
@@ -1055,7 +1352,7 @@ impl KubeClient {
             .request_stream(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
-        Ok(stream)
+        Ok(capped_lines(stream, max_line_bytes, LineCap::Truncate))
     }
 
     /// Exec a shell in a pod container (interactive TTY).
@@ -1390,8 +1687,13 @@ impl KubeClient {
                 Ok(resources)
             }
             Err(e) => match cached {
-                Some((_, resources)) => Ok(resources),
-                None => Err(e),
+                Some((fetched_at, resources))
+                    if fetched_at <= now_unix_secs()
+                        && now_unix_secs() - fetched_at <= DISCOVERY_CACHE_MAX_STALE_SECS =>
+                {
+                    Ok(resources)
+                }
+                _ => Err(e),
             },
         }
     }
@@ -1781,6 +2083,44 @@ fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
     format!("{host}-{hash:016x}.json")
 }
 
+/// Cache format v2: v1 entries had no integrity check and were
+/// read through symlinks without a size cap, so they are not
+/// trusted; a v1 file simply misses and is rewritten on fetch.
+const DISCOVERY_CACHE_VERSION: u64 = 2;
+const DISCOVERY_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const DISCOVERY_CACHE_MAX_RESOURCES: usize = 20_000;
+
+/// Unkeyed checksum over the bound identity + entries: detects
+/// corruption and partial edits. Deliberate tampering is kept
+/// out by the private dir/file permissions and no-symlink read
+/// below (a key stored beside the cache would add nothing).
+/// Fields are charset-validated on read, so the separator bytes
+/// cannot appear inside a field and blur boundaries.
+fn discovery_cache_checksum(
+    cluster_url: &str,
+    context: &str,
+    fetched_at: u64,
+    resources: &[DiscoveredResource],
+) -> String {
+    let mut material = format!(
+        "{}\x1f{context}\x1f{fetched_at}",
+        normalize_cluster_url(cluster_url)
+    );
+    for r in resources {
+        material.push_str(&format!(
+            "\x1e{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+            r.gvr.group,
+            r.gvr.version,
+            r.gvr.resource,
+            r.namespaced,
+            r.kind,
+            r.shortnames.join("\x1d"),
+            r.verbs.join("\x1d"),
+        ));
+    }
+    crate::util::sha256_hex(material.as_bytes())
+}
+
 fn write_discovery_cache(
     path: &std::path::Path,
     cluster_url: &str,
@@ -1789,10 +2129,11 @@ fn write_discovery_cache(
     resources: &[DiscoveredResource],
 ) -> Result<()> {
     let doc = serde_json::json!({
-        "version": 1,
+        "version": DISCOVERY_CACHE_VERSION,
         "cluster": normalize_cluster_url(cluster_url),
         "context": context,
         "fetched_at": fetched_at,
+        "checksum": discovery_cache_checksum(cluster_url, context, fetched_at, resources),
         "resources": resources.iter().map(|r| serde_json::json!({
             "group": r.gvr.group,
             "version": r.gvr.version,
@@ -1803,12 +2144,156 @@ fn write_discovery_cache(
             "verbs": r.verbs,
         })).collect::<Vec<_>>(),
     });
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        // Private (0o700, symlink-refusing) cache dir: a
+        // pre-planted symlinked or world-writable discovery dir
+        // must not let another local user plant entries that map
+        // resource names to attacker-chosen GVRs.
+        crate::fsutil::ensure_private_dir(parent)?;
     }
     // Atomic private write: predictable tmp names + fs::write
     // would follow a pre-planted symlink in the cache dir.
     crate::fsutil::atomic_write_private(path, &serde_json::to_vec(&doc)?)
+}
+
+/// Read the cache file without following a symlink at the final
+/// component, with a size cap, and only if neither the file nor
+/// its directory is group/other-writable (i.e. replaceable or
+/// editable by another local user). Any doubt is a cache miss.
+fn read_discovery_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let meta = std::fs::symlink_metadata(parent).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || !not_group_other_writable(&meta) {
+            return None;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+    ))]
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > DISCOVERY_CACHE_MAX_BYTES || !not_group_other_writable(&meta)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(DISCOVERY_CACHE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= DISCOVERY_CACHE_MAX_BYTES).then_some(bytes)
+}
+
+#[cfg(unix)]
+fn not_group_other_writable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn not_group_other_writable(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Strict field shapes for a cached entry. Anything outside the
+/// shapes real discovery produces (path separators, control
+/// characters, oversized strings) rejects the whole document:
+/// silently dropping malformed entries would let a tampered
+/// file keep the entries the tamperer wants trusted.
+fn valid_cached_group(group: &str) -> bool {
+    group.is_empty()
+        || (group.len() <= 253
+            && group.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && label
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && label
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+            }))
+}
+
+fn valid_cached_name(value: &str, max_len: usize, extra: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || extra.contains(c))
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+fn valid_cached_kind(kind: &str) -> bool {
+    kind.is_empty()
+        || (kind.len() <= 128
+            && kind.chars().all(|c| c.is_ascii_alphanumeric())
+            && kind.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+}
+
+fn cached_str_list(value: Option<&Value>, max_items: usize) -> Option<Vec<String>> {
+    let items = value?.as_array()?;
+    if items.len() > max_items {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+fn parse_cached_resource(entry: &Value) -> Option<DiscoveredResource> {
+    let group = entry.get("group")?.as_str()?;
+    let version = entry.get("version")?.as_str()?;
+    let resource = entry.get("resource")?.as_str()?;
+    let kind = entry.get("kind")?.as_str()?;
+    let shortnames = cached_str_list(entry.get("shortnames"), 32)?;
+    let verbs = cached_str_list(entry.get("verbs"), 32)?;
+    if !valid_cached_group(group)
+        || !valid_cached_name(version, 63, "")
+        || !valid_cached_name(resource, 128, "-")
+        || !valid_cached_kind(kind)
+        || verbs.is_empty()
+        || !shortnames.iter().all(|s| valid_cached_name(s, 63, "-"))
+        || !verbs
+            .iter()
+            .all(|v| !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_lowercase()))
+    {
+        return None;
+    }
+    Some(DiscoveredResource {
+        gvr: Gvr::new(group, version, resource),
+        namespaced: entry.get("namespaced")?.as_bool()?,
+        kind: kind.to_string(),
+        shortnames,
+        verbs,
+    })
 }
 
 fn read_discovery_cache(
@@ -1816,9 +2301,9 @@ fn read_discovery_cache(
     cluster_url: &str,
     context: &str,
 ) -> Option<(u64, Vec<DiscoveredResource>)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&text).ok()?;
-    if doc.get("version").and_then(Value::as_u64) != Some(1)
+    let bytes = read_discovery_cache_bytes(path)?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    if doc.get("version").and_then(Value::as_u64) != Some(DISCOVERY_CACHE_VERSION)
         || doc
             .get("cluster")
             .and_then(Value::as_str)
@@ -1830,32 +2315,29 @@ fn read_discovery_cache(
         return None;
     }
     let fetched_at = doc.get("fetched_at").and_then(Value::as_u64)?;
-    let resources = doc
-        .get("resources")
-        .and_then(Value::as_array)?
+    // A future-dated entry would become "fresh" later and pin
+    // its mapping; allow only small clock skew.
+    if fetched_at == 0 || fetched_at > now_unix_secs().saturating_add(300) {
+        return None;
+    }
+    let entries = doc.get("resources").and_then(Value::as_array)?;
+    if entries.is_empty() || entries.len() > DISCOVERY_CACHE_MAX_RESOURCES {
+        return None;
+    }
+    let resources = entries
         .iter()
-        .filter_map(|r| {
-            Some(DiscoveredResource {
-                gvr: Gvr::new(
-                    r.get("group")?.as_str()?,
-                    r.get("version")?.as_str()?,
-                    r.get("resource")?.as_str()?,
-                ),
-                namespaced: r
-                    .get("namespaced")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                kind: r
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                shortnames: str_vec(r.get("shortnames")),
-                verbs: str_vec(r.get("verbs")),
-            })
-        })
-        .collect::<Vec<_>>();
-    if resources.is_empty() {
+        .map(parse_cached_resource)
+        .collect::<Option<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    if !resources
+        .iter()
+        .all(|r| seen.insert((&r.gvr.group, &r.gvr.version, &r.gvr.resource)))
+    {
+        return None;
+    }
+    if doc.get("checksum").and_then(Value::as_str)
+        != Some(discovery_cache_checksum(cluster_url, context, fetched_at, &resources).as_str())
+    {
         return None;
     }
     Some((fetched_at, resources))
@@ -1998,6 +2480,106 @@ mod table_discovery_tests {
         ));
         assert!(!discovery_cache_fresh(2000, 1000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_cache_rejects_tampered_and_malformed() {
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-cache-test").unwrap();
+        let path = dir.path().join("cache.json");
+        let resources = vec![DiscoveredResource {
+            gvr: Gvr::new("", "v1", "pods"),
+            namespaced: true,
+            kind: "Pod".into(),
+            shortnames: vec!["po".into()],
+            verbs: vec!["get".into(), "list".into()],
+        }];
+        let now = now_unix_secs();
+        write_discovery_cache(&path, "https://example.com:6443", "ctx", now, &resources).unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Writer leaves a 0o600 file in a 0o700 dir.
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let original = std::fs::read_to_string(&path).unwrap();
+        // Tamper: remap pods -> secrets without fixing checksum.
+        std::fs::write(&path, original.replace("\"pods\"", "\"secrets\"")).unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_none());
+        // Malformed entry (path traversal in resource) rejects the
+        // whole document even with a recomputed checksum.
+        let mut evil = resources.clone();
+        evil[0].gvr.resource = "../secrets".into();
+        write_discovery_cache(&path, "https://example.com:6443", "ctx", now, &evil).unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_none());
+        // Duplicate GVR and future-dated entries are rejected.
+        let dup = vec![resources[0].clone(), resources[0].clone()];
+        write_discovery_cache(&path, "https://example.com:6443", "ctx", now, &dup).unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_none());
+        write_discovery_cache(
+            &path,
+            "https://example.com:6443",
+            "ctx",
+            now + 86_400,
+            &resources,
+        )
+        .unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_none());
+        // Oversized file is a miss, not an unbounded read.
+        std::fs::write(&path, vec![b' '; (DISCOVERY_CACHE_MAX_BYTES + 1) as usize]).unwrap();
+        assert!(read_discovery_cache(&path, "https://example.com:6443", "ctx").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_cache_rejects_symlink_and_writable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-cache-test").unwrap();
+        let resources = vec![DiscoveredResource {
+            gvr: Gvr::new("", "v1", "pods"),
+            namespaced: true,
+            kind: "Pod".into(),
+            shortnames: vec![],
+            verbs: vec!["list".into()],
+        }];
+        let now = now_unix_secs();
+        let real = dir.path().join("real.json");
+        write_discovery_cache(&real, "https://example.com:6443", "ctx", now, &resources).unwrap();
+        // Symlinked cache file: never followed on read, and the
+        // writer replaces the link instead of its target.
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_discovery_cache(&link, "https://example.com:6443", "ctx").is_none());
+        // Group/other-writable file or directory: another local
+        // user could have planted the entry.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_discovery_cache(&real, "https://example.com:6443", "ctx").is_none());
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(read_discovery_cache(&real, "https://example.com:6443", "ctx").is_none());
+        // Writer refuses a symlinked cache directory outright.
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        let link_dir = dir.path().join("linkdir");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        assert!(
+            write_discovery_cache(
+                &link_dir.join("cache.json"),
+                "https://example.com:6443",
+                "ctx",
+                now,
+                &resources,
+            )
+            .is_err()
+        );
+        assert!(!target_dir.join("cache.json").exists());
     }
 }
 
@@ -2145,6 +2727,48 @@ mod tests {
         }
         assert_eq!(url_encode("a/b+c="), "a%2Fb%2Bc%3D");
     }
+
+    #[tokio::test]
+    async fn capped_lines_watch_error_and_log_truncate() {
+        use futures::StreamExt;
+        let collect = |data: Vec<u8>, max: usize, cap: LineCap| async move {
+            capped_lines(futures::io::Cursor::new(data), max, cap)
+                .collect::<Vec<_>>()
+                .await
+        };
+        // Normal lines, CRLF, blank line, no trailing newline.
+        let lines = collect(b"one\r\n\nthree".to_vec(), 16, LineCap::Error).await;
+        let lines: Vec<String> = lines.into_iter().map(|l| l.unwrap()).collect();
+        assert_eq!(lines, ["one", "", "three"]);
+        // Watch mode: oversized event (with or without a
+        // terminating newline) errors instead of buffering on.
+        for data in [vec![b'x'; 100], {
+            let mut d = vec![b'x'; 100];
+            d.push(b'\n');
+            d.extend_from_slice(b"{\"type\":\"ADDED\"}\n");
+            d
+        }] {
+            let lines = collect(data, 16, LineCap::Error).await;
+            assert_eq!(lines.len(), 1);
+            let err = lines.into_iter().next().unwrap().unwrap_err();
+            assert!(err.to_string().contains("exceeds 16 byte cap"), "{err}");
+        }
+        // Log mode: oversized line truncated within the cap
+        // (marker included), following lines intact — including
+        // when the long line spans many read chunks.
+        let mut data = vec![b'x'; 20_000];
+        data.extend_from_slice(b"\nnext\n");
+        let lines = collect(data, 100, LineCap::Truncate).await;
+        let lines: Vec<String> = lines.into_iter().map(|l| l.unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() <= 100, "{}", lines[0].len());
+        assert!(lines[0].ends_with("…[truncated]"), "{}", lines[0]);
+        assert_eq!(lines[1], "next");
+        // Truncated final line with no newline at EOF.
+        let lines = collect(vec![b'x'; 500], 100, LineCap::Truncate).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].as_ref().unwrap().ends_with("…[truncated]"));
+    }
 }
 
 #[cfg(test)]
@@ -2263,6 +2887,42 @@ mod auth_tests {
         );
         assert!(advance_continue(&mut seen, Some("a".into())).is_err());
         assert_eq!(advance_continue(&mut seen, None).unwrap(), None);
+    }
+
+    #[test]
+    fn exec_plugin_timeout_kills_sleeping_plugin() {
+        // A non-interactive plugin that never exits / never
+        // closes stdout is killed at the deadline, not waited on.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        let started = std::time::Instant::now();
+        let err = run_exec_plugin(
+            &mut cmd,
+            "sleeping-plugin",
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        // A plugin that prints a credential then hangs (stdout
+        // open, no exit) is also bounded by the deadline.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf '{}'; exec sleep 30"]);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        let err = run_exec_plugin(
+            &mut cmd,
+            "hanging-plugin",
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]

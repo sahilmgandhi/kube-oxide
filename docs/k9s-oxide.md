@@ -42,10 +42,12 @@ And `:pulse` is the at-a-glance health check:
 Master (2648198), Apple M4 Max, macOS arm64,
 hyperfine 2.0, against k9s v0.60.0. Reproduce with
 `python3 scripts/benchmark.py --k9s /path/to/k9s`.
+Measured on the pre-multicall per-tool builds; the single
+`kube-oxide` binary has not been re-measured yet, so treat
+these as indicative, not current.
 
 | Metric | k9s | k9s-oxide |
 |---|---|---|
-| Binary size | 133.23 MB | **10.49 MB** |
 | Startup | 43.1 ms | **4.9 ms (8.8x faster)** |
 | TUI render 1k pods | — | **38 ms / 27 MB** |
 | TUI render 10k pods | — | **247 ms / 152 MB** |
@@ -54,9 +56,8 @@ hyperfine 2.0, against k9s v0.60.0. Reproduce with
 
 Take these with the usual caveats. The mock apiserver is not a real
 cluster, and k9s does more work at startup than we do (discovery,
-RBAC checks, CRD informers). The size and startup gaps are mostly
-structural: one generic engine instead of a view and renderer per
-resource type.
+RBAC checks, CRD informers). The startup gap is mostly structural: one generic engine
+instead of a view and renderer per resource type.
 
 ## Terminal multiplexers
 
@@ -106,10 +107,10 @@ A few k9s-oxide-specific bits:
 ## How is this different from k9s?
 
 Same idea, same keys, same `~/.config/k9s` files. The differences:
-a ~10 MB binary instead of 133 MB, startup in milliseconds, and a
-scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
-server, read-only by default). Known gaps are listed in the
-[README](../README.md).
+one binary that is also kubectl, Helm, and Krew, startup in
+milliseconds, and a scripting surface k9s doesn't have (JSON CLI
+subcommands and an MCP server, read-only by default). Known gaps
+are listed in the [README](../README.md).
 
 ## FAQ
 

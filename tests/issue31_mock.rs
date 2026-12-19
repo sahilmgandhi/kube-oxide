@@ -85,7 +85,6 @@ async fn pagination_three_pages_with_encoded_continue() {
 #[tokio::test]
 async fn watch_410_error_then_relist_recovers() {
     use futures::StreamExt;
-    use futures::io::AsyncBufReadExt;
     let lists = Arc::new(AtomicUsize::new(0));
     let lists2 = lists.clone();
     let (url, _seen) = mock(Arc::new(move |_, path| {
@@ -112,7 +111,7 @@ async fn watch_410_error_then_relist_recovers() {
         .watch_stream(&pods, Some("default"), "41")
         .await
         .unwrap();
-    let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
+    let lines: Vec<String> = stream.map(|l| l.unwrap()).collect().await;
     assert_eq!(lines.len(), 1);
     let event: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
     assert_eq!(event["type"], "ERROR");

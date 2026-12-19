@@ -49,6 +49,9 @@ against a `--write` server, if you actually need them.
 ## Benchmarks
 
 (master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0, demo)
+Measured on the pre-multicall per-tool builds; the single
+`kube-oxide` binary has not been re-measured yet, so treat
+these as indicative, not current.
 
 | Command | Mean | RSS |
 |---|---|---|

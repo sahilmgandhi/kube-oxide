@@ -93,11 +93,20 @@ pub(crate) async fn helm_load_chart_ref(
                 max_bytes: 100 * 1024 * 1024,
                 timeout: std::time::Duration::from_secs(120),
                 allow_http: false,
-                block_private_dns: false,
+                // The chart URL comes from the repo index, which
+                // is server-controlled: refuse private/loopback
+                // targets (DNS rebinding / SSRF) unless the user
+                // opted in to private repositories.
+                block_private_dns: helm_block_private_dns(),
             },
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Error: downloading chart {chart_ref} failed: {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Error: downloading chart {chart_ref} failed: {e}{}",
+                helm_private_dns_hint(&e)
+            )
+        })?;
         if response.status != 200 {
             bail!(
                 "Error: downloading chart {chart_ref} failed (HTTP {})",

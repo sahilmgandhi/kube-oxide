@@ -297,7 +297,6 @@ async fn scale_patch() {
 #[tokio::test]
 async fn watch_and_log_streams() {
     use futures::StreamExt;
-    use futures::io::AsyncBufReadExt;
     let (url, _requests) = mock_apiserver();
     let client = KubeClient::from_url(&url, "default").unwrap();
     let pods = Gvr::new("", "v1", "pods");
@@ -306,15 +305,23 @@ async fn watch_and_log_streams() {
         .watch_stream(&pods, Some("default"), "41")
         .await
         .unwrap();
-    let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
+    let lines: Vec<String> = stream.map(|l| l.unwrap()).collect().await;
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("ADDED"));
 
     let stream = client
-        .pod_logs_stream("default", "web-abc", Some("web"), 100, false, None)
+        .pod_logs_stream(
+            "default",
+            "web-abc",
+            Some("web"),
+            100,
+            false,
+            None,
+            kube_oxide::client::MAX_CLI_LOG_LINE_BYTES,
+        )
         .await
         .unwrap();
-    let lines: Vec<String> = stream.lines().map(|l| l.unwrap()).collect().await;
+    let lines: Vec<String> = stream.map(|l| l.unwrap()).collect().await;
     assert_eq!(lines, vec!["hello from web-abc".to_string()]);
 }
 

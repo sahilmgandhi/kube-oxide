@@ -25,19 +25,29 @@ Rendered in testing: ingress-nginx, prometheus, grafana,
 cert-manager, argo-cd, external-secrets — but the template engine
 is a subset, so diff `helm-oxide template` against upstream Helm
 for your chart before trusting it, and treat release mutations as
-experimental (see the maturity tiers in the README). Known gaps:
-cluster `lookup`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
+experimental (see the maturity tiers in the README). Cluster
+`lookup` resolves live on install/upgrade and
+`template --dry-run=server`, and returns `{}` offline, like Helm.
+`.helmignore` is honored on chart load and `package`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
 `--plain-http`, `--username`/`--password` or stored
 `helm registry login` credentials) pull via the registry HTTP API
 with anonymous token flow and layer digest verification.
 
+Chart repository index and chart downloads refuse hosts that
+resolve to private/loopback addresses by default (DNS-rebinding /
+SSRF guard). For a legitimate private repository, opt in with
+`KUBE_OXIDE_HELM_ALLOW_PRIVATE_REPOS=1`; that covers the repo/chart
+URL itself, while redirects to a different origin stay vetted.
+
 ## Benchmarks
 
 (master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0)
+Measured on the pre-multicall per-tool builds; the single
+`kube-oxide` binary has not been re-measured yet, so treat
+these as indicative, not current.
 
 | Metric | helm v4.3.3 | helm-oxide |
 |---|---|---|
-| Binary size | 63.40 MB | **9.26 MB** |
 | Startup | 32.2 ms | **6.8 ms (4.7x faster)** |
 | template metrics-server | 38.6 ms | **16.1 ms** |
 | template ingress-nginx | 51.3 ms | **18.1 ms (2.8x faster)** |

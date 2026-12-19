@@ -66,6 +66,8 @@ pub struct Chart {
     /// Unpacked-archive temp dir, removed when the last Chart clone
     /// drops (#65: predictable /tmp chart dirs leaked forever).
     pub temp_dir: Option<std::sync::Arc<crate::fsutil::TempDir>>,
+    /// `.helmignore` rules loaded with the chart.
+    pub ignore: HelmIgnore,
 }
 
 impl Chart {
@@ -184,6 +186,295 @@ fn read_regular_file(path: &Path, max_bytes: u64, follow_symlink: bool) -> Optio
     Some(bytes)
 }
 
+/// One `.helmignore` pattern (gitignore-shaped, like upstream
+/// Helm): `*`/`?`/`[...]` within a path segment, `**` across
+/// segments, a trailing `/` for directories only, a leading `/`
+/// (or any interior `/`) anchoring to the chart root, and `!`
+/// negation. A pattern without `/` matches the basename at any
+/// depth; matching a directory excludes its contents unless a
+/// later negation re-includes them.
+#[derive(Debug, Clone)]
+pub(crate) struct HelmIgnorePattern {
+    pub(crate) negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    segments: Vec<String>,
+}
+
+/// Patterns upstream Helm always applies on top of `.helmignore`.
+pub(crate) const HELMIGNORE_DEFAULTS: &[&str] = &[
+    ".helmignore",
+    ".git/",
+    ".gitignore",
+    "*.swp",
+    "*.bak",
+    "*.tmp",
+    "*~",
+    ".project",
+    ".idea/",
+    "*.tmproj",
+    ".vscode/",
+    ".DS_Store",
+    "templates/.?*",
+];
+
+pub(crate) fn parse_helmignore(text: &str) -> Vec<HelmIgnorePattern> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut line = line.trim_end_matches(['\r', ' ', '\t']);
+        if line.is_empty() || line.len() > 1024 || line.starts_with('#') {
+            continue;
+        }
+        let mut negated = false;
+        if let Some(rest) = line
+            .strip_prefix("\\#")
+            .or_else(|| line.strip_prefix("\\!"))
+        {
+            // Escaped leading # / ! is a literal filename char.
+            let owned = format!("{}{rest}", &line[1..2]);
+            out.push(helmignore_pattern(owned, false));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('!') {
+            negated = true;
+            line = rest;
+        }
+        if !line.is_empty() {
+            out.push(helmignore_pattern(line.to_string(), negated));
+        }
+    }
+    out
+}
+
+fn helmignore_pattern(mut pattern: String, negated: bool) -> HelmIgnorePattern {
+    let dir_only = pattern.ends_with('/');
+    while pattern.ends_with('/') {
+        pattern.pop();
+    }
+    let anchored = pattern.contains('/');
+    let pattern = pattern.trim_start_matches('/');
+    HelmIgnorePattern {
+        negated,
+        dir_only,
+        anchored,
+        segments: pattern.split('/').map(str::to_string).collect(),
+    }
+}
+
+/// Glob match within one path segment: `*`, `?`, `[...]` (ranges,
+/// `!`/`^` negation). Iterative with backtracking on `*`.
+fn glob_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    // (pattern index, text index) of the last `*` to retry from.
+    let mut star: Option<(usize, usize)> = None;
+    let (mut pi, mut ti) = (0usize, 0usize);
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((matched, next)) = glob_class(&p, pi, t[ti]) {
+                        if matched {
+                            pi = next;
+                            ti += 1;
+                            continue;
+                        }
+                    } else if t[ti] == '[' {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                c if c == t[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match star {
+            Some((star_pi, star_ti)) if star_ti < t.len() => {
+                star = Some((star_pi, star_ti + 1));
+                pi = star_pi + 1;
+                ti = star_ti + 1;
+            }
+            _ => return false,
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// `[...]` class starting at `p[start] == '['`: returns whether
+/// `c` matches and the index just past `]`, or `None` if the
+/// class is unterminated (then `[` is a literal).
+fn glob_class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let negated = i < p.len() && matches!(p[i], '!' | '^');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < p.len() && (p[i] != ']' || first) {
+        first = false;
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if p[i] <= c && c <= p[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if p[i] == c {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    (i < p.len()).then_some((matched != negated, i + 1))
+}
+
+/// Match pattern segments against path segments; `**` spans zero
+/// or more whole segments. Dynamic programming, not recursion:
+/// a pattern like `**/**/**/x` against a deep path is exponential
+/// for the naive matcher.
+fn glob_path(pattern: &[String], path: &[&str]) -> bool {
+    // dp[j] = pattern segments processed so far match path[..j].
+    let mut dp = vec![false; path.len() + 1];
+    dp[0] = true;
+    for segment in pattern {
+        let mut next = vec![false; path.len() + 1];
+        if segment == "**" {
+            // Zero or more segments. A trailing `/**` also
+            // matches the prefix directory itself, so
+            // `secrets/**` does not leave an empty dir: that is
+            // the zero-segment case here.
+            let mut any = false;
+            for j in 0..=path.len() {
+                any = any || dp[j];
+                next[j] = any;
+            }
+        } else {
+            for j in 0..path.len() {
+                next[j + 1] = dp[j] && glob_segment(segment, path[j]);
+            }
+        }
+        dp = next;
+    }
+    dp[path.len()]
+}
+
+impl HelmIgnorePattern {
+    /// Does this pattern match `rel` (chart-relative, `/`-joined)
+    /// or any ancestor directory of it?
+    fn matches(&self, rel: &str, is_dir: bool) -> bool {
+        let segments: Vec<&str> = rel.split('/').collect();
+        // Candidate prefixes: every ancestor dir, plus the path
+        // itself (dir-only patterns skip a non-dir final path).
+        for end in 1..=segments.len() {
+            let is_final = end == segments.len();
+            if is_final && self.dir_only && !is_dir {
+                continue;
+            }
+            let candidate = &segments[..end];
+            let hit = if self.anchored {
+                glob_path(&self.segments, candidate)
+            } else {
+                // No `/` in the pattern: basename at any depth.
+                self.segments.len() == 1
+                    && glob_segment(&self.segments[0], candidate[candidate.len() - 1])
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn helmignore_ignored(patterns: &[HelmIgnorePattern], rel: &str, is_dir: bool) -> bool {
+    // Last matching pattern wins (negations re-include).
+    let mut ignored = false;
+    for pattern in patterns {
+        if pattern.matches(rel, is_dir) {
+            ignored = !pattern.negated;
+        }
+    }
+    ignored
+}
+
+/// A chart's `.helmignore` rules plus defaults, applied when
+/// loading a chart (templates/crds/.Files/subcharts) and when
+/// packaging it, so excluded files (secrets, local values) can
+/// neither render nor ship. Negation is gitignore-style
+/// last-match-wins, a deliberate deviation from upstream Helm's
+/// first-match whitelist semantics, which make the common
+/// `*.key` + `!keep.key` form silently keep nothing.
+#[derive(Debug, Clone, Default)]
+pub struct HelmIgnore {
+    patterns: Vec<HelmIgnorePattern>,
+}
+
+impl HelmIgnore {
+    /// Load rules for a chart directory. A `.helmignore` that
+    /// exists but cannot be read (oversized, symlinked,
+    /// non-UTF8) is an error: silently ignoring it would load
+    /// exactly the files the author excluded.
+    pub(crate) fn load(dir: &Path) -> Result<Self> {
+        let mut patterns: Vec<HelmIgnorePattern> = HELMIGNORE_DEFAULTS
+            .iter()
+            .flat_map(|p| parse_helmignore(p))
+            .collect();
+        let ignore_file = dir.join(".helmignore");
+        match std::fs::symlink_metadata(&ignore_file) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    bail!(
+                        "error: loading chart {}: .helmignore is not a regular file",
+                        dir.display()
+                    );
+                }
+                let text = read_regular_file(&ignore_file, 1024 * 1024, false)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "error: loading chart {}: .helmignore is unreadable or too large",
+                            dir.display()
+                        )
+                    })?;
+                let parsed = parse_helmignore(&text);
+                if parsed.len() > 4096 {
+                    bail!(
+                        "error: loading chart {}: .helmignore has too many patterns",
+                        dir.display()
+                    );
+                }
+                patterns.extend(parsed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self { patterns })
+    }
+
+    pub(crate) fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        helmignore_ignored(&self.patterns, rel, is_dir)
+    }
+
+    pub(crate) fn has_negation(&self) -> bool {
+        self.patterns.iter().any(|p| p.negated)
+    }
+}
+
 fn read_chart_text(path: &Path) -> Option<String> {
     String::from_utf8(read_regular_file(path, MAX_CHART_FILE_BYTES, false)?).ok()
 }
@@ -234,8 +525,11 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
             path.display()
         );
     }
+    let ignore = HelmIgnore::load(path)?;
     let values_path = path.join("values.yaml");
-    let values = if std::fs::symlink_metadata(&values_path).is_ok() {
+    let values = if !ignore.is_ignored("values.yaml", false)
+        && std::fs::symlink_metadata(&values_path).is_ok()
+    {
         let text = read_chart_text(&values_path).ok_or_else(|| {
             anyhow::anyhow!(
                 "error: loading chart {}: values.yaml unreadable, a symlink, or too large",
@@ -264,13 +558,20 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     collect_files(
         &path.join("templates"),
         path,
+        &ignore,
         &mut templates,
         &mut total_bytes,
     );
     templates.sort();
     let mut crds = Vec::new();
     let mut crd_files = Vec::new();
-    collect_files(&path.join("crds"), path, &mut crd_files, &mut total_bytes);
+    collect_files(
+        &path.join("crds"),
+        path,
+        &ignore,
+        &mut crd_files,
+        &mut total_bytes,
+    );
     for (_, content) in crd_files {
         crds.push(content);
     }
@@ -283,10 +584,18 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         );
     }
     let mut files = Vec::new();
-    collect_chart_files(path, &mut files, &mut total_bytes);
-    let readme = read_chart_text(&path.join("README.md")).unwrap_or_default();
-    let values_schema = read_chart_text(&path.join("values.schema.json"))
-        .and_then(|s| serde_json::from_str(&s).ok());
+    collect_chart_files(path, &ignore, &mut files, &mut total_bytes);
+    let readme = if ignore.is_ignored("README.md", false) {
+        String::new()
+    } else {
+        read_chart_text(&path.join("README.md")).unwrap_or_default()
+    };
+    let values_schema = if ignore.is_ignored("values.schema.json", false) {
+        None
+    } else {
+        read_chart_text(&path.join("values.schema.json"))
+            .and_then(|s| serde_json::from_str(&s).ok())
+    };
     Ok(Chart {
         chart_yaml: text,
         readme,
@@ -301,13 +610,14 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         files,
         dir: path.to_path_buf(),
         temp_dir: None,
+        ignore,
     })
 }
 
 /// Subchart entries under `charts/`: unpacked directories and
 /// packaged `.tgz`/`.tar.gz` archives (what `helm dependency
 /// update` / `helm package` produce). Symlinks are not followed.
-pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn subchart_paths(charts_dir: &Path, ignore: &HelmIgnore) -> Vec<PathBuf> {
     // A symlinked charts/ would pull subcharts from outside the
     // chart, exactly like a symlinked subchart entry.
     if std::fs::symlink_metadata(charts_dir)
@@ -324,10 +634,19 @@ pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
         .filter(|e| !e.file_type().map(|t| t.is_symlink()).unwrap_or(true))
         .map(|e| e.path())
         .filter(|p| {
-            (p.is_dir() && p.join("Chart.yaml").exists())
+            let is_chart = (p.is_dir() && p.join("Chart.yaml").exists())
                 || ((p.extension().map(|e| e == "tgz").unwrap_or(false)
                     || p.to_string_lossy().ends_with(".tar.gz"))
-                    && p.is_file())
+                    && p.is_file());
+            // A subchart the parent's .helmignore excludes does
+            // not load (and must not render or ship).
+            let rel = format!(
+                "charts/{}",
+                p.file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            );
+            is_chart && !ignore.is_ignored(&rel, p.is_dir())
         })
         .collect();
     paths.sort();
@@ -336,7 +655,12 @@ pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
 
 /// .Files contents: everything except templates/ and charts/
 /// (those are loaded separately; re-reading them doubled chart IO).
-fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>, total: &mut usize) {
+fn collect_chart_files(
+    root: &Path,
+    ignore: &HelmIgnore,
+    out: &mut Vec<(String, String)>,
+    total: &mut usize,
+) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -353,8 +677,13 @@ fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>, total: &mut
             continue;
         }
         if file_type.is_dir() {
-            collect_files_depth(&path, root, out, 1, total);
+            // Descend into an ignored directory only when a
+            // negation could re-include something below it.
+            if !ignore.is_ignored(&name.to_string_lossy(), true) || ignore.has_negation() {
+                collect_files_depth(&path, root, ignore, out, 1, total);
+            }
         } else if file_type.is_file()
+            && !ignore.is_ignored(&name.to_string_lossy(), false)
             && let Some(content) = read_chart_text(&path)
             && push_capped(out, total, name.to_string_lossy().to_string(), content)
         {
@@ -380,7 +709,13 @@ fn push_capped(
     true
 }
 
-fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>, total: &mut usize) {
+fn collect_files(
+    dir: &Path,
+    root: &Path,
+    ignore: &HelmIgnore,
+    out: &mut Vec<(String, String)>,
+    total: &mut usize,
+) {
     // templates/ or crds/ as a symlink would read (and render /
     // apply) files from outside the chart.
     if std::fs::symlink_metadata(dir)
@@ -389,12 +724,17 @@ fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>, total
     {
         return;
     }
-    collect_files_depth(dir, root, out, 0, total);
+    let rel = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy();
+    if ignore.is_ignored(&rel, true) && !ignore.has_negation() {
+        return;
+    }
+    collect_files_depth(dir, root, ignore, out, 0, total);
 }
 
 fn collect_files_depth(
     dir: &Path,
     root: &Path,
+    ignore: &HelmIgnore,
     out: &mut Vec<(String, String)>,
     depth: usize,
     total: &mut usize,
@@ -419,9 +759,20 @@ fn collect_files_depth(
         if file_type.is_symlink() {
             continue;
         }
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let rel = if cfg!(windows) {
+            rel.replace('\\', "/")
+        } else {
+            rel.to_string()
+        };
         if file_type.is_dir() {
-            collect_files_depth(&path, root, out, depth + 1, total);
+            if !ignore.is_ignored(&rel, true) || ignore.has_negation() {
+                collect_files_depth(&path, root, ignore, out, depth + 1, total);
+            }
         } else if file_type.is_file() {
+            if ignore.is_ignored(&rel, false) {
+                continue;
+            }
             if entry
                 .metadata()
                 .map(|m| m.len() > MAX_CHART_FILE_BYTES)
@@ -433,11 +784,6 @@ fn collect_files_depth(
             let Some(content) = read_chart_text(&path) else {
                 continue;
             };
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
             push_capped(out, total, rel, content);
         }
     }
@@ -459,8 +805,11 @@ pub(crate) async fn load_chart_bytes_async(bytes: Vec<u8>) -> Result<Chart> {
         .map_err(|e| anyhow::anyhow!("chart load task: {e}"))?
 }
 
+/// Render a chart on the blocking pool, with a live `lookup`
+/// callback for install/upgrade (offline renders pass `None`
+/// and `lookup` returns an empty dict, like Helm).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_chart_opts_async(
+pub(crate) async fn render_chart_opts_async_lookup(
     chart: Chart,
     release_name: String,
     namespace: String,
@@ -468,8 +817,10 @@ pub(crate) async fn render_chart_opts_async(
     revision: u64,
     is_upgrade: bool,
     include_tests: bool,
+    lookup: Option<LookupFn>,
 ) -> Result<Vec<(String, String)>> {
     tokio::task::spawn_blocking(move || {
+        let _guard = install_lookup(lookup);
         render_chart_opts(
             &chart,
             &release_name,
@@ -687,6 +1038,81 @@ mod tests {
                 "self": "{{ tpl .Values.self . }}",
             }}),
         )
+    }
+
+    #[test]
+    fn adversarial_range_lookup_and_zero_arg_fns() {
+        // Fuzz: zero-arg / piped forms of variadic dict fns
+        // panicked on args[1..].
+        for template in [
+            "{{ pluck }}",
+            "{{ \"x\" | pluck }}",
+            "{{ without }}",
+            "{{ \"x\" | without }}",
+            "{{ omit }}",
+            "{{ \"x\" | omit }}",
+            "{{ pick }}",
+            "{{ \"x\" | pick }}",
+            "{{ index }}",
+        ] {
+            assert!(render(template).is_ok(), "{template}");
+        }
+        // Piped dict is pluck's last dict.
+        assert_eq!(
+            render(r#"{{ dict "a" 7 | pluck "a" | first }}"#).unwrap(),
+            "7"
+        );
+        // Range over a string: byte index + rune code point.
+        assert_eq!(
+            render(r#"{{ range $i, $c := "aé" }}{{ $i }}:{{ $c }};{{ end }}"#).unwrap(),
+            "0:97;1:233;"
+        );
+        // Range over non-iterables errors; nil takes else.
+        assert!(render("{{ range 1.5 }}x{{ end }}").is_err());
+        assert!(render("{{ range true }}x{{ end }}").is_err());
+        assert_eq!(
+            render("{{ range nil }}x{{ else }}empty{{ end }}").unwrap(),
+            "empty"
+        );
+        // Nested ranges trip the budget instead of running
+        // effectively forever (100^5 with an empty-ish body).
+        let nested = format!(
+            "{}x{}",
+            "{{ range $i := until 100 }}".repeat(5),
+            "{{ end }}".repeat(5)
+        );
+        assert!(render(&nested).is_err());
+        // lookup: offline {} but arity/type errors are clear;
+        // an installed callback is actually consulted.
+        assert!(render(r#"{{ lookup "v1" "ConfigMap" }}"#).is_err());
+        assert!(render(r#"{{ lookup "v1" "ConfigMap" "ns" 3 }}"#).is_err());
+        {
+            let _guard = install_lookup(Some(std::sync::Arc::new(|api, kind, ns, name| {
+                Ok(json!({"apiVersion": api, "kind": kind,
+                              "metadata": {"namespace": ns, "name": name}}))
+            })));
+            assert_eq!(
+                render(r#"{{ (lookup "v1" "Secret" "prod" "tls").metadata.name }}"#).unwrap(),
+                "tls"
+            );
+        }
+        assert_eq!(
+            render(r#"{{ lookup "v1" "Secret" "prod" "tls" | toJson }}"#).unwrap(),
+            "{}"
+        );
+        // getHostByName resolves instead of echoing; junk is "".
+        assert_eq!(
+            render(r#"{{ getHostByName "127.0.0.1" }}"#).unwrap(),
+            "127.0.0.1"
+        );
+        let localhost = render(r#"{{ getHostByName "localhost" }}"#).unwrap();
+        assert!(
+            localhost == "127.0.0.1" || localhost == "::1",
+            "localhost resolved to {localhost:?}"
+        );
+        assert_eq!(render(r#"{{ getHostByName "bad host:80" }}"#).unwrap(), "");
+        // No NXDOMAIN assertion: some resolvers wildcard-resolve
+        // even .invalid names, so "" is not guaranteed there.
     }
 
     #[test]
@@ -1628,6 +2054,62 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
         .unwrap();
         assert!(load_chart(&chart).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_chart_honors_helmignore() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-ignore").unwrap();
+        let chart = root.path().join("chart");
+        let write = |rel: &str, content: &str| {
+            let path = chart.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Chart.yaml",
+            "apiVersion: v2\nname: probe\nversion: 1.0.0\n",
+        );
+        write("values.yaml", "msg: from-values\n");
+        write(
+            ".helmignore",
+            "# secrets stay local\n*.key\nsecrets/\n!secrets/keep.txt\ntemplates/ignored.yaml\nvalues.yaml\ncharts/hidden\n",
+        );
+        write(
+            "templates/cm.yaml",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  key: {{ .Files.Get \"tls.key\" | quote }}\n  keep: {{ .Files.Get \"secrets/keep.txt\" | quote }}\n",
+        );
+        write(
+            "templates/ignored.yaml",
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: ignored\n",
+        );
+        write("templates/.hidden.yaml", "kind: Secret\n");
+        write("tls.key", "SECRETKEY\n");
+        write("secrets/token.txt", "SECRETTOKEN\n");
+        write("secrets/keep.txt", "keep\n");
+        write(
+            "charts/hidden/Chart.yaml",
+            "apiVersion: v2\nname: hidden\nversion: 1.0.0\n",
+        );
+        write(
+            "charts/hidden/templates/svc.yaml",
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: hidden\n",
+        );
+        let loaded = load_chart(&chart).unwrap();
+        // Ignored template and templates/ dotfile are not loaded;
+        // ignored values.yaml contributes nothing.
+        assert_eq!(loaded.templates.len(), 1, "{:?}", loaded.templates);
+        assert_eq!(loaded.values, json!({}));
+        // .Files excludes ignored files but keeps the negation.
+        let rendered =
+            render_chart(&loaded, "rel", "ns", &loaded.values.clone(), 1, false).unwrap();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert!(!rendered[0].1.contains("SECRET"), "{rendered:?}");
+        assert!(rendered[0].1.contains("keep"), "{rendered:?}");
+        // Ignored subchart does not render.
+        assert!(
+            !rendered.iter().any(|(_, c)| c.contains("hidden")),
+            "{rendered:?}"
+        );
     }
 
     #[test]

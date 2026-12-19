@@ -419,16 +419,7 @@ pub(crate) async fn run_plugin(
         .env("FILTER", &app.filter)
         .status()
         .await;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::EnableBracketedPaste
-    );
-    if app.mouse {
-        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
-    }
-    enable_raw_mode()?;
-    terminal.clear()?;
+    resume_terminal(terminal, app.mouse, true)?;
     match status {
         Ok(s) => app.status = format!("plugin {} exited {s}", plugin.name),
         Err(e) => app.error = Some(format!("plugin {}: {e}", plugin.name)),

@@ -226,9 +226,15 @@ pub fn create_file_no_follow(path: &Path) -> Result<std::fs::File> {
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // New files start 0o600 regardless of umask: callers
+        // write chart archives, rendered manifests (which can
+        // embed Secret values), and cp downloads. An existing
+        // file keeps the mode its owner chose.
+        options.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         options.custom_flags(nofollow_flag());
     }
     options
@@ -499,6 +505,26 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_file_no_follow_new_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_temp_dir("kube-oxide-test").unwrap();
+        let path = dir.path().join("rendered.yaml");
+        drop(create_file_no_follow(&path).unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // An existing file keeps its owner's chosen mode.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(create_file_no_follow(&path).unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]

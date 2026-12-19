@@ -253,7 +253,9 @@ def bench_version(binary, runs=15):
     times = []
     for _ in range(runs):
         start = time.time()
-        subprocess.run([binary, "version"], capture_output=True)
+        proc = subprocess.run([binary, "version"], capture_output=True)
+        if proc.returncode != 0:
+            sys.exit(f"error: {binary} version exited {proc.returncode}")
         times.append((time.time() - start) * 1000)
     return statistics.median(times)
 
@@ -264,6 +266,11 @@ def main():
     ap.add_argument("--pods", type=int, default=10000)
     ap.add_argument("--runs", type=int, default=3)
     args = ap.parse_args()
+    if args.pods < 1 or args.runs < 1:
+        ap.error("--pods and --runs must be positive")
+    for label, path in [("--k9s", args.k9s), ("--kube-oxide", args.kube_oxide)]:
+        if not os.access(path, os.X_OK):
+            ap.error(f"{label} binary not executable: {path}")
 
     Handler.pod_items = [pod(i) for i in range(args.pods)]
     Handler.pods_body = json.dumps({

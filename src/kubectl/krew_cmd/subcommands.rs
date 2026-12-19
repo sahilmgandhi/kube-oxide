@@ -51,6 +51,15 @@ fn git_args(args: &[&str]) -> Vec<String> {
         "core.pager=cat",
         "-c",
         "credential.helper=",
+        // askPass/gitProxy/alternateRefsCommand in a planted
+        // config would otherwise run on an auth challenge, a
+        // proxy lookup, or ref advertisement.
+        "-c",
+        "core.askPass=",
+        "-c",
+        "core.gitProxy=",
+        "-c",
+        "core.alternateRefsCommand=",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -59,16 +68,109 @@ fn git_args(args: &[&str]) -> Vec<String> {
     out
 }
 
-async fn run_git(args: &[&str]) -> Result<std::process::ExitStatus> {
+/// Size cap for a krew index checkout (working tree + `.git`).
+/// The real index is tens of MiB of YAML; a hostile or broken
+/// index remote must not fill the disk during clone/pull. The
+/// cap is enforced while git runs (polled), not just after: a
+/// post-check would already have written the bytes.
+const MAX_KREW_INDEX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Total size of regular files under `dir`, not following
+/// symlinks, stopping as soon as `cap` is exceeded (the return
+/// value is then `> cap`, not the true total). Unreadable or
+/// racing entries are skipped; git itself reports real errors.
+fn dir_size_capped(dir: &std::path::Path, cap: u64) -> u64 {
+    let mut total = 0u64;
+    let mut entries = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(children) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in children.flatten() {
+            entries += 1;
+            if entries > 1_000_000 {
+                return cap.saturating_add(1);
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            // DirEntry::metadata does not follow symlinks.
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > cap {
+                    return total;
+                }
+            }
+        }
+    }
+    total
+}
+
+async fn run_git(args: &[&str], watch_dir: &std::path::Path) -> Result<std::process::ExitStatus> {
+    run_git_capped(args, watch_dir, MAX_KREW_INDEX_BYTES).await
+}
+
+async fn run_git_capped(
+    args: &[&str],
+    watch_dir: &std::path::Path,
+    max_bytes: u64,
+) -> Result<std::process::ExitStatus> {
+    if dir_size_capped(watch_dir, max_bytes) > max_bytes {
+        bail!(
+            "error: krew index at {} exceeds the {max_bytes} byte size cap;              refusing to clone/pull into it",
+            watch_dir.display()
+        );
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(git_args(args))
         .env_remove("KUBE_OXIDE_TOKEN")
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(300), cmd.status())
-        .await
-        .map_err(|_| anyhow::anyhow!("error: git operation timed out"))?
-        .map_err(Into::into)
+    let mut child = cmd.spawn()?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // Final check: the last poll may have raced the
+            // checkout writing its largest file.
+            if dir_size_capped(watch_dir, max_bytes) > max_bytes {
+                bail!(
+                    "error: krew index at {} exceeds the {max_bytes} byte size cap",
+                    watch_dir.display()
+                );
+            }
+            return Ok(status);
+        }
+        if dir_size_capped(watch_dir, max_bytes) > max_bytes {
+            let _ = child.kill().await;
+            bail!(
+                "error: krew index at {} exceeds the {max_bytes} byte size cap;                  clone/pull aborted",
+                watch_dir.display()
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill().await;
+            bail!("error: git operation timed out");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Capped text read for files under the (plantable) index root.
+pub(crate) fn read_text_capped_local(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 pub(crate) async fn krew_cmd_index(
@@ -89,22 +191,23 @@ pub(crate) async fn krew_cmd_index(
                     .collect();
                 names.sort();
                 for name in names {
-                    let url =
-                        std::fs::read_to_string(root.join("index").join(&name).join(".git/config"))
-                            .ok()
-                            .and_then(|config| {
-                                config
-                                    .lines()
-                                    .find(|l| l.trim_start().starts_with("url ="))
-                                    .map(|l| {
-                                        // Never print credentials
-                                        // embedded in the clone URL.
-                                        crate::util::strip_url_userinfo(
-                                            l.split_once('=').map(|(_, v)| v).unwrap_or("").trim(),
-                                        )
-                                    })
+                    let url = read_text_capped_local(
+                        &root.join("index").join(&name).join(".git/config"),
+                        1024 * 1024,
+                    )
+                    .and_then(|config| {
+                        config
+                            .lines()
+                            .find(|l| l.trim_start().starts_with("url ="))
+                            .map(|l| {
+                                // Never print credentials
+                                // embedded in the clone URL.
+                                crate::util::strip_url_userinfo(
+                                    l.split_once('=').map(|(_, v)| v).unwrap_or("").trim(),
+                                )
                             })
-                            .unwrap_or_default();
+                    })
+                    .unwrap_or_default();
                     rows.push(vec![name, url]);
                 }
             }
@@ -124,18 +227,33 @@ pub(crate) async fn krew_cmd_index(
             }
             std::fs::create_dir_all(root.join("index"))?;
             let dir_arg = dir.to_string_lossy().to_string();
-            let status = run_git(&[
-                "clone",
-                "--depth",
-                "1",
-                "--no-recurse-submodules",
-                "--",
-                &url,
-                &dir_arg,
-            ])
-            .await?;
-            if !status.success() {
-                bail!("error: cloning index {name} failed");
+            // `dir` did not exist above, so anything there after
+            // a failed/aborted clone is a partial checkout we
+            // created: remove it rather than leaving a bloated
+            // or half-trusted index behind.
+            let cloned = run_git(
+                &[
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--no-recurse-submodules",
+                    "--",
+                    &url,
+                    &dir_arg,
+                ],
+                &dir,
+            )
+            .await;
+            match cloned {
+                Ok(status) if status.success() => {}
+                Ok(_) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    bail!("error: cloning index {name} failed");
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
             }
             println!("Added index {name}.");
             Ok(())
@@ -176,23 +294,39 @@ pub(crate) async fn krew_cmd_update(
     std::fs::create_dir_all(root.join("index"))?;
     if index_dir.join(".git").exists() {
         let dir_arg = index_dir.to_string_lossy().to_string();
-        let status = run_git(&["-C", &dir_arg, "pull", "--ff-only"]).await?;
+        let status = run_git(&["-C", &dir_arg, "pull", "--ff-only"], index_dir).await?;
         if !status.success() {
             bail!("error: updating krew index failed");
         }
     } else {
         let dir_arg = index_dir.to_string_lossy().to_string();
-        let status = run_git(&[
-            "clone",
-            "--depth",
-            "1",
-            "--no-recurse-submodules",
-            "https://github.com/kubernetes-sigs/krew-index.git",
-            &dir_arg,
-        ])
-        .await?;
-        if !status.success() {
-            bail!("error: cloning krew index failed");
+        let existed_before = index_dir.exists();
+        let cloned = run_git(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--no-recurse-submodules",
+                "https://github.com/kubernetes-sigs/krew-index.git",
+                &dir_arg,
+            ],
+            index_dir,
+        )
+        .await;
+        match cloned {
+            Ok(status) if status.success() => {}
+            Ok(_) => {
+                if !existed_before {
+                    let _ = std::fs::remove_dir_all(index_dir);
+                }
+                bail!("error: cloning krew index failed");
+            }
+            Err(e) => {
+                if !existed_before {
+                    let _ = std::fs::remove_dir_all(index_dir);
+                }
+                return Err(e);
+            }
         }
     }
     // also pull custom indexes
@@ -201,7 +335,7 @@ pub(crate) async fn krew_cmd_update(
             let dir = entry.path();
             if dir.is_dir() && dir != index_dir && dir.join(".git").exists() {
                 let dir_arg = dir.to_string_lossy().to_string();
-                let _ = run_git(&["-C", &dir_arg, "pull", "--ff-only"]).await;
+                let _ = run_git(&["-C", &dir_arg, "pull", "--ff-only"], &dir).await;
             }
         }
     }
@@ -776,6 +910,9 @@ mod tests {
             "core.sshCommand=ssh",
             "core.hooksPath=/dev/null",
             "credential.helper=",
+            "core.askPass=",
+            "core.gitProxy=",
+            "core.alternateRefsCommand=",
         ] {
             assert!(joined.contains(needle), "{joined}");
         }
@@ -787,6 +924,42 @@ mod tests {
         ));
         assert!(!valid_index_url("ext::sh -c evil", false));
         assert!(valid_index_url("https://github.com/org/index.git", false));
+    }
+
+    #[test]
+    fn dir_size_capped_counts_files_not_symlinks() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-krew").unwrap();
+        std::fs::create_dir_all(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("a.yaml"), vec![b'x'; 100]).unwrap();
+        std::fs::write(root.path().join("sub/b.yaml"), vec![b'x'; 50]).unwrap();
+        assert_eq!(dir_size_capped(root.path(), 1024), 150);
+        assert!(dir_size_capped(root.path(), 100) > 100);
+        #[cfg(unix)]
+        {
+            // A symlink to a huge file outside must not count
+            // (and must not be followed into a cycle).
+            let outside = root.path().join("outside.bin");
+            let file = std::fs::File::create(&outside).unwrap();
+            file.set_len(10 * 1024 * 1024).unwrap();
+            drop(file);
+            let index = root.path().join("index");
+            std::fs::create_dir_all(&index).unwrap();
+            std::os::unix::fs::symlink(&outside, index.join("link.bin")).unwrap();
+            std::os::unix::fs::symlink(&index, index.join("loop")).unwrap();
+            assert_eq!(dir_size_capped(&index, 1024), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_git_refuses_oversized_index_dir() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-krew").unwrap();
+        std::fs::write(root.path().join("big.yaml"), vec![b'x'; 2048]).unwrap();
+        // Pre-check fires before git is even spawned.
+        let err = run_git_capped(&["--version"], root.path(), 1024)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("size cap"), "{err}");
     }
 
     fn install_with(

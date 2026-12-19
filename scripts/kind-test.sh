@@ -17,4 +17,4 @@ cargo build --bin kube-oxide
 ./target/debug/kube-oxide kubectl --context "$CTX" describe deployment web
 echo "Cluster up. Smoke-test the TUI against it:"
 echo "  cargo run --bin kube-oxide -- k9s --context $CTX -c pods -A"
-echo "Press enter to tear down."; read -r _
+echo "Press enter to tear down."; read -r _ || true # EOF (non-interactive) also tears down

@@ -24,6 +24,9 @@ Known gaps are listed in the [README](../README.md).
 ## Benchmarks
 
 (master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0)
+Measured on the pre-multicall per-tool builds; the single
+`kube-oxide` binary has not been re-measured yet, so treat
+these as indicative, not current.
 
 | Command | Mean | RSS |
 |---|---|---|

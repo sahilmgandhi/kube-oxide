@@ -301,10 +301,12 @@ pub(crate) async fn watch_objects(
         .watch_stream(&def.gvr, ns, rv.as_deref().unwrap_or("0"))
         .await?;
     use futures::StreamExt;
-    use futures::io::AsyncBufReadExt;
-    let mut lines = stream.lines();
+    let mut lines = stream;
     let mut first = true;
-    while let Some(Ok(line)) = lines.next().await {
+    while let Some(item) = lines.next().await {
+        // Oversized watch event / broken stream: fail loudly
+        // instead of silently exiting as if the watch ended.
+        let line = item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

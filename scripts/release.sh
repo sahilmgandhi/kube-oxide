@@ -7,10 +7,13 @@ cd "$(dirname "$0")/.."
 VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
 FORMULA="packaging/homebrew/kube-oxide.rb"
 
-TMPDIRS=""
-cleanup() { [ -n "$TMPDIRS" ] && rm -rf $TMPDIRS; }
+TMPDIRS=()
+cleanup() { [ "${#TMPDIRS[@]}" -gt 0 ] && rm -rf "${TMPDIRS[@]}"; }
 trap cleanup EXIT
-mktmp() { local d; d="$(mktemp -d)"; TMPDIRS="$TMPDIRS $d"; echo "$d"; }
+# mktmp runs in a command substitution, so it cannot append to
+# TMPDIRS itself; callers register the dir via track_tmp.
+mktmp() { mktemp -d; }
+track_tmp() { TMPDIRS+=("$1"); }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 if [ "${1:-}" = "--publish" ]; then
@@ -23,7 +26,7 @@ elif ! grep -q "crates/kube-oxide/${VERSION}/download" "$FORMULA"; then
   echo "WARNING: $FORMULA is not at ${VERSION} (--publish syncs it)" >&2
 fi
 
-./scripts/pre-release.sh
+bash scripts/pre-release.sh
 rm -rf dist
 mkdir -p dist
 python3 scripts/sbom.py > dist/sbom.cdx.json
@@ -41,7 +44,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     else
       cargo build --release --locked --target "$target"
     fi
-    stage="$(mktmp)"
+    stage="$(mktmp)"; track_tmp "$stage"
     cp "target/$target/release/kube-oxide" "$stage/"
     # Signed macOS: set APPLE_SIGNING_IDENTITY (Developer ID Application: ...)
     # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
@@ -54,7 +57,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
         --sign "$APPLE_SIGNING_IDENTITY" "$stage/kube-oxide"
       codesign --verify --strict "$stage/kube-oxide"
       if [[ -n "${NOTARY_PROFILE:-}" || -n "${APPLE_ID:-}" ]]; then
-        zipdir="$(mktmp)"; zip="$zipdir/kube-oxide.zip"
+        zipdir="$(mktmp)"; track_tmp "$zipdir"; zip="$zipdir/kube-oxide.zip"
         ditto -c -k "$stage" "$zip"
         if [[ -n "${NOTARY_PROFILE:-}" ]]; then
           notary_out="$(xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait)"
@@ -82,7 +85,11 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
   fi
 done
 # SHA256SUMS covers the SBOM too, not just the tarballs.
-(cd dist && { ls *.tar.gz sbom.cdx.json 2>/dev/null | while read -r f; do
+if ! compgen -G 'dist/*.tar.gz' >/dev/null; then
+  echo "ERROR: no release tarballs built (no installed targets?)" >&2
+  exit 1
+fi
+(cd dist && { ls -- *.tar.gz sbom.cdx.json | while read -r f; do
     if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
   done; } > SHA256SUMS)
 ls -la dist
@@ -94,11 +101,19 @@ if [ "${1:-}" = "--publish" ]; then
   git push origin HEAD
   cargo publish --locked
   # Wait for crates.io to serve the exact published .crate, hash it.
-  crate_file="$(mktmp)/kube-oxide-${VERSION}.crate"
+  crate_dir="$(mktmp)"; track_tmp "$crate_dir"
+  crate_file="$crate_dir/kube-oxide-${VERSION}.crate"
+  downloaded=0
   for attempt in $(seq 1 30); do
-    if curl -fsSL --proto =https --proto-redir =https "https://crates.io/api/v1/crates/kube-oxide/${VERSION}/download" -o "$crate_file"; then break; fi
+    if curl -fsSL --proto =https --proto-redir =https "https://crates.io/api/v1/crates/kube-oxide/${VERSION}/download" -o "$crate_file"; then
+      downloaded=1; break
+    fi
     sleep 10
   done
+  if [ "$downloaded" != 1 ]; then
+    echo "ERROR: published crate not downloadable after 30 attempts; formula not synced" >&2
+    exit 1
+  fi
   crate_sha="$(sha256 "$crate_file")"
   python3 - "$FORMULA" "$VERSION" "$crate_sha" <<'PYEOF'
 import re, sys

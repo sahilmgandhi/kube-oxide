@@ -3,9 +3,10 @@
 kube-oxide is a Rust port of [k9s](https://github.com/derailed/k9s),
 kubectl, Helm, and Krew, plus smaller tools (stern, tree, capacity,
 ctx/ns, popeye, conform, kubecm) as kubectl-oxide subcommands.
-Binaries: `k9s-oxide`/`k9so`, `kubectl-oxide`/`ko-ctl`,
-`helm-oxide`/`h-o`, `krew-oxide`/`k-o` (crate and repo stay
-`kube-oxide`). Parity targets: k9s master and current
+One multicall binary, `kube-oxide`; `k9s-oxide`/`k9so`,
+`kubectl-oxide`/`ko-ctl`, `helm-oxide`/`h-o`, and
+`krew-oxide`/`k-o` are symlink names for it (crate and repo
+stay `kube-oxide`). Parity targets: k9s master and current
 kubectl/Helm/Krew behavior. Known gaps live in the README.
 
 ## Rules

@@ -2,7 +2,7 @@
 """Regenerate README screenshots: run the TUI (demo data) in tmux,
 capture panes with escape sequences, render to SVG (for the repo)
 and PNG (for eyeballing)."""
-import os, re, shutil, subprocess, sys, time
+import os, re, shlex, shutil, subprocess, sys, time
 try:
     from PIL import Image, ImageDraw, ImageFont
 except ImportError:
@@ -42,6 +42,9 @@ def check_prereqs():
                         "first (or set K9S_OXIDE_BIN)")
     if shutil.which("tmux") is None:
         problems.append("tmux not found on PATH")
+    if Image is None:
+        problems.append("Pillow not installed (pip install pillow); "
+                        "PNG rendering needs it")
     if not FONT or not os.path.isfile(FONT):
         problems.append("no monospace font found; set SCREENSHOT_FONT "
                         "(and SCREENSHOT_FONT_BOLD)")
@@ -152,7 +155,7 @@ def tmux(*args):
 def capture(name, keys):
     tmux("kill-session", "-t", "ko-shots")
     tmux("new-session", "-d", "-s", "ko-shots", "-x", str(COLS), "-y", str(ROWS),
-         f"TERM=xterm-256color COLORTERM=truecolor {BIN} --demo -A --splashless")
+         f"TERM=xterm-256color COLORTERM=truecolor {shlex.quote(BIN)} --demo -A --splashless")
     time.sleep(2)
     for key in keys:
         if key == "Enter":

@@ -159,14 +159,33 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             let excludes = excludes.clone();
             handles.push(tokio::spawn(async move {
                 match client
-                    .pod_logs_stream(&pod_ns, &name, Some(&container), tail, timestamps, since)
+                    .pod_logs_stream(
+                        &pod_ns,
+                        &name,
+                        Some(&container),
+                        tail,
+                        timestamps,
+                        since,
+                        crate::client::MAX_CLI_LOG_LINE_BYTES,
+                    )
                     .await
                 {
                     Ok(stream) => {
                         use futures::StreamExt;
-                        use futures::io::AsyncBufReadExt;
-                        let mut lines = stream.lines();
-                        while let Some(Ok(line)) = lines.next().await {
+                        let mut lines = stream;
+                        while let Some(item) = lines.next().await {
+                            let line = match item {
+                                Ok(line) => line,
+                                Err(e) => {
+                                    eprintln!(
+                                        "warning: logs for {}/{} {}: {e}",
+                                        crate::ui::clean_text(&pod_ns),
+                                        crate::ui::clean_text(&name),
+                                        crate::ui::clean_text(&container)
+                                    );
+                                    break;
+                                }
+                            };
                             if (!includes.is_empty()
                                 && !includes.iter().any(|re| re.is_match(&line)))
                                 || excludes.iter().any(|re| re.is_match(&line))

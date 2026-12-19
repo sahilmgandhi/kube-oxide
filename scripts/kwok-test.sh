@@ -35,7 +35,10 @@ base="https://raw.githubusercontent.com/kubernetes-sigs/kwok/$KWOK_VERSION/kusto
 for u in pod/fast/pod-ready.yaml pod/fast/pod-complete.yaml \
          pod/fast/pod-delete.yaml node/fast/node-initialize.yaml \
          node/heartbeat-with-lease/node-heartbeat-with-lease.yaml; do
-  [ -f "$(basename "$u")" ] || curl -fsSL -O "$base/$u"
+  # Download to a temp name first: a partial file from a failed
+  # run must not count as cached forever.
+  f="$(basename "$u")"
+  [ -f "$f" ] || { curl -fsSL -o "$f.tmp" "$base/$u" && mv "$f.tmp" "$f"; }
 done
 # CRI-format fake logs (timestamp stream tag message).
 printf '2026-12-14T07:00:00.000000000Z stdout F web server listening on :80\n2026-12-14T07:00:01.000000000Z stdout F GET / 200 12ms\n' \

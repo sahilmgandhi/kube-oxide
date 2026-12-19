@@ -557,10 +557,24 @@ pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<Stri
             let home = std::env::var("HOME").unwrap_or_default();
             PathBuf::from(home).join(".config/helm")
         });
-    let text = tokio::fs::read_to_string(config_home.join("registry/config.json"))
+    // Capped read: the config lives in a user-writable dir and
+    // a planted/huge file must not be buffered whole.
+    let file = tokio::fs::File::open(config_home.join("registry/config.json"))
         .await
         .ok()?;
-    let config: Value = serde_json::from_str(&text).ok()?;
+    if file.metadata().await.map(|m| m.len()).unwrap_or(u64::MAX) > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    use tokio::io::AsyncReadExt;
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let config: Value = serde_json::from_slice(&bytes).ok()?;
     oci_stored_auth_from(&config, host, plain_http)
 }
 

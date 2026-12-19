@@ -354,8 +354,16 @@ async fn run_tui(cli: Cli) -> Result<()> {
 
     let mut terminal = setup_terminal(cfg.mouse)?;
     let result = event_loop(&mut terminal, &mut app, &mut runtime, refresh_secs).await;
-    restore_terminal(&mut terminal, cfg.mouse)?;
-    result
+    // A restore failure must not mask the event-loop result (or
+    // vice versa): surface whichever failed, restore first since
+    // a broken terminal is what the user sees.
+    match restore_terminal(&mut terminal, cfg.mouse) {
+        Ok(()) => result,
+        Err(e) => match result {
+            Ok(()) => Err(e),
+            Err(loop_err) => Err(e.context(format!("event loop also failed: {loop_err}"))),
+        },
+    }
 }
 
 fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -368,7 +376,8 @@ fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
             io::stdout(),
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableMouseCapture,
-            LeaveAlternateScreen
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
         );
         hook(info);
     }));
@@ -397,20 +406,70 @@ fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
     setup
 }
 
+/// Best-effort restore: every step is attempted even when an
+/// earlier one fails (a failed `disable_raw_mode` must not leave
+/// the alternate screen up, a failed mouse-disable must not skip
+/// leaving it); the first error is returned.
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mouse: bool) -> Result<()> {
-    disable_raw_mode()?;
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut step = |result: std::io::Result<()>| {
+        if let Err(e) = result
+            && first_err.is_none()
+        {
+            first_err = Some(e.into());
+        }
+    };
+    step(disable_raw_mode());
     if mouse {
-        execute!(
+        step(execute!(
             terminal.backend_mut(),
             crossterm::event::DisableMouseCapture
-        )?;
+        ));
     }
-    let _ = execute!(
+    step(execute!(
         terminal.backend_mut(),
         crossterm::event::DisableBracketedPaste
-    );
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    ));
+    step(execute!(terminal.backend_mut(), LeaveAlternateScreen));
+    step(terminal.show_cursor());
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Re-enter the TUI after a foreground editor/plugin/shell. If
+/// any step fails part-way (alternate screen entered but raw
+/// mode or mouse capture failed), fully restore the terminal
+/// before returning the error instead of leaving the user's
+/// shell in a half-TUI state. `raw` is false for shell/attach,
+/// which keeps raw mode while suspended.
+pub(crate) fn resume_terminal(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    mouse: bool,
+    raw: bool,
+) -> Result<()> {
+    let resume = (|| -> Result<()> {
+        execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+        let _ = execute!(
+            terminal.backend_mut(),
+            crossterm::event::EnableBracketedPaste
+        );
+        if mouse {
+            // Best-effort like bracketed paste: losing mouse
+            // capture must not kill the session.
+            let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
+        }
+        if raw {
+            enable_raw_mode()?;
+        }
+        terminal.clear()?;
+        Ok(())
+    })();
+    if let Err(e) = resume {
+        let _ = restore_terminal(terminal, mouse);
+        return Err(e);
+    }
     Ok(())
 }
 

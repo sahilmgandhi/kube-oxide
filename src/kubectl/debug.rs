@@ -251,12 +251,20 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     if follow {
         let container = default_container(&client, &ns, &pod, container.clone()).await?;
         use futures::StreamExt;
-        use futures::io::AsyncBufReadExt;
         let stream = client
-            .pod_logs_stream(&ns, &pod, container.as_deref(), tail, timestamps, since)
+            .pod_logs_stream(
+                &ns,
+                &pod,
+                container.as_deref(),
+                tail,
+                timestamps,
+                since,
+                crate::client::MAX_CLI_LOG_LINE_BYTES,
+            )
             .await?;
-        let mut lines = stream.lines();
-        while let Some(Ok(line)) = lines.next().await {
+        let mut lines = stream;
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
             println!("{line}");
         }
         return Ok(());
@@ -607,17 +615,109 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-/// Run exec, feeding stdin bytes, collecting stdout/stderr/status.
-/// Returns (stdout, exit_code, stderr).
-pub(crate) async fn exec_collect(
+/// In-memory exec stdout cap. The only in-memory caller is the
+/// `cp` upload path, whose remote command prints nothing; a pod
+/// streaming unbounded stdout must not OOM the client.
+const MAX_EXEC_COLLECT_BYTES: u64 = 64 * 1024 * 1024;
+/// `cp` download cap. The tarball streams to a temp file (no
+/// memory blow-up), but a hostile/broken pod still must not fill
+/// the disk without bound.
+const MAX_CP_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Exec stderr kept for error reporting; the rest is drained and
+/// discarded so the pod never blocks on a full stderr pipe.
+const MAX_EXEC_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Read at most `max` bytes; exceeding the cap is a clear error,
+/// never an unbounded buffer.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max: u64,
+    what: &str,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(data);
+        }
+        if data.len() as u64 + n as u64 > max {
+            bail!("error: {what} exceeds {max} byte cap; aborting");
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Stream at most `max` bytes to `writer`; exceeding the cap is
+/// a clear error. Returns bytes written.
+async fn copy_capped<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    max: u64,
+    what: &str,
+) -> Result<u64> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut written: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            writer.flush().await?;
+            return Ok(written);
+        }
+        if written + n as u64 > max {
+            bail!("error: {what} exceeds {max} byte cap; aborting");
+        }
+        writer.write_all(&chunk[..n]).await?;
+        written += n as u64;
+    }
+}
+
+/// Read to EOF keeping only the first `max` bytes (plus a
+/// truncation marker), draining the rest.
+async fn read_truncating<R: tokio::io::AsyncRead + Unpin>(reader: &mut R, max: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let keep = max.saturating_sub(data.len()).min(n);
+                data.extend_from_slice(&chunk[..keep]);
+                truncated |= keep < n;
+            }
+        }
+    }
+    if truncated {
+        data.extend_from_slice(b"\n[stderr truncated]");
+    }
+    data
+}
+
+enum ExecSink {
+    Memory,
+    File(tokio::fs::File),
+}
+
+/// Run exec, feeding stdin bytes, collecting stderr/status and
+/// stdout into `sink` under a hard `max_stdout` cap.
+/// Returns (stdout bytes in memory — empty for `File`, total
+/// stdout bytes, exit_code, stderr).
+#[allow(clippy::too_many_arguments)]
+async fn exec_sink(
     client: &KubeClient,
     ns: &str,
     pod: &str,
     container: Option<&str>,
     command: &[String],
     input: Vec<u8>,
-) -> Result<(Vec<u8>, i32, String)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    sink: ExecSink,
+    max_stdout: u64,
+) -> Result<(Vec<u8>, u64, i32, String)> {
+    use tokio::io::AsyncWriteExt;
     let mut attached = client
         .exec_command(ns, pod, container, command, false)
         .await?;
@@ -634,20 +734,45 @@ pub(crate) async fn exec_collect(
         }
     });
     let out_task = tokio::spawn(async move {
-        let mut data = Vec::new();
-        if let Some(mut out) = stdout.take() {
-            let _ = out.read_to_end(&mut data).await;
+        let Some(mut out) = stdout.take() else {
+            return Ok((Vec::new(), 0));
+        };
+        match sink {
+            ExecSink::Memory => {
+                let data = read_capped(&mut out, max_stdout, "exec stdout").await?;
+                let bytes = data.len() as u64;
+                Ok((data, bytes))
+            }
+            ExecSink::File(mut file) => {
+                let bytes = copy_capped(&mut out, &mut file, max_stdout, "cp download").await?;
+                Ok((Vec::new(), bytes))
+            }
         }
-        data
     });
     let err_task = tokio::spawn(async move {
-        let mut data = Vec::new();
-        if let Some(mut err) = stderr.take() {
-            let _ = err.read_to_end(&mut data).await;
+        match stderr.take() {
+            Some(mut err) => read_truncating(&mut err, MAX_EXEC_STDERR_BYTES).await,
+            None => Vec::new(),
         }
-        data
     });
-    let data = out_task.await.unwrap_or_default();
+    let (data, bytes) = match out_task.await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            // Cap exceeded / IO error: stop feeding and draining,
+            // drop the exec stream, surface the error. Exit code
+            // is meaningless once we abort the transfer.
+            write_task.abort();
+            err_task.abort();
+            drop(attached);
+            return Err(e);
+        }
+        Err(e) => {
+            write_task.abort();
+            err_task.abort();
+            drop(attached);
+            return Err(anyhow::anyhow!("error: exec stdout task: {e}"));
+        }
+    };
     let err = err_task.await.unwrap_or_default();
     let _ = write_task.await;
     let mut code = 0;
@@ -657,7 +782,57 @@ pub(crate) async fn exec_collect(
     {
         code = status_exit_code(&status).unwrap_or(1);
     }
-    Ok((data, code, String::from_utf8_lossy(&err).to_string()))
+    Ok((data, bytes, code, String::from_utf8_lossy(&err).to_string()))
+}
+
+/// Run exec, feeding stdin bytes, collecting stdout (capped at
+/// `MAX_EXEC_COLLECT_BYTES`), stderr and status.
+/// Returns (stdout, exit_code, stderr).
+pub(crate) async fn exec_collect(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<&str>,
+    command: &[String],
+    input: Vec<u8>,
+) -> Result<(Vec<u8>, i32, String)> {
+    let (data, _, code, err) = exec_sink(
+        client,
+        ns,
+        pod,
+        container,
+        command,
+        input,
+        ExecSink::Memory,
+        MAX_EXEC_COLLECT_BYTES,
+    )
+    .await?;
+    Ok((data, code, err))
+}
+
+/// Run exec streaming stdout to `file` (capped at
+/// `MAX_CP_DOWNLOAD_BYTES`) instead of buffering it in memory.
+/// Returns (bytes written, exit_code, stderr).
+async fn exec_to_file(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<&str>,
+    command: &[String],
+    file: tokio::fs::File,
+) -> Result<(u64, i32, String)> {
+    let (_, bytes, code, err) = exec_sink(
+        client,
+        ns,
+        pod,
+        container,
+        command,
+        Vec::new(),
+        ExecSink::File(file),
+        MAX_CP_DOWNLOAD_BYTES,
+    )
+    .await?;
+    Ok((bytes, code, err))
 }
 
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -760,16 +935,24 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             "--".into(),
             base.clone(),
         ];
-        let (data, code, err) = exec_collect(
+        // Stream the tarball to a private temp file instead of
+        // buffering it in memory: a large (or hostile) download
+        // must not OOM the client. Separate dir from the
+        // extraction dir so a remote basename can never collide
+        // with the archive file itself.
+        let archive_guard = crate::fsutil::private_temp_dir("kube-oxide-cp-archive")?;
+        let archive_path = archive_guard.path().join("download.tar");
+        let archive_file = crate::fsutil::create_file_no_follow(&archive_path)?;
+        let (bytes, code, err) = exec_to_file(
             &client,
             &ns,
             &pod,
             container.as_deref(),
             &command,
-            Vec::new(),
+            tokio::fs::File::from_std(archive_file),
         )
         .await?;
-        if code != 0 || data.is_empty() {
+        if code != 0 || bytes == 0 {
             bail!(
                 "error: {}",
                 if err.trim().is_empty() {
@@ -782,7 +965,8 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         // Extract to a temp dir, validating members, then move into place.
         let tmp_guard = crate::fsutil::private_temp_dir("kube-oxide-cp")?;
         let tmp = tmp_guard.path().to_path_buf();
-        extract_cp_tar(&data, &tmp, &base)?;
+        extract_cp_tar(std::fs::File::open(&archive_path)?, &tmp, &base)?;
+        drop(archive_guard);
         let extracted = tmp.join(&base);
         if !extracted.exists() {
             bail!("error: {remote_path} not found in container");
@@ -911,8 +1095,12 @@ pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(
 /// be a regular file or directory (no symlinks/hardlinks/devices/
 /// sparse files), and loses suid/sgid/sticky + group/world-write
 /// bits from the pod-supplied mode.
-pub(crate) fn extract_cp_tar(data: &[u8], tmp: &std::path::Path, base: &str) -> Result<()> {
-    let mut archive = tar::Archive::new(std::io::Cursor::new(data));
+pub(crate) fn extract_cp_tar(
+    data: impl std::io::Read,
+    tmp: &std::path::Path,
+    base: &str,
+) -> Result<()> {
+    let mut archive = tar::Archive::new(data);
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -1102,6 +1290,11 @@ pub(crate) fn parse_proxy_request(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
+    // Exactly `METHOD path HTTP/1.x`: extra tokens or a bogus
+    // version are request-smuggling shapes, not a proxy client.
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
+        return Err((400, "bad request line"));
+    }
     if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err((405, "method not allowed"));
     }
@@ -1109,7 +1302,7 @@ pub(crate) fn parse_proxy_request(
         return Err((400, "bad path"));
     }
     let mut hosts: Vec<String> = Vec::new();
-    let mut content_lengths = 0usize;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err((400, "bad header"));
@@ -1124,15 +1317,14 @@ pub(crate) fn parse_proxy_request(
             }
             "transfer-encoding" => return Err((400, "transfer-encoding not supported")),
             "content-length" => {
-                content_lengths += 1;
-                if content_lengths > 1
-                    || value
-                        .parse::<usize>()
-                        .map(|n| n > 10 * 1024 * 1024)
-                        .unwrap_or(true)
-                {
+                let parsed = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n <= 10 * 1024 * 1024);
+                if content_length.is_some() || parsed.is_none() {
                     return Err((400, "bad content-length"));
                 }
+                content_length = parsed;
             }
             _ => {}
         }
@@ -1149,12 +1341,70 @@ pub(crate) fn parse_proxy_request(
     if !host_ok {
         return Err((403, "forbidden host"));
     }
+    // The body must be exactly the declared length: a client
+    // that disconnects mid-body (or sends bytes with no
+    // Content-Length at all) must not have a truncated mutation
+    // forwarded as if it were complete.
+    if body.len() != content_length.unwrap_or(0) {
+        return Err((400, "body length does not match content-length"));
+    }
     let body_json = if body.is_empty() {
         None
     } else {
         Some(serde_json::from_str(body).map_err(|_| (400, "body must be JSON"))?)
     };
     Ok((method.to_string(), path.to_string(), body_json))
+}
+
+/// Concurrent `kubectl proxy` connections. Without a cap, a
+/// local (or, with `--address 0.0.0.0`, remote) client could pin
+/// unbounded tasks/sockets/upstream requests; excess connections
+/// get an immediate 503 instead of queueing.
+pub(crate) const PROXY_MAX_CONNECTIONS: usize = 128;
+const PROXY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const PROXY_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const PROXY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn proxy_try_acquire(
+    semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    semaphore.clone().try_acquire_owned().ok()
+}
+
+fn proxy_response(status: u16, payload: &str) -> String {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Internal Server Error",
+    };
+    let retry_after = if status == 503 {
+        "Retry-After: 1\r\n"
+    } else {
+        ""
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    )
+}
+
+/// Write one response with a deadline: a client that never reads
+/// must not pin its connection permit.
+async fn write_proxy_response<W>(socket: &mut W, status: u16, payload: &str)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let _ = tokio::time::timeout(
+        PROXY_WRITE_TIMEOUT,
+        socket.write_all(proxy_response(status, payload).as_bytes()),
+    )
+    .await;
 }
 
 pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
@@ -1180,11 +1430,24 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
         "Starting to serve on {}:{port}",
         crate::ui::clean_text(&address)
     );
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
     loop {
         let (mut socket, _) = listener.accept().await?;
+        let Some(permit) = proxy_try_acquire(&connections) else {
+            // At capacity: refuse fast (503) rather than spawning
+            // an unbounded task or leaving the client hanging.
+            tokio::spawn(async move {
+                let payload = serde_json::json!({"error": "too many concurrent proxy connections"})
+                    .to_string();
+                write_proxy_response(&mut socket, 503, &payload).await;
+            });
+            continue;
+        };
         let client = client.clone();
         tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // Held for the whole connection; released on drop.
+            let _permit = permit;
+            use tokio::io::AsyncReadExt;
             // Read the whole request: headers, then Content-Length
             // body bytes. A single 16 KiB read truncated large or
             // split-across-packets requests (#66). Header cap
@@ -1223,43 +1486,42 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
                 }
                 raw
             };
-            let raw = match tokio::time::timeout(std::time::Duration::from_secs(30), read_request)
-                .await
-            {
+            let raw = match tokio::time::timeout(PROXY_READ_TIMEOUT, read_request).await {
                 Ok(raw) => raw,
                 Err(_) => return,
             };
             let request = String::from_utf8_lossy(&raw).to_string();
-            let respond = |status: u16, payload: String| {
-                let reason = match status {
-                    200 => "OK",
-                    400 => "Bad Request",
-                    403 => "Forbidden",
-                    405 => "Method Not Allowed",
-                    _ => "Internal Server Error",
-                };
-                format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                )
-            };
             let (method, path, body_json) = match parse_proxy_request(&request) {
                 Ok(parsed) => parsed,
                 Err((status, error)) => {
                     let payload = serde_json::json!({"error": error}).to_string();
-                    let _ = socket.write_all(respond(status, payload).as_bytes()).await;
+                    write_proxy_response(&mut socket, status, &payload).await;
                     return;
                 }
             };
-            match client.raw_request(&method, &path, body_json).await {
-                Ok(value) => {
+            // Upstream deadline: a hung apiserver (or a watch
+            // request, which this buffered proxy cannot stream)
+            // must not pin the connection permit forever. On
+            // timeout a mutation may still have landed, hence
+            // 504 (outcome unknown), not 500.
+            match tokio::time::timeout(
+                PROXY_UPSTREAM_TIMEOUT,
+                client.raw_request(&method, &path, body_json),
+            )
+            .await
+            {
+                Ok(Ok(value)) => {
                     let payload = serde_json::to_string(&value).unwrap_or_default();
-                    let _ = socket.write_all(respond(200, payload).as_bytes()).await;
+                    write_proxy_response(&mut socket, 200, &payload).await;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let payload = serde_json::json!({"error": format!("{e}")}).to_string();
-                    let _ = socket.write_all(respond(500, payload).as_bytes()).await;
+                    write_proxy_response(&mut socket, 500, &payload).await;
+                }
+                Err(_) => {
+                    let payload =
+                        serde_json::json!({"error": "upstream request timed out"}).to_string();
+                    write_proxy_response(&mut socket, 504, &payload).await;
                 }
             }
         });
@@ -1325,9 +1587,41 @@ mod tests {
             "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
             // Non-JSON body must not be dropped and forwarded empty.
             "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nnope",
+            // Truncated body (disconnect mid-mutation), undeclared
+            // body bytes, and smuggled request-line tokens.
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{}",
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\n\r\n{}",
+            "GET /api/v1/pods HTTP/1.1 extra\r\nHost: localhost\r\n\r\n",
+            "GET /api/v1/pods HTTP/9.9\r\nHost: localhost\r\n\r\n",
         ] {
             assert!(parse_proxy_request(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_connection_cap_and_503() {
+        assert_eq!(PROXY_MAX_CONNECTIONS, 128);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let first = proxy_try_acquire(&semaphore).unwrap();
+        let _second = proxy_try_acquire(&semaphore).unwrap();
+        // At capacity the next connection is refused, not queued.
+        assert!(proxy_try_acquire(&semaphore).is_none());
+        drop(first);
+        assert!(proxy_try_acquire(&semaphore).is_some());
+        // The refusal is a well-formed 503 with Retry-After.
+        let (mut client_side, mut server_side) = tokio::io::duplex(4096);
+        write_proxy_response(&mut server_side, 503, "{\"error\":\"full\"}").await;
+        drop(server_side);
+        use tokio::io::AsyncReadExt;
+        let mut response = String::new();
+        client_side.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{response}"
+        );
+        assert!(response.contains("Retry-After: 1"), "{response}");
+        assert!(response.ends_with("{\"error\":\"full\"}"), "{response}");
+        assert!(proxy_response(504, "{}").starts_with("HTTP/1.1 504 Gateway Timeout"));
     }
 
     #[test]
@@ -1369,7 +1663,7 @@ mod tests {
         // World-writable + suid bits from the pod are stripped,
         // owner execute is kept.
         let tar = make_tar("file", 0o7777, tar::EntryType::Regular, b"hi");
-        extract_cp_tar(&tar, &dir, "file").unwrap();
+        extract_cp_tar(tar.as_slice(), &dir, "file").unwrap();
         let mode = std::fs::metadata(dir.join("file"))
             .unwrap()
             .permissions()
@@ -1384,7 +1678,10 @@ mod tests {
             ("file", tar::EntryType::Symlink),
         ] {
             let tar = make_tar(name, 0o644, kind, b"x");
-            assert!(extract_cp_tar(&tar, &dir, "file").is_err(), "{name}");
+            assert!(
+                extract_cp_tar(tar.as_slice(), &dir, "file").is_err(),
+                "{name}"
+            );
         }
         // Placement: file-over-directory errors instead of
         // recursively deleting the directory; dir-over-dir merges.
@@ -1412,6 +1709,49 @@ mod tests {
         assert!(parse_logs_tail(Some("-2")).is_err());
         assert_eq!(parse_logs_since(Some("5m")).unwrap(), Some(300));
         assert!(parse_logs_since(Some("banana")).is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_stdout_and_stderr_caps() {
+        // At the cap: fine. Over it: clear error, not OOM.
+        let mut ok = std::io::Cursor::new(vec![b'x'; 1024]);
+        assert_eq!(
+            read_capped(&mut ok, 1024, "exec stdout")
+                .await
+                .unwrap()
+                .len(),
+            1024
+        );
+        let mut big = std::io::Cursor::new(vec![b'x'; 1025]);
+        let err = read_capped(&mut big, 1024, "exec stdout")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds 1024 byte cap"), "{err}");
+        // Streaming (cp download) path: same cap, partial write
+        // never exceeds it.
+        let mut src = std::io::Cursor::new(vec![b'y'; 4096]);
+        let mut dst: Vec<u8> = Vec::new();
+        let err = copy_capped(&mut src, &mut dst, 1024, "cp download")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cp download exceeds"), "{err}");
+        assert!(dst.len() <= 1024);
+        let mut src = std::io::Cursor::new(b"hello".to_vec());
+        let mut dst: Vec<u8> = Vec::new();
+        assert_eq!(
+            copy_capped(&mut src, &mut dst, 1024, "cp download")
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(dst, b"hello");
+        // Stderr: drained to EOF, kept prefix + marker only.
+        let mut err_src = std::io::Cursor::new(vec![b'e'; 5000]);
+        let kept = read_truncating(&mut err_src, 100).await;
+        assert!(kept.len() < 200, "{}", kept.len());
+        assert!(String::from_utf8_lossy(&kept).contains("[stderr truncated]"));
+        let mut err_src = std::io::Cursor::new(b"boom".to_vec());
+        assert_eq!(read_truncating(&mut err_src, 100).await, b"boom");
     }
 
     #[test]

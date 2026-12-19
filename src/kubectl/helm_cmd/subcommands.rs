@@ -2,6 +2,7 @@
 //! helm uninstall/list/history/status/get/package/create/pull/dependency/test (split from helm_cmd.rs, #87).
 
 use super::*;
+use crate::helm::HelmIgnore;
 
 pub(crate) async fn helm_cmd_uninstall(
     opts: &GlobalOpts,
@@ -296,9 +297,10 @@ pub(crate) async fn helm_cmd_get(
 /// a symlinked directory, or a symlink cycle) would package the
 /// target's contents (or loop until the disk fills), and `.git/`
 /// would be included wholesale. Skip symlinks, special files,
-/// and `.git` at any depth; cap entry count and total size; and
-/// never include the archive being written when the destination
-/// is inside the chart.
+/// `.git`, and everything `.helmignore` (plus upstream defaults)
+/// excludes; cap entry count and total size; and never include
+/// the archive being written when the destination is inside the
+/// chart.
 pub(crate) fn append_chart_dir<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
     chart_name: &str,
@@ -306,17 +308,22 @@ pub(crate) fn append_chart_dir<W: std::io::Write>(
     exclude: Option<&std::path::Path>,
 ) -> Result<()> {
     let exclude = exclude.and_then(|p| std::fs::canonicalize(p).ok());
+    let ignore = HelmIgnore::load(src)?;
+    let has_negation = ignore.has_negation();
+    // Collect first, then emit: a negation can re-include a file
+    // under an excluded directory, so exclusion is decided per
+    // entry after the walk, not by pruning (pruning still applies
+    // when no negation could re-include anything below).
+    // (chart-relative path, filesystem path, is_dir)
+    let mut collected: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
     let mut entries = 0usize;
-    let mut total = 0u64;
-    // (directory to walk, archive-relative prefix)
-    let mut stack: Vec<(std::path::PathBuf, String)> =
-        vec![(src.to_path_buf(), chart_name.to_string())];
-    tar.append_dir(chart_name, src)?;
+    // (directory to walk, chart-relative prefix)
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(src.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let mut children: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
         children.sort_by_key(|e| e.file_name());
         for entry in children {
-            let name = entry.file_name();
+            let name = entry.file_name().to_string_lossy().to_string();
             if name == ".git" {
                 continue;
             }
@@ -330,27 +337,70 @@ pub(crate) fn append_chart_dir<W: std::io::Write>(
             if entries > 100_000 {
                 bail!("error: chart has too many files to package");
             }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
             let path = entry.path();
-            let archive_path = format!("{prefix}/{}", name.to_string_lossy());
             if file_type.is_dir() {
-                tar.append_dir(&archive_path, &path)?;
-                stack.push((path, archive_path));
+                let ignored = ignore.is_ignored(&rel, true);
+                collected.push((rel.clone(), path.clone(), true));
+                if !ignored || has_negation {
+                    stack.push((path, rel));
+                }
             } else if file_type.is_file() {
-                if let Some(exclude) = &exclude
-                    && std::fs::canonicalize(&path).ok().as_ref() == Some(exclude)
-                {
-                    continue;
-                }
-                let mut file = std::fs::File::open(&path)?;
-                total = total.saturating_add(file.metadata().map(|m| m.len()).unwrap_or(0));
-                if total > 512 * 1024 * 1024 {
-                    bail!("error: chart too large to package");
-                }
-                tar.append_file(&archive_path, &mut file)?;
+                collected.push((rel, path, false));
             }
             // Special files (FIFO/device/socket) are skipped:
             // opening one could block or read unboundedly.
         }
+    }
+    let included_files: Vec<&(String, std::path::PathBuf, bool)> = collected
+        .iter()
+        .filter(|(rel, path, is_dir)| {
+            !is_dir
+                && !ignore.is_ignored(rel, false)
+                && exclude
+                    .as_ref()
+                    .is_none_or(|ex| std::fs::canonicalize(path).ok().as_ref() != Some(ex))
+        })
+        .collect();
+    let mut total = 0u64;
+    for (_, path, _) in &included_files {
+        total = total.saturating_add(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+        if total > 512 * 1024 * 1024 {
+            bail!("error: chart too large to package");
+        }
+    }
+    tar.append_dir(chart_name, src)?;
+    // Emit directories that are included themselves or hold an
+    // included file (re-included under an excluded parent),
+    // parents before children.
+    let mut dirs: Vec<&(String, std::path::PathBuf, bool)> = collected
+        .iter()
+        .filter(|(rel, _, is_dir)| {
+            *is_dir
+                && (!ignore.is_ignored(rel, true)
+                    || included_files
+                        .iter()
+                        .any(|(file_rel, _, _)| file_rel.starts_with(&format!("{rel}/"))))
+        })
+        .collect();
+    dirs.sort_by(|a, b| {
+        a.0.matches('/')
+            .count()
+            .cmp(&b.0.matches('/').count())
+            .then(a.0.cmp(&b.0))
+    });
+    for (rel, path, _) in dirs {
+        tar.append_dir(format!("{chart_name}/{rel}"), path)?;
+    }
+    let mut files = included_files;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, path, _) in files {
+        let mut file = std::fs::File::open(path)?;
+        tar.append_file(format!("{chart_name}/{rel}"), &mut file)?;
     }
     Ok(())
 }
@@ -617,6 +667,84 @@ pub(crate) async fn helm_cmd_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helm::{helmignore_ignored, parse_helmignore};
+
+    #[test]
+    fn helmignore_pattern_semantics() {
+        let patterns = parse_helmignore(
+            "*.key\nsecrets/\n/values-prod.yaml\ndocs/*.md\n**/*.pem\n!keep.key\nbuild/**\n# comment\n\n",
+        );
+        let ignored = |rel: &str, is_dir: bool| helmignore_ignored(&patterns, rel, is_dir);
+        // Basename pattern at any depth, negation re-includes.
+        assert!(ignored("tls.key", false));
+        assert!(ignored("templates/tls.key", false));
+        assert!(!ignored("keep.key", false));
+        assert!(!ignored("templates/keep.key", false));
+        // Directory pattern excludes contents at any depth.
+        assert!(ignored("secrets", true));
+        assert!(ignored("secrets/token.txt", false));
+        assert!(ignored("sub/secrets/token.txt", false));
+        assert!(!ignored("secrets.txt", false));
+        // Anchored to chart root.
+        assert!(ignored("values-prod.yaml", false));
+        assert!(!ignored("sub/values-prod.yaml", false));
+        // Interior slash anchors; * does not cross segments.
+        assert!(ignored("docs/readme.md", false));
+        assert!(!ignored("docs/deep/readme.md", false));
+        assert!(!ignored("other/docs/readme.md", false));
+        // ** crosses segments, including zero.
+        assert!(ignored("cert.pem", false));
+        assert!(ignored("a/b/cert.pem", false));
+        assert!(ignored("build", true));
+        assert!(ignored("build/out.bin", false));
+        assert!(!ignored("Chart.yaml", false));
+        // Character classes and ?.
+        let class = parse_helmignore("values-[0-9].yaml\nfile?.txt\n");
+        assert!(helmignore_ignored(&class, "values-3.yaml", false));
+        assert!(!helmignore_ignored(&class, "values-x.yaml", false));
+        assert!(helmignore_ignored(&class, "file1.txt", false));
+        assert!(!helmignore_ignored(&class, "file12.txt", false));
+    }
+
+    #[test]
+    fn append_chart_dir_honors_helmignore() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-pkg").unwrap();
+        let chart = root.path().join("chart");
+        std::fs::create_dir_all(chart.join("templates")).unwrap();
+        std::fs::create_dir_all(chart.join("secrets")).unwrap();
+        std::fs::write(chart.join("Chart.yaml"), "name: chart\n").unwrap();
+        std::fs::write(chart.join("templates/cm.yaml"), "kind: ConfigMap\n").unwrap();
+        std::fs::write(chart.join(".helmignore"), "*.key\nsecrets/\n!keep.key\n").unwrap();
+        std::fs::write(chart.join("tls.key"), "SECRETKEY\n").unwrap();
+        std::fs::write(chart.join("keep.key"), "keep\n").unwrap();
+        std::fs::write(chart.join("secrets/token.txt"), "SECRETTOKEN\n").unwrap();
+        std::fs::write(chart.join(".DS_Store"), "junk\n").unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut bytes);
+            append_chart_dir(&mut tar, "chart", &chart, None).unwrap();
+            tar.finish().unwrap();
+        }
+        let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+        let mut names = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            names.push(entry.path().unwrap().to_string_lossy().to_string());
+            let mut content = String::new();
+            use std::io::Read;
+            entry.read_to_string(&mut content).unwrap();
+            assert!(!content.contains("SECRET"), "{names:?}");
+        }
+        assert!(names.iter().any(|n| n == "chart/Chart.yaml"), "{names:?}");
+        assert!(names.iter().any(|n| n == "chart/keep.key"), "{names:?}");
+        assert!(
+            names.iter().all(|n| !n.contains("tls.key")
+                && !n.contains("secrets")
+                && !n.contains(".helmignore")
+                && !n.contains(".DS_Store")),
+            "{names:?}"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0d1117">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kube-oxide — k9s, kubectl, helm, krew, in Rust</title>
-<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one ~9-10 MB binary, millisecond startup, JSON CLI and MCP server.">
+<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
 <style>
 :root{color-scheme:dark only;--bg:#0d1117;--fg:#e6edf3;--muted:#8b949e;--accent:#39c5cf;--green:#3fb950;--card:#161b22;--border:#30363d}
 *{box-sizing:border-box}
@@ -59,25 +59,22 @@ names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
 <h2>Benchmarks</h2>
 <table>
 <tr><th>Metric</th><th>k9s v0.60.0</th><th>k9s-oxide</th></tr>
-<tr><td>Binary size</td><td>133.23 MB</td><td><strong>10.49 MB</strong></td></tr>
 <tr><td>Startup</td><td>43.1 ms</td><td><strong>4.9 ms (8.8x)</strong></td></tr>
 <tr><td>TUI render, 10k pods</td><td>—</td><td><strong>247 ms / 152 MB</strong></td></tr>
 </table>
 <table>
 <tr><th>Metric</th><th>kubectl</th><th>kubectl-oxide</th></tr>
-<tr><td>Binary size</td><td>56.98 MB</td><td><strong>9.26 MB</strong></td></tr>
 <tr><td>Startup</td><td>29.5 ms</td><td><strong>8.8 ms (3.4x)</strong></td></tr>
 <tr><td><code>get po -A</code> 10k pods</td><td>403.1 ms / 97.7 MiB</td><td><strong>45.8 ms / 43.0 MiB (8.8x, 2.3x less RAM)</strong></td></tr>
 </table>
 <table>
 <tr><th>Metric</th><th>helm v4.3.3</th><th>helm-oxide</th></tr>
-<tr><td>Binary size</td><td>63.40 MB</td><td><strong>9.26 MB</strong></td></tr>
 <tr><td>Startup</td><td>32.2 ms</td><td><strong>6.8 ms (4.7x)</strong></td></tr>
 <tr><td>template metrics-server</td><td>38.6 ms</td><td><strong>16.1 ms</strong></td></tr>
 <tr><td>template ingress-nginx</td><td>51.3 ms</td><td><strong>18.1 ms (2.8x)</strong></td></tr>
 <tr><td>template argo-cd</td><td>107.2 ms</td><td><strong>87.0 ms (1.23x)</strong></td></tr>
 </table>
-<p>master (2648198), Apple M4 Max, macOS arm64, hyperfine 2.0. EKS: get po -A 666.5 vs 680.2 ms; helm list -A 1.934 vs 1.982 s.</p>
+<p>master (2648198), Apple M4 Max, macOS arm64, hyperfine 2.0, measured on the pre-multicall per-tool builds; the single kube-oxide binary has not been re-measured yet. EKS: get po -A 666.5 vs 680.2 ms; helm list -A 1.934 vs 1.982 s.</p>
 
 <h2>Pods view</h2>
 <img src="images/pods.svg" alt="k9s-oxide pods view">

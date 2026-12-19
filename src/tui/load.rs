@@ -327,16 +327,7 @@ pub(crate) async fn edit_selected(
         .env_remove("KUBE_OXIDE_TOKEN")
         .status()
         .await;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::EnableBracketedPaste
-    );
-    if app.mouse {
-        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
-    }
-    enable_raw_mode()?;
-    terminal.clear()?;
+    resume_terminal(terminal, app.mouse, true)?;
 
     match status {
         Ok(s) if s.success() => {}
@@ -435,8 +426,10 @@ pub(crate) async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option
             runtime.watch_retry_at = None;
             runtime.watch_task = Some(tokio::spawn(async move {
                 use futures::StreamExt;
-                use futures::io::AsyncBufReadExt;
-                let mut lines = stream.lines();
+                // Events are size-capped in watch_stream; an
+                // oversized/broken event ends the loop and the
+                // ERROR below triggers a relist.
+                let mut lines = stream;
                 while let Some(Ok(line)) = lines.next().await {
                     if line.trim().is_empty() {
                         continue;
@@ -562,15 +555,7 @@ pub(crate) async fn shell_or_attach(
     stderr_task.abort();
     resize_task.abort();
 
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::EnableBracketedPaste
-    );
-    if app.mouse {
-        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
-    }
-    terminal.clear()?;
+    resume_terminal(terminal, app.mouse, false)?;
     app.status = format!("{} session ended", if attach { "attach" } else { "shell" });
     load(app, runtime).await;
     Ok(())

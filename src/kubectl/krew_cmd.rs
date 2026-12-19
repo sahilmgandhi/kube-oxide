@@ -171,7 +171,8 @@ pub(crate) fn krew_receipt(
     root: &std::path::Path,
     name: &str,
 ) -> Option<crate::types::KrewReceipt> {
-    let text = std::fs::read_to_string(root.join(format!("receipts/{name}.yaml"))).ok()?;
+    let text =
+        read_text_capped_local(&root.join(format!("receipts/{name}.yaml")), 4 * 1024 * 1024)?;
     crate::yaml::from_str(&text).ok()
 }
 
@@ -188,7 +189,7 @@ pub(crate) fn krew_plugin_in_index(
             return None;
         }
         let path = root.join(format!("index/{index}/plugins/{name}.yaml"));
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = read_text_capped_local(&path, 4 * 1024 * 1024)?;
         return crate::types::from_yaml_lenient(&text).ok();
     }
     krew_one_plugin(root, name)
@@ -211,7 +212,7 @@ pub(crate) fn krew_one_plugin(
     dirs.sort_by_key(|p| p.file_name().map(|n| n != "default").unwrap_or(true));
     for dir in dirs {
         let path = dir.join(format!("plugins/{name}.yaml"));
-        if let Ok(text) = std::fs::read_to_string(&path)
+        if let Some(text) = read_text_capped_local(&path, 4 * 1024 * 1024)
             && let Ok(plugin) = crate::types::from_yaml_lenient(&text)
         {
             return Some(plugin);
@@ -251,10 +252,10 @@ pub(crate) fn krew_plugins(
     let entries = std::fs::read_dir(&plugins_dir)
         .map_err(|_| anyhow::anyhow!("error: plugin index not found; run `krew update` first"))?;
     let mut out = std::collections::BTreeMap::new();
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(100_000) {
         let path = entry.path();
         if path.extension().map(|e| e == "yaml").unwrap_or(false)
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_text_capped_local(&path, 4 * 1024 * 1024)
             && let Ok(plugin) = crate::types::from_yaml_lenient::<crate::types::KrewPlugin>(&text)
         {
             let name = plugin.name().to_string();

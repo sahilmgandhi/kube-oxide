@@ -89,11 +89,11 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches('%');
     for (suffix, mult) in [
         ("Ki", 1024.0),
-        ("Mi", 1024.0_f64.powi(2)),
-        ("Gi", 1024.0_f64.powi(3)),
-        ("Ti", 1024.0_f64.powi(4)),
-        ("Pi", 1024.0_f64.powi(5)),
-        ("Ei", 1024.0_f64.powi(6)),
+        ("Mi", 1_048_576.0),
+        ("Gi", 1_073_741_824.0),
+        ("Ti", 1_099_511_627_776.0),
+        ("Pi", 1_125_899_906_842_624.0),
+        ("Ei", 1_152_921_504_606_846_976.0),
         ("K", 1e3),
         ("k", 1e3),
         ("M", 1e6),
@@ -156,10 +156,12 @@ pub fn now_rfc3339() -> String {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in sha2::Sha256::digest(data) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Kubeconfig file list: explicit flag, else $KUBECONFIG, else
@@ -208,21 +210,24 @@ pub fn cached_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     Ok(re)
 }
 
+/// Split `scheme://rest`, rejecting a missing/invalid scheme.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    (!scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    .then_some((scheme, rest))
+}
+
 /// URL safe for error messages / display: scheme + host[:port]
 /// only. Userinfo, path, query, and fragment can all carry
 /// credentials or signed tokens (repo URLs, chart download URLs,
 /// kubeconfig `server:`/`proxy-url:`), so none of them are echoed.
 pub fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) = split_scheme(url) else {
         return "<url>".to_string();
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return "<url>".to_string();
-    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // Strip userinfo (everything up to the last '@').
     let host = authority.rsplit('@').next().unwrap_or("");
@@ -250,16 +255,9 @@ pub fn strip_url_userinfo(url: &str) -> String {
     {
         return "<url>".to_string();
     }
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) = split_scheme(url) else {
         return "<url>".to_string();
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return "<url>".to_string();
-    }
     // Query/fragment start at the first ?/#, even with no path:
     // `https://host?token=...` must not keep the token.
     let rest = rest.split(['?', '#']).next().unwrap_or("");

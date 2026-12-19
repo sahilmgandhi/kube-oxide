@@ -14,6 +14,7 @@ BINDIR="target/debug"
 for arg in "$@"; do
   case "$arg" in
     --docker) DOCKER=1 ;;
+    --*) echo "usage: $0 [--docker] [bindir]" >&2; exit 2 ;;
     *) BINDIR="$arg" ;;
   esac
 done

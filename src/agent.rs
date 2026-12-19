@@ -77,11 +77,52 @@ fn contains_secret_manifest(value: &Value) -> bool {
     }
 }
 
+/// Case-insensitive substring search without allocating a
+/// lowercased copy of a potentially large string field.
+fn contains_ascii_ci(text: &str, needle: &str) -> bool {
+    let (text, needle) = (text.as_bytes(), needle.as_bytes());
+    !needle.is_empty()
+        && text.len() >= needle.len()
+        && text
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// If `line` is a YAML mapping entry for `key` (quoted or not,
+/// block or flow style: `kind: Secret`, `"kind" : 'Secret'`,
+/// `- {kind: Secret, ...}`), return its raw value text.
+fn yaml_entry_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut rest = line.trim().trim_start_matches(['-', '{', ' ', '\t']);
+    // Flow entries after the first: `..., data: {...}`.
+    if let Some(idx) = rest.rfind(", ") {
+        let tail = &rest[idx + 2..];
+        if yaml_entry_value(tail, key).is_some() {
+            rest = tail;
+        }
+    }
+    for candidate in [key, &format!("\"{key}\""), &format!("'{key}'")] {
+        if let Some(after) = rest
+            .get(..candidate.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(candidate))
+            .map(|_| &rest[candidate.len()..])
+        {
+            let after = after.trim_start_matches([' ', '\t']);
+            if let Some(value) = after.strip_prefix(':') {
+                return Some(value.trim().trim_end_matches([',', '}']).trim());
+            }
+        }
+    }
+    None
+}
+
 /// A string field embedding a whole Secret manifest (a ConfigMap
 /// holding manifests, an annotation copying one, a CR field with
 /// JSON/YAML text) must not slip past structured redaction.
 fn embeds_secret_manifest(text: &str) -> bool {
-    if !text.contains("Secret") && !text.contains("stringData") {
+    // Case-insensitive prefilter: `kind: secret` / `"kind":
+    // "secret"` with a `data:` map is the same leak with
+    // different capitalization.
+    if !contains_ascii_ci(text, "secret") && !contains_ascii_ci(text, "stringdata") {
         return false;
     }
     let trimmed = text.trim_start();
@@ -91,20 +132,39 @@ fn embeds_secret_manifest(text: &str) -> bool {
     {
         return true;
     }
-    // YAML manifest text: `kind: Secret` plus a data/stringData key.
+    // YAML manifest text: `kind: Secret` plus a data/stringData
+    // key, in block or flow style, quoted or not.
     let mut kind_secret = false;
     let mut has_data = false;
     for line in text.lines() {
-        let line = line.trim().trim_start_matches("- ").trim();
-        if let Some(rest) = line.strip_prefix("kind:") {
-            kind_secret = rest
-                .trim()
+        if let Some(value) = yaml_entry_value(line, "kind")
+            && value
                 .trim_matches(['"', '\''])
-                .eq_ignore_ascii_case("secret");
+                .eq_ignore_ascii_case("secret")
+        {
+            kind_secret = true;
         }
-        if line.starts_with("data:") || line.starts_with("stringData:") {
+        if yaml_entry_value(line, "data").is_some()
+            || yaml_entry_value(line, "stringData").is_some()
+        {
             has_data = true;
         }
+        if kind_secret && has_data {
+            return true;
+        }
+    }
+    // Single-line flow mapping spanning the whole string.
+    if let Some(value) = yaml_entry_value(trimmed, "kind")
+        && value
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(['"', '\''])
+            .eq_ignore_ascii_case("secret")
+        && (contains_ascii_ci(trimmed, "data:") || contains_ascii_ci(trimmed, "stringdata:"))
+    {
+        return true;
     }
     kind_secret && has_data
 }
@@ -147,7 +207,10 @@ fn clean_inner(obj: &mut Value, show_secrets: bool, force_secret: bool, strip_ma
             .get("kind")
             .and_then(|k| k.as_str())
             .is_some_and(|k| k.eq_ignore_ascii_case("secret"))
-        || secret_type(obj);
+        || secret_type(obj)
+        // `immutable` exists only on Secrets; a nested Secret
+        // that lost kind and type still carries it.
+        || (obj.get("immutable").is_some() && obj.get("data").is_some());
     // `stringData` exists only on Secrets, so redact it even when
     // the enclosing object lost its kind.
     let redact_string_data = !show_secrets && (is_secret || obj.get("stringData").is_some());
@@ -1225,6 +1288,39 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_secret_manifest_shapes() {
+        for text in [
+            "kind: Secret\ndata:\n  token: abc\n",
+            // Lowercase kind, quoted keys/values, flow style:
+            // same leak, different spelling.
+            "kind: secret\ndata:\n  token: abc\n",
+            "\"kind\": \"Secret\"\n\"stringData\":\n  token: abc\n",
+            "'kind' : 'Secret'\ndata : {token: abc}\n",
+            "{kind: Secret, data: {token: abc}}",
+            "- kind: Secret\n  stringData:\n    token: abc\n",
+            "{\"kind\":\"secret\",\"data\":{\"token\":\"abc\"}}",
+        ] {
+            assert!(embeds_secret_manifest(text), "{text:?}");
+        }
+        for text in [
+            "kind: ConfigMap\ndata:\n  key: value\n",
+            "kind: Secret\nmetadata:\n  name: x\n",
+            "the secret sauce recipe",
+            "kind: Deployment\nspec:\n  replicas: 1\n",
+        ] {
+            assert!(!embeds_secret_manifest(text), "{text:?}");
+        }
+        // End to end: a ConfigMap embedding a Secret manifest is
+        // redacted as a whole string.
+        let mut obj = json!({
+            "kind": "ConfigMap",
+            "data": {"manifest.yaml": "kind: secret\ndata:\n  token: abc\n"}
+        });
+        redact_secrets(&mut obj);
+        assert_eq!(obj["data"]["manifest.yaml"], "<redacted embedded Secret>");
+    }
 
     fn demo_agent() -> Agent {
         Agent {

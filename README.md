@@ -19,6 +19,9 @@ keybindings, same config files, one much smaller, faster binary.
 Extra tools ride along as `kubectl-oxide` subcommands: stern, tree,
 capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
 There's also a JSON CLI and MCP server for scripting and AI agents.
+Downloads (Helm charts/repos/OCI, Krew plugins) are in-process
+HTTPS — no `curl`/`helm`/`tar` subprocess; Krew index sync uses
+the system `git`.
 
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? It kept growing.
@@ -70,8 +73,9 @@ plugins, all of it. Good for poking around production.
 
 ## Maturity and safe adoption
 
-These tools are young and parity is tracked honestly in the parity
-files, but different operations carry very different blast radii.
+These tools are young and known gaps are listed above (and as
+GitHub issues), but different operations carry very different
+blast radii.
 Adopt in stages:
 
 - **Start here (read-only):** `k9s-oxide --readonly`, read-only
@@ -117,8 +121,7 @@ mock apiserver. For a closer-to-real setup there are two scripts:
   through a real apiserver without Docker
 
 `scripts/kind-test.sh` does the same against kind if you have
-Docker. See [AGENTS.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/AGENTS.md) for how work is organized here
-and the parity files for the checklists.
+Docker. See [AGENTS.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/AGENTS.md) for how work is organized here.
 
 ## License
 

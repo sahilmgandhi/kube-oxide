@@ -322,6 +322,13 @@ pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
 }
 
 pub(crate) fn md5_hex(input: &[u8]) -> String {
+    md5_digest(input)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(crate) fn md5_digest(input: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
@@ -382,11 +389,11 @@ pub(crate) fn md5_hex(input: &[u8]) -> String {
         c0 = c0.wrapping_add(c);
         d0 = d0.wrapping_add(d);
     }
-    [a0, b0, c0, d0]
-        .iter()
-        .flat_map(|x| x.to_le_bytes())
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let mut out = [0u8; 16];
+    for (i, word) in [a0, b0, c0, d0].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
 }
 
 pub(crate) fn parse_semver(text: &str) -> (u64, u64, u64) {
@@ -613,6 +620,13 @@ fn semver_term(term: &str, actual: (u64, u64, u64), actual_pre: &str) -> bool {
 }
 
 pub(crate) fn sha1_hex(input: &[u8]) -> String {
+    sha1_digest(input)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub(crate) fn sha1_digest(input: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (input.len() as u64) * 8;
     let mut msg = input.to_vec();
@@ -660,7 +674,117 @@ pub(crate) fn sha1_hex(input: &[u8]) -> String {
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Apache apr1 MD5-crypt (`$apr1$salt$hash`), as produced by
+/// `openssl passwd -apr1` / `htpasswd -m`. Salt is truncated to
+/// 8 chars from the crypt alphabet.
+pub(crate) fn apr1_hash(password: &str, salt: &str) -> String {
+    const ITOA64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let salt: String = salt
+        .chars()
+        .filter(|c| c.is_ascii() && ITOA64.contains(&(*c as u8)))
+        .take(8)
+        .collect();
+    let pw = password.as_bytes();
+    let mut ctx = Vec::new();
+    ctx.extend_from_slice(pw);
+    ctx.extend_from_slice(b"$apr1$");
+    ctx.extend_from_slice(salt.as_bytes());
+    let alt = md5_digest(&[pw, salt.as_bytes(), pw].concat());
+    let mut remaining = pw.len();
+    while remaining > 0 {
+        let take = remaining.min(16);
+        ctx.extend_from_slice(&alt[..take]);
+        remaining -= take;
+    }
+    let mut i = pw.len();
+    while i > 0 {
+        ctx.push(if i % 2 == 1 { 0 } else { pw[0] });
+        i >>= 1;
+    }
+    let mut digest = md5_digest(&ctx);
+    for round in 0..1000 {
+        let mut round_ctx = Vec::new();
+        if round % 2 == 1 {
+            round_ctx.extend_from_slice(pw);
+        } else {
+            round_ctx.extend_from_slice(&digest);
+        }
+        if round % 3 != 0 {
+            round_ctx.extend_from_slice(salt.as_bytes());
+        }
+        if round % 7 != 0 {
+            round_ctx.extend_from_slice(pw);
+        }
+        if round % 2 == 1 {
+            round_ctx.extend_from_slice(&digest);
+        } else {
+            round_ctx.extend_from_slice(pw);
+        }
+        digest = md5_digest(&round_ctx);
+    }
+    let mut encoded = String::new();
+    let mut to64 = |mut value: u32, count: usize| {
+        for _ in 0..count {
+            encoded.push(ITOA64[(value & 0x3f) as usize] as char);
+            value >>= 6;
+        }
+    };
+    for (a, b, c) in [(0, 6, 12), (1, 7, 13), (2, 8, 14), (3, 9, 15), (4, 10, 5)] {
+        let value = ((digest[a] as u32) << 16) | ((digest[b] as u32) << 8) | digest[c] as u32;
+        to64(value, 4);
+    }
+    to64(digest[11] as u32, 2);
+    format!("$apr1${salt}${encoded}")
+}
+
+fn random_salt_chars(n: usize) -> Result<String> {
+    const ITOA64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    Ok(random_bytes(n)?
+        .iter()
+        .map(|b| ITOA64[(*b % 64) as usize] as char)
+        .collect())
+}
+
+/// Sprig `bcrypt`: $2a$ at Go's DefaultCost (10), random salt.
+/// A password over 72 bytes yields sprig's error string, not a
+/// template error, matching upstream.
+pub(crate) fn bcrypt_hash(password: &str) -> Result<String> {
+    if password.len() > 72 {
+        return Ok(
+            "failed to encrypt string with bcrypt: crypto/bcrypt: password length exceeds 72 bytes"
+                .into(),
+        );
+    }
+    let salt: [u8; 16] = random_bytes(16)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    let parts = bcrypt::hash_with_salt(password, 10, salt)
+        .map_err(|e| anyhow::anyhow!("error: bcrypt: {e}"))?;
+    Ok(parts.format_for_version(bcrypt::Version::TwoA))
+}
+
+/// Sprig `htpasswd username password [algorithm]`: bcrypt by
+/// default (upstream sprig/Helm behavior), `sha` for the Apache
+/// `{SHA}` form, and `apr1` for Apache MD5-crypt. An invalid
+/// username or algorithm yields sprig-style error strings.
+pub(crate) fn htpasswd_entry(username: &str, password: &str, algorithm: &str) -> Result<String> {
+    if username.contains(':') {
+        return Ok(format!("invalid username: {username}"));
+    }
+    let hash = match algorithm {
+        "" | "bcrypt" => bcrypt_hash(password)?,
+        "sha" => format!("{{SHA}}{}", b64_encode(&sha1_digest(password.as_bytes()))),
+        "apr1" => apr1_hash(password, &random_salt_chars(8)?),
+        other => return Ok(format!("invalid hash algorithm: {other}")),
+    };
+    Ok(format!("{username}:{hash}"))
 }
 
 /// --kube-version / --api-versions for `.Capabilities`, set once by
@@ -903,7 +1027,7 @@ pub fn render_chart_opts(
         let mut sub_bytes = 0usize;
         let charts_dir = chart.dir.join("charts");
         {
-            for subdir in subchart_paths(&charts_dir) {
+            for subdir in subchart_paths(&charts_dir, &chart.ignore) {
                 {
                     let subchart = load_chart(&subdir)?;
                     // dependencies condition/tags: redis-ha.enabled etc.
@@ -1013,6 +1137,55 @@ mod tests {
         assert_eq!(
             decode_release_payload(&release_payload(&release)),
             Some(release)
+        );
+    }
+
+    #[test]
+    fn apr1_bcrypt_and_htpasswd() {
+        // openssl passwd -apr1 -salt AbCdEfGh password
+        assert_eq!(
+            apr1_hash("password", "AbCdEfGh"),
+            "$apr1$AbCdEfGh$7Pvswp/CgsZ.k06PTHHjr/"
+        );
+        // Long password (alt-digest tiling) and salt truncation:
+        // openssl passwd -apr1 -salt 12345678 <80 x 'a'>
+        assert_eq!(
+            apr1_hash(&"a".repeat(80), "123456789"),
+            apr1_hash(&"a".repeat(80), "12345678")
+        );
+        // External bcrypt vector (crypt_blowfish suite).
+        assert!(matches!(
+            bcrypt::verify(
+                "U*U",
+                "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW"
+            ),
+            Ok(true)
+        ));
+        let hash = bcrypt_hash("s3cret").unwrap();
+        assert!(hash.starts_with("$2a$10$"), "{hash}");
+        assert_eq!(hash.len(), 60);
+        assert!(matches!(bcrypt::verify("s3cret", &hash), Ok(true)));
+        assert!(matches!(bcrypt::verify("wrong", &hash), Ok(false)));
+        // Sprig returns an error string over 72 bytes.
+        assert!(
+            bcrypt_hash(&"x".repeat(73))
+                .unwrap()
+                .starts_with("failed to encrypt string with bcrypt:")
+        );
+        // htpasswd defaults to bcrypt like sprig/Helm; sha and
+        // apr1 are selectable algorithms.
+        let entry = htpasswd_entry("alice", "password", "").unwrap();
+        assert!(entry.starts_with("alice:$2a$10$"), "{entry}");
+        assert_eq!(
+            htpasswd_entry("alice", "password", "sha").unwrap(),
+            "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g="
+        );
+        let entry = htpasswd_entry("alice", "password", "apr1").unwrap();
+        assert!(entry.starts_with("alice:$apr1$"), "{entry}");
+        assert_eq!(entry.len(), "alice:$apr1$".len() + 8 + 1 + 22);
+        assert_eq!(
+            htpasswd_entry("a:b", "password", "").unwrap(),
+            "invalid username: a:b"
         );
     }
 }

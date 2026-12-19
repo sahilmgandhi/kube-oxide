@@ -144,7 +144,15 @@ pub(crate) async fn helm_cmd_template(
     };
     let values = helm_values_async(opts.clone(), chart.clone(), None).await?;
     let include_tests = sub == "template" && !opts.typed.helm().skip_tests();
-    let manifests = crate::helm::render_chart_opts_async(
+    // Helm semantics: `template`/`lint` render offline (`lookup`
+    // returns {}), except `template --dry-run=server`, which
+    // contacts the cluster so lookups resolve live.
+    let lookup = if sub == "template" && opts.dry_run.as_deref() == Some("server") {
+        Some(helm_lookup_fn(connect(opts).await?))
+    } else {
+        None
+    };
+    let manifests = crate::helm::render_chart_opts_async_lookup(
         chart.clone(),
         release_name.clone(),
         namespace.clone(),
@@ -152,6 +160,7 @@ pub(crate) async fn helm_cmd_template(
         1,
         false,
         include_tests,
+        lookup,
     )
     .await?;
     if sub == "lint" {
@@ -256,6 +265,151 @@ pub(crate) async fn helm_cmd_template(
     Ok(())
 }
 
+/// Live `lookup` callback for install/upgrade renders: resolves
+/// apiVersion/kind through discovery (cached for the render),
+/// then GETs the named object or LISTs when name is empty.
+/// NotFound returns an empty dict (Helm semantics); other errors
+/// fail the render instead of silently rendering `{}`.
+fn helm_lookup_fn(client: KubeClient) -> crate::helm::LookupFn {
+    let handle = tokio::runtime::Handle::current();
+    let discovered: std::sync::Mutex<Option<Vec<crate::client::DiscoveredResource>>> =
+        std::sync::Mutex::new(None);
+    std::sync::Arc::new(move |api_version, kind, namespace, name| {
+        let (group, version) = match api_version.rsplit_once('/') {
+            Some((group, version)) => (group.to_string(), version.to_string()),
+            None => (String::new(), api_version.to_string()),
+        };
+        let (api_version, kind, namespace, name) = (
+            api_version.to_string(),
+            kind.to_string(),
+            namespace.to_string(),
+            name.to_string(),
+        );
+        let client = client.clone();
+        let discovered = &discovered;
+        handle.block_on(async move {
+            let resources = {
+                let cached = discovered
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("error: lookup discovery cache poisoned"))?
+                    .clone();
+                match cached {
+                    Some(resources) => resources,
+                    None => {
+                        let resources = client.discover_resources().await.map_err(|e| {
+                            anyhow::anyhow!("error: lookup {api_version} {kind}: discovery: {e}")
+                        })?;
+                        if let Ok(mut slot) = discovered.lock() {
+                            *slot = Some(resources.clone());
+                        }
+                        resources
+                    }
+                }
+            };
+            let resource = match resources
+                .iter()
+                .find(|r| r.gvr.group == group && r.gvr.version == version && r.kind == kind)
+                .cloned()
+            {
+                Some(resource) => resource,
+                None => {
+                    // Aggregated discovery serves preferred
+                    // versions only; a chart may look up a
+                    // non-preferred version (autoscaling/v2beta2,
+                    // batch/v1beta1, ...). Ask that
+                    // group-version's resource list directly.
+                    let valid = !version.is_empty()
+                        && version.chars().all(|c| c.is_ascii_alphanumeric())
+                        && group
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+                    if !valid {
+                        bail!("error: lookup: no kind {kind} in apiVersion {api_version}");
+                    }
+                    let path = if group.is_empty() {
+                        format!("/api/{version}")
+                    } else {
+                        format!("/apis/{group}/{version}")
+                    };
+                    let doc = client.raw_request("GET", &path, None).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "error: lookup: no kind {kind} in apiVersion {api_version}: {e}"
+                        )
+                    })?;
+                    let found = doc
+                        .get("resources")
+                        .and_then(Value::as_array)
+                        .and_then(|list| {
+                            list.iter().find(|r| {
+                                r.get("kind").and_then(Value::as_str) == Some(kind.as_str())
+                                    && r.get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|n| !n.contains('/'))
+                            })
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "error: lookup: no kind {kind} in apiVersion {api_version}"
+                            )
+                        })?;
+                    let resource = crate::client::DiscoveredResource {
+                        gvr: crate::resource::Gvr::new(
+                            &group,
+                            &version,
+                            found
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        ),
+                        namespaced: found
+                            .get("namespaced")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        kind: kind.clone(),
+                        shortnames: Vec::new(),
+                        verbs: Vec::new(),
+                    };
+                    if let Ok(mut slot) = discovered.lock()
+                        && let Some(cached) = slot.as_mut()
+                    {
+                        cached.push(resource.clone());
+                    }
+                    resource
+                }
+            };
+            let ns = if resource.namespaced && !namespace.is_empty() {
+                Some(namespace.as_str())
+            } else {
+                None
+            };
+            if name.is_empty() {
+                let items = client
+                    .list(&resource.gvr, ns)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("error: lookup {api_version} {kind} list: {e}"))?;
+                return Ok(json!({
+                    "apiVersion": api_version,
+                    "kind": format!("{kind}List"),
+                    "items": items,
+                }));
+            }
+            if resource.namespaced && namespace.is_empty() {
+                bail!(
+                    "error: lookup {api_version} {kind} {name}: namespace is required \
+                     for a namespaced resource"
+                );
+            }
+            match client.get(&resource.gvr, ns, &name).await {
+                Ok(object) => Ok(object),
+                Err(e) if crate::kubectl::cluster::is_not_found(&e.to_string()) => Ok(json!({})),
+                Err(e) => Err(anyhow::anyhow!(
+                    "error: lookup {api_version} {kind} {namespace}/{name}: {e}"
+                )),
+            }
+        })
+    })
+}
+
 pub(crate) async fn helm_cmd_install(
     opts: &GlobalOpts,
     sub: &str,
@@ -291,7 +445,14 @@ pub(crate) async fn helm_cmd_install(
         bail!("Error: \"{release_name}\" has no deployed releases");
     }
     let revision = latest.as_ref().map(|r| r.version()).unwrap_or(0) + 1;
-    let manifests = crate::helm::render_chart_opts_async(
+    // Client dry-run renders offline (`lookup` returns {});
+    // a real install/upgrade or `--dry-run=server` resolves
+    // lookups against the cluster, like Helm.
+    let lookup = match opts.dry_run.as_deref() {
+        None | Some("server") => Some(helm_lookup_fn(client.clone())),
+        _ => None,
+    };
+    let manifests = crate::helm::render_chart_opts_async_lookup(
         chart.clone(),
         release_name.clone(),
         namespace.clone(),
@@ -299,6 +460,7 @@ pub(crate) async fn helm_cmd_install(
         revision,
         revision > 1,
         false,
+        lookup,
     )
     .await?;
     let notes = manifests

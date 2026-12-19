@@ -30,11 +30,11 @@ impl Renderer {
                 let (list, omit): (Value, Vec<Value>) = if piped.is_some() && last.is_array() {
                     (last.clone(), args.to_vec())
                 } else if piped.is_some() {
-                    let mut omit = args[1..].to_vec();
+                    let mut omit = args.get(1..).unwrap_or(&[]).to_vec();
                     omit.push(last.clone());
                     (arg(0), omit)
                 } else {
-                    (arg(0), args[1..].to_vec())
+                    (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
                 };
                 Ok(Value::Array(
                     list.as_array()
@@ -457,16 +457,33 @@ impl Renderer {
                 }
                 Ok(Value::String(url))
             }
-            "htpasswd" => bail!("error: htpasswd not supported"),
-            "getHostByName" => Ok(Value::String(value_to_string(&last))),
+            "bcrypt" => Ok(Value::String(bcrypt_hash(&value_to_string(&last))?)),
+            "htpasswd" => {
+                // htpasswd username password [bcrypt|sha|apr1];
+                // the password (or algorithm) may be piped.
+                let field = |i: usize| eff_args.get(i).map(value_to_string).unwrap_or_default();
+                Ok(Value::String(htpasswd_entry(
+                    &field(0),
+                    &field(1),
+                    &field(2),
+                )?))
+            }
+            "getHostByName" => {
+                // Real DNS (sprig semantics), not an echo of the
+                // hostname: charts use this where an IP is
+                // required, and echoing silently produced invalid
+                // manifests offline. Unresolvable -> "" (sprig
+                // panics on empty results; empty is checkable).
+                Ok(Value::String(get_host_by_name(&value_to_string(&last))))
+            }
             "date" => Ok(Value::String(format_go_date(
                 &value_to_string(&arg(0)),
-                &value_to_string(&last),
+                &date_arg_string(&last),
             ))),
             "dateInZone" => {
                 // dateInZone fmt date zone; the zone may be piped.
                 let fmt = value_to_string(&arg(0));
-                let date = value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
+                let date = date_arg_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
                 let zone = value_to_string(&eff_args.get(2).cloned().unwrap_or(Value::Null));
                 Ok(Value::String(format_go_date(
                     &fmt,
@@ -475,11 +492,11 @@ impl Renderer {
             }
             "htmlDate" => Ok(Value::String(format_go_date(
                 "2006-01-02",
-                &value_to_string(&last),
+                &date_arg_string(&last),
             ))),
             "htmlDateInZone" => {
                 // htmlDateInZone date zone; the zone may be piped.
-                let date = value_to_string(&eff_args.first().cloned().unwrap_or(last.clone()));
+                let date = date_arg_string(&eff_args.first().cloned().unwrap_or(last.clone()));
                 let zone = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
                 Ok(Value::String(format_go_date(
                     "2006-01-02",
@@ -497,10 +514,11 @@ impl Renderer {
                             date_unix(&parts) as i128 * 1_000_000_000 + parts.nanos as i128 + ns;
                         let unix = total_ns.div_euclid(1_000_000_000) as i64;
                         let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
-                        Ok(Value::String(rfc3339_from_unix(
+                        Ok(Value::String(rfc3339_from_unix_sec(
                             unix,
                             nanos,
-                            parts.offset_min,
+                            parts.offset_sec,
+                            &parts.abbrev,
                         )))
                     }
                     None if head.starts_with("must") => {
@@ -807,6 +825,68 @@ impl Renderer {
     }
 }
 
+/// Resolve a hostname to one IP string (IPv4 preferred), or ""
+/// when it does not resolve. IP literals pass through. Names
+/// are validated as DNS labels first so a template value cannot
+/// smuggle a `host:port`/userinfo form into the resolver.
+pub(crate) fn get_host_by_name(name: &str) -> String {
+    use std::net::ToSocketAddrs;
+    let name = name.trim().trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return String::new();
+    }
+    if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    let valid = name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    if !valid {
+        return String::new();
+    }
+    // The system resolver has no timeout: run it on a side
+    // thread with a deadline and a concurrency cap so a chart
+    // ranging over unresolvable names cannot pile up blocked
+    // threads or stall the render indefinitely.
+    static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 16 {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return String::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owned = name.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("helm-dns".into())
+        .spawn(move || {
+            let result = match (owned.as_str(), 0).to_socket_addrs() {
+                Ok(addrs) => {
+                    let addrs: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+                    addrs
+                        .iter()
+                        .find(|ip| ip.is_ipv4())
+                        .or_else(|| addrs.first())
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default()
+                }
+                Err(_) => String::new(),
+            };
+            let _ = tx.send(result);
+            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return String::new();
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +898,51 @@ mod tests {
         assert_eq!(renderer.render("{{ squote \"x\" }}", &ctx).unwrap(), "'x'");
         assert_eq!(renderer.render("{{ atoi \"42\" }}", &ctx).unwrap(), "42");
         assert_eq!(renderer.render("{{ mod 7 3 }}", &ctx).unwrap(), "1");
+        // getHostByName: literals pass through, localhost
+        // resolves to an IP, garbage resolves to "".
+        assert_eq!(get_host_by_name("127.0.0.1"), "127.0.0.1");
+        assert_eq!(get_host_by_name("::1"), "::1");
+        assert!(
+            get_host_by_name("localhost")
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        );
+        assert_eq!(get_host_by_name("bad host!"), "");
+        assert_eq!(get_host_by_name(""), "");
+        assert_eq!(
+            renderer
+                .render("{{ getHostByName \"127.0.0.1\" }}", &ctx)
+                .unwrap(),
+            "127.0.0.1"
+        );
+        // bcrypt/htpasswd/dateInZone through the template surface.
+        let hash = renderer.render("{{ bcrypt \"pw\" }}", &ctx).unwrap();
+        assert!(hash.starts_with("$2a$10$") && hash.len() == 60, "{hash}");
+        let entry = renderer
+            .render("{{ htpasswd \"alice\" \"pw\" \"apr1\" }}", &ctx)
+            .unwrap();
+        assert!(entry.starts_with("alice:$apr1$"), "{entry}");
+        if std::path::Path::new("/usr/share/zoneinfo/America/New_York").exists()
+            || std::path::Path::new("/var/db/timezone/zoneinfo/America/New_York").exists()
+        {
+            assert_eq!(
+                renderer
+                    .render(
+                        "{{ dateInZone \"2006-01-02 15:04 MST\" \"2026-07-15T12:00:00Z\" \"America/New_York\" }}",
+                        &ctx
+                    )
+                    .unwrap(),
+                "2026-07-15 08:00 EDT"
+            );
+            assert_eq!(
+                renderer
+                    .render(
+                        "{{ htmlDateInZone \"2026-01-01T02:00:00Z\" \"America/New_York\" }}",
+                        &ctx
+                    )
+                    .unwrap(),
+                "2025-12-31"
+            );
+        }
     }
 }

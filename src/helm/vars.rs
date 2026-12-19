@@ -829,6 +829,46 @@ pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
     }
 }
 
+// ---- lookup ---------------------------------------------------
+//
+// Helm `lookup apiVersion kind namespace name` queries the live
+// cluster during install/upgrade and returns an empty dict when
+// rendering offline (`helm template`). The render itself is sync
+// (spawn_blocking), so the caller installs a blocking callback
+// for the duration of one chart render; no callback = offline.
+
+pub type LookupFn = std::sync::Arc<dyn Fn(&str, &str, &str, &str) -> Result<Value> + Send + Sync>;
+
+thread_local! {
+    static LOOKUP_FN: std::cell::RefCell<Option<LookupFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install `lookup` on this thread until the guard drops,
+/// restoring any previous callback (nested renders).
+pub(crate) struct LookupGuard(Option<LookupFn>);
+
+pub(crate) fn install_lookup(lookup: Option<LookupFn>) -> LookupGuard {
+    LookupGuard(LOOKUP_FN.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), lookup)))
+}
+
+impl Drop for LookupGuard {
+    fn drop(&mut self) {
+        LOOKUP_FN.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+/// `None` when offline (no callback installed).
+pub(crate) fn lookup_resource(
+    api_version: &str,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+) -> Option<Result<Value>> {
+    let lookup = LOOKUP_FN.with(|slot| slot.borrow().clone())?;
+    Some(lookup(api_version, kind, namespace, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

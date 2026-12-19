@@ -13,10 +13,12 @@ It is differential-tested against real kubectl on a real apiserver.
 
 Master (2648198), Apple M4 Max, macOS arm64,
 hyperfine 2.0, against kubectl v1.32.2:
+Measured on the pre-multicall per-tool builds; the single
+`kube-oxide` binary has not been re-measured yet, so treat
+these as indicative, not current.
 
 | Metric | kubectl | kubectl-oxide |
 |---|---|---|
-| Binary size | 56.98 MB | **9.26 MB** |
 | Startup | 29.5 ms | **8.8 ms (3.4x faster)** |
 | `get po -A` 100 pods | 23.1 ms | **5.6 ms** |
 | `get po -A` 1k pods | 23.3 ms | **19.3 ms** |

@@ -4,6 +4,10 @@
 #   ./scripts/pre-release.sh [--sbom]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-}" in
+  ""|--sbom) ;;
+  *) echo "usage: $0 [--sbom]" >&2; exit 2 ;;
+esac
 
 # Fail fast: list every missing prerequisite before long builds.
 missing=""

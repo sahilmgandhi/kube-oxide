@@ -4,7 +4,7 @@
 Exit code is non-zero when any seed crashes, so this can gate
 automated checks. Usage: fuzz_keys.py [seeds]
 """
-import atexit, os, random, shutil, subprocess, sys, time
+import atexit, os, random, shlex, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("K9S_OXIDE_BIN", os.path.join(ROOT, "target", "debug", "kube-oxide"))
@@ -26,7 +26,14 @@ def main():
     if shutil.which("tmux") is None:
         print("error: tmux not found on PATH", file=sys.stderr)
         return 2
-    seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+    try:
+        seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+    except ValueError:
+        print("usage: fuzz_keys.py [seeds]", file=sys.stderr)
+        return 2
+    if seeds < 1:
+        print("error: seeds must be positive", file=sys.stderr)
+        return 2
     atexit.register(cleanup)
     crashes = []
     try:
@@ -34,7 +41,7 @@ def main():
             rng = random.Random(seed)
             cleanup()
             tmux("new-session", "-d", "-s", "ko-fuzz", "-x", "120", "-y", "35",
-                 f"EDITOR=true {BIN} --demo -A --splashless; echo EXITED:$?; sleep 30")
+                 f"EDITOR=true {shlex.quote(BIN)} --demo -A --splashless; echo EXITED:$?; sleep 30")
             time.sleep(1.2)
             seq = []
             for i in range(120):

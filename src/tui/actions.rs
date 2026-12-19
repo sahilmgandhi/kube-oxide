@@ -320,7 +320,15 @@ pub(crate) async fn action_show_logs(
             }
         } else if let Some(client) = &runtime.client {
             match client
-                .pod_logs_stream(&ns, &name, container.as_deref(), 500, false, None)
+                .pod_logs_stream(
+                    &ns,
+                    &name,
+                    container.as_deref(),
+                    500,
+                    false,
+                    None,
+                    crate::client::MAX_LOG_LINE_BYTES,
+                )
                 .await
             {
                 Ok(stream) => {
@@ -329,8 +337,7 @@ pub(crate) async fn action_show_logs(
                     runtime.log_rx = Some(rx);
                     runtime.log_task = Some(tokio::spawn(async move {
                         use futures::StreamExt;
-                        use futures::io::AsyncBufReadExt;
-                        let mut lines = stream.lines();
+                        let mut lines = stream;
                         while let Some(Ok(line)) = lines.next().await {
                             if tx.send(line).await.is_err() {
                                 break;

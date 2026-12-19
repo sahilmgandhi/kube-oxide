@@ -14,7 +14,6 @@ set -euo pipefail
 BIN="${K8S_BIN:-$HOME/tools/k8s}"
 WORK="${K8S_TEST_DIR:-$HOME/k8s-test}"
 CERTS="$WORK/certs"
-mkdir -p "$CERTS" "$WORK/etcd-data" "$WORK/pids"
 if [ "${1:-}" = "--stop" ]; then
   for name in cm apiserver etcd; do
     pidfile="$WORK/pids/$name.pid"
@@ -26,6 +25,7 @@ if [ "${1:-}" = "--stop" ]; then
   echo "envtest stopped"
   exit 0
 fi
+mkdir -p "$CERTS" "$WORK/etcd-data" "$WORK/pids"
 running() { # running <name>: PID file exists and process is alive
   local pidfile="$WORK/pids/$1.pid"
   [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null

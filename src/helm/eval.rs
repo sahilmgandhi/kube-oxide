@@ -41,6 +41,22 @@ impl Renderer {
         if head == "tpl" {
             budget_charge(1_000)?;
         }
+        // bcrypt (cost 10) is tens of milliseconds per call; a
+        // range over it must not turn into unbounded CPU. The
+        // sha/apr1 htpasswd forms are cheap and charged less.
+        if head == "getHostByName" || head == "lookup" {
+            // Network round-trips (DNS / API server): bound how
+            // many a single render can issue.
+            budget_charge(100_000)?;
+        }
+        if head == "bcrypt"
+            || (head == "htpasswd"
+                && !parts
+                    .iter()
+                    .any(|p| p.contains("apr1") || p.contains("\"sha\"")))
+        {
+            budget_charge(250_000)?;
+        }
         // include/template hot path: `include "name" .` must not
         // deep-clone the whole root context as an evaluated arg
         // (ingress-nginx does this ~200 times per render).
@@ -96,10 +112,13 @@ impl Renderer {
                 | "quote"
                 | "omit"
                 | "pick"
+                | "pluck"
                 | "keys"
                 | "squote"
                 | "dateInZone"
                 | "htmlDateInZone"
+                | "htpasswd"
+                | "lookup"
                 | "dateModify"
                 | "mustDateModify"
                 | ".Capabilities.APIVersions.Has"
@@ -437,7 +456,9 @@ impl Renderer {
                 } else {
                     arg(0)
                 };
-                let keys: Vec<Value> = args[1..]
+                let keys: Vec<Value> = args
+                    .get(1..)
+                    .unwrap_or(&[])
                     .iter()
                     .cloned()
                     .chain(piped.iter().cloned())
@@ -661,7 +682,21 @@ impl Renderer {
                 )))
             }
             "now" => Ok(Value::String(crate::util::now_rfc3339())),
-            "lookup" => Ok(json!({})), // offline template: Helm returns empty dict
+            "lookup" => {
+                // lookup apiVersion kind namespace name. Offline
+                // (template/lint) Helm returns an empty dict;
+                // install/upgrade installs a live callback (see
+                // vars::install_lookup). Bad arity/types error
+                // clearly in both modes instead of rendering {}.
+                if eff_args.len() != 4 || !eff_args.iter().all(Value::is_string) {
+                    bail!("error: lookup requires apiVersion, kind, namespace, and name strings");
+                }
+                let field = |i: usize| eff_args[i].as_str().unwrap_or_default();
+                match lookup_resource(field(0), field(1), field(2), field(3)) {
+                    Some(result) => result,
+                    None => Ok(json!({})),
+                }
+            }
             "toPrettyJson" => Ok(Value::String(
                 serde_json::to_string_pretty(&last).unwrap_or_default(),
             )),
@@ -861,11 +896,11 @@ impl Renderer {
                 let (dict, keys): (Value, Vec<Value>) = if piped.is_some() && last.is_object() {
                     (last.clone(), args.to_vec())
                 } else if piped.is_some() {
-                    let mut keys = args[1..].to_vec();
+                    let mut keys = args.get(1..).unwrap_or(&[]).to_vec();
                     keys.push(last.clone());
                     (arg(0), keys)
                 } else {
-                    (arg(0), args[1..].to_vec())
+                    (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
                 };
                 if head == "omit" {
                     let mut out = dict;
@@ -889,7 +924,9 @@ impl Renderer {
             "pluck" => {
                 let key = value_to_string(&arg(0));
                 Ok(Value::Array(
-                    args[1..]
+                    eff_args
+                        .get(1..)
+                        .unwrap_or(&[])
                         .iter()
                         .filter_map(|dict| dict.get(&key).cloned())
                         .collect(),

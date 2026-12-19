@@ -108,7 +108,7 @@ impl Renderer {
         }
         let charts_dir = chart.dir.join("charts");
         {
-            for subdir in subchart_paths(&charts_dir) {
+            for subdir in subchart_paths(&charts_dir, &chart.ignore) {
                 if let Ok(subchart) = load_chart(&subdir) {
                     // Disabled subcharts contribute no defines either:
                     // their _helpers.tpl must not shadow the parent's.
@@ -362,10 +362,23 @@ impl Renderer {
                     // before collecting it: an empty-body nested
                     // range visits no nodes, so node charges alone
                     // would not bound it.
+                    // Go templates range over slices, maps,
+                    // strings (byte index + rune), and integers;
+                    // nil takes the else branch. Anything else is
+                    // an execution error, not an empty range.
+                    if !matches!(
+                        value,
+                        Value::Array(_) | Value::Object(_) | Value::String(_) | Value::Null
+                    ) && value.as_i64().is_none()
+                    {
+                        cleanup_synthetic(&synthetic);
+                        bail!("error: range can't iterate over {value}");
+                    }
                     let item_count = match &value {
                         Value::Number(n) => n.as_i64().unwrap_or(0).clamp(0, 100000) as u64,
                         Value::Array(items) => items.len() as u64,
                         Value::Object(map) => map.len() as u64,
+                        Value::String(text) => text.chars().count() as u64,
                         _ => 0,
                     };
                     if let Err(e) = budget_charge(item_count) {
@@ -397,6 +410,12 @@ impl Renderer {
                                 )
                             })
                             .collect(),
+                        // Go: key is the byte offset, element the
+                        // rune (an integer code point).
+                        Value::String(text) => text
+                            .char_indices()
+                            .map(|(i, c)| (json!(i), json!(c as u32), None))
+                            .collect(),
                         _ => Vec::new(),
                     };
                     let mut result = Ok(());
@@ -410,8 +429,12 @@ impl Renderer {
                             break;
                         }
                         // Per-iteration scope/alias work is real
-                        // even with an empty body.
-                        if let Err(e) = budget_charge(50) {
+                        // even with an empty body. 250 (not 50):
+                        // at 50 a 100^5 nested range burned the
+                        // whole chart budget only after ~1M slow
+                        // iterations (fuzz timeout); 250 caps a
+                        // chart at ~200k iterations total.
+                        if let Err(e) = budget_charge(250) {
                             result = Err(e);
                             break;
                         }

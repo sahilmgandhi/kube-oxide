@@ -17,6 +17,11 @@ fn clean(text: &str) -> String {
     crate::ui::clean_text(text)
 }
 
+/// String field or "" (the shape every describe layout reads).
+fn str_field<'a>(obj: &'a Value, key: &str) -> &'a str {
+    obj.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
 /// A kubectl-describe-flavored summary with events and per-kind
 /// sections.
 pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
@@ -62,31 +67,21 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
         for owner in owners {
             lines.push(format!(
                 "Controlled By: {}/{}",
-                clean(owner.get("kind").and_then(Value::as_str).unwrap_or("")),
-                clean(owner.get("name").and_then(Value::as_str).unwrap_or(""))
+                clean(str_field(owner, "kind")),
+                clean(str_field(owner, "name"))
             ));
         }
     }
     lines.extend(describe_sections(def, obj));
-    lines.push(String::new());
-    lines.push("Status:".into());
-    if let Some(status) = obj.get("status") {
-        let yaml = crate::yaml::to_string(status).unwrap_or_default();
-        for line in yaml.lines() {
-            lines.push(format!("  {}", clean(line)));
+    for (title, key) in [("Status", "status"), ("Spec", "spec")] {
+        match obj.get(key) {
+            Some(value) => yaml_section(&mut lines, title, Some(value)),
+            None => {
+                lines.push(String::new());
+                lines.push(format!("{title}:"));
+                lines.push("  <none>".into());
+            }
         }
-    } else {
-        lines.push("  <none>".into());
-    }
-    lines.push(String::new());
-    lines.push("Spec:".into());
-    if let Some(spec) = obj.get("spec") {
-        let yaml = crate::yaml::to_string(spec).unwrap_or_default();
-        for line in yaml.lines() {
-            lines.push(format!("  {}", clean(line)));
-        }
-    } else {
-        lines.push("  <none>".into());
     }
     lines
 }
@@ -266,22 +261,19 @@ pub(crate) fn annotations_kv(obj: &Value) -> String {
 pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<String> {
     let mut lines = Vec::new();
     for container in containers {
-        let name = container.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        lines.push(format!("   {name}:"));
+        let name = str_field(container, "name");
+        lines.push(format!("   {}:", clean(name)));
         let status = statuses
             .iter()
             .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
         if let Some(status) = status
             && let Some(id) = status.get("containerID").and_then(|v| v.as_str())
         {
-            lines.push(format!("    Container ID:  {id}"));
+            lines.push(format!("    Container ID:  {}", clean(id)));
         }
         lines.push(format!(
             "    Image:         {}",
-            container
-                .get("image")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
+            clean(str_field(container, "image"))
         ));
         if let Some(ports) = container.get("ports").and_then(|v| v.as_array()) {
             for port in ports {
@@ -290,9 +282,11 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
                     port.get("containerPort")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0),
-                    port.get("protocol")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("TCP")
+                    clean(
+                        port.get("protocol")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("TCP")
+                    )
                 ));
             }
         }
@@ -304,7 +298,11 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
             {
                 lines.push(format!("    {label}:"));
                 for (k, v) in resources {
-                    lines.push(format!("      {k}:  {}", v.as_str().unwrap_or("")));
+                    lines.push(format!(
+                        "      {}:  {}",
+                        clean(k),
+                        clean(v.as_str().unwrap_or(""))
+                    ));
                 }
             }
         }
@@ -314,8 +312,8 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
                 for e in env {
                     lines.push(format!(
                         "      {}:  {}",
-                        e.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                        e.get("value").and_then(|v| v.as_str()).unwrap_or("")
+                        clean(str_field(e, "name")),
+                        clean(str_field(e, "value"))
                     ));
                 }
             }
@@ -327,8 +325,8 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
                 for m in mounts {
                     lines.push(format!(
                         "      {} from {} ({})",
-                        m.get("mountPath").and_then(|v| v.as_str()).unwrap_or(""),
-                        m.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        clean(str_field(m, "mountPath")),
+                        clean(str_field(m, "name")),
                         if m.get("readOnly").and_then(|v| v.as_bool()) == Some(true) {
                             "ro"
                         } else {
@@ -396,10 +394,10 @@ pub(crate) fn condition_lines(obj: &Value, type_width: usize, with_reason: bool)
         ),
     ];
     for cond in conditions {
-        let ty = cond.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let status = cond.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let ty = clean(str_field(cond, "type"));
+        let status = clean(str_field(cond, "status"));
         if with_reason {
-            let reason = cond.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let reason = clean(str_field(cond, "reason"));
             lines.push(format!("  {ty:<type_width$}{status:<8}{reason}"));
         } else {
             lines.push(format!("  {ty:<type_width$}{status}"));
@@ -421,7 +419,7 @@ pub(crate) fn event_lines(events: &[Value]) -> Vec<String> {
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("Normal");
-        let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = str_field(event, "reason");
         let message = event_message(event).unwrap_or("");
         let count = event_count(event).unwrap_or(1);
         lines.push(format!(
@@ -448,8 +446,8 @@ pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> 
     for event in events {
         lines.push(format!(
             "  {}\t{}\t{}\t{}\t{}",
-            clean(event.get("type").and_then(|v| v.as_str()).unwrap_or("")),
-            clean(event.get("reason").and_then(|v| v.as_str()).unwrap_or("")),
+            clean(str_field(event, "type")),
+            clean(str_field(event, "reason")),
             obj_age(event, now_unix),
             clean(
                 event
@@ -457,7 +455,7 @@ pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> 
                     .and_then(|v| v.as_str())
                     .unwrap_or(""),
             ),
-            clean(event.get("message").and_then(|v| v.as_str()).unwrap_or("")),
+            clean(str_field(event, "message")),
         ));
     }
     lines
@@ -549,6 +547,24 @@ mod tests {
             .into_iter()
             .chain(event_table_lines(&events, 1_767_225_600))
         {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\u{202e}'),
+                "{line:?}"
+            );
+        }
+        let containers = vec![json!({"name": evil, "image": evil,
+            "env": [{"name": evil, "value": evil}],
+            "volumeMounts": [{"mountPath": evil, "name": evil}]})];
+        let statuses = vec![json!({"name": evil, "containerID": evil})];
+        for line in container_lines(&containers, &statuses) {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\u{202e}'),
+                "{line:?}"
+            );
+        }
+        let cond_obj = json!({"status": {"conditions":
+            [{"type": evil, "status": evil, "reason": evil}]}});
+        for line in condition_lines(&cond_obj, 15, true) {
             assert!(
                 !line.contains('\x1b') && !line.contains('\u{202e}'),
                 "{line:?}"

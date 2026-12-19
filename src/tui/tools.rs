@@ -81,7 +81,15 @@ pub(crate) async fn reload_logs(
     let mut tasks = Vec::new();
     for container in &containers {
         match client
-            .pod_logs_stream(&ns, &name, Some(container), 500, timestamps, since_seconds)
+            .pod_logs_stream(
+                &ns,
+                &name,
+                Some(container),
+                500,
+                timestamps,
+                since_seconds,
+                crate::client::MAX_LOG_LINE_BYTES,
+            )
             .await
         {
             Ok(stream) => {
@@ -93,8 +101,7 @@ pub(crate) async fn reload_logs(
                 };
                 tasks.push(tokio::spawn(async move {
                     use futures::StreamExt;
-                    use futures::io::AsyncBufReadExt;
-                    let mut lines = stream.lines();
+                    let mut lines = stream;
                     while let Some(Ok(line)) = lines.next().await {
                         if tx.send(format!("{prefix}{line}")).await.is_err() {
                             break;
