@@ -3,9 +3,19 @@
 # + kube-scheduler + KWOK (kubernetes-sigs/kwok) simulating a kubelet.
 # Verified 2026-12-14: pods Running, logs, exec/shell, port-forward
 # all work through the real apiserver -> KWOK kubelet endpoint.
-# Docker/kind cannot run in some VMs (setns blocked, no CAP_SYS_ADMIN);
-# k3s/k0s/minikube-none need containerd+iptables, same wall. KWOK is
-# a single static binary and needs none of that.
+# Docker/kind/k3d cannot run in the Muse VM: seccomp blocks setns
+# (EPERM even to own net namespace, so runc cannot join container
+# namespaces), cgroup2 has no delegated controllers, and NET_ADMIN/
+# NET_RAW are missing. Full k3s dies on the cpu cgroup; rootless k3s
+# needs ip_forward=1. Verified 2026-12-19.
+# What does work: k3s control plane only (--disable-agent
+# --egress-selector-mode=disabled --flannel-backend=none
+# --disable=traefik,servicelb,metrics-server,local-storage) + KWOK
+# fake kubelet with a cert signed by the k3s server CA. Smoke passed:
+# apply/get/rollout/describe/logs/exec/cp download/helm install+
+# uninstall/delete --wait. cp upload hangs under upstream kubectl
+# too (KWOK local-exec stdin), not a kube-oxide bug. KWOK is a
+# single static binary and needs none of that.
 #
 # Prereqs: ~/tools/k8s/{etcd,kube-apiserver,kube-controller-manager,
 # kube-scheduler}, ~/tools/kwok, ~/tools/kubectl (see envtest.sh).

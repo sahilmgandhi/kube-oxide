@@ -32,6 +32,9 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 - No real cluster is available for testing. `--demo` mode, the mock
   API server tests, `scripts/envtest.sh` (real etcd + kube-apiserver)
   and `scripts/kwok-test.sh` (fake kubelet) are the stand-ins.
+  Docker/kind/k3d/full k3s cannot run in the Muse VM (seccomp blocks
+  setns, no cgroup controllers, no NET_ADMIN; verified 2026-12-19);
+  k3s control plane (`--disable-agent`) + KWOK does work.
 - Record every unimplemented upstream feature in the README
   known-gaps list or a GitHub issue so later sessions can pick it
   up. Never silently drop a feature.
