@@ -531,7 +531,7 @@ k9s:
 
     #[test]
     fn all_bundled_skins_parse() {
-        assert!(bundled_skin_names().len() >= 44);
+        assert_eq!(bundled_skin_names().len(), 47);
         for name in bundled_skin_names() {
             assert!(bundled_skin(name).is_some(), "{name}");
             let _ = parse_skin(bundled_skin(name).unwrap());
@@ -788,7 +788,7 @@ pub fn parse_skin(text: &str) -> Palette {
     palette
 }
 
-/// Bundled skins (subset of k9s' 44; user skins in skins/<name>.yaml win).
+/// Bundled skins (47 names; user skins in skins/<name>.yaml win).
 pub fn bundled_skin(name: &str) -> Option<&'static str> {
     Some(match name {
         "dracula" => {

@@ -24,57 +24,66 @@ pub(crate) fn display_repo_url(url: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
-/// Read a config/cache text file with a size cap: these files
-/// live in user-writable dirs and may be planted, symlinked, or
-/// simply huge; never read one whole without bound.
-pub(crate) fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
-        return None;
+pub(crate) use crate::fsutil::read_text_capped;
+
+/// Helm dir resolution: `$HELM_<kind>_HOME` wins, else the XDG
+/// base (or its `~` fallback) plus `helm`. `env_suffix` is the
+/// extra component under an explicit env dir (cache only).
+fn helm_dir(
+    helm_env: &str,
+    xdg_env: &str,
+    home_fallback: &str,
+    env_suffix: &str,
+    xdg_suffix: &str,
+) -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var(helm_env) {
+        let dir = std::path::PathBuf::from(dir);
+        return if env_suffix.is_empty() {
+            dir
+        } else {
+            dir.join(env_suffix)
+        };
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max_bytes {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    let base = std::env::var(xdg_env)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(home_fallback)
+        });
+    base.join(xdg_suffix)
 }
 
 pub(crate) fn helm_config_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("HELM_CONFIG_HOME") {
-        return std::path::PathBuf::from(dir);
-    }
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
-        });
-    base.join("helm")
+    helm_dir("HELM_CONFIG_HOME", "XDG_CONFIG_HOME", ".config", "", "helm")
 }
 
 pub(crate) fn helm_cache_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("HELM_CACHE_HOME") {
-        return std::path::PathBuf::from(dir).join("repository");
-    }
-    let base = std::env::var("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
-        });
-    base.join("helm/repository")
+    helm_dir(
+        "HELM_CACHE_HOME",
+        "XDG_CACHE_HOME",
+        ".cache",
+        "repository",
+        "helm/repository",
+    )
 }
 
 pub(crate) fn helm_data_dir() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("HELM_DATA_HOME") {
-        return std::path::PathBuf::from(dir);
+    helm_dir(
+        "HELM_DATA_HOME",
+        "XDG_DATA_HOME",
+        ".local/share",
+        "",
+        "helm",
+    )
+}
+
+/// Print list/search results as JSON or YAML per `-o`.
+pub(crate) fn print_helm_items(opts: &GlobalOpts, items: Vec<Value>) -> Result<()> {
+    if opts.output.as_deref() == Some("json") {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        print!("{}", crate::yaml::to_string(&Value::Array(items))?);
     }
-    let base = std::env::var("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share")
-        });
-    base.join("helm")
+    Ok(())
 }
 
 pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
@@ -161,12 +170,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                     .iter()
                     .map(|row| json!({"name": row[0], "url": row[1]}))
                     .collect();
-                if opts.output.as_deref() == Some("json") {
-                    println!("{}", serde_json::to_string_pretty(&items)?);
-                } else {
-                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
-                }
-                return Ok(());
+                return print_helm_items(opts, items);
             }
             print_table(&["NAME".into(), "URL".into()], &rows, false);
             Ok(())
@@ -413,12 +417,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                 })
             })
             .collect();
-        if opts.output.as_deref() == Some("json") {
-            println!("{}", serde_json::to_string_pretty(&items)?);
-        } else {
-            print!("{}", crate::yaml::to_string(&Value::Array(items))?);
-        }
-        return Ok(());
+        return print_helm_items(opts, items);
     }
     if rows.is_empty() {
         println!("No results found");

@@ -139,12 +139,7 @@ pub(crate) async fn helm_cmd_list(
                 })
             })
             .collect();
-        if opts.output.as_deref() == Some("json") {
-            println!("{}", serde_json::to_string_pretty(&items)?);
-        } else {
-            print!("{}", crate::yaml::to_string(&Value::Array(items))?);
-        }
-        return Ok(());
+        return print_helm_items(opts, items);
     }
     print_table(
         &[

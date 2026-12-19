@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::config — split from the former monolithic kubectl.rs.
+//! `config` kubeconfig view/edit commands and shell completion.
 
 use super::*;
 

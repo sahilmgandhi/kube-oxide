@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::conform — split from the former monolithic kubectl.rs.
+//! `conform` manifest validation (offline by default; `--live`
+//! checks the cluster OpenAPI schema) and `kubecm merge`.
 
 use super::*;
 

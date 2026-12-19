@@ -50,12 +50,20 @@ pub fn base64_encode(data: &[u8]) -> String {
 
 /// Strict-ish decode: invalid chars -> None, whitespace/padding skipped.
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    // Padding only at the end (max 2), and the data length mod 4
+    // is never 1: a lone trailing char ("a", "aGVsb") is invalid
+    // base64, not an extra decoded byte.
+    let trimmed: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let padding = trimmed.bytes().rev().take_while(|b| *b == b'=').count();
+    if padding > 2 || trimmed[..trimmed.len() - padding].contains('=') {
+        return None;
+    }
     let mut vals = Vec::new();
-    for c in input.bytes() {
-        if c == b'=' || c.is_ascii_whitespace() {
-            continue;
-        }
+    for c in trimmed[..trimmed.len() - padding].bytes() {
         vals.push(B64.iter().position(|&t| t == c)? as u32);
+    }
+    if vals.len() % 4 == 1 {
+        return None;
     }
     let mut out = Vec::new();
     for chunk in vals.chunks(4) {
@@ -86,7 +94,11 @@ pub fn base64_decode_lenient(text: &str) -> Vec<u8> {
 
 /// One k8s quantity parser: 250m, 0.5, 10Gi, 128Mi, 50%, 1500n.
 pub fn parse_quantity(s: &str) -> Option<f64> {
-    let s = s.trim().trim_end_matches('%');
+    let s = s.trim();
+    let s = s.strip_suffix('%').unwrap_or(s);
+    if s.contains('%') {
+        return None;
+    }
     for (suffix, mult) in [
         ("Ki", 1024.0),
         ("Mi", 1_048_576.0),
@@ -94,7 +106,6 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
         ("Ti", 1_099_511_627_776.0),
         ("Pi", 1_125_899_906_842_624.0),
         ("Ei", 1_152_921_504_606_846_976.0),
-        ("K", 1e3),
         ("k", 1e3),
         ("M", 1e6),
         ("G", 1e9),
@@ -106,6 +117,7 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
         ("n", 1e-9),
     ] {
         if let Some(num) = s.strip_suffix(suffix)
+            && !num.contains(['e', 'E'])
             && let Ok(v) = num.parse::<f64>()
             && v.is_finite()
         {
@@ -324,5 +336,17 @@ mod tests {
         assert_eq!(redact_url("https://ho\u{202e}st/"), "https://<host>");
         assert_eq!(parse_quantity("inf"), None);
         assert_eq!(parse_quantity("1e999Gi"), None);
+        // k8s quantities: no capital K, no exponent+suffix.
+        assert_eq!(parse_quantity("1K"), None);
+        assert_eq!(parse_quantity("1k"), Some(1000.0));
+        assert_eq!(parse_quantity("1e3"), Some(1000.0));
+        assert_eq!(parse_quantity("1e3m"), None);
+        assert_eq!(parse_quantity("50%%"), None);
+        assert_eq!(parse_quantity("50%"), Some(50.0));
+        // Invalid base64 lengths/padding are not partial decodes.
+        assert_eq!(base64_decode("a"), None);
+        assert_eq!(base64_decode("aGVsb"), None);
+        assert_eq!(base64_decode("a=b="), None);
+        assert_eq!(base64_decode("aGVsbG8"), Some(b"hello".to_vec()));
     }
 }

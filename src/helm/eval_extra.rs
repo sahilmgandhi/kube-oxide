@@ -17,25 +17,23 @@ impl Renderer {
         let last = last.clone();
         let result: Result<Value> = match head {
             "sortAlpha" => {
-                let mut items: Vec<String> = last
-                    .as_array()
-                    .map(|a| a.iter().map(value_to_string).collect())
-                    .unwrap_or_default();
+                let mut items: Vec<String> = str_slice(&last);
                 items.sort();
                 Ok(Value::Array(items.into_iter().map(Value::String).collect()))
             }
             "without" | "mustWithout" => {
                 // `without $list 1 2`, `$list | without 1`, and
                 // the sprig pipeline form `1 | without $list`.
-                let (list, omit): (Value, Vec<Value>) = if piped.is_some() && last.is_array() {
-                    (last.clone(), args.to_vec())
-                } else if piped.is_some() {
-                    let mut omit = args.get(1..).unwrap_or(&[]).to_vec();
-                    omit.push(last.clone());
-                    (arg(0), omit)
-                } else {
-                    (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
-                };
+                let (list, omit): (Value, Vec<Value>) =
+                    if piped.is_some() && last.is_array() && !arg(0).is_array() {
+                        (last.clone(), args.to_vec())
+                    } else if piped.is_some() {
+                        let mut omit = args.get(1..).unwrap_or(&[]).to_vec();
+                        omit.push(last.clone());
+                        (arg(0), omit)
+                    } else {
+                        (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
+                    };
                 Ok(Value::Array(
                     list.as_array()
                         .map(|a| {
@@ -66,20 +64,43 @@ impl Renderer {
                 serde_json::to_string_pretty(&last).unwrap_or_default(),
             )),
             "mustToRawJson" => Ok(Value::String(last.to_string())),
-            "fromJson" | "mustFromJson" => match serde_json::from_str(&value_to_string(&last)) {
-                Ok(value) => Ok(value),
-                Err(e) if head.starts_with("must") => {
-                    bail!("error: mustFromJson: {e}")
+            "fromJson" | "mustFromJson" => {
+                match serde_json::from_str::<Value>(&value_to_string(&last)) {
+                    Ok(Value::Object(map)) => Ok(Value::Object(map)),
+                    Ok(other) => {
+                        let msg = format!(
+                            "json: cannot unmarshal {} into Go value of type map[string]interface {{}}",
+                            json_kind(&other)
+                        );
+                        if head.starts_with("must") {
+                            bail!("error: mustFromJson: {msg}")
+                        }
+                        Ok(json!({"Error": msg}))
+                    }
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: mustFromJson: {e}")
+                    }
+                    Err(e) => Ok(json!({"Error": e.to_string()})),
                 }
-                Err(_) => Ok(json!({})),
-            },
+            }
             "fromYamlArray" | "mustFromYamlArray" => {
-                match crate::yaml::from_str(&value_to_string(&last)) {
-                    Ok(value) => Ok(value),
+                match crate::yaml::from_str::<Value>(&value_to_string(&last)) {
+                    Ok(Value::Array(items)) => Ok(Value::Array(items)),
+                    Ok(Value::Null) => Ok(json!([])),
+                    Ok(other) => {
+                        let msg = format!(
+                            "error unmarshaling JSON: while decoding JSON: json: cannot unmarshal {} into Go value of type []interface {{}}",
+                            json_kind(&other)
+                        );
+                        if head.starts_with("must") {
+                            bail!("error: mustFromYamlArray: {msg}")
+                        }
+                        Ok(json!([msg]))
+                    }
                     Err(e) if head.starts_with("must") => {
                         bail!("error: mustFromYamlArray: {e}")
                     }
-                    Err(_) => Ok(json!([])),
+                    Err(e) => Ok(json!([e.to_string()])),
                 }
             }
             "typeIs" | "typeIsLike" => Ok(Value::Bool({
@@ -113,7 +134,7 @@ impl Renderer {
                 .into(),
             )),
             "prepend" | "mustPrepend" => {
-                let (list, item) = if piped.is_some() && last.is_array() {
+                let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
                     (last.clone(), arg(0))
                 } else if piped.is_some() {
                     (arg(0), last.clone())
@@ -165,13 +186,7 @@ impl Renderer {
                 ))
             }
             "toStrings" => Ok(Value::Array(
-                last.as_array()
-                    .map(|a| {
-                        a.iter()
-                            .map(|v| Value::String(value_to_string(v)))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                str_slice(&last).into_iter().map(Value::String).collect(),
             )),
             "all" => Ok(Value::Bool(
                 last.as_array()
@@ -192,16 +207,32 @@ impl Renderer {
                     .collect::<Vec<_>>()
                     .join("' '")
             ))),
-            "plural" => Ok(Value::String(if arg(0).as_i64() == Some(1) {
-                value_to_string(&arg(1))
+            "plural" => Ok(Value::String(if to_i64_cast(&last) == 1 {
+                value_to_string(&arg(0))
             } else {
-                value_to_string(&arg(2))
+                value_to_string(&arg(1))
             })),
-            "wrap" => {
-                let width = (arg(0).as_u64().unwrap_or(80) as usize).max(1);
+            "wrap" | "wrapWith" => {
+                let width = (to_i64_cast(&arg(0))).clamp(1, 100_000) as usize;
+                let separator = if head == "wrap" {
+                    "\n".to_string()
+                } else {
+                    value_to_string(&arg(1))
+                };
+                let source = value_to_string(&last);
+                // Separator is inserted per line; a long separator
+                // with width 1 amplifies hugely.
+                let lines_est = source.split_whitespace().count().max(1);
+                if source
+                    .len()
+                    .saturating_add(lines_est.saturating_mul(separator.len()))
+                    > MAX_TEMPLATE_STRING
+                {
+                    bail!("error: template string too large");
+                }
                 let mut lines = Vec::new();
                 let mut line = String::new();
-                for word in value_to_string(&last).split_whitespace() {
+                for word in source.split_whitespace() {
                     if !line.is_empty() && line.len() + 1 + word.len() > width {
                         lines.push(std::mem::take(&mut line));
                     }
@@ -210,33 +241,10 @@ impl Renderer {
                     }
                     line.push_str(word);
                 }
-                if !line.is_empty() {
+                if !line.is_empty() || lines.is_empty() {
                     lines.push(line);
                 }
-                Ok(Value::String(lines.join("\n")))
-            }
-            "wrapWith" => {
-                let width = (arg(0).as_u64().unwrap_or(80) as usize).max(1);
-                let source = value_to_string(&last);
-                let separator = value_to_string(&arg(1));
-                // Separator is inserted per chunk: a long
-                // separator with width 1 amplifies hugely.
-                let chunks = source.len().div_ceil(width);
-                if source
-                    .len()
-                    .saturating_add(chunks.saturating_mul(separator.len()))
-                    > MAX_TEMPLATE_STRING
-                {
-                    bail!("error: template string too large");
-                }
-                let wrapped = source
-                    .chars()
-                    .collect::<Vec<_>>()
-                    .chunks(width)
-                    .map(|c| c.iter().collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join(&separator);
-                Ok(Value::String(wrapped))
+                Ok(Value::String(lines.join(&separator)))
             }
             "shuffle" => {
                 let mut chars: Vec<char> = value_to_string(&last).chars().collect();
@@ -261,23 +269,47 @@ impl Renderer {
                     _ => bail!("error: mod requires two arguments"),
                 }
             }
-            "floor" => Ok(json!(last.as_f64().unwrap_or(0.0).floor())),
-            "ceil" => Ok(json!(last.as_f64().unwrap_or(0.0).ceil())),
+            "floor" => Ok(json!(to_f64_cast(&last).floor())),
+            "ceil" => Ok(json!(to_f64_cast(&last).ceil())),
             "round" => {
                 let places = to_i64_cast(&arg(0)).clamp(-100, 100);
                 let factor = 10f64.powi(places as i32);
-                Ok(json!(
-                    (last.as_f64().unwrap_or(0.0) * factor).round() / factor
-                ))
+                Ok(json!((to_f64_cast(&last) * factor).round() / factor))
             }
             "atoi" => Ok(json!(value_to_string(&last).parse::<i64>().unwrap_or(0))),
             "fromJsonArray" | "mustFromJsonArray" => {
-                Ok(serde_json::from_str(&value_to_string(&last)).unwrap_or(json!([])))
+                match serde_json::from_str::<Value>(&value_to_string(&last)) {
+                    Ok(Value::Array(items)) => Ok(Value::Array(items)),
+                    Ok(other) => {
+                        let msg = format!(
+                            "json: cannot unmarshal {} into Go value of type []interface {{}}",
+                            json_kind(&other)
+                        );
+                        if head.starts_with("must") {
+                            bail!("error: mustFromJsonArray: {msg}")
+                        }
+                        Ok(json!([msg]))
+                    }
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: mustFromJsonArray: {e}")
+                    }
+                    Err(e) => Ok(json!([e.to_string()])),
+                }
             }
             "b32enc" => Ok(Value::String(b32_encode(value_to_string(&last).as_bytes()))),
-            "b32dec" => Ok(Value::String(
-                String::from_utf8_lossy(&b32_decode(&value_to_string(&last))).to_string(),
-            )),
+            "b32dec" => Ok(Value::String({
+                // Sprig returns "" on invalid base32.
+                let text = value_to_string(&last);
+                let valid = text.len().is_multiple_of(8)
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b) || b == b'=');
+                if valid {
+                    String::from_utf8_lossy(&b32_decode(&text)).to_string()
+                } else {
+                    String::new()
+                }
+            })),
             "md5sum" => Ok(Value::String(md5_hex(value_to_string(&last).as_bytes()))),
             "sha512sum" => {
                 use sha2::Digest;
@@ -297,14 +329,14 @@ impl Renderer {
                 Ok(Value::String(format!("{}", (b << 16) | a)))
             }
             "randAscii" => {
-                let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
+                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
                 let bytes = random_bytes(n)?;
                 Ok(Value::String(
                     bytes.iter().map(|b| (b'!' + b % 94) as char).collect(),
                 ))
             }
             "randBytes" => {
-                let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
+                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
                 let bytes = random_bytes(n)?;
                 Ok(Value::String(b64_encode(&bytes)))
             }
@@ -332,22 +364,17 @@ impl Renderer {
                 }
             })),
             "dir" | "osDir" => {
-                // Go path.Dir: "/" -> "/", "a" -> ".", "/a" -> "/".
+                // Go path.Dir = Clean(all but the last element):
+                // Dir("a/../b") is ".", not "a/..".
                 let path = value_to_string(&last);
                 let trimmed = path.trim_end_matches('/');
-                Ok(Value::String(if trimmed.is_empty() {
-                    if path.starts_with('/') {
-                        "/".into()
-                    } else {
-                        ".".into()
-                    }
-                } else {
-                    match trimmed.rsplit_once('/') {
-                        Some((dir, _)) if !dir.is_empty() => dir.trim_end_matches('/').to_string(),
-                        Some(_) => "/".into(),
-                        None => ".".into(),
-                    }
-                }))
+                let dir = match trimmed.rsplit_once('/') {
+                    Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+                    Some(_) => "/".into(),
+                    None if path.starts_with('/') => "/".into(),
+                    None => ".".into(),
+                };
+                Ok(Value::String(clean_path(&dir)))
             }
             "ext" | "osExt" => {
                 let path = value_to_string(&last);
@@ -357,32 +384,7 @@ impl Renderer {
                     None => String::new(),
                 }))
             }
-            "clean" | "osClean" => {
-                let path = value_to_string(&last);
-                let absolute = path.starts_with('/');
-                let mut parts: Vec<&str> = Vec::new();
-                for part in path.split('/') {
-                    match part {
-                        "" | "." => {}
-                        ".." => {
-                            if parts.last().map(|p| *p != "..").unwrap_or(false) {
-                                parts.pop();
-                            } else if !absolute {
-                                parts.push("..");
-                            }
-                        }
-                        other => parts.push(other),
-                    }
-                }
-                let joined = parts.join("/");
-                Ok(Value::String(if absolute {
-                    format!("/{joined}")
-                } else if joined.is_empty() {
-                    ".".into()
-                } else {
-                    joined
-                }))
-            }
+            "clean" | "osClean" => Ok(Value::String(clean_path(&value_to_string(&last)))),
             _ => return Ok(None),
         };
         Ok(Some(result?))
@@ -409,14 +411,43 @@ impl Renderer {
                     Some((u, f)) => (u.to_string(), f.to_string()),
                     None => (url, String::new()),
                 };
-                let (scheme, rest) = url.split_once("://").unwrap_or(("", url.as_str()));
-                let (authority, path) = match rest.find('/') {
-                    Some(i) => (&rest[..i], &rest[i..]),
-                    None => (rest, ""),
+                // Scheme is [a-z][a-z0-9+.-]* followed by ':'; an
+                // authority only follows "//". A bare path
+                // ("foo/bar?x=1") has no host, and a query can
+                // appear with no path ("http://h?q=1").
+                let (scheme, after_scheme) = match url.split_once(':') {
+                    Some((s, rest))
+                        if !s.is_empty()
+                            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && s.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+                            }) =>
+                    {
+                        (s.to_string(), rest.to_string())
+                    }
+                    _ => (String::new(), url.clone()),
                 };
+                let (authority, path_query, opaque) =
+                    if let Some(rest) = after_scheme.strip_prefix("//") {
+                        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+                        (
+                            rest[..end].to_string(),
+                            rest[end..].to_string(),
+                            String::new(),
+                        )
+                    } else if scheme.is_empty() {
+                        (String::new(), after_scheme.clone(), String::new())
+                    } else {
+                        // Opaque form: mailto:user@example.com
+                        let (opaque, query) = match after_scheme.split_once('?') {
+                            Some((o, q)) => (o.to_string(), format!("?{q}")),
+                            None => (after_scheme.clone(), String::new()),
+                        };
+                        (String::new(), query, opaque)
+                    };
                 let (userinfo, hostport) = match authority.rsplit_once('@') {
-                    Some((user, host)) => (user.to_string(), host),
-                    None => (String::new(), authority),
+                    Some((user, host)) => (user.to_string(), host.to_string()),
+                    None => (String::new(), authority.clone()),
                 };
                 let (hostname, port) = if let Some(stripped) = hostport.strip_prefix('[') {
                     match stripped.split_once("]:") {
@@ -425,16 +456,19 @@ impl Renderer {
                     }
                 } else {
                     match hostport.rsplit_once(':') {
-                        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
                             (h.to_string(), p.to_string())
                         }
-                        _ => (hostport.to_string(), String::new()),
+                        _ => (hostport.clone(), String::new()),
                     }
                 };
-                let (path, query) = path.split_once('?').unwrap_or((path, ""));
+                let (path, query) = match path_query.split_once('?') {
+                    Some((p, q)) => (p.to_string(), q.to_string()),
+                    None => (path_query, String::new()),
+                };
                 Ok(json!({
                     "scheme": scheme, "host": hostport, "hostname": hostname,
-                    "path": path, "query": query, "opaque": "",
+                    "path": path, "query": query, "opaque": opaque,
                     "fragment": fragment, "userinfo": userinfo, "port": port,
                 }))
             }
@@ -446,7 +480,24 @@ impl Renderer {
                         .unwrap_or("")
                         .to_string()
                 };
-                let mut url = format!("{}://{}{}", get("scheme"), get("host"), get("path"));
+                let mut url = String::new();
+                if !get("scheme").is_empty() {
+                    url.push_str(&get("scheme"));
+                    url.push(':');
+                }
+                if !get("opaque").is_empty() {
+                    url.push_str(&get("opaque"));
+                } else {
+                    if !get("host").is_empty() || !get("userinfo").is_empty() {
+                        url.push_str("//");
+                        if !get("userinfo").is_empty() {
+                            url.push_str(&get("userinfo"));
+                            url.push('@');
+                        }
+                        url.push_str(&get("host"));
+                    }
+                    url.push_str(&get("path"));
+                }
                 if !get("query").is_empty() {
                     url.push('?');
                     url.push_str(&get("query"));
@@ -534,7 +585,8 @@ impl Renderer {
                     None if head.starts_with("must") => {
                         bail!("error: mustToDate: cannot parse with layout {layout:?}")
                     }
-                    None => Ok(Value::String(value_to_string(&last))),
+                    // Sprig toDate returns the zero time on error.
+                    None => Ok(Value::String("0001-01-01 00:00:00 +0000 UTC".into())),
                 }
             }
             "duration" => {
@@ -553,18 +605,45 @@ impl Renderer {
             "durationRound" => {
                 let ns = match &last {
                     Value::Number(n) => n.as_i64().unwrap_or(0) as i128,
-                    _ => parse_go_duration_ns(&value_to_string(&last)).unwrap_or(0),
+                    _ => {
+                        let text = value_to_string(&last);
+                        match parse_go_duration_ns(&text) {
+                            Some(ns) => ns,
+                            // A date string rounds the duration since it.
+                            None if text.contains('T') => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                (now - date_unix(&parse_date_value(&text))) as i128 * 1_000_000_000
+                            }
+                            None => 0,
+                        }
+                    }
                 };
-                // Round to the most significant unit.
-                let unit: i128 = if ns.abs() >= 3_600_000_000_000 {
-                    3_600_000_000_000
-                } else if ns.abs() >= 60_000_000_000 {
-                    60_000_000_000
+                // Sprig truncates to the most significant unit:
+                // "2h45m" is "2h", "45m" is "45m".
+                let secs = ns / 1_000_000_000;
+                let sign = if secs < 0 { "-" } else { "" };
+                let a = secs.abs();
+                let out = if a >= 365 * 86_400 {
+                    format!("{sign}{}y", a / (365 * 86_400))
+                } else if a >= 30 * 86_400 {
+                    format!("{sign}{}mo", a / (30 * 86_400))
+                } else if a >= 7 * 86_400 {
+                    format!("{sign}{}w", a / (7 * 86_400))
+                } else if a >= 86_400 {
+                    format!("{sign}{}d", a / 86_400)
+                } else if a >= 3_600 {
+                    format!("{sign}{}h", a / 3_600)
+                } else if a >= 60 {
+                    format!("{sign}{}m", a / 60)
+                } else if a >= 1 {
+                    format!("{sign}{a}s")
                 } else {
-                    1_000_000_000
+                    format_go_duration_ns(ns)
                 };
-                let rounded = ((ns + unit / 2 * ns.signum()) / unit) * unit;
-                Ok(Value::String(format_go_duration_ns(rounded)))
+                Ok(Value::String(out))
             }
             "ago" => {
                 let parts = parse_date_value(&value_to_string(&last));
@@ -579,7 +658,7 @@ impl Renderer {
             "unixEpoch" => Ok(Value::String(
                 date_unix(&parse_date_value(&value_to_string(&last))).to_string(),
             )),
-            "genPrivateKey" => Ok(Value::String(gen_private_key(&value_to_string(&arg(0)))?)),
+            "genPrivateKey" => Ok(Value::String(gen_private_key(&value_to_string(&last))?)),
             "genCA" => gen_self_signed(
                 &value_to_string(&arg(0)),
                 &Value::Null,
@@ -644,7 +723,7 @@ impl Renderer {
             "until" => {
                 // Sprig until counts toward the bound: until -3
                 // is [0 -1 -2].
-                let count = to_i64_cast(&arg(0)).clamp(-10000, 10000);
+                let count = to_i64_cast(&last).clamp(-10000, 10000);
                 let step = if count < 0 { -1 } else { 1 };
                 let mut out = Vec::new();
                 let mut i = 0i64;
@@ -655,9 +734,10 @@ impl Renderer {
                 Ok(Value::Array(out))
             }
             "untilStep" => {
-                let start = to_i64_cast(&arg(0));
-                let stop = to_i64_cast(&arg(1));
-                let step = to_i64_cast(&arg(2));
+                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
+                let start = operands.first().copied().unwrap_or(0);
+                let stop = operands.get(1).copied().unwrap_or(0);
+                let step = operands.get(2).copied().unwrap_or(0);
                 if step == 0 {
                     bail!("error: untilStep step must not be zero");
                 }
@@ -675,7 +755,7 @@ impl Renderer {
             "seq" => {
                 // Sprig/GNU forms: seq end | seq start end |
                 // seq start step end.
-                let nums: Vec<i64> = args.iter().map(to_i64_cast).collect();
+                let nums: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
                 let (start, step, stop) = match nums.as_slice() {
                     [end] => (1, if *end >= 1 { 1 } else { -1 }, *end),
                     [start, end] => (*start, if end >= start { 1 } else { -1 }, *end),
@@ -758,8 +838,18 @@ impl Renderer {
                 .unwrap_or_else(|| last.clone())),
             "include" | "template" => {
                 let name = value_to_string(&arg(0));
-                let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                let ctx_expr = parts.get(2).copied().unwrap_or(".");
+                let inner_ctx = if args.len() > 1 {
+                    arg(1)
+                } else if let Some(piped_value) = piped {
+                    piped_value.clone()
+                } else {
+                    ctx.clone()
+                };
+                let ctx_expr = match parts.get(2) {
+                    Some(expr) => *expr,
+                    None if piped.is_some() && args.len() <= 1 => "",
+                    None => ".",
+                };
                 Ok(Value::String(
                     self.render_include(&name, &inner_ctx, ctx_expr, root)?,
                 ))

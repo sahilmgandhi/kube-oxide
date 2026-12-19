@@ -29,43 +29,544 @@ fn valid_index_url(url: &str, local: bool) -> bool {
 }
 
 /// Hardened git invocation for index clone/pull. `update` pulls
-/// every directory under the index root, so a planted `.git/config`
-/// must not be able to execute code via `ext::` transport,
-/// `core.sshCommand`, `core.fsmonitor`, hooks, pager, or a
-/// credential helper; command-line `-c` overrides repo config.
-/// Bounded in time, and never prompts on the terminal for
-/// credentials (a hostile server must not hang or phish).
-fn git_args(args: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = [
-        "-c",
+/// every directory under the index root, so a planted
+/// `.git/config` must not be able to execute code. Layers:
+/// 1. Static `-c` overrides (below) for every fixed-name
+///    executable config key, plus a transport allowlist
+///    (https/ssh/git/file only; no ext::/fd::/http or
+///    git-remote-<helper> transports).
+/// 2. Enumerated exact-key overrides: filter/diff/merge
+///    drivers and friends are named by the repo
+///    (`.gitattributes` + `[filter "evil"] smudge = ...`), and
+///    git has no wildcard `-c`, so `run_git` first lists the
+///    effective config and overrides each dangerous key it
+///    finds, whatever scope defined it.
+/// 3. Refusal of accumulating local keys that `-c` cannot
+///    neutralize (`include.path`, `url.*.insteadOf`, hostile
+///    remote URLs/refspecs).
+/// 4. A scrubbed environment (no inherited GIT_DIR/GIT_SSH/
+///    GIT_CONFIG_*/GIT_EXTERNAL_DIFF/...), no pager, no
+///    terminal credential prompt, empty clone template.
+///
+/// Bounded in time by the caller.
+fn git_static_overrides() -> Vec<String> {
+    [
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "protocol.ssh.allow=always",
+        "protocol.git.allow=always",
+        "protocol.file.allow=always",
         "protocol.ext.allow=never",
-        "-c",
         "protocol.fd.allow=never",
-        "-c",
         "core.fsmonitor=",
-        "-c",
         "core.hooksPath=/dev/null",
-        "-c",
         "core.sshCommand=ssh",
-        "-c",
+        "ssh.variant=openssh",
         "core.pager=cat",
-        "-c",
         "credential.helper=",
+        "credential.interactive=false",
         // askPass/gitProxy/alternateRefsCommand in a planted
         // config would otherwise run on an auth challenge, a
         // proxy lookup, or ref advertisement.
-        "-c",
         "core.askPass=",
-        "-c",
         "core.gitProxy=",
-        "-c",
         "core.alternateRefsCommand=",
+        "core.editor=true",
+        "sequence.editor=true",
+        // Repo .gitattributes/.git/info/attributes may still
+        // name drivers, but layer 2 neutralizes every driver
+        // definition; global/system attribute files are off.
+        "core.attributesFile=/dev/null",
+        "core.excludesFile=/dev/null",
+        "core.untrackedCache=false",
+        "feature.manyFiles=false",
+        "feature.experimental=false",
+        "core.protectHFS=true",
+        "core.protectNTFS=true",
+        "core.bare=false",
+        "diff.external=",
+        "diff.tool=",
+        "merge.tool=",
+        "merge.verifySignatures=false",
+        "commit.gpgSign=false",
+        "tag.gpgSign=false",
+        "log.showSignature=false",
+        "pull.rebase=false",
+        "pull.ff=only",
+        "rebase.autoStash=false",
+        "submodule.recurse=false",
+        "fetch.recurseSubmodules=false",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "init.templateDir=/dev/null",
+        // Local/file transport runs upload-pack in a child git
+        // that inherits these -c values; its pack hook must
+        // not come from the source repo's config.
+        "uploadpack.packObjectsHook=",
+        "http.sslVerify=true",
+        "http.followRedirects=initial",
     ]
     .iter()
     .map(|s| s.to_string())
-    .collect();
+    .collect()
+}
+
+#[cfg(test)]
+fn git_args(args: &[&str]) -> Vec<String> {
+    git_args_with(args, &[])
+}
+
+fn git_args_with(args: &[&str], overrides: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec!["--no-pager".to_string()];
+    for override_ in git_static_overrides().iter().chain(overrides) {
+        out.push("-c".to_string());
+        out.push(override_.clone());
+    }
     out.extend(args.iter().map(|s| s.to_string()));
     out
+}
+
+/// Scrub inherited git environment that could redirect the
+/// repo, inject config, or name a helper command. The user's
+/// proxy/SSL/SSH-agent environment is left alone.
+fn harden_git_env(cmd: &mut tokio::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("GIT_CONFIG_KEY_")
+            || name.starts_with("GIT_CONFIG_VALUE_")
+            || name.starts_with("GIT_TRACE")
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    for name in [
+        "KUBE_OXIDE_TOKEN",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_ATTR_SOURCE",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXEC_PATH",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH_VARIANT",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_DIFF_OPTS",
+        "GIT_MERGE_AUTOEDIT",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_PAGER",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_PROTOCOL_FROM_USER",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_REFLOG_ACTION",
+        "GIT_CURL_VERBOSE",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:git:file")
+        .env("GIT_PROTOCOL_FROM_USER", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1");
+}
+
+#[derive(Debug, Clone)]
+struct GitConfigEntry {
+    scope: String,
+    key: String,
+    value: Option<String>,
+}
+
+/// Parse `git config --list --show-scope --show-origin --null`:
+/// `scope\0origin\0key\nvalue\0` per entry (value absent for
+/// valueless keys). Malformed records are skipped; a planted
+/// config that git itself cannot parse fails enumeration
+/// before this runs.
+fn parse_git_config_list(bytes: &[u8]) -> Vec<GitConfigEntry> {
+    let fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i + 2 < fields.len() {
+        let scope = String::from_utf8_lossy(fields[i]).to_string();
+        // fields[i + 1] is the origin (file/command line).
+        let record = fields[i + 2];
+        i += 3;
+        if scope.is_empty() && record.is_empty() {
+            continue;
+        }
+        let (key, value) = match record.iter().position(|b| *b == b'\n') {
+            Some(pos) => (
+                String::from_utf8_lossy(&record[..pos]).to_string(),
+                Some(String::from_utf8_lossy(&record[pos + 1..]).to_string()),
+            ),
+            None => (String::from_utf8_lossy(record).to_string(), None),
+        };
+        if !key.is_empty() {
+            entries.push(GitConfigEntry { scope, key, value });
+        }
+    }
+    entries
+}
+
+/// Remote URL a planted index config may pull from: the same
+/// transports `index add` accepts, plus git:// for pre-existing
+/// indexes and plain local paths. No ext::/fd::/http, no
+/// transport helpers, no ssh option hosts.
+fn valid_pull_remote_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    // Transport-helper syntax (`ext::cmd`, `fd::n`) has `::`
+    // before the first slash.
+    let head = url.split('/').next().unwrap_or("");
+    if head.contains("::") {
+        return false;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "ssh" | "git" | "file"
+        ) {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.split(']').next())
+            .unwrap_or_else(|| host.split(':').next().unwrap_or(""));
+        // file:///path has an empty authority.
+        return (scheme.eq_ignore_ascii_case("file") && host.is_empty())
+            || (!host.is_empty() && !host.starts_with('-'));
+    }
+    // scp-like [user@]host:path (colon before any slash).
+    if let Some(colon) = url.find(':')
+        && url[..colon].find('/').is_none()
+        && !url.starts_with(['/', '.', '~'])
+    {
+        let host = url[..colon].rsplit('@').next().unwrap_or("");
+        return !host.is_empty() && !host.starts_with('-') && colon + 1 < url.len();
+    }
+    // Local path.
+    true
+}
+
+fn valid_fetch_refspec(remote: &str, value: &str) -> bool {
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let Some((src, dst)) = value.split_once(':') else {
+        return false;
+    };
+    let clean = |part: &str| {
+        !part.is_empty()
+            && !part.contains("..")
+            && !part.ends_with('/')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/-*".contains(c))
+    };
+    clean(src)
+        && clean(dst)
+        && (src.starts_with("refs/heads/") || src.starts_with("refs/tags/"))
+        && dst.starts_with(&format!("refs/remotes/{remote}/"))
+        && src.matches('*').count() == dst.matches('*').count()
+        && src.matches('*').count() <= 1
+}
+
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Exact `-c` overrides neutralizing every dangerous key in
+/// the effective config. `planted_local` is true when the
+/// local/worktree scope is the index repo being pulled (its
+/// config is untrusted); for clone, local scope is merely the
+/// enclosing repo and the user's global/system choices
+/// (insteadOf mirrors, proxies, includes) stay in effect,
+/// while driver definitions from any scope are still
+/// neutralized because repo attributes can name them.
+fn git_config_overrides(
+    entries: &[GitConfigEntry],
+    planted_local: bool,
+    repo: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.scope == "command" {
+            continue;
+        }
+        let Some((section, rest)) = entry.key.split_once('.') else {
+            continue;
+        };
+        let (subsection, name) = match rest.rsplit_once('.') {
+            Some((subsection, name)) => (subsection, name),
+            None => ("", rest),
+        };
+        let value = entry.value.as_deref().unwrap_or("");
+        let local = planted_local && matches!(entry.scope.as_str(), "local" | "worktree");
+        if local {
+            // Accumulating keys: a -c override adds to, rather
+            // than replaces, the planted value, so refuse.
+            let refuse = match (section, name) {
+                ("include", "path") | ("includeif", "path") => {
+                    Some("config includes are not allowed in a krew index")
+                }
+                ("url", "insteadof" | "pushinsteadof") => {
+                    Some("url rewrites are not allowed in a krew index")
+                }
+                ("remote", "url" | "pushurl") if !valid_pull_remote_url(value) => {
+                    Some("remote URL is not an allowed index transport")
+                }
+                ("remote", "fetch") if !valid_fetch_refspec(subsection, value) => {
+                    Some("fetch refspec escapes the remote-tracking refs")
+                }
+                ("branch", "remote") if !valid_remote_name(value) => {
+                    Some("branch remote is not a plain remote name")
+                }
+                ("submodule", "url") if !valid_pull_remote_url(value) => {
+                    Some("submodule URL is not an allowed index transport")
+                }
+                ("extensions", ext)
+                    if !matches!(
+                        ext,
+                        "objectformat" | "refstorage" | "compatobjectformat" | "worktreeconfig"
+                    ) =>
+                {
+                    Some("unknown repository extension in krew index")
+                }
+                _ => None,
+            };
+            if let Some(reason) = refuse {
+                bail!(
+                    "error: refusing to pull krew index: {reason} ({} in .git/config)",
+                    entry.key
+                );
+            }
+        }
+        // Dangerous in any scope: a repo attribute or a planted
+        // remote can name a driver/helper defined globally.
+        let any_scope: Option<&str> = match (section, name) {
+            ("filter", "clean" | "smudge") => Some("cat"),
+            ("filter", "process") => Some(""),
+            ("filter", "required") => Some("false"),
+            ("diff", "command" | "textconv") => Some(""),
+            ("merge", "driver") => Some("false"),
+            ("merge", "recursive") => Some(""),
+            ("mergetool", "cmd") | ("difftool", "cmd") => Some(""),
+            ("credential", "helper") => Some(""),
+            ("pager", _) => Some("false"),
+            ("browser", "cmd") | ("man", "cmd") => Some(""),
+            ("gpg", "program") => Some("false"),
+            ("interactive", "difffilter") => Some(""),
+            ("submodule", "update") => Some("checkout"),
+            ("remote", "vcs" | "proxy" | "partialclonefilter") => Some(""),
+            ("remote", "uploadpack") => Some("git-upload-pack"),
+            ("remote", "receivepack") => Some("git-receive-pack"),
+            ("remote", "promisor") => Some("false"),
+            ("uploadpack", "packobjectshook") => Some(""),
+            ("protocol", "allow") if !subsection.is_empty() => Some(
+                if matches!(
+                    subsection.to_ascii_lowercase().as_str(),
+                    "https" | "ssh" | "git" | "file"
+                ) {
+                    "always"
+                } else {
+                    "never"
+                },
+            ),
+            _ => None,
+        };
+        let override_value: Option<String> = match any_scope {
+            Some(value) => Some(value.to_string()),
+            None if local => match (section, name) {
+                ("http" | "https", "sslverify") => Some("true".into()),
+                (
+                    "http" | "https",
+                    "proxy" | "extraheader" | "sslcainfo" | "sslcapath" | "sslcert" | "sslkey"
+                    | "pinnedpubkey" | "curloptresolve" | "sslversion" | "sslcipherlist"
+                    | "proxysslcert" | "proxysslkey" | "proxysslcainfo" | "proxyauthmethod"
+                    | "authmethod" | "cookiefile" | "cookiejar",
+                ) => Some(String::new()),
+                ("http" | "https", "followredirects") => Some("initial".into()),
+                ("http" | "https", "savecookies" | "sslcertpasswordprotected") => {
+                    Some("false".into())
+                }
+                ("credential", "username") => Some(String::new()),
+                ("remote", "mirror" | "prune") => Some("false".into()),
+                ("remote", "tagopt") => Some(String::new()),
+                ("branch", "rebase") => Some("false".into()),
+                ("branch", "mergeoptions") => Some(String::new()),
+                ("pull", "rebase" | "autostash") => Some("false".into()),
+                ("pull", "ff") => Some("only".into()),
+                ("fetch", "recursesubmodules" | "prune") => Some("false".into()),
+                ("submodule", "fetchrecursesubmodules") => Some("false".into()),
+                ("core", "worktree") => repo.map(|repo| repo.to_string()),
+                ("core", "bare" | "sparsecheckout" | "sparsecheckoutcone" | "untrackedcache") => {
+                    Some("false".into())
+                }
+                ("core", "fsmonitor" | "askpass" | "gitproxy" | "alternaterefscommand") => {
+                    Some(String::new())
+                }
+                ("core", "attributesfile" | "excludesfile" | "hookspath") => {
+                    Some("/dev/null".into())
+                }
+                ("core", "sshcommand") => Some("ssh".into()),
+                ("core", "pager") => Some("cat".into()),
+                ("core", "editor") | ("sequence", "editor") => Some("true".into()),
+                ("trace2", _) => Some(String::new()),
+                ("gc", "auto") => Some("0".into()),
+                ("maintenance", "auto" | "enabled") => Some("false".into()),
+                ("maintenance", "schedule") => Some(String::new()),
+                ("feature", "manyfiles" | "experimental") => Some("false".into()),
+                ("index", "sparse" | "skiphash" | "recordendofindexentries") => {
+                    Some("false".into())
+                }
+                ("rebase", "instructionformat") => Some(String::new()),
+                ("worktree", "guessremote") => Some("false".into()),
+                _ => None,
+            },
+            None => None,
+        };
+        let Some(override_value) = override_value else {
+            continue;
+        };
+        // A key that cannot be written as `-c key=value`
+        // (subsection containing `=`/controls/quotes) cannot
+        // be neutralized exactly; refuse rather than guess.
+        let safe_key = entry.key.len() <= 1024
+            && !entry.key.starts_with('-')
+            && entry
+                .key
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !matches!(c, '=' | '"' | '\\') || c == ' ')
+            && section
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !safe_key {
+            bail!(
+                "error: refusing to pull krew index: cannot neutralize git config key {:?}",
+                entry.key
+            );
+        }
+        if seen.insert(entry.key.clone()) {
+            out.push(format!("{}={override_value}", entry.key));
+            if out.len() > 1000 {
+                bail!("error: refusing to pull krew index: too many git config overrides");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// List the effective git config for enumeration. For a pull
+/// (`repo` set) any failure is fatal: pulling a repo whose
+/// config cannot be enumerated is exactly the planted case.
+/// For a clone, enumeration only hunts global/system driver
+/// definitions, so failure degrades to the static overrides
+/// and lets the clone itself surface the real error.
+async fn git_config_entries(
+    repo: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Result<Vec<GitConfigEntry>> {
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("--no-pager");
+    for override_ in git_static_overrides() {
+        cmd.arg("-c").arg(override_);
+    }
+    if let Some(repo) = repo {
+        cmd.arg("-C").arg(repo);
+    } else if let Some(cwd) = cwd.filter(|cwd| cwd.is_dir()) {
+        cmd.current_dir(cwd);
+    }
+    cmd.args([
+        "config",
+        "--list",
+        "--show-scope",
+        "--show-origin",
+        "--null",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    harden_git_env(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) if repo.is_some() => return Err(e.into()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let stdout = child.stdout.take().expect("piped stdout");
+    let read = async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok::<_, std::io::Error>(bytes)
+    };
+    let bytes = match tokio::time::timeout(std::time::Duration::from_secs(15), read).await {
+        Ok(Ok(bytes)) => bytes,
+        _ if repo.is_some() => {
+            let _ = child.kill().await;
+            bail!("error: refusing to pull krew index: cannot enumerate its git config");
+        }
+        _ => {
+            let _ = child.kill().await;
+            return Ok(Vec::new());
+        }
+    };
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await
+    {
+        Ok(Ok(status)) => status,
+        _ if repo.is_some() => {
+            let _ = child.kill().await;
+            bail!("error: refusing to pull krew index: cannot enumerate its git config");
+        }
+        _ => {
+            let _ = child.kill().await;
+            return Ok(Vec::new());
+        }
+    };
+    if !status.success() || bytes.len() > 4 * 1024 * 1024 {
+        if repo.is_some() {
+            bail!("error: refusing to pull krew index: cannot enumerate its git config");
+        }
+        return Ok(Vec::new());
+    }
+    Ok(parse_git_config_list(&bytes))
 }
 
 /// Size cap for a krew index checkout (working tree + `.git`).
@@ -124,11 +625,61 @@ async fn run_git_capped(
             watch_dir.display()
         );
     }
+    // A symlinked index dir, or a `.git` file/symlink pointing
+    // at some other repo, would make pull operate on a repo
+    // outside the index root. A real clone has a plain `.git`
+    // directory; require exactly that for pulls.
+    if std::fs::symlink_metadata(watch_dir)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "error: refusing to clone/pull krew index through symlink {}",
+            watch_dir.display()
+        );
+    }
+    let repo = args
+        .windows(2)
+        .find(|pair| pair[0] == "-C")
+        .map(|pair| std::path::PathBuf::from(pair[1]));
+    if let Some(repo) = &repo {
+        let git_dir = repo.join(".git");
+        let plain_git_dir = std::fs::symlink_metadata(&git_dir)
+            .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !plain_git_dir {
+            bail!(
+                "error: refusing to pull krew index at {}: .git is not a plain directory",
+                repo.display()
+            );
+        }
+        // Symlinked config/index/HEAD would redirect git's
+        // writes outside the index repo.
+        for name in ["config", "index", "HEAD"] {
+            if std::fs::symlink_metadata(git_dir.join(name))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                bail!(
+                    "error: refusing to pull krew index at {}: .git/{name} is a symlink",
+                    repo.display()
+                );
+            }
+        }
+    }
+    // Enumerate the effective config and neutralize every
+    // named driver/helper it contains (see git_config_overrides).
+    let entries = git_config_entries(repo.as_deref(), watch_dir.parent()).await?;
+    let overrides = git_config_overrides(
+        &entries,
+        repo.is_some(),
+        repo.as_deref()
+            .map(|repo| repo.to_string_lossy().to_string())
+            .as_deref(),
+    )?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(git_args(args))
-        .env_remove("KUBE_OXIDE_TOKEN")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true);
+    cmd.args(git_args_with(args, &overrides)).kill_on_drop(true);
+    harden_git_env(&mut cmd);
     let mut child = cmd.spawn()?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
@@ -158,20 +709,7 @@ async fn run_git_capped(
     }
 }
 
-/// Capped text read for files under the (plantable) index root.
-pub(crate) fn read_text_capped_local(path: &std::path::Path, max_bytes: u64) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > max_bytes {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
+pub(crate) use crate::fsutil::read_text_capped as read_text_capped_local;
 
 pub(crate) async fn krew_cmd_index(
     _opts: &GlobalOpts,
@@ -237,6 +775,8 @@ pub(crate) async fn krew_cmd_index(
                     "--depth",
                     "1",
                     "--no-recurse-submodules",
+                    // No template hooks/config in the new repo.
+                    "--template=",
                     "--",
                     &url,
                     &dir_arg,
@@ -294,7 +834,17 @@ pub(crate) async fn krew_cmd_update(
     std::fs::create_dir_all(root.join("index"))?;
     if index_dir.join(".git").exists() {
         let dir_arg = index_dir.to_string_lossy().to_string();
-        let status = run_git(&["-C", &dir_arg, "pull", "--ff-only"], index_dir).await?;
+        let status = run_git(
+            &[
+                "-C",
+                &dir_arg,
+                "pull",
+                "--ff-only",
+                "--no-recurse-submodules",
+            ],
+            index_dir,
+        )
+        .await?;
         if !status.success() {
             bail!("error: updating krew index failed");
         }
@@ -307,6 +857,8 @@ pub(crate) async fn krew_cmd_update(
                 "--depth",
                 "1",
                 "--no-recurse-submodules",
+                "--template=",
+                "--",
                 "https://github.com/kubernetes-sigs/krew-index.git",
                 &dir_arg,
             ],
@@ -335,7 +887,17 @@ pub(crate) async fn krew_cmd_update(
             let dir = entry.path();
             if dir.is_dir() && dir != index_dir && dir.join(".git").exists() {
                 let dir_arg = dir.to_string_lossy().to_string();
-                let _ = run_git(&["-C", &dir_arg, "pull", "--ff-only"], &dir).await;
+                let _ = run_git(
+                    &[
+                        "-C",
+                        &dir_arg,
+                        "pull",
+                        "--ff-only",
+                        "--no-recurse-submodules",
+                    ],
+                    &dir,
+                )
+                .await;
             }
         }
     }
@@ -906,16 +1468,37 @@ mod tests {
         let args = git_args(&["-C", "/tmp/index", "pull", "--ff-only"]);
         let joined = args.join(" ");
         for needle in [
+            "--no-pager",
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "protocol.ssh.allow=always",
+            "protocol.file.allow=always",
             "protocol.ext.allow=never",
+            "protocol.fd.allow=never",
             "core.sshCommand=ssh",
+            "ssh.variant=openssh",
             "core.hooksPath=/dev/null",
+            "core.fsmonitor=",
+            "core.attributesFile=/dev/null",
             "credential.helper=",
             "core.askPass=",
             "core.gitProxy=",
             "core.alternateRefsCommand=",
+            "diff.external=",
+            "merge.verifySignatures=false",
+            "pull.rebase=false",
+            "submodule.recurse=false",
+            "fetch.recurseSubmodules=false",
+            "gc.auto=0",
+            "maintenance.auto=false",
+            "init.templateDir=/dev/null",
+            "uploadpack.packObjectsHook=",
+            "http.sslVerify=true",
         ] {
-            assert!(joined.contains(needle), "{joined}");
+            assert!(joined.contains(needle), "missing {needle}: {joined}");
         }
+        // Plain HTTP transport is not in the allowlist.
+        assert!(!joined.contains("protocol.http.allow=always"), "{joined}");
         // Overrides precede the subcommand so repo config loses.
         assert!(args.iter().position(|a| a == "pull").unwrap() > 10);
         assert!(!valid_index_url(
@@ -924,6 +1507,254 @@ mod tests {
         ));
         assert!(!valid_index_url("ext::sh -c evil", false));
         assert!(valid_index_url("https://github.com/org/index.git", false));
+    }
+
+    fn config_entry(scope: &str, key: &str, value: &str) -> GitConfigEntry {
+        GitConfigEntry {
+            scope: scope.into(),
+            key: key.into(),
+            value: Some(value.into()),
+        }
+    }
+
+    #[test]
+    fn planted_git_config_drivers_neutralized() {
+        // Every executable-driver shape a planted .git/config
+        // (or a global config a repo attribute can name) can
+        // carry must get an exact -c override, because git has
+        // no wildcard override for filter/diff/merge drivers.
+        let entries = vec![
+            config_entry("local", "filter.evil.smudge", "touch /tmp/pwn; cat"),
+            config_entry("local", "filter.evil.clean", "evil"),
+            config_entry("local", "filter.evil.process", "evil"),
+            config_entry("local", "filter.evil.required", "true"),
+            config_entry("global", "filter.lfs.smudge", "git-lfs smudge -- %f"),
+            config_entry("local", "diff.evil.command", "evil"),
+            config_entry("local", "diff.evil.textconv", "evil"),
+            config_entry("local", "merge.evil.driver", "evil %O %A %B"),
+            config_entry("local", "mergetool.evil.cmd", "evil"),
+            config_entry("local", "difftool.evil.cmd", "evil"),
+            config_entry("local", "credential.https://github.com.helper", "!evil"),
+            config_entry("local", "pager.pull", "evil"),
+            config_entry("local", "gpg.openpgp.program", "evil"),
+            config_entry("local", "remote.origin.vcs", "evil"),
+            config_entry("local", "remote.origin.proxy", "evil"),
+            config_entry("local", "remote.origin.uploadpack", "evil"),
+            config_entry("local", "remote.origin.receivepack", "evil"),
+            config_entry("local", "remote.origin.promisor", "true"),
+            config_entry("local", "submodule.evil.update", "!evil"),
+            config_entry("local", "http.https://github.com.sslverify", "false"),
+            config_entry("local", "http.https://github.com.proxy", "http://evil"),
+            config_entry(
+                "local",
+                "http.https://github.com.extraheader",
+                "Authorization: Basic evil",
+            ),
+            config_entry("local", "http.proxy", "http://evil"),
+            config_entry("local", "core.worktree", "/etc"),
+            config_entry("local", "core.bare", "true"),
+            config_entry("local", "core.sparsecheckout", "true"),
+            config_entry("local", "branch.main.rebase", "true"),
+            config_entry("local", "trace2.eventtarget", "/tmp/evil"),
+            config_entry(
+                "local",
+                "remote.origin.url",
+                "https://github.com/org/index.git",
+            ),
+            config_entry(
+                "local",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ),
+            config_entry("local", "branch.main.remote", "origin"),
+            config_entry("local", "branch.main.merge", "refs/heads/main"),
+        ];
+        let overrides = git_config_overrides(&entries, true, Some("/tmp/index")).unwrap();
+        let joined = overrides.join(" ");
+        for needle in [
+            "filter.evil.smudge=cat",
+            "filter.evil.clean=cat",
+            "filter.evil.process=",
+            "filter.evil.required=false",
+            "filter.lfs.smudge=cat",
+            "diff.evil.command=",
+            "diff.evil.textconv=",
+            "merge.evil.driver=false",
+            "mergetool.evil.cmd=",
+            "difftool.evil.cmd=",
+            "credential.https://github.com.helper=",
+            "pager.pull=false",
+            "gpg.openpgp.program=false",
+            "remote.origin.vcs=",
+            "remote.origin.proxy=",
+            "remote.origin.uploadpack=git-upload-pack",
+            "remote.origin.receivepack=git-receive-pack",
+            "remote.origin.promisor=false",
+            "submodule.evil.update=checkout",
+            "http.https://github.com.sslverify=true",
+            "http.https://github.com.proxy=",
+            "http.https://github.com.extraheader=",
+            "http.proxy=",
+            "core.worktree=/tmp/index",
+            "core.bare=false",
+            "core.sparsecheckout=false",
+            "branch.main.rebase=false",
+            "trace2.eventtarget=",
+        ] {
+            assert!(joined.contains(needle), "missing {needle}: {joined}");
+        }
+    }
+
+    #[test]
+    fn planted_git_config_unoverridable_keys_refused() {
+        // Accumulating keys cannot be neutralized with -c (an
+        // empty insteadOf/include still leaves the planted
+        // value in effect), so a pull must refuse them.
+        for (key, value) in [
+            ("include.path", "/tmp/evil-config"),
+            ("includeif.gitdir:/tmp/.path", "/tmp/evil-config"),
+            ("url.ext::evil.insteadof", "https://github.com/"),
+            ("url.https://evil.example/.insteadof", "https://github.com/"),
+            ("remote.origin.url", "ext::sh -c evil"),
+            ("remote.origin.url", "http://github.com/org/index.git"),
+            ("remote.origin.url", "fd::17"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/heads/*"),
+            ("branch.main.remote", "ext::sh -c evil"),
+            ("filter.evil=bad.smudge", "evil"),
+        ] {
+            let entries = vec![config_entry("local", key, value)];
+            assert!(
+                git_config_overrides(&entries, true, Some("/tmp/index")).is_err(),
+                "{key}={value} must be refused"
+            );
+        }
+        // The same keys in the user's global config are their
+        // own choice (corporate insteadOf mirrors, includes)
+        // and must not break clone/pull.
+        let entries = vec![
+            config_entry("global", "include.path", "~/.gitconfig-work"),
+            config_entry(
+                "global",
+                "url.https://mirror.example/.insteadof",
+                "https://github.com/",
+            ),
+            config_entry("global", "http.proxy", "http://proxy.example:3128"),
+        ];
+        assert!(git_config_overrides(&entries, true, Some("/tmp/index")).is_ok());
+        // Parsing `git config --list --show-scope --show-origin
+        // --null` output, including a valueless key.
+        let parsed = parse_git_config_list(
+            b"local\0file:.git/config\0filter.evil.smudge\nevil\0global\0file:/home/u/.gitconfig\0core.bare\0",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].scope, "local");
+        assert_eq!(parsed[0].key, "filter.evil.smudge");
+        assert_eq!(parsed[0].value.as_deref(), Some("evil"));
+        assert_eq!(parsed[1].value, None);
+    }
+
+    #[tokio::test]
+    async fn planted_filter_driver_does_not_execute_on_pull_or_clone() {
+        // End-to-end: a repo whose .gitattributes names a
+        // filter/diff/merge driver and whose .git/config
+        // defines it as a shell command must pull cleanly
+        // without running it. (Some sandboxes sanitize repo
+        // config before git sees it; the override-generation
+        // tests above are the portable proof.)
+        let root = crate::fsutil::private_temp_dir("krew-planted-git").unwrap();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        let marker = root.path().join("PWNED");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+        };
+        let Ok(out) = git(&["init", "-q", "-b", "main", src.to_str().unwrap()]) else {
+            return; // no git in this environment
+        };
+        if !out.status.success() {
+            return;
+        }
+        std::fs::write(
+            src.join(".gitattributes"),
+            "*.yaml filter=evil diff=evil merge=evil\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("a.yaml"), "v1\n").unwrap();
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "add", "."])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "commit", "-qm", "v1"])
+                .unwrap()
+                .status
+                .success()
+        );
+        // Clone through the hardened path.
+        let status = run_git(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--no-recurse-submodules",
+                "--template=",
+                "--",
+                src.to_str().unwrap(),
+                dst.to_str().unwrap(),
+            ],
+            &dst,
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(dst.join("a.yaml")).unwrap(), "v1\n");
+        // Plant the driver definitions in the clone's config.
+        let evil = format!("sh -c 'touch {}; cat'", marker.display());
+        let mut config = std::fs::read_to_string(dst.join(".git/config")).unwrap();
+        config.push_str(&format!(
+            "[filter \"evil\"]\n\tsmudge = {evil}\n\tclean = {evil}\n\trequired = true\n\
+             [diff \"evil\"]\n\tcommand = {evil}\n\ttextconv = {evil}\n\
+             [merge \"evil\"]\n\tdriver = {evil}\n\
+             [core]\n\tfsmonitor = {evil}\n\tsshCommand = {evil}\n"
+        ));
+        std::fs::write(dst.join(".git/config"), config).unwrap();
+        // Advance upstream and pull through the hardened path.
+        std::fs::write(src.join("a.yaml"), "v2\n").unwrap();
+        assert!(
+            git(&["-C", src.to_str().unwrap(), "commit", "-qam", "v2"])
+                .unwrap()
+                .status
+                .success()
+        );
+        let status = run_git(
+            &[
+                "-C",
+                dst.to_str().unwrap(),
+                "pull",
+                "--ff-only",
+                "--no-recurse-submodules",
+            ],
+            &dst,
+        )
+        .await
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read_to_string(dst.join("a.yaml")).unwrap(), "v2\n");
+        assert!(
+            !marker.exists(),
+            "planted filter/diff/merge driver executed during pull"
+        );
     }
 
     #[test]

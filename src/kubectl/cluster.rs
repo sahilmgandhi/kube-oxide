@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::cluster — split from the former monolithic kubectl.rs.
+//! Node/cluster commands: cordon/uncordon, drain, taint,
+//! certificate approve/deny.
 
 use super::*;
 
@@ -248,8 +249,8 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
         bail!("error: You must specify a node name.");
     }
     if opts.selector.is_some() || opts.field_selector.is_some() {
-        // Node/pod selector drain is not implemented; ignoring it
-        // would drain every pod on the named node.
+        // Node/pod selector drain is not implemented; refuse rather
+        // than drain every pod on the named node.
         bail!("error: --selector/--field-selector is not supported for drain");
     }
     let timeout = parse_timeout_flag(opts, None)?;

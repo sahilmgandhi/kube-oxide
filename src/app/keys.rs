@@ -119,7 +119,7 @@ impl App {
                         if self.selected_obj().map(obj_name) == Some(node.as_str()) {
                             Action::NodeShell
                         } else {
-                            self.status = "cancelled: selection changed".into();
+                            self.status = SELECTION_CHANGED.into();
                             Action::None
                         }
                     }

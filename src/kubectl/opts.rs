@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::opts — split from the former monolithic kubectl.rs.
+//! Global flag parsing and per-command flag validation.
 
 use super::*;
 
@@ -47,9 +47,11 @@ pub struct GlobalOpts {
 }
 
 pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
+    // pflag uses strconv.ParseBool: 1/t/T/TRUE/true/True and
+    // 0/f/F/FALSE/false/False (yes/no kept as leniency).
     match value {
-        None | Some("true" | "1" | "yes") => Ok(true),
-        Some("false" | "0" | "no") => Ok(false),
+        None | Some("true" | "True" | "TRUE" | "t" | "T" | "1" | "yes") => Ok(true),
+        Some("false" | "False" | "FALSE" | "f" | "F" | "0" | "no") => Ok(false),
         Some(other) => bail!("error: invalid boolean value \"{other}\" for {flag}"),
     }
 }
@@ -60,7 +62,9 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
     while i < args.len() {
         let arg = &args[i];
         let (flag, inline_val) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with('-') => (f.to_string(), Some(v.to_string())),
+            Some((f, v)) if f.starts_with("--") || (f.starts_with('-') && f.len() == 2) => {
+                (f.to_string(), Some(v.to_string()))
+            }
             _ => (arg.clone(), None),
         };
         let mut take = |opts: &GlobalOpts| -> Result<String> {
@@ -173,7 +177,9 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--as" => opts.impersonate = Some(take(&opts)?),
             "--as-group" => opts.impersonate_groups.push(take(&opts)?),
             "--token" => opts.token = Some(take(&opts)?),
-            "-s" if command == "helm" && args.first().map(|s| s.as_str()) == Some("template") => {
+            "-s" if command == "helm"
+                && opts.rest.first().map(|s| s.as_str()) == Some("template") =>
+            {
                 let v = take(&opts)?;
                 opts.rest.push("--show-only".into());
                 opts.rest.push(v);
@@ -197,10 +203,15 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             _ if flag.starts_with("-s")
                 && flag.len() > 2
                 && command == "helm"
-                && args.first().map(|s| s.as_str()) == Some("template") =>
+                && opts.rest.first().map(|s| s.as_str()) == Some("template") =>
             {
                 opts.rest.push("--show-only".into());
-                opts.rest.push(flag[2..].to_string());
+                opts.rest.push(
+                    flag[2..]
+                        .strip_prefix('=')
+                        .unwrap_or(&flag[2..])
+                        .to_string(),
+                );
             }
             _ if flag.starts_with("-f")
                 && flag.len() > 2
@@ -208,18 +219,43 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 && command != "stern" =>
             {
                 if command == "helm" {
-                    opts.ordered_values.push(flag[2..].to_string());
+                    opts.ordered_values.push(
+                        flag[2..]
+                            .strip_prefix('=')
+                            .unwrap_or(&flag[2..])
+                            .to_string(),
+                    );
                 }
-                opts.filename.push(flag[2..].to_string())
+                opts.filename.push(
+                    flag[2..]
+                        .strip_prefix('=')
+                        .unwrap_or(&flag[2..])
+                        .to_string(),
+                )
             }
             _ if flag.starts_with("-o") && flag.len() > 2 => {
-                opts.output = Some(flag[2..].to_string())
+                opts.output = Some(
+                    flag[2..]
+                        .strip_prefix('=')
+                        .unwrap_or(&flag[2..])
+                        .to_string(),
+                )
             }
             _ if flag.starts_with("-n") && flag.len() > 2 && command != "exec" => {
-                opts.namespace = Some(flag[2..].to_string())
+                opts.namespace = Some(
+                    flag[2..]
+                        .strip_prefix('=')
+                        .unwrap_or(&flag[2..])
+                        .to_string(),
+                )
             }
             _ if flag.starts_with("-l") && flag.len() > 2 => {
-                opts.selector = Some(flag[2..].to_string())
+                opts.selector = Some(
+                    flag[2..]
+                        .strip_prefix('=')
+                        .unwrap_or(&flag[2..])
+                        .to_string(),
+                )
             }
             _ if flag.starts_with('-')
                 && !flag.starts_with("--")
@@ -984,6 +1020,35 @@ mod tests {
         assert!(parse_bool("--x", Some("banana")).is_err());
         let o = parse_args_for("", &["-n".into(), "prod".into(), "pods".into()]).unwrap();
         assert_eq!(o.namespace.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn attached_short_values_keep_equals_and_bool_forms() {
+        let o = parse_args_for("get", &["pods".into(), "-lapp=web".into()]).unwrap();
+        assert_eq!(o.selector.as_deref(), Some("app=web"));
+        let o = parse_args_for("get", &["pods".into(), "-l=app=web".into()]).unwrap();
+        assert_eq!(o.selector.as_deref(), Some("app=web"));
+        let o = parse_args_for("get", &["pods".into(), "--watch=t".into()]).unwrap();
+        assert!(o.watch);
+        let o = parse_args_for("get", &["pods".into(), "--watch=False".into()]).unwrap();
+        assert!(!o.watch);
+        // helm global flags before the subcommand: -s is still
+        // --show-only, not --server.
+        let o = parse_args_for(
+            "helm",
+            &[
+                "-n".into(),
+                "ns".into(),
+                "template".into(),
+                "rel".into(),
+                "chart".into(),
+                "-s".into(),
+                "templates/cm.yaml".into(),
+            ],
+        )
+        .unwrap();
+        assert!(o.server.is_none());
+        assert!(o.rest.contains(&"--show-only".to_string()));
     }
 
     #[test]

@@ -3,6 +3,33 @@
 
 use super::*;
 
+/// Go path.Clean.
+pub(crate) fn clean_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().map(|p| *p != "..").unwrap_or(false) {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".into()
+    } else {
+        joined
+    }
+}
+
 pub(crate) fn words_of(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
@@ -2253,6 +2280,49 @@ pub fn b64_encode(data: &[u8]) -> String {
 
 pub fn b64_decode(text: &str) -> Vec<u8> {
     crate::util::base64_decode_lenient(text)
+}
+
+/// Sprig `b64dec`: Go StdEncoding.DecodeString, "" on error.
+/// Unlike the lenient internal decoder (release payloads, PEM
+/// bodies), junk characters, missing padding, and a length that
+/// is not a multiple of 4 are errors, not silently skipped.
+pub(crate) fn strict_b64_decode(text: &str) -> Option<Vec<u8>> {
+    let cleaned: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = cleaned.bytes().rev().take_while(|b| *b == b'=').count();
+    if padding > 2
+        || !cleaned[..cleaned.len() - padding]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return None;
+    }
+    crate::util::base64_decode(&cleaned)
+}
+
+/// Sprig `strslice` / cast.ToStringSlice: a list becomes its
+/// stringified items, a scalar becomes a one-item list, nil
+/// becomes empty. `join "-" "solo"` is "solo", not "".
+/// Go encoding/json kind name for unmarshal error messages.
+pub(crate) fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::String(_) => "string",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::Null => "null",
+    }
+}
+
+pub(crate) fn str_slice(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().map(value_to_string).collect(),
+        Value::Null => Vec::new(),
+        other => vec![value_to_string(other)],
+    }
 }
 
 pub(crate) fn b32_encode(data: &[u8]) -> String {

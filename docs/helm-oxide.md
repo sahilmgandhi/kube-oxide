@@ -2,7 +2,8 @@
 
 `helm-oxide` (`h-o`) is a Rust port of Helm: template, lint, show,
 install, upgrade, uninstall, list, history, status, get, rollback,
-repo add/list/update/remove, search, package, version.
+repo add/list/update/remove, search, package, pull, create,
+dependency list/update/build, test, env, completion, version.
 
 ```sh
 helm-oxide repo add ingress-nginx https://kubernetes.github.io/ingress-nginx

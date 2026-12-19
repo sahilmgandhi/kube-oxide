@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::write — split from the former monolithic kubectl.rs.
+//! Mutating commands: create/apply/delete/edit/patch/replace/
+//! scale/rollout/set/expose/run/autoscale/wait/diff/label/annotate.
 
 use super::*;
 
@@ -2234,8 +2235,6 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
     }
     Ok(())
 }
-
-// ---- debug commands ----
 
 #[cfg(test)]
 mod tests {

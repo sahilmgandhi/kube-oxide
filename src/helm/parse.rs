@@ -109,7 +109,12 @@ pub(crate) fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
             }
         }
         let Some(end) = find_action_end(after) else {
-            out.push((false, rest[start..].to_string(), false, false));
+            out.push((
+                true,
+                "fail \"unclosed action\"".to_string(),
+                trim_left,
+                false,
+            ));
             return out;
         };
         let mut action = &after[..end];
@@ -169,9 +174,22 @@ fn parse_else_depth(
     let Some(term) = terminator.as_deref() else {
         return Vec::new();
     };
+    if let Some(rest) = keyword_split(term, "end") {
+        if rest.trim().is_empty() {
+            return Vec::new();
+        }
+        return vec![Node::Action(
+            "fail \"unexpected argument after end\"".to_string(),
+        )];
+    }
     let Some(rest) = keyword_split(term, "else") else {
         return Vec::new();
     };
+    if !rest.trim().is_empty() && keyword_split(rest, "if").is_none() {
+        return vec![Node::Action(
+            "fail \"unexpected argument after else\"".to_string(),
+        )];
+    }
     if let Some(cond) = keyword_split(rest, "if") {
         let cond = cond.to_string();
         let (then, term2) = parse_nodes_depth(tokens, pos, depth);
@@ -253,7 +271,16 @@ fn parse_nodes_depth(
                 _ => Node::With { expr, body, els },
             });
         } else if let Some(rest) = keyword_split(content, "define") {
-            let name = rest.trim().trim_matches('"').to_string();
+            let name = match literal_string(rest.trim()) {
+                Some(name) => name,
+                None => {
+                    nodes.push(Node::Action(
+                        "fail \"define requires a quoted template name\"".to_string(),
+                    ));
+                    *pos += 1;
+                    continue;
+                }
+            };
             *pos += 1;
             let (body, terminator) = parse_nodes_depth(tokens, pos, depth + 1);
             if terminator.is_none() {

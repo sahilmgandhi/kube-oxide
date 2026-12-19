@@ -301,12 +301,7 @@ pub(crate) async fn edit_selected(
 
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste,
-        crossterm::event::DisableMouseCapture
-    );
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    leave_screen(terminal)?;
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -489,12 +484,7 @@ pub(crate) async fn shell_or_attach(
     })?;
 
     // Suspend TUI; keep raw mode so keystrokes pass through untouched.
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste,
-        crossterm::event::DisableMouseCapture
-    );
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    leave_screen(terminal)?;
     terminal.show_cursor()?;
     println!(
         "\r\n{} {}/{}{} — exit the shell to return to k9s-oxide\r",

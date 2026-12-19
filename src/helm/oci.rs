@@ -324,6 +324,328 @@ fn oci_authority_port(authority: &str, default: u16) -> Option<u16> {
     }
 }
 
+/// Private / multi-tenant public suffixes: the label under one
+/// of these is a different tenant/operator, so registry
+/// credentials may only go to the exact same host, never a
+/// sibling. This is the private section of the Public Suffix
+/// List in spirit, curated for hosting/registry/storage/CDN
+/// suffixes (no PSL crate is vendored and the full list is
+/// ~10k entries); anything missed still has to pass the
+/// registrable-domain check below, and exact-host realms are
+/// always allowed. Failing closed here only costs an anonymous
+/// token request, never a credential leak.
+fn oci_is_multi_tenant_suffix(host: &str) -> bool {
+    const MULTI_TENANT: &[&str] = &[
+        // Registries / artifact hosts, tenant per subdomain.
+        "azurecr.io",
+        "gcr.io",
+        "pkg.dev",
+        "ocir.io",
+        "jfrog.io",
+        "artifactoryonline.com",
+        "packagecloud.io",
+        "gemfury.com",
+        "ecr.aws",
+        // Cloud tenant suffixes.
+        "amazonaws.com",
+        "on.aws",
+        "cloudfront.net",
+        "amplifyapp.com",
+        "elasticbeanstalk.com",
+        "googleapis.com",
+        "googleusercontent.com",
+        "appspot.com",
+        "run.app",
+        "web.app",
+        "firebaseapp.com",
+        "firebaseio.com",
+        "cloudfunctions.net",
+        "azure.com",
+        "windows.net",
+        "core.windows.net",
+        "cloudapp.azure.com",
+        "azurewebsites.net",
+        "azurecontainer.io",
+        "azurestaticapps.net",
+        "azure-api.net",
+        "azureedge.net",
+        "azurefd.net",
+        "trafficmanager.net",
+        "cloudapp.net",
+        "digitaloceanspaces.com",
+        "ondigitalocean.app",
+        "linodeobjects.com",
+        "vultrusercontent.com",
+        "vultrobjects.com",
+        // App hosting / PaaS / tunnels / dynamic DNS.
+        "herokuapp.com",
+        "herokudns.com",
+        "netlify.app",
+        "netlify.com",
+        "vercel.app",
+        "now.sh",
+        "pages.dev",
+        "workers.dev",
+        "r2.dev",
+        "trycloudflare.com",
+        "cfargotunnel.com",
+        "cloudflareaccess.com",
+        "fly.dev",
+        "fly.io",
+        "render.com",
+        "onrender.com",
+        "railway.app",
+        "up.railway.app",
+        "koyeb.app",
+        "zeabur.app",
+        "cyclic.app",
+        "deta.app",
+        "deta.dev",
+        "glitch.me",
+        "repl.co",
+        "replit.dev",
+        "replit.app",
+        "deno.dev",
+        "deno.net",
+        "surge.sh",
+        "ngrok.io",
+        "ngrok.app",
+        "ngrok-free.app",
+        "loca.lt",
+        "serveo.net",
+        "localhost.run",
+        "tunnelmole.net",
+        "pinggy.link",
+        "duckdns.org",
+        "no-ip.com",
+        "no-ip.org",
+        "dynu.com",
+        "afraid.org",
+        "dyndns.org",
+        "homeip.net",
+        // Pages / blogs / site builders, tenant per subdomain.
+        "github.io",
+        "gitlab.io",
+        "bitbucket.io",
+        "codeberg.page",
+        "pages.sr.ht",
+        "sourceforge.net",
+        "blogspot.com",
+        "wordpress.com",
+        "tumblr.com",
+        "typepad.com",
+        "livejournal.com",
+        "dreamhosters.com",
+        "pantheonsite.io",
+        "platform.sh",
+        "wpengine.com",
+        "kinsta.cloud",
+        "myshopify.com",
+        "squarespace.com",
+        "wixsite.com",
+        "weebly.com",
+        "strikingly.com",
+        "cargo.site",
+        "framer.website",
+        "webflow.io",
+        "notion.site",
+        "gitbook.io",
+        "readthedocs.io",
+        "rtfd.io",
+        "neocities.org",
+        "bearblog.dev",
+        "micro.blog",
+        "write.as",
+        "omg.lol",
+        "ghost.io",
+        "substack.com",
+        "beehiiv.com",
+        // SaaS tenants.
+        "atlassian.net",
+        "jira.com",
+        "zendesk.com",
+        "freshdesk.com",
+        "salesforce.com",
+        "force.com",
+        "service-now.com",
+        "slack.com",
+        "auth0.com",
+        "okta.com",
+        "onelogin.com",
+        "supabase.co",
+        "supabase.in",
+        "convex.cloud",
+        "convex.site",
+        "clerk.accounts.dev",
+        "odoo.com",
+        "bubbleapps.io",
+        "softr.app",
+        "glide.page",
+        "adalo.com",
+        "pythonanywhere.com",
+        "alwaysdata.net",
+        // CDN customer suffixes.
+        "b-cdn.net",
+        "fastly.net",
+        "akamaiedge.net",
+        "edgekey.net",
+        "akamaized.net",
+        "stackpathcdn.com",
+        "edgecastcdn.net",
+        "bunnycdn.com",
+        "gcdn.co",
+    ];
+    MULTI_TENANT
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// Number of trailing labels that form the public suffix of
+/// `host` (PSL algorithm, curated): wildcard suffixes
+/// (`*.sch.uk`, `*.kawasaki.jp`, `*.bd`), ccTLD second-level
+/// suffixes (`co.uk`, `com.au`, `gob.mx`, state/province
+/// suffixes under `.us`/`.cn`/`.in`), CentralNic-style private
+/// suffixes (`uk.com`, `com.de`), else just the TLD.
+fn oci_public_suffix_labels(host: &str) -> usize {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return labels.len();
+    }
+    let last2 = labels[labels.len() - 2..].join(".");
+    // Wildcard public suffixes: `<label>.sch.uk` itself is a
+    // public suffix, so the registrable domain is 4 labels.
+    const WILDCARD: &[&str] = &[
+        "sch.uk",
+        "kawasaki.jp",
+        "kitakyushu.jp",
+        "kobe.jp",
+        "nagoya.jp",
+        "sapporo.jp",
+        "sendai.jp",
+        "yokohama.jp",
+    ];
+    if WILDCARD.contains(&last2.as_str()) {
+        return 3;
+    }
+    // US locality suffixes: k12/cc/lib/dst.<state>.us.
+    if labels.len() >= 4
+        && labels[labels.len() - 1] == "us"
+        && labels[labels.len() - 2].len() == 2
+        && matches!(labels[labels.len() - 3], "k12" | "cc" | "lib" | "dst")
+    {
+        return 3;
+    }
+    // Wildcard ccTLDs: every second-level label is a suffix.
+    const WILDCARD_TLD: &[&str] = &["bd", "ck", "er", "fk", "gu", "kh", "mm", "np", "pg", "sb"];
+    if WILDCARD_TLD.contains(&labels[labels.len() - 1]) {
+        return 2;
+    }
+    // Curated two-level suffixes the generic rule below misses.
+    const TWO_LEVEL: &[&str] = &[
+        "asn.au",
+        "csiro.au",
+        "id.au",
+        "co.com",
+        "com.de",
+        "com.se",
+        "de.com",
+        "eu.com",
+        "gb.com",
+        "gb.net",
+        "hu.com",
+        "jpn.com",
+        "kr.com",
+        "no.com",
+        "qc.com",
+        "ru.com",
+        "sa.com",
+        "se.com",
+        "uk.com",
+        "uk.net",
+        "us.com",
+        "uy.com",
+        "za.com",
+        "ar.com",
+        "br.com",
+        "cn.com",
+        "gr.com",
+        "in.net",
+        "mex.com",
+        "ae.org",
+        "africa.com",
+        "cd.com",
+        "bg.com",
+        "nhs.uk",
+        "police.uk",
+        "mod.uk",
+        "parliament.uk",
+        "ltd.uk",
+        "plc.uk",
+        "govt.nz",
+        "health.nz",
+        "iwi.nz",
+        "maori.nz",
+        "mil.nz",
+        "parliament.nz",
+        "cri.nz",
+        "geek.nz",
+        "gen.nz",
+        "kiwi.nz",
+        "school.nz",
+        "nsw.au",
+        "vic.au",
+        "qld.au",
+        "sa.au",
+        "wa.au",
+        "tas.au",
+        "nt.au",
+        "act.au",
+    ];
+    if TWO_LEVEL.contains(&last2.as_str()) {
+        return 2;
+    }
+    // Generic ccSLD: <known second-level label>.<ccTLD>, plus
+    // state/province codes under .us/.cn/.in. Where such a
+    // name is in fact one registrant's domain (com.de), this
+    // fails closed: a sibling realm gets no credentials.
+    const CC_SLD: &[&str] = &[
+        "ac", "ad", "av", "bel", "biz", "co", "com", "desa", "dr", "ed", "edu", "firm", "gen",
+        "go", "gob", "gov", "govt", "gr", "ind", "info", "int", "lg", "me", "mil", "my", "name",
+        "ne", "net", "nom", "or", "org", "pe", "pol", "ponpes", "pro", "sch", "school", "sc",
+        "tsk", "web",
+    ];
+    let tld = labels[labels.len() - 1];
+    let sld = labels[labels.len() - 2];
+    if tld.len() == 2
+        && (CC_SLD.contains(&sld) || (matches!(tld, "us" | "cn" | "in") && sld.len() == 2))
+    {
+        return 2;
+    }
+    1
+}
+
+/// Registrable domain (public suffix + one label), or `None`
+/// when `host` is itself a public suffix / single label.
+fn oci_registrable_domain(host: &str) -> Option<String> {
+    let labels: Vec<&str> = host.split('.').collect();
+    let take = oci_public_suffix_labels(host) + 1;
+    (labels.len() >= take).then(|| labels[labels.len() - take..].join("."))
+}
+
+/// Well-known auth host for a registry whose token realm is on
+/// a different registrable domain than the registry host.
+fn oci_well_known_auth_host(registry: &str, realm: &str) -> bool {
+    matches!(
+        registry,
+        "docker.io"
+            | "index.docker.io"
+            | "registry.docker.io"
+            | "registry-1.docker.io"
+            | "hub.docker.com"
+            | "registry.hub.docker.com"
+    ) && realm == "auth.docker.io"
+}
+
 pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
     let (Some(registry), Some(realm)) =
         (oci_normalize_host(registry_host), oci_url_host(realm_url))
@@ -356,131 +678,23 @@ pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
     if registry_port != realm_port {
         return false;
     }
-    if registry == realm {
+    if registry == realm || oci_well_known_auth_host(&registry, &realm) {
         return true;
     }
-    // #80: multi-tenant public suffixes — a sibling subdomain is a
-    // different tenant, so only the exact host (above) is trusted.
-    const MULTI_TENANT: &[&str] = &[
-        "azurecr.io",
-        "gcr.io",
-        "pkg.dev",
-        "ocir.io",
-        "amazonaws.com",
-        "googleapis.com",
-        "cloudfront.net",
-        "digitaloceanspaces.com",
-        "linodeobjects.com",
-        "blob.core.windows.net",
-        "cloudapp.azure.com",
-        "azurewebsites.net",
-        "herokuapp.com",
-        "github.io",
-        "gitlab.io",
-        "netlify.app",
-        "vercel.app",
-        "fly.dev",
-        "workers.dev",
-        "r2.dev",
-        "appspot.com",
-        "run.app",
-        "web.app",
-        "firebaseapp.com",
-        "pages.dev",
-        "azurecontainer.io",
-        "cloudfunctions.net",
-        "deno.dev",
-        "repl.co",
-        "glitch.me",
-        "ngrok-free.app",
-        "trycloudflare.com",
-        // Tenant-per-subdomain registries/hosting: a sibling is a
-        // different customer, not the registry's auth service.
-        "jfrog.io",
-        "artifactoryonline.com",
-        "packagecloud.io",
-        "gemfury.com",
-        "bitbucket.io",
-        "atlassian.net",
-        "myshopify.com",
-        "zendesk.com",
-        "readthedocs.io",
-        "gitbook.io",
-        "notion.site",
-        "webflow.io",
-        "squarespace.com",
-        "wordpress.com",
-        "blogspot.com",
-        "wixsite.com",
-        "ghost.io",
-        "substack.com",
-        "ngrok.io",
-        "onrender.com",
-        "supabase.co",
-        "duckdns.org",
-        "railway.app",
-        "up.railway.app",
-        "koyeb.app",
-        "zeabur.app",
-        "loca.lt",
-        "serveo.net",
-        "no-ip.com",
-        "no-ip.org",
-        "dynu.com",
-        "afraid.org",
-        "firebaseio.com",
-        "convex.cloud",
-        "auth0.com",
-        "okta.com",
-        "onelogin.com",
-        "salesforce.com",
-        "force.com",
-        "service-now.com",
-        "slack.com",
-    ];
-    let multi_tenant = |host: &str| {
-        MULTI_TENANT
-            .iter()
-            .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
-    };
-    if multi_tenant(&registry) || multi_tenant(&realm) {
+    // Multi-tenant public suffixes: a sibling subdomain is a
+    // different tenant, so only the exact host (above) is
+    // trusted, even under the same tenant label.
+    if oci_is_multi_tenant_suffix(&registry) || oci_is_multi_tenant_suffix(&realm) {
         return false;
     }
     // IP literals have no registrable domain.
     if registry.parse::<std::net::IpAddr>().is_ok() || realm.parse::<std::net::IpAddr>().is_ok() {
         return false;
     }
-    fn registrable(host: &str) -> Option<String> {
-        let labels: Vec<&str> = host.split('.').collect();
-        if labels.len() < 2 {
-            return None;
-        }
-        // Common two-level public suffixes: registrable is 3
-        // labels. (Not the full PSL; anything missed here still
-        // requires the realm to be a sibling subdomain, and the
-        // multi-tenant list above covers tenant-per-subdomain
-        // hosts. Exact-host realms are always trusted.)
-        const TWO_LEVEL: &[&str] = &[
-            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "asn.au",
-            "id.au", "co.jp", "or.jp", "ne.jp", "ac.jp", "com.br", "com.cn", "net.cn", "org.cn",
-            "co.in", "net.in", "org.in", "firm.in", "com.mx", "co.nz", "org.nz", "net.nz", "ac.nz",
-            "co.za", "org.za", "com.sg", "com.hk", "com.tw", "org.tw", "co.kr", "or.kr", "co.il",
-            "org.il", "ac.il", "com.ar", "com.co", "com.pe", "com.ve", "com.my", "com.ph",
-            "com.pk", "com.bd", "com.np", "com.lk", "com.eg", "com.ng", "com.gh", "co.ke", "co.id",
-            "co.th", "com.vn", "com.ua", "com.tr", "co.ir", "com.sa", "com.ae", "com.qa", "com.kw",
-            "com.pl", "com.ru", "com.es", "com.pt", "com.gr", "com.ro", "com.hu", "co.at", "co.be",
-            "co.dk", "co.fi", "co.no", "co.se", "com.cz", "com.sk", "com.hr", "com.rs", "com.bg",
-            "com.lt", "com.lv", "com.ee", "com.is", "com.ie", "com.mt", "com.cy", "com.lu",
-        ];
-        let last2 = labels[labels.len() - 2..].join(".");
-        let take = if TWO_LEVEL.contains(&last2.as_str()) {
-            3
-        } else {
-            2
-        };
-        (labels.len() >= take).then(|| labels[labels.len() - take..].join("."))
-    }
-    match (registrable(&registry), registrable(&realm)) {
+    match (
+        oci_registrable_domain(&registry),
+        oci_registrable_domain(&realm),
+    ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
@@ -547,9 +761,12 @@ pub(crate) fn url_query_escape(value: &str) -> String {
 
 /// Stored registry credentials from `helm registry login`
 /// (~/.config/helm/registry/config.json, Docker config format).
-/// A credential stored under an `https://` key must not be sent
-/// over plain HTTP to the same host (and vice versa): the scheme
-/// in the key is part of what the user logged in to.
+/// Scheme is part of what the user logged in to: an
+/// `https://`-keyed credential must not go over plain HTTP
+/// (and vice versa), and a bare-host key (what
+/// `helm registry login <host>` writes, with no scheme) must
+/// not go over plain HTTP either, except to loopback/localhost
+/// where plain HTTP is the local-registry login shape.
 pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<String> {
     let config_home = std::env::var("HELM_CONFIG_HOME")
         .map(PathBuf::from)
@@ -580,22 +797,67 @@ pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<Stri
 
 fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool) -> Option<String> {
     let auths = config.get("auths")?.as_object()?;
-    let scheme_key = if plain_http {
-        format!("http://{host}")
-    } else {
-        format!("https://{host}")
-    };
-    for key in [host, scheme_key.as_str()] {
-        if let Some(auth) = auths
-            .get(key)
-            .and_then(|v| v.get("auth"))
+    let target_host = oci_normalize_host(host)?;
+    let default_port = if plain_http { 80 } else { 443 };
+    let target_port = oci_authority_port(host, default_port)?;
+    let loopback = target_host == "localhost"
+        || target_host.ends_with(".localhost")
+        || oci_host_ip(&target_host).is_some_and(|ip| ip.is_loopback());
+    // Scheme-keyed entries beat bare-host entries; within a
+    // class the first match wins (keys are unique authorities
+    // after normalization in any config Helm writes).
+    let mut best: Option<(u8, String)> = None;
+    for (key, entry) in auths {
+        let Some(auth) = entry
+            .get("auth")
             .and_then(|v| v.as_str())
             .filter(|auth| !auth.is_empty())
-        {
-            return Some(auth.to_string());
+        else {
+            continue;
+        };
+        let (priority, authority) = if let Some((scheme, rest)) = key.split_once("://") {
+            let scheme_ok = if plain_http {
+                scheme.eq_ignore_ascii_case("http")
+            } else {
+                scheme.eq_ignore_ascii_case("https")
+            };
+            if !scheme_ok {
+                continue;
+            }
+            let (authority, path) = match rest.split_once('/') {
+                Some((authority, path)) => (authority, path),
+                None => (rest, ""),
+            };
+            if !path.is_empty() {
+                continue;
+            }
+            (2, authority)
+        } else {
+            // Bare host: no scheme was recorded at login, so
+            // only HTTPS (or loopback plain HTTP) may use it.
+            if plain_http && !loopback {
+                continue;
+            }
+            let (authority, path) = match key.split_once('/') {
+                Some((authority, path)) => (authority, path),
+                None => (key.as_str(), ""),
+            };
+            if !path.is_empty() {
+                continue;
+            }
+            (1, authority)
+        };
+        if oci_normalize_host(authority).as_deref() != Some(target_host.as_str()) {
+            continue;
+        }
+        if oci_authority_port(authority, default_port) != Some(target_port) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(p, _)| priority > *p) {
+            best = Some((priority, auth.to_string()));
         }
     }
-    None
+    best.map(|(_, auth)| auth)
 }
 
 /// Extract `name="value"` from a WWW-Authenticate challenge,
@@ -1096,6 +1358,10 @@ mod tests {
             "https://reg.example.com": {"auth": "aHR0cHM="},
             "http://plain.example.com": {"auth": "cGxhaW4="},
             "bare.example.com": {"auth": "YmFyZQ=="},
+            "localhost:5000": {"auth": "bG9jYWw="},
+            "127.0.0.1:5000": {"auth": "bG9vcA=="},
+            "[::1]:5000": {"auth": "djY="},
+            "https://secure.example.com:443": {"auth": "c2VjdXJl"},
         }});
         // https-keyed credential is not sent over plain HTTP.
         assert_eq!(
@@ -1103,13 +1369,49 @@ mod tests {
             Some("aHR0cHM=")
         );
         assert_eq!(oci_stored_auth_from(&config, "reg.example.com", true), None);
+        // http-keyed credential is explicit plain-HTTP login: it
+        // is used over HTTP, never upgraded to an HTTPS request
+        // the user did not log in to.
         assert_eq!(
             oci_stored_auth_from(&config, "plain.example.com", true).as_deref(),
             Some("cGxhaW4=")
         );
         assert_eq!(
-            oci_stored_auth_from(&config, "bare.example.com", true).as_deref(),
+            oci_stored_auth_from(&config, "plain.example.com", false),
+            None
+        );
+        // Bare-host keys (what `helm registry login <host>`
+        // writes) carry no scheme, so they must not leak over
+        // plain HTTP to a non-loopback host; HTTPS is fine.
+        assert_eq!(
+            oci_stored_auth_from(&config, "bare.example.com", false).as_deref(),
             Some("YmFyZQ==")
+        );
+        assert_eq!(
+            oci_stored_auth_from(&config, "bare.example.com", true),
+            None
+        );
+        assert_eq!(
+            oci_stored_auth_from(&config, "bare.example.com:5000", true),
+            None
+        );
+        // Loopback/localhost bare keys are the local-registry
+        // login shape and stay usable over plain HTTP.
+        for (host, auth) in [
+            ("localhost:5000", "bG9jYWw="),
+            ("127.0.0.1:5000", "bG9vcA=="),
+            ("[::1]:5000", "djY="),
+        ] {
+            assert_eq!(
+                oci_stored_auth_from(&config, host, true).as_deref(),
+                Some(auth),
+                "{host}"
+            );
+        }
+        // Default-port spelling differences still match.
+        assert_eq!(
+            oci_stored_auth_from(&config, "secure.example.com", false).as_deref(),
+            Some("c2VjdXJl")
         );
 
         assert!(oci_same_authority(
@@ -1173,6 +1475,89 @@ mod tests {
             ("myreg.bitbucket.io", "https://evil.bitbucket.io/token"),
             ("myreg.supabase.co", "https://evil.supabase.co/token"),
             ("myreg.duckdns.org", "https://evil.duckdns.org/token"),
+            // Private/multi-tenant suffixes: each tenant label is
+            // a different operator.
+            ("victim.github.io", "https://evil.github.io/token"),
+            (
+                "registry.victim.github.io",
+                "https://auth.evil.github.io/token",
+            ),
+            (
+                "victim.s3.amazonaws.com",
+                "https://evil.s3.amazonaws.com/token",
+            ),
+            (
+                "victim.s3.us-east-1.amazonaws.com",
+                "https://evil.s3.us-east-1.amazonaws.com/token",
+            ),
+            (
+                "111.dkr.ecr.us-east-1.amazonaws.com",
+                "https://222.dkr.ecr.us-east-1.amazonaws.com/token",
+            ),
+            ("victim.appspot.com", "https://evil.appspot.com/token"),
+            ("victim.herokuapp.com", "https://evil.herokuapp.com/token"),
+            (
+                "victim.azurewebsites.net",
+                "https://evil.azurewebsites.net/token",
+            ),
+            ("victim.cloudfront.net", "https://evil.cloudfront.net/token"),
+            ("victim.netlify.app", "https://evil.netlify.app/token"),
+            ("victim.vercel.app", "https://evil.vercel.app/token"),
+            ("victim.pages.dev", "https://evil.pages.dev/token"),
+            ("victim.workers.dev", "https://evil.workers.dev/token"),
+            ("victim.r2.dev", "https://evil.r2.dev/token"),
+            (
+                "victim.firebaseapp.com",
+                "https://evil.firebaseapp.com/token",
+            ),
+            ("victim.web.app", "https://evil.web.app/token"),
+            ("victim.blogspot.com", "https://evil.blogspot.com/token"),
+            ("victim.wordpress.com", "https://evil.wordpress.com/token"),
+            ("victim.gitlab.io", "https://evil.gitlab.io/token"),
+            ("victim.readthedocs.io", "https://evil.readthedocs.io/token"),
+            ("victim.ngrok.io", "https://evil.ngrok.io/token"),
+            ("victim.tumblr.com", "https://evil.tumblr.com/token"),
+            ("victim.neocities.org", "https://evil.neocities.org/token"),
+            (
+                "victim.pythonanywhere.com",
+                "https://evil.pythonanywhere.com/token",
+            ),
+            ("victim.b-cdn.net", "https://evil.b-cdn.net/token"),
+            (
+                "victim.azurestaticapps.net",
+                "https://evil.azurestaticapps.net/token",
+            ),
+            ("victim.amplifyapp.com", "https://evil.amplifyapp.com/token"),
+            (
+                "victim.elasticbeanstalk.com",
+                "https://evil.elasticbeanstalk.com/token",
+            ),
+            // ccTLD second-level public suffixes, incl. ones the
+            // old hand list missed, and wildcard suffixes.
+            ("registry.example.co.uk", "https://auth.evil.co.uk/token"),
+            ("registry.evil.co.uk", "https://auth.victim.co.uk/token"),
+            ("registry.example.com.au", "https://auth.evil.com.au/token"),
+            ("registry.example.co.jp", "https://auth.evil.co.jp/token"),
+            ("registry.example.com.br", "https://auth.evil.com.br/token"),
+            ("registry.example.co.nz", "https://auth.evil.co.nz/token"),
+            ("registry.example.com.tr", "https://auth.evil.com.tr/token"),
+            ("registry.example.org.pl", "https://auth.evil.org.pl/token"),
+            ("registry.example.gob.mx", "https://auth.evil.gob.mx/token"),
+            ("registry.example.sch.uk", "https://auth.evil.sch.uk/token"),
+            ("registry.school.sch.uk", "https://auth.other.sch.uk/token"),
+            (
+                "registry.example.kawasaki.jp",
+                "https://auth.evil.kawasaki.jp/token",
+            ),
+            ("registry.example.com.bd", "https://auth.evil.com.bd/token"),
+            ("registry.victim.bd", "https://auth.evil.bd/token"),
+            (
+                "registry.example.k12.ca.us",
+                "https://auth.evil.k12.ca.us/token",
+            ),
+            // A public suffix itself is not a registrable domain.
+            ("github.io", "https://evil.github.io/token"),
+            ("example.co.uk", "https://co.uk/token"),
         ] {
             assert!(!oci_realm_trusted(registry, realm), "{registry} {realm}");
         }
@@ -1180,6 +1565,27 @@ mod tests {
         assert!(oci_realm_trusted(
             "registry.example.co.il",
             "https://auth.example.co.il/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry.example.co.uk",
+            "https://auth.example.co.uk/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry.example.com",
+            "https://auth.example.com/token"
+        ));
+        // Exact tenant host and well-known Docker auth host.
+        assert!(oci_realm_trusted(
+            "victim.github.io",
+            "https://victim.github.io/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry.hub.docker.com",
+            "https://auth.docker.io/token"
+        ));
+        assert!(oci_realm_trusted(
+            "registry-1.docker.io",
+            "https://auth.docker.io/token"
         ));
     }
 

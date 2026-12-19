@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl port: `kubectl-oxide` binary and `ko kubectl`.
+//! kubectl port: the `kubectl-oxide`/`ko-ctl` symlink names and
+//! `kube-oxide kubectl` (also `kubectl-oxide helm|krew`).
 //!
 //! Differential-tested against real kubectl on the envtest cluster. Shares the resource registry
 //! and dynamic client with the TUI.
@@ -88,7 +89,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             for cmd in KUBECTL_COMMANDS {
                 println!("  {cmd}");
             }
-            println!("  helm, krew (also helm-oxide / krew-oxide binaries)");
+            println!("  helm, krew (also the helm-oxide / krew-oxide symlink names)");
             println!(
                 "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
             );
@@ -295,7 +296,7 @@ pub async fn run_krew(args: Vec<String>) -> i32 {
 pub async fn run(args: Vec<String>) -> i32 {
     // Before anything can open a TLS connection; in a `fips` build
     // this installs the aws-lc-rs provider and asserts FIPS mode.
-    // Covers kubectl/helm/krew binaries (all route through here).
+    // Covers kubectl/helm/krew (all route through here).
     if let Err(e) = crate::crypto::install_crypto_provider() {
         eprintln!("error: {e}");
         return 1;
@@ -1033,16 +1034,6 @@ mod tests {
             go_template("{{index .metadata.annotations \"note\"}}", &obj),
             "hi"
         );
-    }
-
-    #[test]
-    fn image_pinning() {
-        assert!(image_is_pinned("nginx:1.28"));
-        assert!(image_is_pinned("localhost:5000/app:1.2"));
-        assert!(image_is_pinned("app@sha256:abc123"));
-        assert!(!image_is_pinned("nginx"));
-        assert!(!image_is_pinned("nginx:latest"));
-        assert!(!image_is_pinned("localhost:5000/app"));
     }
 
     #[test]

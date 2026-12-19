@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::tools — split from the former monolithic kubectl.rs.
+//! Extra tools: stern, tree, capacity, ctx/ns, popeye.
 
 use super::*;
 
@@ -75,18 +75,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     let ns = if opts.all_namespaces {
         None
     } else {
-        Some(
-            opts.namespace
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if client.default_namespace.is_empty() {
-                        "default"
-                    } else {
-                        &client.default_namespace
-                    }
-                }),
-        )
+        Some(effective_namespace(opts, &client))
     };
     let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
     let tail: u32 = match &args.tail {
@@ -1142,9 +1131,12 @@ mod tests {
     #[test]
     fn image_pinning() {
         assert!(image_is_pinned("nginx:1.28"));
+        assert!(image_is_pinned("localhost:5000/app:1.2"));
+        assert!(image_is_pinned("app@sha256:abc123"));
         assert!(image_is_pinned("reg:5000/app@sha256:abc"));
         assert!(!image_is_pinned("nginx"));
         assert!(!image_is_pinned("nginx:latest"));
+        assert!(!image_is_pinned("localhost:5000/app"));
         assert!(!image_is_pinned("reg:5000/app"));
     }
 }

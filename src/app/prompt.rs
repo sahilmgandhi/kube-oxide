@@ -24,7 +24,7 @@ impl App {
                 if let Some(target) = target
                     && self.target_key().as_deref() != Some(target.as_str())
                 {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     return Action::None;
                 }
                 return match kind {
@@ -383,7 +383,7 @@ impl App {
                 };
                 self.mode = Mode::Table;
                 if self.selected_obj().map(object_key).as_deref() != Some(target.as_str()) {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     Action::None
                 } else {
                     Action::DeleteSelected
@@ -425,7 +425,7 @@ impl App {
                     None => self.target_key(),
                 };
                 if target.is_some() && target != current {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     if self
                         .synthetic_context
                         .as_ref()

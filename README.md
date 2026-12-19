@@ -26,7 +26,8 @@ the system `git`.
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? It kept growing.
 
-Known gaps: Helm ownership labels / three-way merge on upgrade;
+Known gaps: Helm three-way merge on upgrade (existing objects are
+replaced wholesale, so out-of-band edits are not preserved);
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization

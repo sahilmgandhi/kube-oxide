@@ -4,12 +4,7 @@
 use super::*;
 
 pub(crate) fn describe_pvcs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -30,12 +25,7 @@ pub(crate) fn describe_pvcs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -80,12 +70,7 @@ pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec
 }
 
 pub(crate) fn describe_namespaces(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -163,12 +148,7 @@ pub(crate) fn describe_roles(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_rolebindings(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -203,13 +183,8 @@ pub(crate) fn describe_rolebindings(_def: &ResourceDef, obj: &Value) -> Vec<Stri
 }
 
 pub(crate) fn describe_hpas(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let i = |ptr: &str| ptr_i64(obj, ptr);
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -266,12 +241,7 @@ pub(crate) fn describe_networkpolicies(_def: &ResourceDef, obj: &Value) -> Vec<S
 }
 
 pub(crate) fn describe_storageclasses(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -291,12 +261,7 @@ pub(crate) fn describe_storageclasses(_def: &ResourceDef, obj: &Value) -> Vec<St
 }
 
 pub(crate) fn describe_pvs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -367,13 +332,8 @@ pub(crate) fn describe_endpoints(_def: &ResourceDef, obj: &Value) -> Vec<String>
 }
 
 pub(crate) fn describe_leases(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+    let i = |ptr: &str| ptr_i64(obj, ptr);
+    let s = |ptr: &str| ptr_string(obj, ptr);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),

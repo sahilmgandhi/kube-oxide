@@ -60,13 +60,20 @@ impl Renderer {
         // include/template hot path: `include "name" .` must not
         // deep-clone the whole root context as an evaluated arg
         // (ingress-nginx does this ~200 times per render).
-        if matches!(head, "include" | "template") && piped.is_none() && parts.len() >= 2 {
+        if matches!(head, "include" | "template") && parts.len() >= 2 {
             let name = value_to_string(&self.eval_atom(parts[1], ctx, root)?);
-            let ctx_expr = parts.get(2).copied().unwrap_or(".");
+            // `{{ $ctx | include "name" }}`: the piped value is
+            // the context (last argument), not the caller's dot.
+            let ctx_expr = match parts.get(2) {
+                Some(expr) => *expr,
+                None if piped.is_some() => "",
+                None => ".",
+            };
             let owned;
             let inner_ctx: &Value = match ctx_expr {
                 "." => ctx,
                 "$" => root,
+                "" => piped.as_ref().unwrap_or(ctx),
                 other => {
                     owned = self.eval_atom(other, ctx, root)?;
                     &owned
@@ -244,6 +251,9 @@ impl Renderer {
             None => match head {
                 _ if head.starts_with('.') || head.starts_with('$') => {
                     check_defined_var(head)?;
+                    if parts.len() > 1 || piped.is_some() {
+                        bail!("error: {head} is not a function");
+                    }
                     Ok(lookup(head, ctx, root))
                 }
                 _ if parts.len() == 1 && piped.is_none() => {
@@ -341,7 +351,12 @@ impl Renderer {
             "quote" => Ok(Value::String(
                 eff_args
                     .iter()
-                    .map(|a| printf("%q", std::slice::from_ref(a)))
+                    .map(|a| {
+                        printf(
+                            "%q",
+                            std::slice::from_ref(&Value::String(value_to_string(a))),
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(" "),
             )),
@@ -497,17 +512,20 @@ impl Renderer {
                 Ok(cur)
             }
             "dict" => {
-                if args.len() % 2 != 0 {
+                let all: Vec<Value> = args.iter().cloned().chain(piped.iter().cloned()).collect();
+                if !all.len().is_multiple_of(2) {
                     bail!("error: dict requires an even number of arguments");
                 }
                 let mut map = serde_json::Map::new();
-                let mut iter = args.iter();
+                let mut iter = all.iter();
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
                     map.insert(value_to_string(k), v.clone());
                 }
                 Ok(Value::Object(map))
             }
-            "list" | "tuple" => Ok(Value::Array(args.to_vec())),
+            "list" | "tuple" => Ok(Value::Array(
+                args.iter().cloned().chain(piped.iter().cloned()).collect(),
+            )),
             "gt" | "lt" | "ge" | "le" => {
                 let ordering = compare_values(&arg(0), &last).ok_or_else(|| {
                     anyhow::anyhow!("error: {head} requires comparable numbers or strings")
@@ -520,7 +538,7 @@ impl Renderer {
                     _ => ordering != Ordering::Greater,
                 }))
             }
-            "fail" => bail!("error: {}", value_to_string(&arg(0))),
+            "fail" => bail!("error: {}", value_to_string(&last)),
             "sha256sum" => {
                 use sha2::Digest;
                 Ok(Value::String(
@@ -574,8 +592,10 @@ impl Renderer {
                 .into(),
             )),
             "hasKey" => {
-                let (dict, key) = if piped.is_some() {
+                let (dict, key) = if piped.is_some() && !arg(0).is_object() {
                     (last.clone(), arg(0))
+                } else if piped.is_some() {
+                    (arg(0), last.clone())
                 } else {
                     (arg(0), arg(1))
                 };
@@ -594,8 +614,10 @@ impl Renderer {
                     .unwrap_or_default(),
             )),
             "get" => {
-                let (dict, key) = if piped.is_some() {
+                let (dict, key) = if piped.is_some() && !arg(0).is_object() {
                     (last.clone(), arg(0))
+                } else if piped.is_some() {
+                    (arg(0), last.clone())
                 } else {
                     (arg(0), arg(1))
                 };
@@ -631,15 +653,25 @@ impl Renderer {
             }
             "tpl" => {
                 let template = value_to_string(&arg(0));
-                let inner_ctx = if args.len() > 1 { arg(1) } else { ctx.clone() };
-                let ctx_expr = parts.get(2).copied().unwrap_or(".");
+                let inner_ctx = if args.len() > 1 {
+                    arg(1)
+                } else if let Some(piped_value) = piped {
+                    piped_value.clone()
+                } else {
+                    ctx.clone()
+                };
+                let ctx_expr = match parts.get(2) {
+                    Some(expr) => *expr,
+                    None if piped.is_some() && args.len() <= 1 => "",
+                    None => ".",
+                };
                 let (abs, synthetic) = ctx_for(ctx_expr, &inner_ctx);
                 let result = self.render_inner(&template, &inner_ctx, abs);
                 cleanup_synthetic(&synthetic);
                 Ok(Value::String(result?))
             }
             "randAlphaNum" | "randAlpha" | "randNumeric" => {
-                let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
+                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
                 let charset: &[u8] = if head == "randNumeric" {
                     b"0123456789"
                 } else if head == "randAlpha" {
@@ -703,7 +735,27 @@ impl Renderer {
             "toRawJson" => Ok(Value::String(last.to_string())),
             "toToml" => Ok(Value::String(to_toml(&last))),
             "fromYaml" | "mustFromYaml" => {
-                Ok(crate::yaml::from_str(&value_to_string(&last)).unwrap_or(json!({})))
+                // Helm's fromYaml tolerates errors by returning
+                // {"Error": msg}; a non-map document is an error
+                // too (it unmarshals into map[string]interface{}).
+                match crate::yaml::from_str::<Value>(&value_to_string(&last)) {
+                    Ok(Value::Object(map)) => Ok(Value::Object(map)),
+                    Ok(Value::Null) => Ok(json!({})),
+                    Ok(other) => {
+                        let msg = format!(
+                            "error unmarshaling JSON: while decoding JSON: json: cannot unmarshal {} into Go value of type map[string]interface {{}}",
+                            json_kind(&other)
+                        );
+                        if head.starts_with("must") {
+                            bail!("error: mustFromYaml: {msg}")
+                        }
+                        Ok(json!({"Error": msg}))
+                    }
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: mustFromYaml: {e}")
+                    }
+                    Err(e) => Ok(json!({"Error": e.to_string()})),
+                }
             }
             // Piped value is the last argument (#72):
             // `{{ .Values.foo | print | quote }}`.
@@ -795,10 +847,7 @@ impl Renderer {
                 .unwrap_or(Value::Null)),
             "join" => {
                 let separator = value_to_string(&arg(0));
-                let items: Vec<String> = last
-                    .as_array()
-                    .map(|a| a.iter().map(value_to_string).collect())
-                    .unwrap_or_default();
+                let items: Vec<String> = str_slice(&last);
                 let estimated = items
                     .iter()
                     .map(|s| s.len())
@@ -830,7 +879,7 @@ impl Renderer {
             "append" | "mustAppend" | "push" | "mustPush" => {
                 // Both `append $list $item` (sprig order, item may
                 // be piped) and `$list | append $item`.
-                let (list, item) = if piped.is_some() && last.is_array() {
+                let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
                     (last.clone(), arg(0))
                 } else if piped.is_some() {
                     (arg(0), last.clone())
@@ -893,15 +942,16 @@ impl Renderer {
             "omit" | "pick" => {
                 // `omit $dict "a"` and `$dict | omit "a"` (and the
                 // sprig pipeline form where a key is piped in).
-                let (dict, keys): (Value, Vec<Value>) = if piped.is_some() && last.is_object() {
-                    (last.clone(), args.to_vec())
-                } else if piped.is_some() {
-                    let mut keys = args.get(1..).unwrap_or(&[]).to_vec();
-                    keys.push(last.clone());
-                    (arg(0), keys)
-                } else {
-                    (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
-                };
+                let (dict, keys): (Value, Vec<Value>) =
+                    if piped.is_some() && last.is_object() && !arg(0).is_object() {
+                        (last.clone(), args.to_vec())
+                    } else if piped.is_some() {
+                        let mut keys = args.get(1..).unwrap_or(&[]).to_vec();
+                        keys.push(last.clone());
+                        (arg(0), keys)
+                    } else {
+                        (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
+                    };
                 if head == "omit" {
                     let mut out = dict;
                     if let Some(obj) = out.as_object_mut() {
@@ -955,7 +1005,9 @@ impl Renderer {
                 Ok(if found { cur } else { default.clone() })
             }
             "b64dec" => Ok(Value::String(
-                String::from_utf8_lossy(&b64_decode(&value_to_string(&last))).to_string(),
+                strict_b64_decode(&value_to_string(&last))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                    .unwrap_or_default(),
             )),
             "sha1sum" => Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes()))),
             "urlquery" => Ok(Value::String(
@@ -1170,6 +1222,87 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adversarial_piped_and_sprig_forms() {
+        let renderer = Renderer::new(&Chart::default());
+        let ctx = json!({"Values": {"x": 1}});
+        let r = |t: &str| renderer.render(t, &ctx).unwrap();
+        // Piped value is the last argument.
+        assert_eq!(r("{{ 3 | list 1 2 }}"), "[1 2 3]");
+        assert_eq!(r("{{ 3 | until }}"), "[0 1 2]");
+        assert_eq!(r("{{ 3 | seq }}"), "1 2 3");
+        assert_eq!(r("{{ 5 | randNumeric | len }}"), "5");
+        assert_eq!(r("{{ (list 1) | append (list 9) }}"), "[9 [1]]");
+        assert_eq!(r("{{ (list 1) | prepend (list 9) }}"), "[[1] 9]");
+        assert_eq!(r(r#"{{ "a" | get (dict "a" 7) }}"#), "7");
+        assert_eq!(r(r#"{{ "a" | hasKey (dict "a" 7) }}"#), "true");
+        assert_eq!(
+            r(r#"{{ "a" | omit (dict "a" 1 "b" 2) | toJson }}"#),
+            r#"{"b":2}"#
+        );
+        // Sprig plural one many count; quote stringifies first.
+        assert_eq!(r(r#"{{ plural "one" "many" 1 }}"#), "one");
+        assert_eq!(r(r#"{{ 2 | plural "one" "many" }}"#), "many");
+        assert_eq!(r(r#"{{ quote 1 true "x" }}"#), r#""1" "true" "x""#);
+        // Scalar strslice, string numerics, word wrapWith.
+        assert_eq!(r(r#"{{ join "-" "solo" }}"#), "solo");
+        assert_eq!(r(r#"{{ sortAlpha "solo" }}"#), "[solo]");
+        assert_eq!(r(r#"{{ "1.5" | floor }}"#), "1");
+        assert_eq!(
+            r(r#"{{ wrapWith 5 "|" "hello world foo" }}"#),
+            "hello|world|foo"
+        );
+        // Go action printing for composites.
+        assert_eq!(r(r#"{{ dict "a" 1 }}"#), "map[a:1]");
+        assert_eq!(r(r#"{{ list 1 "x" }}"#), "[1 x]");
+        // Helm fromYaml/fromJson Error-key shape.
+        assert_eq!(r(r#"{{ fromYaml "- a" | keys }}"#), "[Error]");
+        assert_eq!(r(r#"{{ fromJson "[1]" | keys }}"#), "[Error]");
+        assert_eq!(r(r#"{{ fromJsonArray "{}" | len }}"#), "1");
+        assert_eq!(r(r#"{{ fromYaml "a: 1" | toJson }}"#), r#"{"a":1}"#);
+        // Invalid base64/base32 decode to "" (sprig), not partial.
+        assert_eq!(r(r#"{{ b64dec "!!!aGVsbG8=" }}"#), "");
+        assert_eq!(r(r#"{{ b64dec "aGVsbG8" }}"#), "");
+        assert_eq!(r(r#"{{ b64dec "aGVsbG8=" }}"#), "hello");
+        assert_eq!(r(r#"{{ b32dec "!!!" }}"#), "");
+        // path.Dir cleans; urlParse query without path.
+        assert_eq!(r(r#"{{ dir "a/../b" }}"#), ".");
+        assert_eq!(
+            r(r#"{{ urlParse "http://h?q=1" | toJson }}"#),
+            r#"{"fragment":"","host":"h","hostname":"h","opaque":"","path":"","port":"","query":"q=1","scheme":"http","userinfo":""}"#
+        );
+        assert_eq!(
+            r(r#"{{ urlParse "foo/bar?x=1" | toJson }}"#),
+            r#"{"fragment":"","host":"","hostname":"","opaque":"","path":"foo/bar","port":"","query":"x=1","scheme":"","userinfo":""}"#
+        );
+        assert_eq!(
+            r(r#"{{ dict "scheme" "https" "host" "h" "userinfo" "u:p" "path" "/x" | urlJoin }}"#),
+            "https://u:p@h/x"
+        );
+        // durationRound truncates to the most significant unit.
+        assert_eq!(r(r#"{{ durationRound "2h45m" }}"#), "2h");
+        assert_eq!(r(r#"{{ durationRound "45m" }}"#), "45m");
+        assert_eq!(r(r#"{{ durationRound "90s" }}"#), "1m");
+        assert_eq!(r(r#"{{ durationRound "9600h" }}"#), "1y");
+        // Bare words and field calls are errors, not strings/values.
+        assert!(renderer.render("{{ upper foo }}", &ctx).is_err());
+        assert!(renderer.render(r#"{{ dict a 1 }}"#, &ctx).is_err());
+        assert!(renderer.render(r#"{{ .Values.x "arg" }}"#, &ctx).is_err());
+        assert!(renderer.render("{{ }}", &ctx).is_err());
+        assert!(renderer.render("{{ .Values.x", &ctx).is_err());
+        // Assignment forms in range/if.
+        assert_eq!(
+            r("{{- $v := 0 }}{{- range $v = list 1 2 }}{{ $v }}{{ end }}-{{ $v }}"),
+            "12-2"
+        );
+        assert_eq!(r("{{- $x := 0 }}{{- if $x = 5 }}{{ $x }}{{ end }}"), "5");
+        assert!(
+            renderer
+                .render("{{ range $v = list 1 }}{{ end }}", &ctx)
+                .is_err()
+        );
+    }
 
     #[test]
     fn eval_call_dispatches_sprig() {

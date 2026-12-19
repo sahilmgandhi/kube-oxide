@@ -51,15 +51,7 @@ pub(crate) async fn apply_mutation_to(
     let result: Result<String> = async {
         match &mutation {
             Mutation::Restart => {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let patch = serde_json::json!({
-                    "spec": {"template": {"metadata": {"annotations": {
-                        "kubectl.kubernetes.io/restartedAt": stamp.to_string()
-                    }}}}
-                });
+                let patch = restart_patch();
                 client
                     .merge_patch(&app.def.gvr, ns_opt, &name, patch)
                     .await?;
@@ -404,12 +396,7 @@ pub(crate) async fn run_plugin(
     }
     // Foreground: suspend TUI, run attached, resume.
     disable_raw_mode()?;
-    let _ = execute!(
-        terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste,
-        crossterm::event::DisableMouseCapture
-    );
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    leave_screen(terminal)?;
     let status = tokio::process::Command::new(&command)
         .args(&args)
         .env_remove("KUBE_OXIDE_TOKEN")

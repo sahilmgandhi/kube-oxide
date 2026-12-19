@@ -7,7 +7,7 @@
 //! With both or neither, rustls 0.23 cannot pick a process-default
 //! provider and panics at the first TLS connection.
 //!
-//! Every binary entry point calls [`install_crypto_provider`] before
+//! Every tool entry point calls [`install_crypto_provider`] before
 //! doing anything else. In a `fips` build that installs the aws-lc-rs
 //! provider explicitly and refuses to start unless it reports FIPS
 //! mode, instead of trusting crate-feature wiring alone. See

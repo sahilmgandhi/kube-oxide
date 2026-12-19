@@ -36,6 +36,25 @@ pub(crate) fn collect_defines(nodes: &[Node], defines: &mut BTreeMap<String, Rc<
     }
 }
 
+/// Split `$v = expr` / `$i, $v = expr` (assignment, not `==` or
+/// `:=`): the left side must be only variable names and commas.
+pub(crate) fn split_assignment(expr: &str) -> Option<(&str, &str)> {
+    let (vars, rest) = expr.split_once('=')?;
+    if rest.starts_with('=') || vars.ends_with(':') {
+        return None;
+    }
+    let vars = vars.trim();
+    if vars.is_empty()
+        || !vars
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | ',' | ' ' | '\t'))
+        || !vars.starts_with('$')
+    {
+        return None;
+    }
+    Some((vars, rest))
+}
+
 impl Renderer {
     #[cfg(test)]
     pub fn new(chart: &Chart) -> Self {
@@ -282,6 +301,9 @@ impl Renderer {
                         .insert(name.clone(), Rc::new(body.clone()));
                 }
                 Node::Action(action) => {
+                    if action.trim().is_empty() {
+                        bail!("error: missing value for action");
+                    }
                     if action == "break" {
                         FLOW.with(|f| f.set(1));
                         return Ok(());
@@ -317,7 +339,12 @@ impl Renderer {
                         }
                     }
                     let value = self.eval(action, ctx, root)?;
-                    let rendered = value_to_string(&value);
+                    // Helm strips Go's "<no value>" for missing
+                    // keys; maps/slices print Go-style map[k:v]/[a b].
+                    let rendered = match &value {
+                        Value::Array(_) | Value::Object(_) => go_value_string(&value),
+                        other => value_to_string(other),
+                    };
                     budget_charge((rendered.len() / 64) as u64)?;
                     out.push_str(&rendered);
                 }
@@ -341,15 +368,37 @@ impl Renderer {
                     result?;
                 }
                 Node::Range { expr, body, els } => {
-                    let (range_vars, range_expr) = match expr.split_once(":=") {
-                        Some((vars, rest)) => (
-                            vars.split(',')
-                                .map(|v| v.trim().to_string())
-                                .collect::<Vec<_>>(),
-                            rest.trim().to_string(),
-                        ),
-                        None => (Vec::new(), expr.clone()),
-                    };
+                    // `range $v := ...` declares; `range $v = ...`
+                    // assigns to an already-declared variable (the
+                    // value survives the range, as in Go).
+                    let (range_vars, range_expr, range_assign) =
+                        if let Some((vars, rest)) = expr.split_once(":=") {
+                            (
+                                vars.split(',')
+                                    .map(|v| v.trim().to_string())
+                                    .collect::<Vec<_>>(),
+                                rest.trim().to_string(),
+                                false,
+                            )
+                        } else if let Some((vars, rest)) = split_assignment(expr) {
+                            (
+                                vars.split(',')
+                                    .map(|v| v.trim().to_string())
+                                    .collect::<Vec<_>>(),
+                                rest.trim().to_string(),
+                                true,
+                            )
+                        } else {
+                            (Vec::new(), expr.clone(), false)
+                        };
+                    if range_vars.len() > 2 || range_vars.iter().any(|v| !valid_var_name(v)) {
+                        bail!("error: invalid range variables {range_vars:?}");
+                    }
+                    if range_assign {
+                        for var in &range_vars {
+                            check_defined_var(var)?;
+                        }
+                    }
                     let value = self.eval(&range_expr, ctx, root)?;
                     // Item storage: $list[i] / $.Values.items[i] /
                     // $map.key, so set $item / set . propagates.
@@ -445,19 +494,24 @@ impl Renderer {
                             .and_then(|abs| read_path(abs))
                             .unwrap_or_else(|| item.clone());
                         begin_scope();
+                        let bind = |var: &str, value: Value| {
+                            break_var_aliases(var);
+                            if range_assign {
+                                set_var(var, value);
+                            } else {
+                                declare_var(var, value);
+                            }
+                        };
                         if range_vars.len() == 2 {
-                            break_var_aliases(&range_vars[0]);
-                            declare_var(&range_vars[0], key.clone());
-                            break_var_aliases(&range_vars[1]);
-                            declare_var(&range_vars[1], item.clone());
+                            bind(&range_vars[0], key.clone());
+                            bind(&range_vars[1], item.clone());
                             if let Some(abs) = item_abs {
                                 register_alias(&range_vars[1], abs);
                             }
                         } else if range_vars.len() == 1 {
                             // Go templates: one variable is the element
                             // value, not the index/key (#72).
-                            break_var_aliases(&range_vars[0]);
-                            declare_var(&range_vars[0], item.clone());
+                            bind(&range_vars[0], item.clone());
                             if let Some(abs) = item_abs {
                                 register_alias(&range_vars[0], abs);
                             }
@@ -517,6 +571,15 @@ impl Renderer {
             if var.starts_with('$') && !var.contains(char::is_whitespace) {
                 let value = self.eval(rest.trim(), ctx, root)?;
                 assign_var(var, rest.trim(), value.clone(), true);
+                return Ok(value);
+            }
+        }
+        if let Some((var, rest)) = split_assignment(expr) {
+            let var = var.trim();
+            if valid_var_name(var) {
+                check_defined_var(var)?;
+                let value = self.eval(rest.trim(), ctx, root)?;
+                assign_var(var, rest.trim(), value.clone(), false);
                 return Ok(value);
             }
         }
@@ -680,7 +743,10 @@ impl Renderer {
             "nil" => Ok(Value::Null),
             "dict" => Ok(json!({})),
             "list" | "tuple" => Ok(json!([])),
-            _ => Ok(Value::String(atom.to_string())),
+            // A bare word argument is not a string literal in Go
+            // templates: `upper foo` / `dict a 1` are parse errors,
+            // and silently stringifying hides chart typos.
+            _ => bail!("error: function \"{atom}\" not defined"),
         }
     }
 }

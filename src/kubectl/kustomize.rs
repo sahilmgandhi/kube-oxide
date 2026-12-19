@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::kustomize — split from the former monolithic kubectl.rs.
+//! `kustomize` build (patches, generators, replacements,
+//! components) and `create` workload generators.
 
 use super::*;
 

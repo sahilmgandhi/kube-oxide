@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Application state and key handling. Pure-ish: keys in, `Action` out;
-//! main.rs performs the async work (loads, deletes, logs, edit).
+//! `crate::tui` performs the async work (loads, deletes, logs, edit).
+
+/// Status shown when a confirmed action's target row changed
+/// between prompt and confirmation; the action is dropped.
+pub(crate) const SELECTION_CHANGED: &str = "cancelled: selection changed";
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;

@@ -373,15 +373,7 @@ pub(crate) async fn action_workload_restart(
                 return Ok(false);
             }
         };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let patch = serde_json::json!({
-            "spec": {"template": {"metadata": {"annotations": {
-                "kubectl.kubernetes.io/restartedAt": stamp.to_string()
-            }}}}
-        });
+        let patch = restart_patch();
         match client
             .merge_patch(&gvr, Some(&namespace), &name, patch)
             .await

@@ -1,10 +1,12 @@
 # kubectl-oxide
 
 `kubectl-oxide` (`ko-ctl`) is a Rust port of kubectl. The full command surface works:
-get/describe/explain/top/events/auth, create/apply (client-side
-three-way and server-side)/delete/patch/scale/rollout/set/expose/
-run/autoscale/wait/diff/edit, logs/exec/attach/port-forward/cp/
-debug/proxy, cordon/drain/taint, config, completion, kustomize
+get/describe/explain/top/events/auth/api-resources/api-versions/
+cluster-info/version, create/apply (client-side three-way and
+server-side)/delete/edit/patch/replace/scale/rollout/set/expose/run/
+autoscale/wait/diff/label/annotate, logs/exec/attach/port-forward/cp/
+debug/proxy, cordon/uncordon/drain/taint/certificate, config,
+completion, alpha, kustomize
 (patches, generators, replacements, components).
 Known gaps are listed in the [README](../README.md).
 It is differential-tested against real kubectl on a real apiserver.
@@ -26,8 +28,6 @@ these as indicative, not current.
 | `get po -A` EKS (61 pods) | 680.2 ms | **666.5 ms** |
 | `get -o json` 10k pods | 493.5 ms | **150.7 ms** |
 | `kustomize` 50 resources | 45.4 ms | **9.0 ms** |
-
-
 
 Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.

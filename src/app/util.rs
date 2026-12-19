@@ -10,19 +10,54 @@ pub fn jsonpath_cell(obj: &Value, expr: &str) -> String {
     let mut rest = expr.trim().trim_start_matches('$');
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('.') {
-            let end = r.find(['.', '[']).unwrap_or(r.len());
-            let key = &r[..end];
+            // `\.` is an escaped dot inside a key (annotation
+            // names like kubectl\.kubernetes\.io/...).
+            let mut key = String::new();
+            let mut chars = r.char_indices().peekable();
+            let mut end = r.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some((_, escaped)) => key.push(escaped),
+                        None => key.push('\\'),
+                    },
+                    '.' | '[' => {
+                        end = i;
+                        break;
+                    }
+                    _ => key.push(c),
+                }
+            }
             if key.is_empty() {
                 return String::new();
             }
-            match cur.get(key) {
+            match cur.get(&key) {
                 Some(v) => cur = v,
                 None => return String::new(),
             }
             rest = &r[end..];
         } else if let Some(r) = rest.strip_prefix('[') {
-            let Some(end) = r.find(']') else {
-                return String::new();
+            // Quoted keys may contain ']': ['a]b'].
+            let end = {
+                let bytes = r.as_bytes();
+                let mut quote: Option<u8> = None;
+                let mut found = None;
+                for (i, b) in bytes.iter().enumerate() {
+                    match quote {
+                        Some(q) if *b == q => quote = None,
+                        Some(_) => {}
+                        None if *b == b'\'' || *b == b'"' => quote = Some(*b),
+                        None if *b == b']' => {
+                            found = Some(i);
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                match found {
+                    Some(end) => end,
+                    None => return String::new(),
+                }
             };
             let inner = r[..end].trim().trim_matches(|c| c == '\'' || c == '"');
             match inner.parse::<usize>() {
@@ -193,7 +228,7 @@ pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
                     for container in containers {
                         let name = container.get("name").and_then(Value::as_str).unwrap_or("");
                         let image = container.get("image").and_then(Value::as_str).unwrap_or("");
-                        if image.ends_with(":latest") || !image.contains(':') {
+                        if !crate::agent::image_pinned(image) {
                             push(
                                 obj,
                                 "WARN",

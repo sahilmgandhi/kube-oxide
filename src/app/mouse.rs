@@ -220,7 +220,7 @@ impl App {
                 if let Some(target) = target
                     && self.target_key().as_deref() != Some(target.as_str())
                 {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     return Action::None;
                 }
                 let parsed = match input.split_once(':') {

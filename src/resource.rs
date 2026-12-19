@@ -1295,17 +1295,29 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
         let matched = matches_filter(obj, &f[bangs..]);
         return if bangs % 2 == 1 { !matched } else { matched };
     }
-    let f = f.strip_prefix("-l ").unwrap_or(f).trim();
-    if let Some((key, val)) = f.split_once('=')
-        && !key.contains(' ')
-        && !key.contains(':')
-    {
-        return crate::types::KubeObject::parse(obj)
-            .metadata
-            .labels
-            .get(key.trim())
-            .copied()
-            == Some(val.trim());
+    let label_selector = f.starts_with("-l ") || f.starts_with("-l=");
+    let f = f
+        .strip_prefix("-l ")
+        .or_else(|| f.strip_prefix("-l="))
+        .unwrap_or(f)
+        .trim();
+    // Label-selector forms: k=v, k!=v, k==v, k in (a,b),
+    // k notin (a), and comma-AND of those. A plain substring
+    // filter has no selector operators.
+    let selector_form = label_selector
+        || f.contains("!=")
+        || f.contains("==")
+        || f.contains(" in (")
+        || f.contains(" in(")
+        || f.contains(" notin (")
+        || f.contains(" notin(")
+        || (f.contains('=') && !f.contains(':') && !f.contains(' '));
+    if selector_form {
+        let labels = obj
+            .pointer("/metadata/labels")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        return crate::kubectl::selector_matches(f, &labels);
     }
     let mut haystacks = vec![obj_name(obj).to_string(), obj_namespace(obj).to_string()];
     for (k, v) in crate::types::KubeObject::parse(obj).metadata.labels {
@@ -1367,6 +1379,22 @@ pub fn encode_segment(segment: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn filter_label_selector_forms() {
+        let obj = json!({"metadata": {"name": "web-1", "namespace": "default",
+            "labels": {"app": "web", "tier": "front"}}});
+        assert!(matches_filter(&obj, "app=web"));
+        assert!(matches_filter(&obj, "app!=db"));
+        assert!(!matches_filter(&obj, "app!=web"));
+        assert!(matches_filter(&obj, "app in (web,api)"));
+        assert!(matches_filter(&obj, "app notin (api)"));
+        assert!(matches_filter(&obj, "app=web,tier=front"));
+        assert!(!matches_filter(&obj, "app=web,tier=back"));
+        assert!(matches_filter(&obj, "-l app=web"));
+        assert!(matches_filter(&obj, "web"));
+        assert!(!matches_filter(&obj, "!app=web"));
+    }
 
     #[test]
     fn encode_segment_blocks_path_and_query_injection() {

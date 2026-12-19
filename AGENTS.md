@@ -41,7 +41,9 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 - `src/resource.rs` — resource registry (GVRs, aliases, columns), the
   generic engine behind every table view.
 - `src/client.rs` — dynamic JSON client over kube-rs (works for CRDs).
-- `src/app.rs` — TUI state machine: keys in, actions out.
+- `src/app.rs` + `src/app/` — TUI state machine: keys in, actions out.
+- `src/tui.rs` + `src/tui/` — TUI event loop and async actions
+  (load/mutate/special/tools/support/agent).
 - `src/ui.rs` — ratatui rendering, k9s-style layout.
 - `src/config.rs` — reads k9s config/aliases/skins so existing setups
   carry over.
@@ -50,9 +52,17 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 - `src/agent.rs` — agent surface: structured CLI subcommands + MCP
   stdio server (`k9s-oxide mcp`), read-only unless `--write`.
 - `src/kubectl/` — kubectl-oxide command surface (`mod.rs` dispatch +
-  opts/helpers/get/write/debug/cluster/config/kustomize/describe/
+  typed/opts/helpers/get/write/debug/cluster/config/kustomize/describe/
   tools/conform/helm_cmd/krew_cmd submodules), extra tools, and the
   helm/krew command implementations.
-- `src/helm.rs` — Helm chart loading and Go-template/Sprig subset.
+- `src/helm.rs` + `src/helm/` — Helm chart loading, Go-template/Sprig
+  subset, and OCI pulls.
+- `src/types.rs` — typed projections of cluster/config/chart objects.
+- `src/util.rs`, `src/fsutil.rs`, `src/http_client.rs`, `src/yaml.rs`,
+  `src/crypto.rs`, `src/describe.rs` — shared helpers (base64/quantity/
+  dates, private files, in-process HTTPS, YAML, TLS provider, describe
+  formatting).
+- `src/krew.rs` — krew-oxide entry point (implementation in
+  `src/kubectl/krew_cmd*`).
 - `src/main.rs` + `src/multicall.rs` — single `kube-oxide` multicall binary,
   dispatched by argv[0] symlink name or `kube-oxide <tool>` selector.

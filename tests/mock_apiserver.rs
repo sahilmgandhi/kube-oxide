@@ -3,8 +3,8 @@
 //!
 //! No cluster, Docker, or kind needed: a tiny HTTP server speaks just
 //! enough of the apiserver API (list/get/delete/logs/version/discovery)
-//! to exercise the real kube-rs client stack end to end. Real-cluster
-//! tests with kind are tracked in PARITY.md.
+//! to exercise the real kube-rs client stack end to end. Known
+//! gaps (including real-cluster coverage) are listed in the README.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

@@ -1,8 +1,9 @@
 # Security Policy
 
-kube-oxide ports k9s, kubectl, Helm, and Krew to Rust
-(`k9s-oxide`, `kubectl-oxide`, `helm-oxide`, `krew-oxide`).
-They talk to your Kubernetes API server with your
+kube-oxide ports k9s, kubectl, Helm, and Krew to Rust in one
+binary (`k9s-oxide`, `kubectl-oxide`, `helm-oxide`, and
+`krew-oxide` are symlink names for it). It talks to your
+Kubernetes API server with your
 kubeconfig credentials and can change cluster resources (delete,
 scale, edit, exec, port-forward) when you ask them to. In the TUI,
 `--readonly` turns all of that off (enforced at action dispatch,
@@ -69,7 +70,7 @@ FIPS feature (AWS-LC FIPS 140-3 validated module):
 `ring` and `fips` are mutually exclusive: enabling both (or
 neither) is a compile-time error, so `--features fips` without
 `--no-default-features`, and `--all-features`, do not build.
-At startup every binary installs the aws-lc-rs provider as the
+At startup the binary installs the aws-lc-rs provider as the
 rustls process default and refuses to start unless it reports
 FIPS mode. `scripts/pre-release.sh` compile-checks this variant.
 
@@ -121,7 +122,7 @@ use in regulated environments.
 
 ## Signed macOS releases
 
-`scripts/release.sh` codesigns macOS binaries when
+`scripts/release.sh` codesigns the macOS binary when
 `APPLE_SIGNING_IDENTITY` is set (Developer ID Application
 certificate), with hardened runtime and timestamp. Set
 `NOTARY_PROFILE` (a `notarytool` keychain profile) or

@@ -592,8 +592,27 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", local)).await?;
             let bound = listener.local_addr()?.port();
             println!("Forwarding from 127.0.0.1:{bound} -> {remote}");
+            let mut accept_failures = 0u32;
             loop {
-                let (mut socket, _) = listener.accept().await?;
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(accepted) => {
+                        accept_failures = 0;
+                        accepted
+                    }
+                    Err(e) => {
+                        accept_failures += 1;
+                        match accept_retry_backoff(&e, accept_failures) {
+                            Some(backoff) => {
+                                if accept_failures == 1 || accept_failures.is_power_of_two() {
+                                    eprintln!("port-forward accept failed ({e}); retrying");
+                                }
+                                tokio::time::sleep(backoff).await;
+                                continue;
+                            }
+                            None => return Err(e.into()),
+                        }
+                    }
+                };
                 let client = client.clone();
                 let ns = ns.clone();
                 let pod = pod.clone();
@@ -1371,6 +1390,61 @@ fn proxy_try_acquire(
     semaphore.clone().try_acquire_owned().ok()
 }
 
+/// Backoff before retrying `accept()` after a transient error,
+/// or `None` for a fatal listener error. A client that aborts
+/// before accept, or fd/memory exhaustion (EMFILE/ENFILE/
+/// ENOBUFS/ENOMEM) while existing connections drain, must not
+/// kill a long-lived `kubectl proxy` (or port-forward); the
+/// listener itself is still valid. Backoff grows with
+/// consecutive failures and is capped, so a persistent error
+/// neither busy-loops nor wedges the proxy for long.
+fn accept_retry_backoff(
+    err: &std::io::Error,
+    consecutive_failures: u32,
+) -> Option<std::time::Duration> {
+    use std::io::ErrorKind;
+    #[cfg(unix)]
+    let resource_exhausted = matches!(
+        err.raw_os_error(),
+        // EMFILE, ENFILE, ENOMEM; ENOBUFS differs by OS.
+        Some(24 | 23 | 12)
+    ) || {
+        #[cfg(target_os = "linux")]
+        {
+            err.raw_os_error() == Some(105) // ENOBUFS
+        }
+        #[cfg(target_os = "macos")]
+        {
+            err.raw_os_error() == Some(55) // ENOBUFS
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    };
+    #[cfg(not(unix))]
+    let resource_exhausted = false;
+    let base_ms: u64 = if resource_exhausted {
+        50
+    } else {
+        match err.kind() {
+            ErrorKind::Interrupted => 0,
+            ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            // accept(2) EPERM: firewall forbade this one
+            // connection, not the listener.
+            | ErrorKind::PermissionDenied => 10,
+            _ => return None,
+        }
+    };
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    Some(std::time::Duration::from_millis(
+        (base_ms << shift).min(5_000),
+    ))
+}
+
 fn proxy_response(status: u16, payload: &str) -> String {
     let reason = match status {
         200 => "OK",
@@ -1431,8 +1505,30 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
         crate::ui::clean_text(&address)
     );
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
+    let mut accept_failures = 0u32;
     loop {
-        let (mut socket, _) = listener.accept().await?;
+        // Transient accept errors (aborted connection, EMFILE
+        // while connections drain) back off and keep serving;
+        // only a fatal listener error exits the proxy.
+        let (mut socket, _) = match listener.accept().await {
+            Ok(accepted) => {
+                accept_failures = 0;
+                accepted
+            }
+            Err(e) => {
+                accept_failures += 1;
+                match accept_retry_backoff(&e, accept_failures) {
+                    Some(backoff) => {
+                        if accept_failures == 1 || accept_failures.is_power_of_two() {
+                            eprintln!("proxy accept failed ({e}); retrying");
+                        }
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    None => return Err(e.into()),
+                }
+            }
+        };
         let Some(permit) = proxy_try_acquire(&connections) else {
             // At capacity: refuse fast (503) rather than spawning
             // an unbounded task or leaving the client hanging.
@@ -1622,6 +1718,54 @@ mod tests {
         assert!(response.contains("Retry-After: 1"), "{response}");
         assert!(response.ends_with("{\"error\":\"full\"}"), "{response}");
         assert!(proxy_response(504, "{}").starts_with("HTTP/1.1 504 Gateway Timeout"));
+    }
+
+    #[test]
+    fn proxy_accept_transient_errors_backoff_not_exit() {
+        use std::io::ErrorKind;
+        // A single aborted/reset/interrupted accept, or fd
+        // exhaustion (EMFILE/ENFILE) while connections drain,
+        // must not kill the proxy: back off and keep accepting.
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            // Linux accept(2) EPERM: firewall forbade this one
+            // connection, not the listener.
+            ErrorKind::PermissionDenied,
+        ] {
+            let err = std::io::Error::from(kind);
+            assert!(
+                accept_retry_backoff(&err, 1).is_some(),
+                "{kind:?} should be transient"
+            );
+        }
+        #[cfg(unix)]
+        // EMFILE, ENFILE, ENOMEM (same values on Linux/macOS).
+        for errno in [24, 23, 12] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            let first = accept_retry_backoff(&err, 1).expect("resource exhaustion is transient");
+            let later = accept_retry_backoff(&err, 20).expect("still transient");
+            assert!(later >= first, "backoff must not shrink");
+            assert!(
+                later <= std::time::Duration::from_secs(5),
+                "backoff must be capped, got {later:?}"
+            );
+        }
+        // Genuinely fatal listener errors still exit.
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::AddrInUse,
+            ErrorKind::NotConnected,
+        ] {
+            let err = std::io::Error::from(kind);
+            assert!(
+                accept_retry_backoff(&err, 1).is_none(),
+                "{kind:?} should be fatal"
+            );
+        }
     }
 
     #[test]

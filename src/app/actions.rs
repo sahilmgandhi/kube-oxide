@@ -218,7 +218,7 @@ impl App {
                     self.target_key().unwrap_or_default()
                 };
                 if current != target {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     Action::None
                 } else if bulk {
                     Action::BulkDelete
@@ -254,7 +254,7 @@ impl App {
                     .get(idx)
                     .map(|p| (p.name.clone(), p.command.clone(), p.args.clone()));
                 if self.target_key().unwrap_or_default() != target {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     Action::None
                 } else if current.as_ref() != Some(&plugin) {
                     self.status = "cancelled: plugin changed".into();
@@ -438,7 +438,7 @@ impl App {
                 if let Some(target) = target
                     && self.target_key().as_deref() != Some(target.as_str())
                 {
-                    self.status = "cancelled: selection changed".into();
+                    self.status = SELECTION_CHANGED.into();
                     return Action::None;
                 }
                 return match purpose {

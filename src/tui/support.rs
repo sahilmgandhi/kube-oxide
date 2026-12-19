@@ -6,40 +6,7 @@ use super::*;
 /// OSC 52 clipboard copy (works over SSH, no external tools).
 pub(crate) fn copy_osc52(text: &str) {
     use std::io::Write;
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    // Cap clipboard payload: terminals/multiplexers reject or
-    // choke on multi-MB OSC 52 sequences.
-    let text = if text.len() > 512 * 1024 {
-        let mut end = 512 * 1024;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
-    } else {
-        text
-    };
-    let bytes = text.as_bytes();
-    let mut encoded = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0] as u32,
-            *chunk.get(1).unwrap_or(&0) as u32,
-            *chunk.get(2).unwrap_or(&0) as u32,
-        ];
-        let acc = (b[0] << 16) | (b[1] << 8) | b[2];
-        encoded.push(TABLE[(acc >> 18) as usize & 63] as char);
-        encoded.push(TABLE[(acc >> 12) as usize & 63] as char);
-        encoded.push(if chunk.len() > 1 {
-            TABLE[(acc >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        encoded.push(if chunk.len() > 2 {
-            TABLE[acc as usize & 63] as char
-        } else {
-            '='
-        });
-    }
+    let encoded = crate::util::base64_encode(text.as_bytes());
     let mut out = std::io::stdout();
     // Inside tmux/screen, wrap in DCS passthrough so the sequence
     // reaches the outer terminal even when the multiplexer isn't
@@ -56,6 +23,29 @@ pub(crate) fn copy_osc52(text: &str) {
         let _ = write!(out, "\x1b]52;c;{encoded}\x07");
     }
     let _ = out.flush();
+}
+
+/// Suspend the TUI screen for a foreground program (editor,
+/// shell, plugin): drop bracketed paste/mouse, leave the
+/// alternate screen. Raw mode is the caller's choice.
+pub(crate) fn leave_screen(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture
+    );
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    Ok(())
+}
+
+/// Rollout-restart merge patch (kubectl's restartedAt annotation).
+pub(crate) fn restart_patch() -> serde_json::Value {
+    serde_json::json!({
+        "spec": {"template": {"metadata": {"annotations": {
+            "kubectl.kubernetes.io/restartedAt":
+                crate::resource::now_unix().to_string()
+        }}}}
+    })
 }
 
 /// Run a local command (background plugin, image scan) capturing

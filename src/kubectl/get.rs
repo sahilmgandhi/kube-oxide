@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::get — split from the former monolithic kubectl.rs.
+//! Read commands: get/describe/top/events/explain/auth and
+//! api-resources/api-versions/cluster-info/version.
 
 use super::*;
 
@@ -962,18 +963,7 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
                 "apiVersion": "authorization.k8s.io/v1",
                 "kind": "SelfSubjectAccessReview",
                 "spec": {"resourceAttributes": {
-                    "namespace": if def.namespaced && !opts.all_namespaces {
-                        opts.namespace
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                if client.default_namespace.is_empty() {
-                                    "default"
-                                } else {
-                                    &client.default_namespace
-                                }
-                            })
-                    } else { "" },
+                    "namespace": scope_ns(opts, &client, &def).unwrap_or(""),
                     "verb": verb,
                     "group": def.gvr.group,
                     "resource": def.gvr.resource,

@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::cli::Cli;
 use crate::resource::{Gvr, encode_segment};
 
-/// Consistent User-Agent for audit-log attribution across all binaries.
+/// Consistent User-Agent for audit-log attribution across all tools.
 pub fn user_agent() -> String {
     format!(
         "kube-oxide/{} ({}/{})",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Private temporary files/dirs (#65): unpredictable names, created
+//! Filesystem helpers: capped reads of plantable config/cache files,
+//! plus private temporary files/dirs (#65): unpredictable names, created
 //! with `create_new` semantics and 0o700/0o600 modes from the start,
 //! so secret-bearing YAML, chart archives, and screen dumps never sit
 //! in a predictable, world-readable /tmp path (symlink clobber /
@@ -9,6 +10,23 @@ use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Read a config/cache/index text file with a size cap: these
+/// files live in user-writable dirs and may be planted, symlinked,
+/// or simply huge; never read one whole without bound.
+pub(crate) fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
 
 pub(crate) fn random_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

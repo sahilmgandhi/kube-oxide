@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::describe — split from the former monolithic kubectl.rs.
+//! Per-kind `describe` renderers and the client-side apply
+//! three-way merge patch.
 
 use super::*;
 use crate::describe::{annotations_kv, condition_lines, container_lines, kv_lines, labels_kv};
@@ -10,6 +11,19 @@ mod workloads;
 pub(crate) use resources::*;
 #[allow(unused_imports)]
 pub(crate) use workloads::*;
+
+/// JSON-pointer field accessors for the per-kind describe
+/// renderers: missing/wrong-typed fields read as ""/0.
+pub(crate) fn ptr_string(obj: &Value, ptr: &str) -> String {
+    obj.pointer(ptr)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(crate) fn ptr_i64(obj: &Value, ptr: &str) -> i64 {
+    obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0)
+}
 
 /// Client-side apply three-way merge patch, kubectl style:
 /// original = last-applied annotation, modified = new manifest,
@@ -123,8 +137,6 @@ pub fn describe_kubectl(def: &ResourceDef, obj: &Value) -> Vec<String> {
         _ => crate::describe::describe_lines(def, obj),
     }
 }
-
-// ---- Extra tools (stern/tree/capacity/ctx/ns/popeye/conform/kubecm) ----
 
 #[cfg(test)]
 mod tests {

@@ -9,11 +9,13 @@ in the same single `kube-oxide` binary as `helm-oxide` (`h-o`) and
 - `capacity` — requests/limits per node vs allocatable
 - `ctx` / `ns` — context and namespace switching
 - `popeye` — cluster lint (requests, probes, unpinned images)
-- `conform <files>` — manifest validation against the cluster's OpenAPI schema
+- `conform <files>` — manifest validation, offline by default;
+  `--live` validates against the cluster's OpenAPI schema
 - `kubecm merge <files...>` — merge kubeconfigs
 - `--color` — kubecolor-style status coloring on `get`
 - `helm` — template/lint/show/install/upgrade/uninstall/list/history/
-  status/get/rollback/repo/search/package; releases are Helm-compatible
+  status/get/rollback/repo/search/package/pull/create/dependency/test;
+  releases are Helm-compatible
   Secrets; repo charts render in testing (ingress-nginx, prometheus,
   grafana, cert-manager, argo-cd — diff against upstream Helm)
 - `krew` — update/search/info/list/install/uninstall/upgrade,

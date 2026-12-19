@@ -285,6 +285,20 @@ fn clean_inner(obj: &mut Value, show_secrets: bool, force_secret: bool, strip_ma
 /// into a collection request (`.../secrets/`, `DELETE .../pods/`
 /// is delete-collection); commas/`=` would inject extra field
 /// selector terms. Real k8s names are DNS subdomain/label shaped.
+/// Pinned = digest (`repo@sha256:...`) or a non-latest tag on
+/// the final path segment. A registry port (`localhost:5000/app`)
+/// is not a tag.
+pub(crate) fn image_pinned(image: &str) -> bool {
+    if image.contains('@') {
+        return true;
+    }
+    let last = image.rsplit('/').next().unwrap_or(image);
+    match last.rsplit_once(':') {
+        Some((_, tag)) => !tag.is_empty() && tag != "latest",
+        None => false,
+    }
+}
+
 fn validate_name(what: &str, value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 253
@@ -338,15 +352,13 @@ impl Agent {
             .client
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no cluster connection (use --demo or a kubeconfig)"))?;
-        match client.list(&def.gvr, ns).await {
-            Ok(items) => Ok(items),
-            // Cluster-scoped fallback for discovered CRDs guessed namespaced.
-            Err(e) if ns.is_some() => client
-                .list(&def.gvr, None)
-                .await
-                .map_err(|_| anyhow::anyhow!("list {}: {e}", def.gvr.resource)),
-            Err(e) => Err(anyhow::anyhow!("list {}: {e}", def.gvr.resource)),
-        }
+        // No cluster-scope fallback on error: a namespaced list
+        // that fails (RBAC, wrong scope for a CRD) must not
+        // silently widen to all namespaces.
+        client
+            .list(&def.gvr, ns)
+            .await
+            .map_err(|e| anyhow::anyhow!("list {}: {e}", def.gvr.resource))
     }
 
     /// Catalog of known resources + aliases, for agent discovery.
@@ -376,7 +388,7 @@ impl Agent {
     ) -> Result<Value> {
         validate_namespace(namespace)?;
         if let Some(filter) = filter {
-            validate_filter(filter).map_err(anyhow::Error::msg)?;
+            validate_filter(filter).map_err(invalid_params)?;
         }
         let def = self.resolve_def(resource)?;
         let mut items = self.list_objects(&def, namespace).await?;
@@ -419,10 +431,32 @@ impl Agent {
         }))
     }
 
+    /// Namespace for a single-object read: explicit, else the
+    /// context default for namespaced kinds (the tool schema
+    /// promises "omit for default namespace"; passing None to
+    /// the client built a cluster-scoped object path).
+    fn effective_ns(&self, def: &ResourceDef, namespace: Option<&str>) -> Option<String> {
+        if !def.namespaced {
+            return None;
+        }
+        Some(
+            namespace
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| match &self.client {
+                    Some(client) if !client.default_namespace.is_empty() => {
+                        client.default_namespace.clone()
+                    }
+                    _ => "default".to_string(),
+                }),
+        )
+    }
+
     pub async fn get(&self, resource: &str, namespace: Option<&str>, name: &str) -> Result<Value> {
         validate_namespace(namespace)?;
         validate_name("name", name)?;
         let def = self.resolve_def(resource)?;
+        let namespace = self.effective_ns(&def, namespace);
+        let namespace = namespace.as_deref();
         if self.demo {
             let items = self.list_objects(&def, namespace).await?;
             let found = items
@@ -437,8 +471,7 @@ impl Agent {
             .client
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
-        let ns = if def.namespaced { namespace } else { None };
-        let mut obj = client.get(&def.gvr, ns, name).await?;
+        let mut obj = client.get(&def.gvr, namespace, name).await?;
         clean_with(&mut obj, self.show_secrets, def.kind == "Secret");
         Ok(obj)
     }
@@ -451,6 +484,8 @@ impl Agent {
     ) -> Result<Value> {
         let def = self.resolve_def(resource)?;
         let obj = self.get(resource, namespace, name).await?;
+        let namespace = self.effective_ns(&def, namespace);
+        let namespace = namespace.as_deref();
         let lines = crate::describe::describe_lines(&def, &obj);
         // Related events, like kubectl describe.
         let mut events = Vec::new();
@@ -639,7 +674,7 @@ impl Agent {
                         "severity": "warn", "level": "WARN",
                     }));
                 };
-                if !image.contains(':') || image.ends_with(":latest") {
+                if !image_pinned(image) {
                     add("image unpinned or :latest");
                 }
                 if c.pointer("/resources/limits").is_none() {
@@ -1170,9 +1205,9 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
             continue;
         }
         let id = req.get("id").cloned();
-        let valid_id = id
-            .as_ref()
-            .is_none_or(|v| v.is_string() || v.is_number() || v.is_null());
+        let valid_id = id.as_ref().is_none_or(|v| {
+            v.is_string() || v.is_null() || v.as_i64().is_some() || v.as_u64().is_some()
+        });
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
             || method.is_empty()
@@ -1603,6 +1638,36 @@ mod tests {
             read_bounded_line(&mut reader, 100).await.unwrap(),
             Some(Err(LineError::TooLarge))
         );
+    }
+
+    #[tokio::test]
+    async fn get_defaults_to_default_namespace_and_image_pinning() {
+        let agent = demo_agent();
+        // Omitted namespace means the default namespace, not any
+        // namespace (demo pods live in default).
+        let got = agent
+            .get("pods", None, "web-7d9c4b6f8-abc12")
+            .await
+            .unwrap();
+        assert_eq!(got["metadata"]["namespace"], "default");
+        assert!(
+            agent
+                .get("pods", Some("prod"), "web-7d9c4b6f8-abc12")
+                .await
+                .is_err()
+        );
+        assert!(image_pinned("nginx:1.25"));
+        assert!(image_pinned("repo/app@sha256:abc"));
+        assert!(!image_pinned("localhost:5000/app"));
+        assert!(image_pinned("localhost:5000/app:1.0"));
+        assert!(!image_pinned("nginx:latest"));
+        assert!(!image_pinned("nginx"));
+        // A bad regex filter is invalid params, not a tool error.
+        let err = agent
+            .call_tool("list", &json!({"resource": "pods", "filter": "re:["}))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<InvalidParams>().is_some(), "{err:#}");
     }
 
     #[tokio::test]

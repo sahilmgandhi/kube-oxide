@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! kubectl::helpers — split from the former monolithic kubectl.rs.
+//! Shared kubectl helpers: namespace scope, selectors, jsonpath,
+//! table printing, and `--color` output.
 
 use super::*;
 
@@ -160,19 +161,9 @@ pub(crate) fn scope_ns<'a>(
     if !def.namespaced || opts.all_namespaces {
         None
     } else {
-        // An empty -n must never build `namespaces//...` paths.
-        Some(
-            opts.namespace
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    if client.default_namespace.is_empty() {
-                        "default"
-                    } else {
-                        &client.default_namespace
-                    }
-                }),
-        )
+        // An empty -n must never build `namespaces//...` paths:
+        // effective_namespace filters it out.
+        Some(effective_namespace(opts, client))
     }
 }
 
@@ -242,7 +233,7 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
                 && !prefix.contains('/')
                 && prefix
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c))
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c))
                 && prefix
                     .chars()
                     .next()
@@ -304,33 +295,38 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
 pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
     selector.split(',').all(|part| {
         let part = part.trim();
+        // Operators: !=, ==, = (value may itself contain '=').
         let (k, v, neg) = if let Some((k, v)) = part.split_once("!=") {
             (k, v, true)
+        } else if let Some((k, v)) = part.split_once("==") {
+            (k, v, false)
         } else if let Some((k, v)) = part.split_once('=') {
             (k, v, false)
         } else {
             return false; // malformed part matches nothing
         };
         // `metadata.name!=` would otherwise match every object in
-        // a delete; an extra `=` is malformed too.
-        if v.trim().is_empty() || v.contains('=') {
+        // a delete.
+        if v.trim().is_empty() {
             return false;
         }
-        let actual = match k.trim() {
-            "metadata.name" => obj_name(obj).to_string(),
-            "metadata.namespace" => obj_namespace(obj).to_string(),
-            "status.phase" => obj
-                .pointer("/status/phase")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
-            "spec.nodeName" => obj
-                .pointer("/spec/nodeName")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
+        let pointer = match k.trim() {
+            "metadata.name" => "/metadata/name",
+            "metadata.namespace" => "/metadata/namespace",
+            "status.phase" => "/status/phase",
+            "spec.nodeName" => "/spec/nodeName",
+            "spec.restartPolicy" => "/spec/restartPolicy",
+            "spec.serviceAccountName" => "/spec/serviceAccountName",
+            "status.hostIP" => "/status/hostIP",
+            "status.podIP" => "/status/podIP",
+            "status.qosClass" => "/status/qosClass",
             _ => return false, // unknown key matches nothing
         };
+        let actual = obj
+            .pointer(pointer)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         (actual == v.trim()) != neg
     })
 }
@@ -360,20 +356,43 @@ pub(crate) fn filter_objects(opts: &GlobalOpts, objects: Vec<Value>) -> Vec<Valu
 
 pub(crate) fn sort_objects(opts: &GlobalOpts, objects: &mut [Value]) {
     if let Some(sort_by) = &opts.sort_by {
-        let path = sort_by.trim_start_matches('.').replace('.', "/");
+        // `.metadata.creationTimestamp`, with `\.` for literal
+        // dots in a key; pointer segments escape ~ and /.
+        let mut segments: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = sort_by.trim().trim_start_matches('.').chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                '.' => segments.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        segments.push(cur);
+        let path = segments
+            .iter()
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| format!("/{}", seg.replace('~', "~0").replace('/', "~1")))
+            .collect::<String>();
         objects.sort_by(|a, b| {
-            let av = a
-                .pointer(&format!("/{path}"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let bv = b
-                .pointer(&format!("/{path}"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let av = a.pointer(&path).cloned().unwrap_or(Value::Null);
+            let bv = b.pointer(&path).cloned().unwrap_or(Value::Null);
             match (&av, &bv) {
                 (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
                 (Value::Null, _) => std::cmp::Ordering::Less,
                 (_, Value::Null) => std::cmp::Ordering::Greater,
+                // Numbers sort numerically (2 before 10), as
+                // kubectl --sort-by does for numeric fields.
+                (Value::Number(x), Value::Number(y)) => x
+                    .as_f64()
+                    .partial_cmp(&y.as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                (Value::String(x), Value::String(y)) => x.cmp(y),
+                (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
                 _ => av.to_string().cmp(&bv.to_string()),
             }
         });
@@ -499,6 +518,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     }
     fn eval_path(path: &str, value: &Value) -> Vec<Value> {
         // Split on unescaped dots outside brackets/quotes.
+        // `..` is recursive descent, kept as its own segment.
         let mut segments: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut chars = path.chars().peekable();
@@ -527,6 +547,13 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                     depth = depth.saturating_sub(1);
                     cur.push(c);
                 }
+                '.' if depth == 0 && quote.is_none() && chars.peek() == Some(&'.') => {
+                    chars.next();
+                    if !cur.is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    }
+                    segments.push("..".to_string());
+                }
                 '.' if depth == 0 && quote.is_none() => {
                     segments.push(std::mem::take(&mut cur));
                 }
@@ -534,8 +561,47 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
             }
         }
         segments.push(cur);
+        // Closing bracket respecting quoted keys: ['a]b'].
+        let bracket_close = |rest: &str| -> Option<usize> {
+            let mut quote: Option<u8> = None;
+            let mut depth = 0usize;
+            for (i, b) in rest.bytes().enumerate() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'\'' || b == b'"' => quote = Some(b),
+                    None if b == b'[' => depth += 1,
+                    None if b == b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None
+        };
         let mut current: Vec<Value> = vec![value.clone()];
         for segment in segments.iter().filter(|s| !s.is_empty()) {
+            if segment == ".." {
+                // Recursive descent: every node in the subtree,
+                // so the next segment matches at any depth.
+                fn walk(value: &Value, out: &mut Vec<Value>) {
+                    out.push(value.clone());
+                    match value {
+                        Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+                        Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+                        _ => {}
+                    }
+                }
+                let mut next = Vec::new();
+                for item in &current {
+                    walk(item, &mut next);
+                }
+                current = next;
+                continue;
+            }
             let mut next = Vec::new();
             // A segment may be `field`, `field[...]`, `[...]` or `*`,
             // with repeated brackets: items[0]['key'].
@@ -559,70 +625,216 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                 next = Vec::new();
             }
             while rest.starts_with('[') {
-                let Some(close) = rest.find(']') else { break };
+                let Some(close) = bracket_close(rest) else {
+                    break;
+                };
                 let bracket = rest[1..close].trim();
                 rest = &rest[close + 1..];
                 for item in &current {
-                    if bracket == "*" {
-                        match item {
-                            Value::Array(arr) => next.extend(arr.iter().cloned()),
-                            Value::Object(map) => next.extend(map.values().cloned()),
-                            _ => {}
-                        }
-                    } else if let Some(filter) =
-                        bracket.strip_prefix("?(").and_then(|f| f.strip_suffix(')'))
-                    {
-                        let filter = filter.trim().trim_start_matches('@');
-                        let (fpath, op, want) = if let Some((a, b)) = filter.split_once("==") {
-                            (a, "==", Some(b))
-                        } else if let Some((a, b)) = filter.split_once("!=") {
-                            (a, "!=", Some(b))
-                        } else {
-                            (filter, "", None)
-                        };
-                        let want =
-                            want.map(|w| w.trim().trim_matches('"').trim_matches('\'').to_string());
-                        let entries: Vec<Value> = match item {
-                            Value::Array(arr) => arr.clone(),
-                            Value::Object(map) => map.values().cloned().collect(),
-                            _ => Vec::new(),
-                        };
-                        for entry in entries {
-                            let got = eval_path(fpath.trim_start_matches('.'), &entry);
-                            let equals = |g: &Value, w: &str| {
-                                g.as_str().map(|s| s == w).unwrap_or(false)
-                                    || g.to_string().as_str() == w
-                            };
-                            let matched = match (op, &want) {
-                                ("", _) => !got.is_empty(),
-                                ("==", Some(w)) => got.iter().any(|g| equals(g, w)),
-                                // Numeric values compare too, and a
-                                // missing field is not "not equal".
-                                ("!=", Some(w)) => {
-                                    !got.is_empty() && !got.iter().any(|g| equals(g, w))
-                                }
-                                _ => false,
-                            };
-                            if matched {
-                                next.push(entry);
-                            }
-                        }
-                    } else if let Ok(idx) = bracket.parse::<usize>() {
-                        if let Some(v) = item.as_array().and_then(|a| a.get(idx)) {
-                            next.push(v.clone());
-                        }
-                    } else {
-                        let key = bracket.trim_matches('"').trim_matches('\'');
-                        if let Some(v) = item.get(key) {
-                            next.push(v.clone());
-                        }
-                    }
+                    apply_bracket(bracket, item, &mut next);
                 }
                 current = next;
                 next = Vec::new();
             }
         }
         current
+    }
+    fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
+        if bracket == "*" {
+            match item {
+                Value::Array(arr) => next.extend(arr.iter().cloned()),
+                Value::Object(map) => next.extend(map.values().cloned()),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(filter) = bracket.strip_prefix("?(").and_then(|f| f.strip_suffix(')')) {
+            let filter = filter.trim().trim_start_matches('@');
+            // Operator outside quotes: ==, !=, <=, >=, <, >, =~.
+            let mut found: Option<(usize, &'static str)> = None;
+            let bytes = filter.as_bytes();
+            let mut quote: Option<u8> = None;
+            let mut i = 0;
+            while i < bytes.len() {
+                match quote {
+                    Some(q) if bytes[i] == q => quote = None,
+                    Some(_) => {}
+                    None if bytes[i] == b'\'' || bytes[i] == b'"' => quote = Some(bytes[i]),
+                    None => {
+                        for op in ["==", "!=", "<=", ">=", "=~", "<", ">"] {
+                            if filter[i..].starts_with(op) {
+                                found = Some((i, op));
+                                break;
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let (fpath, op, want) = match found {
+                Some((i, op)) => (
+                    &filter[..i],
+                    op,
+                    Some(filter[i + op.len()..].trim().to_string()),
+                ),
+                None => (filter, "", None),
+            };
+            let want = want.map(|w| {
+                w.trim()
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        w.trim()
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(w.trim())
+                    .to_string()
+            });
+            let entries: Vec<Value> = match item {
+                Value::Array(arr) => arr.clone(),
+                Value::Object(map) => map.values().cloned().collect(),
+                _ => Vec::new(),
+            };
+            for entry in entries {
+                let fpath = fpath.trim();
+                let fpath = fpath.strip_prefix('.').unwrap_or(fpath);
+                let got = if fpath.is_empty() {
+                    vec![entry.clone()]
+                } else {
+                    eval_path(fpath, &entry)
+                };
+                let compare = |g: &Value, w: &str| -> Option<std::cmp::Ordering> {
+                    if let (Some(x), Ok(y)) = (g.as_f64(), w.parse::<f64>()) {
+                        return x.partial_cmp(&y);
+                    }
+                    let text = g
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| g.to_string());
+                    Some(text.as_str().cmp(w))
+                };
+                let matched = match (op, &want) {
+                    ("", _) => !got.is_empty(),
+                    ("=~", Some(w)) => crate::util::cached_regex(w)
+                        .map(|re| {
+                            got.iter()
+                                .any(|g| re.is_match(g.as_str().unwrap_or(&g.to_string())))
+                        })
+                        .unwrap_or(false),
+                    (_, Some(w)) => {
+                        use std::cmp::Ordering;
+                        // A missing field matches nothing, not even !=.
+                        !got.is_empty()
+                            && got.iter().any(|g| match (op, compare(g, w)) {
+                                ("==", Some(Ordering::Equal)) => true,
+                                ("!=", Some(o)) => o != Ordering::Equal,
+                                ("<", Some(Ordering::Less)) => true,
+                                ("<=", Some(o)) => o != Ordering::Greater,
+                                (">", Some(Ordering::Greater)) => true,
+                                (">=", Some(o)) => o != Ordering::Less,
+                                _ => false,
+                            })
+                    }
+                    _ => false,
+                };
+                if matched {
+                    next.push(entry);
+                }
+            }
+            return;
+        }
+        // Union: [0,2] / ['a','b'] (commas outside quotes).
+        let mut parts: Vec<&str> = Vec::new();
+        {
+            let mut quote: Option<u8> = None;
+            let mut start = 0;
+            for (i, b) in bracket.bytes().enumerate() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'\'' || b == b'"' => quote = Some(b),
+                    None if b == b',' => {
+                        parts.push(&bracket[start..i]);
+                        start = i + 1;
+                    }
+                    None => {}
+                }
+            }
+            parts.push(&bracket[start..]);
+        }
+        if parts.len() > 1 {
+            for part in parts {
+                apply_bracket(part.trim(), item, next);
+            }
+            return;
+        }
+        // Slice: [start:end] / [start:] / [:end] / [::step],
+        // negative bounds count from the end.
+        if bracket.contains(':') {
+            if let Some(arr) = item.as_array() {
+                let fields: Vec<&str> = bracket.split(':').collect();
+                let bound = |text: Option<&&str>, default: i64| -> i64 {
+                    text.map(|t| t.trim())
+                        .filter(|t| !t.is_empty())
+                        .and_then(|t| t.parse::<i64>().ok())
+                        .map(|n| if n < 0 { arr.len() as i64 + n } else { n })
+                        .unwrap_or(default)
+                };
+                let step = fields
+                    .get(2)
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .and_then(|t| t.parse::<i64>().ok())
+                    .unwrap_or(1);
+                if step == 0 {
+                    return;
+                }
+                let (start, end) = if step > 0 {
+                    (
+                        bound(fields.first(), 0).clamp(0, arr.len() as i64),
+                        bound(fields.get(1), arr.len() as i64).clamp(0, arr.len() as i64),
+                    )
+                } else {
+                    (
+                        bound(fields.first(), arr.len() as i64 - 1).clamp(-1, arr.len() as i64 - 1),
+                        bound(fields.get(1), -1).clamp(-1, arr.len() as i64 - 1),
+                    )
+                };
+                let mut i = start;
+                while (step > 0 && i < end) || (step < 0 && i > end) {
+                    if i >= 0 && (i as usize) < arr.len() {
+                        next.push(arr[i as usize].clone());
+                    }
+                    i += step;
+                }
+            }
+            return;
+        }
+        if let Ok(idx) = bracket.parse::<i64>() {
+            if let Some(arr) = item.as_array() {
+                let idx = if idx < 0 { arr.len() as i64 + idx } else { idx };
+                if idx >= 0 && (idx as usize) < arr.len() {
+                    next.push(arr[idx as usize].clone());
+                }
+            }
+            return;
+        }
+        let key = bracket
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                bracket
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(bracket);
+        if let Some(v) = item.get(key) {
+            next.push(v.clone());
+        }
     }
     let expr = expr.trim();
     // {range <path>}...{end}
@@ -631,7 +843,13 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     {
         let body = body.strip_suffix("{end}").unwrap_or(body);
         let mut out = Vec::new();
-        for item in eval_path(path.trim().trim_start_matches('.'), value) {
+        for item in eval_path(
+            path.trim()
+                .strip_prefix('.')
+                .filter(|_| !path.trim().starts_with(".."))
+                .unwrap_or(path.trim()),
+            value,
+        ) {
             out.extend(jsonpath(body, &item));
         }
         return out;
@@ -660,13 +878,19 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     if let Some(lit) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         return vec![lit.replace("\\n", "\n").replace("\\t", "\t")];
     }
-    eval_path(path.trim().trim_start_matches('.'), value)
-        .iter()
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .collect()
+    eval_path(
+        path.trim()
+            .strip_prefix('.')
+            .filter(|_| !path.trim().starts_with(".."))
+            .unwrap_or(path.trim()),
+        value,
+    )
+    .iter()
+    .map(|v| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    })
+    .collect()
 }
 
 pub(crate) fn list_value(objects: &[Value]) -> Value {
@@ -1005,6 +1229,54 @@ pub(crate) fn print_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adversarial_jsonpath_selector_sort() {
+        let obj = json!({"items": [
+            {"metadata": {"name": "a", "labels": {"app": "web"}}, "spec": {"replicas": 2}},
+            {"metadata": {"name": "b"}, "spec": {"replicas": 10}},
+            {"metadata": {"name": "c"}, "spec": {"replicas": 1}}
+        ], "metadata": {"annotations": {"a]b": "hit"}}});
+        assert_eq!(jsonpath("{.items[0:2].metadata.name}", &obj), ["a", "b"]);
+        assert_eq!(jsonpath("{.items[-1].metadata.name}", &obj), ["c"]);
+        assert_eq!(jsonpath("{.items[0,2].metadata.name}", &obj), ["a", "c"]);
+        assert_eq!(
+            jsonpath("{.items[?(@.spec.replicas>1)].metadata.name}", &obj),
+            ["a", "b"]
+        );
+        assert_eq!(
+            jsonpath("{.items[?(@.spec.replicas<=2)].metadata.name}", &obj),
+            ["a", "c"]
+        );
+        assert_eq!(
+            jsonpath(
+                r#"{.items[?(@.metadata.name=~"^[ab]$")].metadata.name}"#,
+                &obj
+            ),
+            ["a", "b"]
+        );
+        assert_eq!(jsonpath("{..name}", &obj), ["a", "b", "c"]);
+        assert_eq!(jsonpath("{.metadata.annotations['a]b']}", &obj), ["hit"]);
+        // Field selector == and wider allowlist.
+        let pod = json!({"metadata": {"name": "web", "namespace": "prod"},
+            "status": {"phase": "Running"}, "spec": {"nodeName": "n1"}});
+        assert!(field_matches("metadata.name==web", &pod));
+        assert!(field_matches("status.phase!=Pending", &pod));
+        assert!(!field_matches("metadata.name!=web", &pod));
+        // Numeric sort-by.
+        let mut objs = obj["items"].as_array().unwrap().clone();
+        let opts = GlobalOpts {
+            sort_by: Some(".spec.replicas".into()),
+            ..Default::default()
+        };
+        sort_objects(&opts, &mut objs);
+        let names: Vec<&str> = objs.iter().map(obj_name).collect();
+        assert_eq!(names, ["c", "a", "b"]);
+        // Label prefix must be lowercase DNS.
+        let labels = json!({"Example.com/app": "web", "example.com/app": "web"});
+        assert!(!selector_matches("Example.com/app=web", &labels));
+        assert!(selector_matches("example.com/app=web", &labels));
+    }
+
     #[test]
     fn selectors() {
         let labels = serde_json::json!({"app":"web","tier":"fe"});
