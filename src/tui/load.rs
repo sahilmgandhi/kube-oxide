@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Resource loading, edit/watch/shell/forward (split from tui.rs, #87).
+
+use super::*;
+
+pub(crate) async fn load(app: &mut App, runtime: &mut Runtime) {
+    app.loading = true;
+    app.error = None;
+    match app.special {
+        Some(SpecialView::PortForwards) => {
+            runtime.stop_watch();
+            let rows = runtime
+                .forwards
+                .iter()
+                .map(|f| {
+                    vec![
+                        f.namespace.clone(),
+                        f.pod.clone(),
+                        f.local.to_string(),
+                        f.remote.to_string(),
+                    ]
+                })
+                .collect();
+            app.synthetic = Some((
+                vec![
+                    "NAMESPACE".into(),
+                    "POD".into(),
+                    "LOCAL".into(),
+                    "REMOTE".into(),
+                ],
+                rows,
+            ));
+            app.loading = false;
+            return;
+        }
+        Some(SpecialView::Contexts) => {
+            runtime.stop_watch();
+            let contexts = list_contexts(&runtime.cli);
+            let mut rows: Vec<Vec<String>> = contexts
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.name.clone(),
+                        c.cluster.clone(),
+                        c.user.clone(),
+                        if c.namespace.is_empty() {
+                            "default".into()
+                        } else {
+                            c.namespace.clone()
+                        },
+                        if c.current { "*" } else { "" }.to_string(),
+                    ]
+                })
+                .collect();
+            if rows.is_empty() && runtime.demo {
+                rows.push(vec![
+                    "demo".into(),
+                    "demo".into(),
+                    "demo".into(),
+                    "default".into(),
+                    "*".into(),
+                ]);
+            }
+            app.synthetic = Some((
+                vec![
+                    "NAME".into(),
+                    "CLUSTER".into(),
+                    "USER".into(),
+                    "NAMESPACE".into(),
+                    "CURRENT".into(),
+                ],
+                rows,
+            ));
+            app.loading = false;
+            return;
+        }
+        Some(SpecialView::Containers) => {
+            runtime.stop_watch();
+            if app.synthetic_context.is_none() {
+                app.synthetic_context = app.selected_obj().cloned();
+            }
+            match &app.synthetic_context {
+                Some(pod) => {
+                    let rows = container_rows(pod);
+                    app.synthetic = Some((
+                        vec![
+                            "NAME".into(),
+                            "IMAGE".into(),
+                            "READY".into(),
+                            "RESTARTS".into(),
+                            "STATE".into(),
+                        ],
+                        rows,
+                    ));
+                }
+                None => {
+                    app.status = "containers: select a pod first (enter on a pod)".into();
+                    app.synthetic = Some((vec!["NAME".into()], Vec::new()));
+                }
+            }
+            app.loading = false;
+            return;
+        }
+        Some(SpecialView::Workloads) => {
+            runtime.stop_watch();
+            load_workloads(app, runtime).await;
+            app.loading = false;
+            return;
+        }
+        Some(
+            SpecialView::Pulses
+            | SpecialView::Xrays
+            | SpecialView::Rbac
+            | SpecialView::Users
+            | SpecialView::Groups
+            | SpecialView::Dirs
+            | SpecialView::ScreenDumps
+            | SpecialView::Cpu
+            | SpecialView::Memory
+            | SpecialView::Helm
+            | SpecialView::HelmHistory
+            | SpecialView::Sanitizers
+            | SpecialView::FastForwards
+            | SpecialView::Benchmarks
+            | SpecialView::References
+            | SpecialView::Scans,
+        ) => {
+            runtime.stop_watch();
+            load_special(app, runtime).await;
+            app.loading = false;
+            return;
+        }
+        Some(_) => {
+            runtime.stop_watch();
+            app.loading = false;
+            return;
+        }
+        None => {}
+    }
+
+    if runtime.demo {
+        let known = crate::resource::registry()
+            .iter()
+            .any(|d| d.gvr.resource == app.def.gvr.resource);
+        if !known {
+            app.error = Some(format!("unknown resource: {}", app.def.gvr.resource));
+        }
+        let mut rows = demo::demo_objects(&app.def.gvr);
+        if let Scope::Namespace(ns) = &app.scope
+            && app.def.namespaced
+        {
+            rows.retain(|o| obj_namespace(o) == ns);
+        }
+        app.set_rows(rows);
+        if app.def.gvr.resource == "pods" {
+            app.metrics = [
+                (
+                    "default/web-7d9c4b6f8-abc12".into(),
+                    ("12m".into(), "48Mi".into()),
+                ),
+                (
+                    "default/api-5b8f7c9d6-ghi56".into(),
+                    ("3m".into(), "22Mi".into()),
+                ),
+            ]
+            .into_iter()
+            .collect();
+        }
+        app.loading = false;
+        return;
+    }
+
+    let Some(client) = &runtime.client else {
+        app.loading = false;
+        return;
+    };
+    let ns = if app.def.namespaced {
+        app.scope.as_option()
+    } else {
+        None
+    };
+    match client.list_with_rv(&app.def.gvr, ns).await {
+        Ok((rows, rv)) => {
+            app.set_rows(rows);
+            if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+                let ns = if app.def.namespaced {
+                    app.scope.as_option()
+                } else {
+                    None
+                };
+                app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
+                if app.def.gvr.resource == "nodes" && !app.metrics.is_empty() {
+                    let (mut cpu_used, mut cpu_total, mut mem_used, mut mem_total) =
+                        (0.0, 0.0, 0.0, 0.0);
+                    for node in &app.rows {
+                        if let Some((cpu, mem)) = app.metrics.get(obj_name(node)) {
+                            cpu_used += crate::client::parse_cpu_millis(cpu);
+                            mem_used += crate::client::parse_memory_bytes(mem);
+                        }
+                        cpu_total += crate::client::parse_cpu_millis(
+                            node.pointer("/status/allocatable/cpu")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0"),
+                        );
+                        mem_total += crate::client::parse_memory_bytes(
+                            node.pointer("/status/allocatable/memory")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("0"),
+                        );
+                    }
+                    let pct = |used: f64, total: f64| {
+                        if total > 0.0 {
+                            used / total * 100.0
+                        } else {
+                            0.0
+                        }
+                    };
+                    app.gauges = format!(
+                        "CPU {:.0}%  MEM {:.0}%",
+                        pct(cpu_used, cpu_total),
+                        pct(mem_used, mem_total)
+                    );
+                }
+            }
+            start_watch(app, runtime, rv).await;
+        }
+        Err(first_err) => {
+            // Dynamic/CRD guess may have wrong scope or version: discover
+            // and retry once with the real GVR.
+            let mut recovered = false;
+            if let Ok(discovered) = client.discover().await
+                && let Some((gvr, namespaced, kind)) = discovered.into_iter().find(|(g, _, _)| {
+                    g.resource == app.def.gvr.resource
+                        && (app.def.gvr.group.is_empty() || g.group == app.def.gvr.group)
+                })
+            {
+                app.def.gvr = gvr;
+                app.def.namespaced = namespaced;
+                if !kind.is_empty() {
+                    app.def.kind = kind;
+                }
+                let ns = if app.def.namespaced {
+                    app.scope.as_option()
+                } else {
+                    None
+                };
+                match client.list(&app.def.gvr, ns).await {
+                    Ok(rows) => {
+                        app.set_rows(rows);
+                        recovered = true;
+                    }
+                    Err(e) => app.error = Some(e.to_string()),
+                }
+            }
+            if !recovered {
+                if app.error.is_none() {
+                    app.error = Some(first_err.to_string());
+                }
+                app.set_rows(Vec::new());
+            }
+        }
+    }
+    app.loading = false;
+}
+
+pub(crate) async fn edit_selected(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+) -> Result<()> {
+    let Some(obj) = app.selected_obj().cloned() else {
+        return Ok(());
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let name = obj_name(&obj).to_string();
+    let yaml = crate::yaml::to_string(&crate::app::clean_for_display(&obj))
+        .context("serializing object to YAML")?;
+
+    // 0o700 random dir + 0o600 create_new file from the start, and a
+    // sanitized file name: object YAML can contain Secret data, no
+    // world-readable window or path traversal via name (#65).
+    let yaml_for_file = yaml.clone();
+    let stem = crate::fsutil::safe_file_stem(&name);
+    let (dir_guard, path) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let dir_guard = crate::fsutil::private_temp_dir("kube-oxide-edit")?;
+        let path = dir_guard.path().join(format!("{stem}.yaml"));
+        crate::fsutil::write_private_file(&path, yaml_for_file.as_bytes())?;
+        Ok((dir_guard, path))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("edit temp file task: {e}"))??;
+
+    // Suspend TUI, run $EDITOR, resume.
+    disable_raw_mode()?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let editor = std::env::var("EDITOR")
+        .or_else(|_| std::env::var("VISUAL"))
+        .unwrap_or_else(|_| "vi".into());
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi").to_string();
+    let editor_args: Vec<String> = parts.map(str::to_string).collect();
+    // Foreground editor, but awaited (#89): watch/log tasks keep
+    // running while the user edits instead of stalling the executor.
+    let status = tokio::process::Command::new(&program)
+        .args(&editor_args)
+        .arg(&path)
+        .env_remove("KUBE_OXIDE_TOKEN")
+        .status()
+        .await;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    enable_raw_mode()?;
+    terminal.clear()?;
+
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            app.status = format!("editor exited with {s}; no changes applied");
+            return Ok(());
+        }
+        Err(e) => {
+            app.error = Some(format!("running editor {editor}: {e}"));
+            return Ok(());
+        }
+    }
+
+    let edited = tokio::fs::read_to_string(&path).await?;
+    drop(dir_guard);
+    if edited == yaml {
+        app.status = "no changes".into();
+        return Ok(());
+    }
+    let value: serde_json::Value = crate::yaml::from_str(&edited).context("parsing edited YAML")?;
+    if runtime.demo {
+        app.status = format!("edited {name} (demo, not applied)");
+        return Ok(());
+    }
+    if let Some(client) = &runtime.client {
+        let ns_opt = if app.def.namespaced {
+            Some(ns.as_str())
+        } else {
+            None
+        };
+        match client.replace(&app.def.gvr, ns_opt, &name, value).await {
+            Ok(_) => app.status = format!("edited {name}"),
+            Err(e) => app.error = Some(format!("edit {name}: {e}")),
+        }
+    }
+    load(app, runtime).await;
+    Ok(())
+}
+
+/// Start (or restart) the watch for the current view from a resourceVersion.
+pub(crate) async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option<String>) {
+    let Some(rv) = rv else { return };
+    let Some(client) = runtime.client.clone() else {
+        return;
+    };
+    let key = format!("{}|{}", app.def.gvr.to_string_k9s(), app.scope.label());
+    if runtime.watch_key == key && runtime.watch_rx.is_some() {
+        return;
+    }
+    runtime.stop_watch();
+    let ns = if app.def.namespaced {
+        app.scope.as_option().map(|s| s.to_string())
+    } else {
+        None
+    };
+    match client.watch_stream(&app.def.gvr, ns.as_deref(), &rv).await {
+        Ok(stream) => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(4096);
+            runtime.watch_rx = Some(rx);
+            runtime.watch_key = key;
+            runtime.watch_retry_at = None;
+            runtime.watch_task = Some(tokio::spawn(async move {
+                use futures::StreamExt;
+                use futures::io::AsyncBufReadExt;
+                let mut lines = stream.lines();
+                while let Some(Ok(line)) = lines.next().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<serde_json::Value>(&line) {
+                        Ok(event) => {
+                            if tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                // Signal relist when the watch ends.
+                let _ = tx.send(serde_json::json!({"type": "ERROR"})).await;
+            }));
+        }
+        Err(_) => {
+            // e.g. HTTP 410 Gone on watch open: relist promptly
+            // (backed off on repeats) instead of stalling until -r.
+            runtime.watch_key.clear();
+            runtime.schedule_watch_retry();
+        }
+    }
+}
+
+/// Interactive shell/attach: suspend the TUI and pass the terminal through.
+pub(crate) async fn shell_or_attach(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+    container: Option<String>,
+    attach: bool,
+) -> Result<()> {
+    let Some(obj) = app.target_obj() else {
+        return Ok(());
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let name = obj_name(&obj).to_string();
+    if runtime.demo {
+        app.status = format!(
+            "{} {ns}/{name}: demo mode has no shell — connect to a cluster",
+            if attach { "attach" } else { "shell" }
+        );
+        return Ok(());
+    }
+    let Some(client) = &runtime.client else {
+        return Ok(());
+    };
+    let mut attached = if attach {
+        client.attach(&ns, &name, container.as_deref()).await
+    } else {
+        client.exec_shell(&ns, &name, container.as_deref()).await
+    }
+    .inspect_err(|e| {
+        app.error = Some(e.to_string());
+    })?;
+
+    // Suspend TUI; keep raw mode so keystrokes pass through untouched.
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::DisableBracketedPaste
+    );
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    println!(
+        "\r\n{} {ns}/{name}{} — exit the shell to return to k9s-oxide\r",
+        if attach { "Attaching to" } else { "Shell in" },
+        container
+            .as_ref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default()
+    );
+
+    let stdin = attached.stdin();
+    let stdout = attached.stdout();
+    let stderr = attached.stderr();
+    let mut resize = attached.terminal_size();
+    let status = attached.take_status();
+
+    let stdin_task = tokio::spawn(async move {
+        if let Some(mut writer) = stdin {
+            let mut input = tokio::io::stdin();
+            let _ = tokio::io::copy(&mut input, &mut writer).await;
+        }
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut reader) = stdout {
+            let mut out = tokio::io::stdout();
+            let _ = tokio::io::copy(&mut reader, &mut out).await;
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut reader) = stderr {
+            let mut out = tokio::io::stderr();
+            let _ = tokio::io::copy(&mut reader, &mut out).await;
+        }
+    });
+    let resize_task = tokio::spawn(async move {
+        use futures::SinkExt;
+        let mut tracker = crate::client::ResizeTracker::default();
+        loop {
+            if let Ok((w, h)) = crossterm::terminal::size()
+                && let Some((width, height)) = tracker.next(w, h)
+                && let Some(tx) = resize.as_mut()
+            {
+                let _ = tx.send(kube::api::TerminalSize { width, height }).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+
+    if let Some(status) = status {
+        let _ = status.await;
+    } else {
+        let _ = attached.join().await;
+    }
+    stdin_task.abort();
+    stdout_task.abort();
+    stderr_task.abort();
+    resize_task.abort();
+
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    app.status = format!("{} session ended", if attach { "attach" } else { "shell" });
+    load(app, runtime).await;
+    Ok(())
+}
+
+/// Start a local TCP listener forwarding to a pod port. Services resolve
+/// to a backing pod via their selector.
+pub(crate) async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote: u16) {
+    let Some(obj) = app.target_obj() else {
+        return;
+    };
+    let ns = obj_namespace(&obj).to_string();
+    let mut pod = obj_name(&obj).to_string();
+    if runtime.demo {
+        app.status =
+            format!("port-forward localhost:{local} -> {ns}/{pod}:{remote} (demo, not bound)");
+        return;
+    }
+    let Some(client) = runtime.client.clone() else {
+        return;
+    };
+    if app.def.gvr.resource == "services" {
+        // Resolve service -> first pod matching its selector.
+        let selector = obj.pointer("/spec/selector").cloned();
+        let pods_gvr = crate::resource::Gvr::new("", "v1", "pods");
+        match client.list(&pods_gvr, Some(&ns)).await {
+            Ok(pods) => {
+                let matched = pods.iter().find(|candidate| {
+                    let Some(selector) = selector.as_ref().and_then(|s| s.as_object()) else {
+                        return false;
+                    };
+                    selector.iter().all(|(k, v)| {
+                        candidate
+                            .pointer("/metadata/labels")
+                            .and_then(|labels| labels.get(k))
+                            == Some(v)
+                    })
+                });
+                match matched {
+                    Some(candidate) => pod = obj_name(candidate).to_string(),
+                    None => {
+                        app.error = Some(format!("no backing pod found for service {pod}"));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                app.error = Some(format!("resolving service {pod}: {e}"));
+                return;
+            }
+        }
+    }
+    if runtime.forwards.iter().any(|f| f.local == local) {
+        app.error = Some(format!("local port {local} already forwarding"));
+        return;
+    }
+    // Bind IPv4 and IPv6 loopback (k9s #4398: IPv6-only clients
+    // reported the port unavailable when only 127.0.0.1 was bound).
+    let listener_v4 = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            app.error = Some(format!("bind 127.0.0.1:{local}: {e}"));
+            return;
+        }
+    };
+    let listener_v6 = tokio::net::TcpListener::bind(("::1", local)).await.ok();
+    let forward_ns = ns.clone();
+    let forward_pod = pod.clone();
+    let task = tokio::spawn(async move {
+        let accept_loop = |listener: tokio::net::TcpListener,
+                           client: crate::client::KubeClient,
+                           ns: String,
+                           pod: String| async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let client = client.clone();
+                let ns = ns.clone();
+                let pod = pod.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                        && let Some(mut stream) = forwarder.take_stream(remote)
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+        };
+        match listener_v6 {
+            Some(v6) => {
+                tokio::join!(
+                    accept_loop(
+                        listener_v4,
+                        client.clone(),
+                        forward_ns.clone(),
+                        forward_pod.clone()
+                    ),
+                    accept_loop(v6, client, forward_ns, forward_pod)
+                );
+            }
+            None => {
+                accept_loop(listener_v4, client, forward_ns, forward_pod).await;
+            }
+        }
+    });
+    runtime.forwards.push(Forward {
+        namespace: ns.clone(),
+        pod: pod.clone(),
+        local,
+        remote,
+        task,
+    });
+    app.status = format!("forwarding localhost:{local} -> {ns}/{pod}:{remote} (:pf to manage)");
+}
+
+pub(crate) fn container_rows(pod: &serde_json::Value) -> Vec<Vec<String>> {
+    let statuses = pod
+        .pointer("/status/containerStatuses")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let containers = pod
+        .pointer("/spec/containers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    containers
+        .iter()
+        .map(|c| {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let image = c.get("image").and_then(|v| v.as_str()).unwrap_or("");
+            let status = statuses
+                .iter()
+                .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
+            let ready = status
+                .and_then(|s| s.get("ready"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let restarts = status
+                .and_then(|s| s.get("restartCount"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let state = status
+                .and_then(|s| s.get("state"))
+                .and_then(|s| s.as_object())
+                .and_then(|s| s.keys().next().cloned())
+                .unwrap_or_else(|| "unknown".into());
+            vec![
+                name.to_string(),
+                image.to_string(),
+                if ready { "true".into() } else { "false".into() },
+                restarts.to_string(),
+                state,
+            ]
+        })
+        .collect()
+}
+
+pub(crate) async fn load_workloads(app: &mut App, runtime: &mut Runtime) {
+    const KINDS: &[(&str, &str, &str, &str)] = &[
+        ("apps", "v1", "deployments", "Deployment"),
+        ("apps", "v1", "statefulsets", "StatefulSet"),
+        ("apps", "v1", "daemonsets", "DaemonSet"),
+        ("apps", "v1", "replicasets", "ReplicaSet"),
+        ("batch", "v1", "jobs", "Job"),
+        ("batch", "v1", "cronjobs", "CronJob"),
+    ];
+    // Configurable extra workload resources incl. CRDs (k9s #4089):
+    // config `k9s.workloads: [apps/v1/deployments, example.com/v1/widgets]`
+    let mut kinds: Vec<(String, String, String, String)> = KINDS
+        .iter()
+        .map(|(g, v, r, k)| (g.to_string(), v.to_string(), r.to_string(), k.to_string()))
+        .collect();
+    for extra in app.workload_resources.clone() {
+        let parts: Vec<&str> = extra.split('/').collect();
+        let (group, version, resource) = match parts.as_slice() {
+            [g, v, r] => (g.to_string(), v.to_string(), r.to_string()),
+            [r] => (String::new(), "v1".to_string(), r.to_string()),
+            _ => continue,
+        };
+        if kinds.iter().any(|(_, _, r, _)| *r == resource) {
+            continue;
+        }
+        kinds.push((group, version, resource.clone(), resource));
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let ns = app.scope.as_option().map(|s| s.to_string());
+    for (group, version, resource, kind) in &kinds {
+        let (group, version, resource, kind) = (
+            group.as_str(),
+            version.as_str(),
+            resource.as_str(),
+            kind.as_str(),
+        );
+        let gvr = crate::resource::Gvr::new(group, version, resource);
+        let items = if runtime.demo {
+            let mut items = demo::demo_objects(&gvr);
+            if let Some(ns) = &ns {
+                items.retain(|o| obj_namespace(o) == ns);
+            }
+            items
+        } else if let Some(client) = &runtime.client {
+            client.list(&gvr, ns.as_deref()).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for obj in items {
+            let ready = match resource {
+                "deployments" | "statefulsets" | "replicasets" => format!(
+                    "{}/{}",
+                    obj.pointer("/status/readyReplicas")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    obj.pointer("/spec/replicas")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1)
+                ),
+                "daemonsets" => format!(
+                    "{}/{}",
+                    obj.pointer("/status/numberReady")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    obj.pointer("/status/desiredNumberScheduled")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                ),
+                "jobs" => format!(
+                    "{} succeeded",
+                    obj.pointer("/status/succeeded")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                ),
+                "cronjobs" => obj
+                    .pointer("/spec/schedule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                _ => String::new(),
+            };
+            rows.push(vec![
+                obj_namespace(&obj).to_string(),
+                kind.to_string(),
+                obj_name(&obj).to_string(),
+                ready,
+            ]);
+        }
+    }
+    rows.sort();
+    app.synthetic = Some((
+        vec![
+            "NAMESPACE".into(),
+            "KIND".into(),
+            "NAME".into(),
+            "READY".into(),
+        ],
+        rows,
+    ));
+}

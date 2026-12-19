@@ -7,7 +7,7 @@ automated checks. Usage: fuzz_keys.py [seeds]
 import atexit, os, random, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.environ.get("K9S_OXIDE_BIN", os.path.join(ROOT, "target", "debug", "k9s-oxide"))
+BIN = os.environ.get("K9S_OXIDE_BIN", os.path.join(ROOT, "target", "debug", "kube-oxide"))
 KEYS = list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?-_*[]<>.,") + \
        ["Enter", "Escape", "Space", "BSpace", "Up", "Down", "Left", "Right",
         "PgUp", "PgDn", "Tab", "Home", "End"]

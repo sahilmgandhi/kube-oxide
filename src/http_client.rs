@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shared in-process HTTP(S) GET client (#83), replacing the
+//! `curl` shell-outs for Helm repo/chart downloads, OCI registry
+//! pulls, and Krew plugin downloads.
+//!
+//! hyper (HTTP/1.1) over tokio-rustls, so TLS uses the same
+//! crypto provider as the Kubernetes client (`ring`, or the
+//! AWS-LC FIPS module in `fips` builds) and the system root
+//! store. Proxy environment (`HTTP_PROXY`/`HTTPS_PROXY`/
+//! `ALL_PROXY`, `NO_PROXY`) is honored like curl: CONNECT
+//! tunnels for HTTPS, absolute-form for plain HTTP.
+//!
+//! Callers keep their own stricter validation (OCI SSRF rules in
+//! `helm::oci`); this layer additionally refuses userinfo URLs,
+//! nonstandard numeric hosts, cloud-metadata hosts, HTTPS ->
+//! HTTP redirect downgrades (unless the caller allowed plain
+//! HTTP from the start), and public -> internal redirects, and
+//! caps response size while streaming.
+
+use anyhow::{Result, bail};
+use http::Uri;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug)]
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+impl Response {
+    pub(crate) fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Options {
+    pub(crate) max_bytes: u64,
+    pub(crate) timeout: Duration,
+    /// Allow plain `http://` (initial URL and redirects). When
+    /// false, only HTTPS is accepted, redirects included.
+    pub(crate) allow_http: bool,
+    /// Refuse DNS answers in loopback/private/link-local space
+    /// (direct connections only; a proxy resolves remotely).
+    /// Used by OCI pulls outside `--plain-http` local registries.
+    pub(crate) block_private_dns: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_bytes: 100 * 1024 * 1024,
+            timeout: Duration::from_secs(120),
+            allow_http: false,
+            block_private_dns: false,
+        }
+    }
+}
+
+/// One GET, redirects NOT followed (OCI handles 3xx itself so
+/// credentials are never forwarded to a redirect target).
+pub(crate) async fn get(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+    tokio::time::timeout(opts.timeout, get_inner(url, headers, opts))
+        .await
+        .map_err(|_| anyhow::anyhow!("Error: fetching {url}: timed out"))?
+}
+
+/// GET following up to 5 redirects. `Authorization` is stripped
+/// when a redirect crosses hosts (curl behavior); scheme and
+/// internal-host rules are re-checked on every hop.
+pub(crate) async fn get_follow(
+    url: &str,
+    headers: &[(&str, &str)],
+    opts: &Options,
+) -> Result<Response> {
+    tokio::time::timeout(opts.timeout, async {
+        let initial_host = parse_url(url, opts.allow_http)?.host;
+        let mut current = url.to_string();
+        let mut current_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        for _ in 0..=5 {
+            let refs: Vec<(&str, &str)> = current_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let resp = get_inner(&current, &refs, opts).await?;
+            if !(300..400).contains(&resp.status) {
+                return Ok(resp);
+            }
+            let Some(location) = resp.header("location") else {
+                return Ok(resp);
+            };
+            let next = resolve_redirect(&current, &location)?;
+            let next_parsed = parse_url(&next, opts.allow_http)?;
+            if !host_is_internal(&initial_host) && host_is_internal(&next_parsed.host) {
+                bail!(
+                    "Error: refusing redirect to internal host: {}",
+                    next_parsed.host
+                );
+            }
+            if next_parsed.host != parse_url(&current, opts.allow_http)?.host {
+                current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            }
+            current = next;
+        }
+        bail!("Error: too many redirects fetching {url}")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Error: fetching {url}: timed out"))?
+}
+
+struct Parsed {
+    https: bool,
+    host: String,      // normalized: lowercase, no brackets/trailing dot
+    authority: String, // as written, for Host/CONNECT (brackets kept)
+    port: u16,
+    path_and_query: String,
+}
+
+fn parse_url(url: &str, allow_http: bool) -> Result<Parsed> {
+    if url.contains(['\r', '\n', '\0', ' ', '\t', '\\']) {
+        bail!("Error: refusing malformed URL");
+    }
+    let uri: Uri = url
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Error: refusing malformed URL: {url}"))?;
+    let https = match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") if allow_http => false,
+        Some("http") => bail!("Error: refusing non-HTTPS URL: {url}"),
+        _ => bail!("Error: refusing URL without http(s) scheme: {url}"),
+    };
+    let authority = uri
+        .authority()
+        .ok_or_else(|| anyhow::anyhow!("Error: URL has no host: {url}"))?;
+    if authority.as_str().contains('@') {
+        bail!("Error: refusing URL with userinfo host: {url}");
+    }
+    let host = normalize_host(authority.host())
+        .ok_or_else(|| anyhow::anyhow!("Error: refusing malformed host in URL: {url}"))?;
+    if host_is_nonstandard_numeric(&host) {
+        bail!("Error: refusing URL with nonstandard numeric host: {host}");
+    }
+    if host_is_metadata(&host) {
+        bail!("Error: refusing URL to metadata host: {host}");
+    }
+    Ok(Parsed {
+        https,
+        host,
+        authority: authority.as_str().to_string(),
+        port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
+        path_and_query: uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .filter(|pq| !pq.is_empty())
+            .unwrap_or_else(|| "/".to_string()),
+    })
+}
+
+fn normalize_host(host: &str) -> Option<String> {
+    if host.is_empty() || host.contains(['%', '\\', ' ', '\t', '\r', '\n', '\0']) {
+        return None;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// inet_aton shorthand/hex/octal IPv4 (`2130706433`, `0x7f000001`,
+/// `0177.0.0.1`, `127.1`): resolvers connect to the address
+/// while naive parsers see a hostname (#80).
+fn host_is_nonstandard_numeric(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 4 {
+        return false;
+    }
+    // All-numeric (decimal/octal/hex) labels => an inet_aton form.
+    parts.iter().all(|p| {
+        !p.is_empty()
+            && (p.chars().all(|c| c.is_ascii_digit())
+                || p.strip_prefix("0x")
+                    .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())))
+    })
+}
+
+fn host_ip(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>().ok().map(|ip| match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    })
+}
+
+fn ip_is_metadata(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
+        }
+    }
+}
+
+fn host_is_metadata(host: &str) -> bool {
+    host == "metadata.google.internal" || host_ip(host).is_some_and(ip_is_metadata)
+}
+
+fn ip_is_internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn host_is_internal(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata.google.internal"
+        || host_ip(host).is_some_and(ip_is_internal)
+}
+
+fn resolve_redirect(current: &str, location: &str) -> Result<String> {
+    let location = location.trim();
+    if location.contains("://") {
+        return Ok(location.to_string());
+    }
+    let parsed = parse_url(current, true)?;
+    let scheme = if parsed.https { "https" } else { "http" };
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{scheme}://{}{location}", parsed.authority));
+    }
+    // Relative to the current path's directory.
+    let path = parsed.path_and_query.split('?').next().unwrap_or("/");
+    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    Ok(format!("{scheme}://{}{dir}/{location}", parsed.authority))
+}
+
+// ---- proxy environment (curl semantics) ----
+
+struct Proxy {
+    host: String,
+    port: u16,
+    basic_auth: Option<String>, // base64 user:pass
+    /// Set for proxy schemes we cannot speak (https/socks):
+    /// fail loudly instead of silently connecting directly.
+    unsupported: Option<String>,
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn no_proxy_matches(host: &str, port: u16) -> bool {
+    let Some(list) = env_first(&["NO_PROXY", "no_proxy"]) else {
+        return false;
+    };
+    list.split(',').any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            return false;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            // host:port (but not a bare IPv6 literal)
+            Some((h, p)) if !h.contains(':') || h.starts_with('[') => (
+                h.trim_matches(['[', ']']).to_string(),
+                p.parse::<u16>().ok(),
+            ),
+            _ => (entry.trim_matches(['[', ']']).to_string(), None),
+        };
+        if entry_port.is_some_and(|p| p != port) {
+            return false;
+        }
+        let entry_host = entry_host.trim_start_matches('.').trim_end_matches('.');
+        host == entry_host || host.ends_with(&format!(".{entry_host}"))
+    })
+}
+
+fn proxy_for(parsed: &Parsed) -> Option<Proxy> {
+    if no_proxy_matches(&parsed.host, parsed.port) {
+        return None;
+    }
+    let raw = if parsed.https {
+        env_first(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+    } else {
+        env_first(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+    }?;
+    parse_proxy(&raw)
+}
+
+fn parse_proxy(raw: &str) -> Option<Proxy> {
+    let raw = raw.trim();
+    let (rest, unsupported) = match raw.split_once("://") {
+        Some(("http", rest)) => (rest, None),
+        Some((scheme, rest)) => (rest, Some(scheme.to_string())),
+        None => (raw, None),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (Some(user), hp),
+        None => (None, authority),
+    };
+    let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
+        let (inside, after) = bracketed.split_once(']')?;
+        (
+            inside.to_string(),
+            after
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8080),
+        )
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().ok()?),
+            None => (hostport.to_string(), 8080),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let basic_auth =
+        userinfo.map(|user| crate::util::base64_encode(percent_decode(user).as_bytes()));
+    Some(Proxy {
+        host,
+        port,
+        basic_auth,
+        unsupported,
+    })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// ---- transport ----
+
+fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: std::sync::OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            crate::crypto::install_crypto_provider().map_err(|e| e.to_string())?;
+            let mut roots = rustls::RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = roots.add(cert);
+            }
+            if roots.is_empty() {
+                return Err("no system root certificates found".to_string());
+            }
+            let mut config =
+                rustls::ClientConfig::builder_with_provider(crate::crypto::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(Arc::new(config))
+        })
+        .clone()
+        .map_err(|e| anyhow::anyhow!("Error: TLS setup: {e}"))
+}
+
+async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<TcpStream> {
+    if opts.block_private_dns && !host_is_internal(&parsed.host) {
+        // Resolve ourselves so a public name cannot rebind to an
+        // internal address; connect to a vetted address.
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+                .await
+                .map_err(|e| anyhow::anyhow!("Error: resolving {}: {e}", parsed.host))?
+                .collect();
+        if addrs.is_empty() {
+            bail!("Error: resolving {}: no addresses", parsed.host);
+        }
+        if addrs.iter().any(|a| ip_is_internal(a.ip())) {
+            bail!(
+                "Error: refusing {}: resolves to an internal address",
+                parsed.host
+            );
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        bail!(
+            "Error: connecting to {}: {}",
+            parsed.host,
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        );
+    }
+    TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: connecting to {}: {e}", parsed.host))
+}
+
+async fn connect_proxy_tunnel(proxy: &Proxy, parsed: &Parsed) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: connecting to proxy {}: {e}", proxy.host))?;
+    let target = format!("{}:{}", parsed.authority_host(), parsed.port);
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let Some(auth) = &proxy.basic_auth {
+        request.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    // Read the CONNECT response head; a proxy must not send body
+    // bytes before the tunnel is established.
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(end) = find_subslice(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if status != 200 {
+                bail!("Error: proxy CONNECT to {target} failed (HTTP {status})");
+            }
+            if buf.len() > end + 4 {
+                bail!("Error: proxy sent unexpected bytes during CONNECT");
+            }
+            return Ok(stream);
+        }
+        if buf.len() > 64 * 1024 {
+            bail!("Error: proxy CONNECT response too large");
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            bail!("Error: proxy closed connection during CONNECT");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+impl Parsed {
+    fn authority_host(&self) -> String {
+        // CONNECT target needs brackets for IPv6 literals.
+        if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
+    let parsed = parse_url(url, opts.allow_http)?;
+    for (name, value) in headers {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            || value.contains(['\r', '\n', '\0'])
+        {
+            bail!("Error: refusing request with malformed header");
+        }
+    }
+    let proxy = proxy_for(&parsed);
+    if let Some(scheme) = proxy.as_ref().and_then(|p| p.unsupported.as_ref()) {
+        bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
+    }
+    // Plain HTTP through a proxy uses absolute-form; everything
+    // else is origin-form over a direct or CONNECT-tunneled stream.
+    let absolute_form = proxy.is_some() && !parsed.https;
+    let stream = match &proxy {
+        Some(proxy) if parsed.https => connect_proxy_tunnel(proxy, &parsed).await?,
+        Some(proxy) => TcpStream::connect((proxy.host.as_str(), proxy.port))
+            .await
+            .map_err(|e| anyhow::anyhow!("Error: connecting to proxy {}: {e}", proxy.host))?,
+        None => connect_direct(&parsed, opts).await?,
+    };
+
+    let request_uri = if absolute_form {
+        url.to_string()
+    } else {
+        parsed.path_and_query.clone()
+    };
+    let mut builder = hyper::Request::builder()
+        .method("GET")
+        .uri(&request_uri)
+        .header("host", &parsed.authority)
+        .header(
+            "user-agent",
+            format!("kube-oxide/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .header("accept-encoding", "identity");
+    if absolute_form && let Some(auth) = proxy.as_ref().and_then(|p| p.basic_auth.as_ref()) {
+        builder = builder.header("proxy-authorization", format!("Basic {auth}"));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| anyhow::anyhow!("Error: building request for {url}: {e}"))?;
+
+    let response = if parsed.https {
+        let connector = tokio_rustls::TlsConnector::from(tls_config()?);
+        let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
+            .map_err(|_| anyhow::anyhow!("Error: invalid TLS server name: {}", parsed.host))?;
+        let tls = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| anyhow::anyhow!("Error: TLS handshake with {}: {e}", parsed.host))?;
+        send_request(TokioIo::new(tls), request, url).await?
+    } else {
+        send_request(TokioIo::new(stream), request, url).await?
+    };
+
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).to_string(),
+            )
+        })
+        .collect();
+    let mut body = Vec::new();
+    let mut incoming = response.into_body();
+    while let Some(frame) = incoming.frame().await {
+        let frame = frame.map_err(|e| anyhow::anyhow!("Error: reading {url}: {e}"))?;
+        if let Ok(data) = frame.into_data() {
+            if body.len() as u64 + data.len() as u64 > opts.max_bytes {
+                bail!(
+                    "Error: response from {url} exceeds {} bytes",
+                    opts.max_bytes
+                );
+            }
+            body.extend_from_slice(&data);
+        }
+    }
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn send_request<S>(
+    io: TokioIo<S>,
+    request: hyper::Request<Full<Bytes>>,
+    url: &str,
+) -> Result<hyper::Response<hyper::body::Incoming>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: HTTP handshake for {url}: {e}"))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: fetching {url}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation() {
+        assert!(parse_url("https://example.com/x", false).is_ok());
+        assert!(parse_url("http://example.com/x", false).is_err());
+        assert!(parse_url("http://127.0.0.1:5000/x", true).is_ok());
+        assert!(parse_url("https://user@example.com/x", false).is_err());
+        assert!(parse_url("https://2130706433/x", false).is_err());
+        assert!(parse_url("https://0x7f000001/x", false).is_err());
+        assert!(parse_url("https://169.254.169.254/latest", true).is_err());
+        assert!(parse_url("https://metadata.google.internal/", true).is_err());
+        assert!(parse_url("https://[::1]:5000/x", true).is_ok());
+        assert_eq!(
+            parse_url("https://EXAMPLE.com./x", false).unwrap().host,
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn redirect_resolution() {
+        assert_eq!(
+            resolve_redirect("https://a.example/charts/index.yaml", "chart.tgz").unwrap(),
+            "https://a.example/charts/chart.tgz"
+        );
+        assert_eq!(
+            resolve_redirect("https://a.example/charts/index.yaml", "/x.tgz").unwrap(),
+            "https://a.example/x.tgz"
+        );
+        assert_eq!(
+            resolve_redirect("https://a.example/x", "//b.example/y").unwrap(),
+            "https://b.example/y"
+        );
+        assert_eq!(
+            resolve_redirect("https://a.example/x", "https://b.example/y").unwrap(),
+            "https://b.example/y"
+        );
+    }
+
+    #[test]
+    fn proxy_parsing() {
+        let proxy = parse_proxy("http://user:p%40ss@proxy.example:3128").unwrap();
+        assert_eq!(proxy.host, "proxy.example");
+        assert_eq!(proxy.port, 3128);
+        assert_eq!(
+            proxy.basic_auth.as_deref(),
+            Some(crate::util::base64_encode(b"user:p@ss").as_str())
+        );
+        let proxy = parse_proxy("proxy.example").unwrap();
+        assert_eq!(proxy.port, 8080);
+        assert!(proxy.basic_auth.is_none());
+    }
+}

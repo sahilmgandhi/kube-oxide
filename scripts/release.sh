@@ -42,20 +42,17 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
       cargo build --release --locked --target "$target"
     fi
     stage="$(mktmp)"
-    cp "target/$target/release/k9s-oxide" "target/$target/release/kubectl-oxide" \
-       "target/$target/release/helm-oxide" "target/$target/release/krew-oxide" "$stage/"
+    cp "target/$target/release/kube-oxide" "$stage/"
     # Signed macOS: set APPLE_SIGNING_IDENTITY (Developer ID Application: ...)
     # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
     # NOTARY_PROFILE keychain profile) for notarization.
     if [[ "$target" == *apple-darwin* && -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-      echo "WARNING: $target binaries are UNSIGNED (set APPLE_SIGNING_IDENTITY)" >&2
+      echo "WARNING: $target binary is UNSIGNED (set APPLE_SIGNING_IDENTITY)" >&2
     fi
     if [[ "$target" == *apple-darwin* && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-      for bin in k9s-oxide kubectl-oxide helm-oxide krew-oxide; do
-        codesign --force --options runtime --timestamp \
-          --sign "$APPLE_SIGNING_IDENTITY" "$stage/$bin"
-        codesign --verify --strict "$stage/$bin"
-      done
+      codesign --force --options runtime --timestamp \
+        --sign "$APPLE_SIGNING_IDENTITY" "$stage/kube-oxide"
+      codesign --verify --strict "$stage/kube-oxide"
       if [[ -n "${NOTARY_PROFILE:-}" || -n "${APPLE_ID:-}" ]]; then
         zipdir="$(mktmp)"; zip="$zipdir/kube-oxide.zip"
         ditto -c -k "$stage" "$zip"
@@ -74,10 +71,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
         echo "notarized $target (bare binaries cannot be stapled; Gatekeeper checks online)"
       fi
     fi
-    ln -s k9s-oxide "$stage/k9so"; ln -s kubectl-oxide "$stage/ko-ctl"
-    ln -s helm-oxide "$stage/h-o"; ln -s krew-oxide "$stage/k-o"
+    # One multicall binary (#86); the eight tool names are symlinks.
+    for name in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+      ln -s kube-oxide "$stage/$name"
+    done
     COPYFILE_DISABLE=1 tar -czf "dist/kube-oxide_${VERSION}_${target}.tar.gz" \
-      -C "$stage" k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
+      -C "$stage" kube-oxide k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
   else
     echo "skip $target (rustup target add $target)"
   fi

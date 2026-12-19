@@ -15,7 +15,7 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
         } else {
             let path = std::path::Path::new(file);
             if path.is_dir() {
-                let recursive = opts.has("--recursive") || opts.has("-R");
+                let recursive = opts.typed.recursive();
                 fn collect(
                     dir: &std::path::Path,
                     recursive: bool,
@@ -264,7 +264,10 @@ pub(crate) async fn replace_maybe_dry(
 
 pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
     // create -f, plus generators: namespace/configmap/secret/serviceaccount
-    if let Some(kind) = opts.rest.first() {
+    let super::typed::TypedCommand::Create(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    if let Some(kind) = &args.kind {
         match kind.as_str() {
             "namespace" | "ns" => {
                 let client = connect(opts).await?;
@@ -298,9 +301,10 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                     .cloned()
                     .unwrap_or_else(|| "default".into());
                 let ns = opts.namespace.as_deref().unwrap_or("default");
-                let duration = opts
-                    .flag("--duration")
-                    .and_then(|v| crate::client::parse_duration_secs(&v))
+                let duration = args
+                    .duration
+                    .as_deref()
+                    .and_then(crate::client::parse_duration_secs)
                     .unwrap_or(3600.0) as i64;
                 let body = json!({
                     "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
@@ -347,6 +351,9 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Result<()> {
+    let super::typed::TypedCommand::Create(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     // create secret generic|tls|docker-registry NAME ...
     let (subtype, name_idx) = if kind == "secret"
@@ -360,48 +367,39 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
     };
     let name = opts.rest.get(name_idx).cloned().unwrap_or_default();
     let mut data = serde_json::Map::new();
-    let mut i = name_idx + 1;
-    while i < opts.rest.len() {
-        let arg = opts.rest[i].clone();
-        let value_of = |arg: &str, flag: &str, i: &mut usize| -> Option<String> {
-            if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
-                Some(v.to_string())
-            } else if arg == flag {
-                *i += 1;
-                opts.rest.get(*i).cloned()
-            } else {
-                None
-            }
-        };
-        if let Some(lit) = value_of(&arg, "--from-literal", &mut i) {
-            if let Some((k, v)) = lit.split_once('=') {
-                data.insert(k.into(), Value::String(v.into()));
-            }
-        } else if let Some(file) = value_of(&arg, "--from-file", &mut i) {
-            let (key, path) = match file.split_once('=') {
-                Some((k, p)) => (k.to_string(), p.to_string()),
-                None => (
-                    std::path::Path::new(&file)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    file.clone(),
-                ),
-            };
-            data.insert(key, Value::String(std::fs::read_to_string(path)?));
-        } else if let Some(file) = value_of(&arg, "--from-env-file", &mut i) {
-            for line in std::fs::read_to_string(&file)?.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
+    for source in &args.sources {
+        match source {
+            super::typed::CreateSource::Literal(lit) => {
+                if let Some((k, v)) = lit.split_once('=') {
+                    data.insert(k.into(), Value::String(v.into()));
                 }
-                if let Some((k, v)) = line.split_once('=') {
-                    let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                    data.insert(k.trim().into(), Value::String(v.into()));
+            }
+            super::typed::CreateSource::File(file) => {
+                let (key, path) = match file.split_once('=') {
+                    Some((k, p)) => (k.to_string(), p.to_string()),
+                    None => (
+                        std::path::Path::new(file)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        file.clone(),
+                    ),
+                };
+                data.insert(key, Value::String(std::fs::read_to_string(path)?));
+            }
+            super::typed::CreateSource::EnvFile(file) => {
+                for line in std::fs::read_to_string(file)?.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once('=') {
+                        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                        data.insert(k.trim().into(), Value::String(v.into()));
+                    }
                 }
             }
         }
-        i += 1;
     }
     let (resource, obj) = match kind {
         "configmap" | "cm" => (
@@ -412,11 +410,13 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
             let (secret_type, raw): (&str, serde_json::Map<String, Value>) = match subtype.as_str()
             {
                 "tls" => {
-                    let cert = opts
-                        .flag("--cert")
+                    let cert = args
+                        .cert
+                        .clone()
                         .ok_or_else(|| anyhow::anyhow!("error: --cert is required"))?;
-                    let key = opts
-                        .flag("--key")
+                    let key = args
+                        .key
+                        .clone()
                         .ok_or_else(|| anyhow::anyhow!("error: --key is required"))?;
                     let mut raw = serde_json::Map::new();
                     raw.insert(
@@ -430,10 +430,10 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
                     ("kubernetes.io/tls", raw)
                 }
                 "docker-registry" => {
-                    let server = opts.flag("--docker-server").unwrap_or_default();
-                    let username = opts.flag("--docker-username").unwrap_or_default();
-                    let password = opts.flag("--docker-password").unwrap_or_default();
-                    let email = opts.flag("--docker-email").unwrap_or_default();
+                    let server = args.docker_server.clone().unwrap_or_default();
+                    let username = args.docker_username.clone().unwrap_or_default();
+                    let password = args.docker_password.clone().unwrap_or_default();
+                    let email = args.docker_email.clone().unwrap_or_default();
                     let auth = base64_encode(format!("{username}:{password}").as_bytes());
                     let config = json!({"auths": {server: {
                             "username": username, "password": password,
@@ -487,9 +487,12 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Apply(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let server_side = opts.has("--server-side");
-    let prune = opts.has("--prune");
+    let server_side = args.server_side;
+    let prune = args.prune;
     if prune
         && opts
             .selector
@@ -499,7 +502,7 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     {
         bail!("error: --prune requires a non-empty -l/--selector");
     }
-    let manifests = if let Some(dir) = opts.flag("-k").or_else(|| opts.flag("--kustomize")) {
+    let manifests = if let Some(dir) = &args.kustomize {
         kustomize_build(std::path::Path::new(&dir))?
     } else {
         load_manifests(opts)?
@@ -512,8 +515,9 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         }
         let name = obj_name(&obj).to_string();
         if opts.dry_run.as_deref() == Some("server") {
-            let fm = opts
-                .flag("--field-manager")
+            let fm = args
+                .field_manager
+                .clone()
                 .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
                 "{}?fieldManager={fm}&dryRun=All",
@@ -535,13 +539,14 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         }
         let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
         if server_side {
-            let force = if opts.has("--force-conflicts") {
+            let force = if args.force_conflicts {
                 "&force=true"
             } else {
                 ""
             };
-            let fm = opts
-                .flag("--field-manager")
+            let fm = args
+                .field_manager
+                .clone()
                 .unwrap_or_else(|| "kubectl-oxide".into());
             let path = format!(
                 "{}?fieldManager={fm}{force}",
@@ -715,8 +720,11 @@ pub(crate) async fn prune_applied(
 }
 
 pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Replace(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let force = opts.has("--force");
+    let force = args.force;
     for mut obj in load_manifests(opts)? {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &def, &obj);
@@ -770,10 +778,13 @@ pub(crate) fn delete_target_namespace(
 }
 
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Delete(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     let ignore_not_found = opts.ignore_not_found;
-    let grace = opts.flag("--grace-period");
-    let force = opts.has("--force");
+    let grace = args.grace_period.clone();
+    let force = args.force;
     let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
     if !opts.filename.is_empty() {
         for obj in load_manifests(opts)? {
@@ -802,7 +813,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
                     .as_deref()
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
-            if !has_selector && !opts.has("--all") {
+            if !has_selector && !args.all {
                 bail!(
                     "error: resource(s) were provided, but no name, label selector, or --all flag specified"
                 );
@@ -823,7 +834,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     }
     if targets.is_empty() {
         // #75: delete <type> -l <no-match> prints No resources found, exit 0
-        if opts.selector.is_some() || opts.field_selector.is_some() || opts.has("--all") {
+        if opts.selector.is_some() || opts.field_selector.is_some() || args.all {
             println!("No resources found");
             return Ok(());
         }
@@ -999,16 +1010,21 @@ pub fn flag_value(rest: &[String], flag: &str) -> Option<String> {
 }
 
 pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Patch(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let patch_text = opts
-        .flag("-p")
-        .or_else(|| opts.flag("--patch"))
+    let patch_text = args
+        .patch
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("error: must specify --patch"))?;
-    let patch_type = opts.flag("--type").unwrap_or_else(|| "strategic".into());
+    let patch_type = args
+        .patch_type
+        .clone()
+        .unwrap_or_else(|| "strategic".into());
     let content_type = match patch_type.as_str() {
         "merge" => "application/merge-patch+json",
         "json" => "application/json-patch+json",
@@ -1043,13 +1059,16 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Scale(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let replicas: i64 = opts
-        .flag("--replicas")
+    let replicas: i64 = args
+        .replicas
+        .as_deref()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --replicas is required"))?;
     for name in names {
@@ -1069,9 +1088,13 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Result<()> {
+    let (positional, overwrite) = match &opts.typed {
+        super::typed::TypedCommand::Label(a) => (&a.args, a.overwrite),
+        super::typed::TypedCommand::Annotate(a) => (&a.args, a.overwrite),
+        _ => unreachable!("dispatch"),
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, rest) = parse_type_names(&positional);
+    let (ty, rest) = parse_type_names(positional);
     // rest = names..., then k=v / k- pairs (contain = or end with -)
     let (names, pairs): (Vec<String>, Vec<String>) = rest
         .into_iter()
@@ -1089,7 +1112,7 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     }
     for name in names {
         let mut base = None;
-        if !opts.has("--overwrite") {
+        if !overwrite {
             let current = client.get(&def.gvr, ns.as_deref(), &name).await?;
             let existing = current.pointer(&format!("/metadata/{field}"));
             for (k, v) in &patch_map {
@@ -1132,8 +1155,8 @@ pub(crate) fn parse_timeout_flag(
     opts: &GlobalOpts,
     default_secs: Option<f64>,
 ) -> Result<Option<std::time::Duration>> {
-    let secs = match opts.flag("--timeout") {
-        Some(v) => crate::client::parse_duration_secs(&v)
+    let secs = match opts.typed.timeout() {
+        Some(v) => crate::client::parse_duration_secs(v)
             .ok_or_else(|| anyhow::anyhow!("error: invalid --timeout value \"{v}\""))?,
         None => match default_secs {
             Some(secs) => secs,
@@ -1233,19 +1256,22 @@ pub(crate) fn rollout_waiting_reason(kind: &str, obj: &Value) -> Option<String> 
 }
 
 pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Rollout(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     // Validate --timeout before connecting so a bad value fails fast.
     let timeout = parse_timeout_flag(opts, None)?;
     let client = connect(opts).await?;
-    let sub = opts.rest.first().cloned().unwrap_or_default();
-    let positional = positionals(opts.rest.get(1..).unwrap_or(&[]));
+    let sub = args.subcommand();
+    let positional = args.args();
     if positional.is_empty() {
         bail!("error: You must specify the type of resource to rollout.");
     }
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(positional);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
     for name in &names {
-        match sub.as_str() {
+        match sub {
             "status" => {
                 // kubectl defaults --watch=true for rollout status;
                 // only an explicit --watch=false prints once (#60).
@@ -1388,9 +1414,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0)
                 });
-                let target_rev = opts
-                    .flag("--to-revision")
-                    .and_then(|v| v.parse::<i64>().ok());
+                let target_rev = args.to_revision().and_then(|v| v.parse::<i64>().ok());
                 let target = match target_rev {
                     Some(rev) => owned.iter().find(|rs| {
                         rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
@@ -1443,13 +1467,16 @@ pub fn chrono_now() -> String {
 }
 
 pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Set(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let sub = opts.rest.first().cloned().unwrap_or_default();
-    let positional = positionals(opts.rest.get(1..).unwrap_or(&[]));
+    let sub = args.subcommand();
+    let positional = args.args();
     if positional.is_empty() {
         bail!("error: You must specify the type of resource to set.");
     }
-    let (ty, rest) = parse_type_names(&positional);
+    let (ty, rest) = parse_type_names(positional);
     let (names, pairs): (Vec<String>, Vec<String>) =
         rest.into_iter().partition(|a| !a.contains('='));
     let def = resolve_def(&client, &ty).await?;
@@ -1462,7 +1489,7 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         } else {
             "/spec/template/spec"
         };
-        match sub.as_str() {
+        match sub {
             "image" => {
                 for pair in &pairs {
                     let (container, image) = pair.split_once('=').unwrap();
@@ -1505,10 +1532,9 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
             }
             "resources" => {
                 // --limits=cpu=500m,memory=512Mi --requests=...
-                for flag in ["--limits", "--requests"] {
-                    if let Some(spec) = flag_value(&opts.rest, flag) {
-                        let field = flag.trim_start_matches('-');
-                        if let Some(containers) = obj
+                for (field, spec) in [("limits", args.limits()), ("requests", args.requests())] {
+                    if let Some(spec) = spec
+                        && let Some(containers) = obj
                             .pointer_mut(&format!("{pod_spec_ptr}/containers"))
                             .and_then(|v| v.as_array_mut())
                         {
@@ -1523,7 +1549,6 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                                 }
                             }
                         }
-                    }
                 }
             }
             other => bail!("error: unknown set subcommand \"{other}\" (image|env|resources)"),
@@ -1550,20 +1575,27 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Expose(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let port: i64 = opts
-        .flag("--port")
+    let port: i64 = args
+        .port
+        .as_deref()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --port is required"))?;
-    let target_port = opts
-        .flag("--target-port")
+    let target_port = args
+        .target_port
+        .as_deref()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(port);
-    let svc_type = opts.flag("--type").unwrap_or_else(|| "ClusterIP".into());
+    let svc_type = args
+        .service_type
+        .clone()
+        .unwrap_or_else(|| "ClusterIP".into());
     for name in &names {
         let source = client.get(&def.gvr, ns.as_deref(), name).await?;
         let selector = source
@@ -1574,7 +1606,7 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
         if selector.as_object().map(|m| m.is_empty()).unwrap_or(true) {
             bail!("error: couldn't find selector for {name}; refusing to expose all pods");
         }
-        let svc_name = opts.flag("--name").unwrap_or_else(|| name.clone());
+        let svc_name = args.name.clone().unwrap_or_else(|| name.clone());
         let svc = json!({
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": svc_name, "labels": {"run": name}},
@@ -1589,30 +1621,34 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Run(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     let name = positional
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
-    let image = opts
-        .flag("--image")
+    let image = args
+        .image
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("error: --image is required"))?;
-    let restart = opts.flag("--restart").unwrap_or_else(|| "Always".into());
-    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
-        opts.after_dashdash.clone()
+    let restart = args.restart.clone().unwrap_or_else(|| "Always".into());
+    let command: Vec<String> = if !args.command_args.is_empty() {
+        args.command_args.clone()
     } else {
         positional[1..].to_vec()
     };
     let mut container = json!({"name": name, "image": image});
     if !command.is_empty() {
-        if opts.has("--command") {
+        if args.command_only {
             container["command"] = json!(command);
         } else {
             container["args"] = json!(command);
         }
     }
-    if let Some(port) = opts.flag("--port").and_then(|v| v.parse::<i64>().ok()) {
+    if let Some(port) = args.port.as_deref().and_then(|v| v.parse::<i64>().ok()) {
         container["ports"] = json!([{"containerPort": port}]);
     }
     let pod = json!({
@@ -1637,24 +1673,32 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Autoscale(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
-    let min: i64 = opts.flag("--min").and_then(|v| v.parse().ok()).unwrap_or(1);
-    let max: i64 = opts
-        .flag("--max")
+    let min: i64 = args
+        .min
+        .as_deref()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let max: i64 = args
+        .max
+        .as_deref()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| anyhow::anyhow!("error: --max is required"))?;
-    let cpu: i64 = opts
-        .flag("--cpu-percent")
+    let cpu: i64 = args
+        .cpu_percent
+        .as_deref()
         .and_then(|v| v.parse().ok())
         .unwrap_or(80);
     for name in &names {
         let hpa = json!({
             "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
-            "metadata": {"name": opts.flag("--name").unwrap_or_else(|| name.clone())},
+            "metadata": {"name": args.name.clone().unwrap_or_else(|| name.clone())},
             "spec": {
                 "scaleTargetRef": {"apiVersion": format!("{}/{}", def.gvr.group, def.gvr.version).trim_start_matches('/').to_string(),
                                    "kind": def.kind, "name": name},
@@ -1673,16 +1717,19 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
 pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
     // #79: invalid --timeout errors (was silently 30s); 0 = no timeout.
     let timeout = parse_timeout_flag(opts, Some(30.0))?;
+    let super::typed::TypedCommand::Wait(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
     if names.is_empty() {
         bail!("error: You must specify a resource name to wait on.");
     }
-    let condition = opts
-        .flag("--for")
+    let condition = args
+        .for_condition
+        .clone()
         .unwrap_or_else(|| "condition=Ready".into());
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     loop {
@@ -1740,6 +1787,9 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Diff(_args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     let mut exit = 0;
     fn normalize(value: &Value) -> Value {
@@ -1826,9 +1876,11 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Edit(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def).map(|s| s.to_string());
     let editor = std::env::var("KUBE_EDITOR")

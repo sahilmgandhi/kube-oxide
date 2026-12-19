@@ -101,8 +101,11 @@ pub(crate) fn pod_container_names(pod: &Value) -> Vec<String> {
 }
 
 pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Logs(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let _positional = &args.args;
     if let Some(selector) = &opts.selector {
         // kubectl logs -l app=web [--all-containers] [--prefix]
         let ns = opts
@@ -111,18 +114,20 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             .unwrap_or(&client.default_namespace)
             .to_string();
         let pods = client.list(&Gvr::new("", "v1", "pods"), Some(&ns)).await?;
-        let tail: u32 = opts
-            .flag("--tail")
+        let tail: u32 = args
+            .tail
+            .as_deref()
             .and_then(|v| v.parse().ok())
             .unwrap_or(u32::MAX);
-        let all_containers = opts.has("--all-containers");
-        let prefix = opts.has("--prefix");
-        let container = opts.flag("-c").or_else(|| opts.flag("--container"));
-        let previous = opts.has("-p") || opts.has("--previous");
-        let timestamps = opts.has("--timestamps");
-        let since = opts
-            .flag("--since")
-            .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
+        let all_containers = args.all_containers;
+        let prefix = args.prefix;
+        let container = &args.container;
+        let previous = args.previous;
+        let timestamps = args.timestamps;
+        let since = args
+            .since
+            .as_deref()
+            .and_then(|v| crate::client::parse_duration_secs(v).map(|s| s as u64));
         for pod in pods {
             let labels = pod
                 .pointer("/metadata/labels")
@@ -155,14 +160,15 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         }
         return Ok(());
     }
-    let target = positional
-        .first()
-        .cloned()
+    let target = args
+        .pod
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
-    let tail: u32 = opts
-        .flag("--tail")
+    let container = args.container.clone();
+    let tail: u32 = args
+        .tail
+        .as_deref()
         .and_then(|v| {
             if v == "-1" {
                 Some(u32::MAX)
@@ -171,14 +177,15 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             }
         })
         .unwrap_or(u32::MAX);
-    let previous = opts.rest.iter().any(|a| a == "-p" || a == "--previous");
-    let follow = opts.rest.iter().any(|a| a == "-f" || a == "--follow");
-    let timestamps = opts.has("--timestamps");
-    let since = opts
-        .flag("--since")
-        .and_then(|v| crate::client::parse_duration_secs(&v).map(|s| s as u64));
-    let all_containers = opts.has("--all-containers");
-    let prefix = opts.has("--prefix");
+    let previous = args.previous;
+    let follow = args.follow;
+    let timestamps = args.timestamps;
+    let since = args
+        .since
+        .as_deref()
+        .and_then(|v| crate::client::parse_duration_secs(v).map(|s| s as u64));
+    let all_containers = args.all_containers;
+    let prefix = args.prefix;
     if all_containers {
         let pod_obj = client
             .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
@@ -357,20 +364,20 @@ pub(crate) async fn run_attached(
 }
 
 pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Exec(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     let target = positional
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
-    let tty = opts
-        .rest
-        .iter()
-        .any(|a| a == "-t" || a == "--tty" || a == "-it" || a == "-ti");
-    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
-        opts.after_dashdash.clone()
+    let container = args.container.clone();
+    let tty = args.tty;
+    let command: Vec<String> = if !args.command_args.is_empty() {
+        args.command_args.clone()
     } else {
         positional[1..].to_vec()
     };
@@ -381,10 +388,7 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
     let attached = client
         .exec_command(&ns, &pod, container.as_deref(), &command, tty)
         .await?;
-    let stdin_enabled = tty
-        || opts.rest.iter().any(|a| {
-            matches!(a.as_str(), "-i" | "--stdin" | "-it" | "-ti") || a.starts_with("--stdin=")
-        });
+    let stdin_enabled = tty || args.stdin;
     let code = run_attached(attached, stdin_enabled).await?;
     if code != 0 {
         return Err(crate::util::ExitError(code).into());
@@ -393,14 +397,17 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Attach(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     let target = positional
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let container = args.container.clone();
     let container = default_container(&client, &ns, &pod, container).await?;
     let attached = client.attach(&ns, &pod, container.as_deref()).await?;
     let code = run_attached(attached, true).await?;
@@ -411,8 +418,11 @@ pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::PortForward(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     let target = positional
         .first()
         .cloned()
@@ -590,12 +600,15 @@ pub(crate) fn shell_quote(s: &str) -> String {
 }
 
 pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Cp(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     if positional.len() < 2 {
         bail!("error: You must specify source and destination.");
     }
-    let container = opts.flag("-c").or_else(|| opts.flag("--container"));
+    let container = args.container.clone();
     let (src, dst) = (&positional[0], &positional[1]);
     // pod:path forms, optionally ns/pod:path. A local path with a colon
     // only counts as remote if the part before ':' has no '.' or '/'
@@ -832,17 +845,18 @@ pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(
 }
 
 pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Debug(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
+    let positional = &args.args;
     let target = positional
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod or node."))?;
-    let image = opts
-        .flag("--image")
-        .unwrap_or_else(|| "busybox:1.37".into());
-    let command: Vec<String> = if !opts.after_dashdash.is_empty() {
-        opts.after_dashdash.clone()
+    let image = args.image.clone().unwrap_or_else(|| "busybox:1.37".into());
+    let command: Vec<String> = if !args.command_args.is_empty() {
+        args.command_args.clone()
     } else {
         positional[1..].to_vec()
     };
@@ -896,12 +910,16 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Proxy(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let port: u16 = opts
-        .flag("--port")
+    let port: u16 = args
+        .port
+        .as_deref()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8001);
-    let address = opts.flag("--address").unwrap_or_else(|| "127.0.0.1".into());
+    let address = args.address.clone().unwrap_or_else(|| "127.0.0.1".into());
     if address != "127.0.0.1" && address != "localhost" && address != "::1" {
         eprintln!(
             "WARNING: proxy on {address} exposes cluster credentials to the network without authentication"

@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Table-mode key handling (split from app.rs, #87).
+
+use super::*;
+
+impl App {
+    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.splash {
+            self.splash = false;
+            return Action::None;
+        }
+        if self.no_exit_on_ctrl_c
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.status = "noExitOnCtrlC: use :quit to exit".into();
+            return Action::None;
+        }
+        // Keybinding overrides: pressed key -> canonical key.
+        let pressed = key_name(key);
+        let key = match self
+            .keybindings
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(&pressed))
+        {
+            Some((_, to)) => parse_key_name(to).unwrap_or(key),
+            None => key,
+        };
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        // ctrl-u/ctrl-d half-page scroll in text/logs (k9s #4241).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('d'))
+        {
+            let down = key.code == KeyCode::Char('d');
+            match &mut self.mode {
+                Mode::Text { lines, scroll, .. } | Mode::Logs { lines, scroll, .. } => {
+                    if down {
+                        *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+                    } else {
+                        *scroll = scroll.saturating_sub(20);
+                    }
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        // ctrl-u clears any text input (command/filter/prompt/scale/pf).
+        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match &mut self.mode {
+                Mode::Command { input }
+                | Mode::Filter { input }
+                | Mode::Scale { input, .. }
+                | Mode::PortForward { input, .. }
+                | Mode::Prompt { input, .. } => {
+                    input.clear();
+                    if matches!(self.mode, Mode::Filter { .. }) {
+                        self.filter.clear();
+                        self.clamp_selection();
+                    }
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+        match &self.mode {
+            Mode::Command { .. } => return self.on_key_command(key),
+            Mode::Filter { .. } => return self.on_key_filter(key),
+            Mode::Text { .. } => return self.on_key_text(key),
+            Mode::Logs { .. } => return self.on_key_logs(key),
+            Mode::Picker { .. } => return self.on_key_picker(key),
+            Mode::ConfirmDelete => return self.on_key_confirm(key),
+            Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
+            Mode::ConfirmPlugin { .. } => return self.on_key_confirm_plugin(key),
+            Mode::ConfirmNodeShell { .. } => {
+                self.mode = Mode::Table;
+                return match key.code {
+                    KeyCode::Char('y') | KeyCode::Enter => Action::NodeShell,
+                    _ => {
+                        self.status = "cancelled".into();
+                        Action::None
+                    }
+                };
+            }
+            Mode::Scale { .. } => return self.on_key_scale(key),
+            Mode::PortForward { .. } => return self.on_key_port_forward(key),
+            Mode::Prompt { .. } => return self.on_key_prompt(key),
+            Mode::Table => {}
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return Action::Quit,
+            KeyCode::Char('e') if ctrl => {
+                self.headless = !self.headless;
+                return Action::None;
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.crumbsless = !self.crumbsless;
+                return Action::None;
+            }
+            KeyCode::Char('a') if ctrl => return self.goto_special(SpecialView::Aliases),
+            KeyCode::Char('d') if ctrl => {
+                if self.special == Some(SpecialView::PortForwards) {
+                    return Action::StopForward;
+                }
+                if !self.marked.is_empty() {
+                    if self.readonly {
+                        self.status = "read-only mode: delete disabled".into();
+                        return Action::None;
+                    }
+                    return self.confirm_mutation(Mutation::Kill);
+                }
+                return self.request_delete();
+            }
+            KeyCode::Char('k') if ctrl => return self.request_delete(),
+            KeyCode::Char('r') if ctrl => {
+                if let Some((resource, namespace, name)) = self.workload_target() {
+                    if self.readonly {
+                        self.status = "read-only mode: restart disabled".into();
+                        return Action::None;
+                    }
+                    return Action::WorkloadRestart {
+                        resource,
+                        namespace,
+                        name,
+                    };
+                }
+                return self.request_mutation(Mutation::Restart);
+            }
+            KeyCode::Char('s') if ctrl => return Action::ScreenDump,
+            _ => {}
+        }
+        if let Some(action) = self.match_plugin_or_hotkey(key) {
+            return action;
+        }
+        if let Some(action) = self.on_key_table1(key, ctrl) {
+            return action;
+        }
+        if let Some(action) = self.on_key_table2(key, ctrl) {
+            return action;
+        }
+        Action::None
+    }
+
+    pub(crate) fn on_key_table1(&mut self, key: KeyEvent, _ctrl: bool) -> Option<Action> {
+        match key.code {
+            KeyCode::Char(':') => {
+                self.mode = Mode::Command {
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('/') => {
+                // Fresh filter each time; /<Enter> clears the old one.
+                self.mode = Mode::Filter {
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('?') => return Some(self.goto_special(SpecialView::Help)),
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.clamp_selection();
+                } else {
+                    return Some(self.go_back());
+                }
+            }
+            KeyCode::Char('[') => return Some(self.go_back()),
+            KeyCode::Char(']') => return Some(self.go_forward()),
+            KeyCode::Char('-') => return Some(self.go_back()),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = (self.selected + 20).min(count - 1);
+                }
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.selected = self.selected.saturating_sub(20);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = self.visible_count();
+                if count > 0 && self.selected + 1 < count {
+                    self.selected += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = (self.selected + 20).min(count - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.selected = self.selected.saturating_sub(20);
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(Action::CycleContext(1));
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(Action::CycleContext(-1));
+            }
+            KeyCode::Char('g') => self.selected = 0,
+            KeyCode::Char('G') => {
+                let count = self.visible_count();
+                if count > 0 {
+                    self.selected = count - 1;
+                }
+            }
+            KeyCode::Char('n') => return Some(Action::PickNamespace),
+            KeyCode::Char('0') => {
+                self.scope = Scope::All;
+                self.status = "all namespaces".into();
+                return Some(Action::Load);
+            }
+            KeyCode::Enter => return Some(self.on_enter()),
+            KeyCode::Char('d') => {
+                if self.selected_obj().is_some() || self.synthetic_context.is_some() {
+                    return Some(Action::DescribeEvents);
+                }
+            }
+            KeyCode::Char('Y') => {
+                if let Some(obj) = self.target_obj() {
+                    let ns = obj_namespace(&obj);
+                    let text = if ns.is_empty() {
+                        obj_name(&obj).to_string()
+                    } else {
+                        format!("{ns}/{}", obj_name(&obj))
+                    };
+                    self.status = format!("copied {text}");
+                    return Some(Action::Copy(text));
+                }
+            }
+            KeyCode::Char('y') => self.show_yaml(),
+            KeyCode::Char('x') if self.def.gvr.resource == "secrets" => {
+                if self.readonly {
+                    self.status = "read-only mode: secret decode disabled".into();
+                } else if let Some(obj) = self.selected_obj().cloned() {
+                    let decoded = decode_secret_data(&obj);
+                    let yaml =
+                        crate::yaml::to_string(&decoded).unwrap_or_else(|_| format!("{decoded:#}"));
+                    self.mode = Mode::Text {
+                        title: format!(
+                            "Secret {}/{} (decoded)",
+                            obj_namespace(&obj),
+                            obj_name(&obj)
+                        ),
+                        lines: yaml.lines().map(|l| l.to_string()).collect(),
+                        scroll: 0,
+                        source: Some(Box::new(obj)),
+                        decoded: true,
+                        search: String::new(),
+                        searching: false,
+                        managed: false,
+                    };
+                    self.status = "secret data decoded (x to re-encode)".into();
+                }
+            }
+            KeyCode::Char('e') => {
+                if self.readonly {
+                    self.status = "read-only mode: edit disabled".into();
+                } else if self.selected_obj().is_some() {
+                    return Some(Action::EditSelected);
+                }
+            }
+            KeyCode::Char('l') => {
+                if let Some((_, namespace, name)) = self.workload_target() {
+                    self.scope = Scope::Namespace(namespace);
+                    if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                        let action = self.goto(resolved);
+                        self.filter = name;
+                        return Some(action);
+                    }
+                }
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    return Some(self.pick_container(PickerPurpose::Logs));
+                }
+                self.status = "logs are available on pods".into();
+            }
+            KeyCode::Char('p') => {
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    return Some(Action::ShowLogs {
+                        previous: true,
+                        container: None,
+                    });
+                }
+            }
+            KeyCode::Char('a') => {
+                if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: attach disabled".into();
+                    } else {
+                        return Some(self.pick_container(PickerPurpose::Attach));
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some((resource, namespace, name)) = self.workload_target() {
+                    if self.readonly {
+                        self.status = "read-only mode: scale disabled".into();
+                    } else if matches!(
+                        resource.as_str(),
+                        "deployments" | "statefulsets" | "replicasets"
+                    ) {
+                        self.synthetic_context = Some(serde_json::json!({
+                            "workload": {"resource": resource, "namespace": namespace, "name": name}
+                        }));
+                        let current = self
+                            .synthetic
+                            .as_ref()
+                            .and_then(|(_, rows)| rows.get(self.selected))
+                            .and_then(|row| row.get(3))
+                            .and_then(|ready| ready.split('/').next())
+                            .unwrap_or("")
+                            .to_string();
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                            current,
+                        };
+                    } else {
+                        self.status = "scale works on deployments/statefulsets/replicasets".into();
+                    }
+                } else if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "replicasets"
+                ) && self.selected_obj().is_some()
+                {
+                    if self.readonly {
+                        self.status = "read-only mode: scale disabled".into();
+                    } else {
+                        let current = self
+                            .selected_obj()
+                            .and_then(|o| o.pointer("/spec/replicas"))
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.to_string())
+                            .unwrap_or_default();
+                        self.mode = Mode::Scale {
+                            input: String::new(),
+                            current,
+                        };
+                    }
+                } else if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: shell disabled".into();
+                    } else {
+                        return Some(self.pick_container(PickerPurpose::Shell));
+                    }
+                } else if self.def.gvr.resource == "nodes" && self.selected_obj().is_some() {
+                    if self.readonly {
+                        self.status = "read-only mode: node shell disabled".into();
+                    } else {
+                        // Privileged host pod: confirm first.
+                        let node = self
+                            .selected_obj()
+                            .map(|o| obj_name(o).to_string())
+                            .unwrap_or_default();
+                        self.mode = Mode::ConfirmNodeShell {
+                            label: format!(
+                                "Start PRIVILEGED node shell pod on {node}? (host network/PID, host / mounted)"
+                            ),
+                        };
+                    }
+                } else {
+                    self.status =
+                        "scale works on deployments/statefulsets/replicasets; shell works on pods"
+                            .into();
+                }
+            }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    pub(crate) fn on_key_table2(&mut self, key: KeyEvent, _ctrl: bool) -> Option<Action> {
+        match key.code {
+            KeyCode::Char('b') => {
+                if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
+                    let obj = self.selected_obj().cloned().unwrap();
+                    let port = obj
+                        .pointer("/spec/ports/0/port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(80);
+                    self.mode = Mode::Prompt {
+                        label: "Benchmark URL".into(),
+                        input: format!(
+                            "http://{}.{}.svc:{port}/",
+                            obj_name(&obj),
+                            obj_namespace(&obj)
+                        ),
+                        kind: PromptKind::Benchmark,
+                    };
+                } else {
+                    self.status = "benchmark (b) works on services".into();
+                }
+            }
+            KeyCode::Char('f') => {
+                if matches!(self.def.gvr.resource.as_str(), "pods" | "services")
+                    && self.selected_obj().is_some()
+                {
+                    if self.readonly {
+                        self.status = "read-only mode: port-forward disabled".into();
+                    } else {
+                        let port = self.default_forward_port();
+                        self.mode = Mode::PortForward {
+                            input: String::new(),
+                            hint: format!("{port}:{port}"),
+                        };
+                    }
+                } else {
+                    self.status = "port-forward works on pods and services".into();
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.def.gvr.resource == "nodes" {
+                    let unschedulable = self
+                        .selected_obj()
+                        .and_then(|o| o.pointer("/spec/unschedulable"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return Some(self.request_mutation(Mutation::Cordon(!unschedulable)));
+                }
+                self.status = "cordon works on nodes".into();
+            }
+            KeyCode::Char('D') => {
+                if self.def.gvr.resource == "nodes" {
+                    return Some(self.confirm_mutation(Mutation::Drain));
+                }
+                self.status = "drain works on nodes".into();
+            }
+            KeyCode::Char('K') => return Some(self.confirm_mutation(Mutation::Kill)),
+            KeyCode::Char('t') => match self.def.gvr.resource.as_str() {
+                "cronjobs" => return Some(self.request_mutation(Mutation::TriggerCronJob)),
+                "jobs" => return Some(self.request_mutation(Mutation::RerunJob)),
+                _ => self.status = "t triggers cronjobs / reruns jobs".into(),
+            },
+            KeyCode::Char('u') => {
+                if self.def.gvr.resource == "cronjobs" {
+                    return Some(self.request_mutation(Mutation::ToggleSuspendCronJob));
+                }
+                self.status = "u suspends/resumes cronjobs".into();
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = c as usize - '1' as usize;
+                if let Some(ns) = self.favorite_namespaces.get(idx).cloned() {
+                    self.scope = Scope::Namespace(ns.clone());
+                    self.status = format!("namespace: {ns}");
+                    return Some(Action::Load);
+                }
+                self.status =
+                    "no favorite namespaces configured (k9s config favoriteNamespaces)".into();
+            }
+            KeyCode::Char('*') => {
+                // Mark/unmark all visible rows (k9s #4247 select-all).
+                let visible: Vec<String> = self
+                    .visible_indices()
+                    .iter()
+                    .map(|&i| object_key(&self.rows[i]))
+                    .collect();
+                if visible.iter().all(|k| self.marked.contains(k)) && !visible.is_empty() {
+                    for k in &visible {
+                        self.marked.remove(k);
+                    }
+                } else {
+                    for k in visible {
+                        self.marked.insert(k);
+                    }
+                }
+                self.status = format!("{} marked", self.marked.len());
+            }
+            KeyCode::Char(' ') => {
+                if let Some(obj) = self.selected_obj().cloned() {
+                    let key = object_key(&obj);
+                    if !self.marked.remove(&key) {
+                        self.marked.insert(key);
+                    }
+                    self.status = format!("{} marked", self.marked.len());
+                    let count = self.visible_count();
+                    if count > 0 && self.selected + 1 < count {
+                        self.selected += 1;
+                    }
+                }
+            }
+            KeyCode::Char('L') => {
+                if self.readonly {
+                    self.status = "read-only mode: label disabled".into();
+                } else if self.target_obj().is_some() {
+                    self.mode = Mode::Prompt {
+                        label: "Label key=value".into(),
+                        input: String::new(),
+                        kind: PromptKind::Label,
+                    };
+                }
+            }
+            KeyCode::Char('A') => {
+                if self.readonly {
+                    self.status = "read-only mode: annotate disabled".into();
+                } else if self.target_obj().is_some() {
+                    self.mode = Mode::Prompt {
+                        label: "Annotate key=value".into(),
+                        input: String::new(),
+                        kind: PromptKind::Annotate,
+                    };
+                }
+            }
+            KeyCode::Char('i') => {
+                if self.readonly {
+                    self.status = "read-only mode: set image disabled".into();
+                } else if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "daemonsets"
+                ) && self.target_obj().is_some()
+                    && !self.readonly
+                {
+                    self.mode = Mode::Prompt {
+                        label: "Set image container=image".into(),
+                        input: String::new(),
+                        kind: PromptKind::SetImage,
+                    };
+                } else {
+                    self.status = "set image works on deployments/statefulsets/daemonsets".into();
+                }
+            }
+            KeyCode::Char('B') => {
+                if matches!(
+                    self.special,
+                    Some(SpecialView::Helm) | Some(SpecialView::HelmHistory)
+                ) {
+                    if self.readonly {
+                        self.status = "read-only mode: helm rollback disabled".into();
+                        return Some(Action::None);
+                    }
+                    return Some(Action::HelmRollback);
+                }
+                if self.def.gvr.resource == "deployments" {
+                    return Some(self.confirm_mutation(Mutation::Rollback));
+                }
+                self.status = "rollback works on deployments".into();
+            }
+            KeyCode::Char('r') => return Some(Action::Load),
+            KeyCode::Char('S') => {
+                let cols = self.columns().len();
+                if cols > 0 {
+                    let next = match self.sort_col {
+                        None => Some(0),
+                        Some(c) if c + 1 < cols => Some(c + 1),
+                        Some(_) => None,
+                    };
+                    self.sort_col = next;
+                    self.status = match next {
+                        Some(c) => format!("sort: {}", self.columns()[c]),
+                        None => "sort: name".into(),
+                    };
+                }
+            }
+            KeyCode::Char('R') => {
+                self.sort_reverse = !self.sort_reverse;
+            }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+}

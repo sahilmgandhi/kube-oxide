@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#0d1117">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kube-oxide — k9s, kubectl, helm, krew, in Rust</title>
-<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, ~9-10 MB binaries, millisecond startup, JSON CLI and MCP server.">
+<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one ~9-10 MB binary, millisecond startup, JSON CLI and MCP server.">
 <style>
 :root{color-scheme:dark only;--bg:#0d1117;--fg:#e6edf3;--muted:#8b949e;--accent:#39c5cf;--green:#3fb950;--card:#161b22;--border:#30363d}
 *{box-sizing:border-box}
@@ -34,13 +34,18 @@ footer{color:var(--muted);margin-top:48px;font-size:14px}
 <body>
 <main>
 <h1>kube-<span class="oxide">oxide</span></h1>
-<p class="tag">k9s, kubectl, helm, and krew, in Rust. Same keybindings, same config files, much smaller and faster binaries.</p>
+<p class="tag">k9s, kubectl, helm, and krew, in Rust. Same keybindings, same config files, one much smaller, faster binary.</p>
 
-<pre><code>cargo install kube-oxide
-k9s-oxide --demo -A        # no cluster handy?
-k9s-oxide -A               # all namespaces
-ko-ctl get po -A           # the kubectl port
-helm-oxide template rel ingress-nginx/ingress-nginx</code></pre>
+<pre><code>cargo install kube-oxide   # one binary: kube-oxide
+kube-oxide k9s --demo -A   # no cluster handy?
+kube-oxide k9s -A          # all namespaces
+kube-oxide kubectl get po -A
+kube-oxide helm template rel ingress-nginx/ingress-nginx</code></pre>
+<p>Release tarballs, Homebrew, and Docker also install the tool
+names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
+<code>kubectl-oxide</code>/<code>ko-ctl</code>, <code>helm-oxide</code>/<code>h-o</code>,
+<code>krew-oxide</code>/<code>k-o</code>. With <code>cargo install</code>, use the
+<code>kube-oxide &lt;tool&gt;</code> form above or symlink those names yourself.</p>
 
 <div class="grid">
 <div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h2><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>

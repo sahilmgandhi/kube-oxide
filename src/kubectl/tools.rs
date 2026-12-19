@@ -6,7 +6,10 @@ use super::*;
 pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     // stern: tail logs from all pods matching a regex query/selector.
     // Follows by default like upstream; --no-follow to exit after tail.
-    let query = positionals(&opts.rest).first().cloned().unwrap_or_default();
+    let super::typed::TypedCommand::Stern(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let query = args.args.first().cloned().unwrap_or_default();
     if query.is_empty()
         && opts
             .selector
@@ -24,15 +27,15 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("error: invalid pod query regex: {e}"))?,
         )
     };
-    let container_re = match opts.flag("--container").or_else(|| opts.flag("-c")) {
+    let container_re = match &args.container {
         Some(pattern) => Some(
-            crate::util::cached_regex(&pattern)
+            crate::util::cached_regex(pattern)
                 .map_err(|e| anyhow::anyhow!("error: invalid container regex: {e}"))?,
         ),
         None => None,
     };
-    let compile_all = |flag: &str| -> Result<Vec<regex::Regex>> {
-        opts.flag_all(flag)
+    let compile_all = |flag: &str, patterns: &[String]| -> Result<Vec<regex::Regex>> {
+        patterns
             .iter()
             .map(|pattern| {
                 crate::util::cached_regex(pattern)
@@ -40,13 +43,13 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             })
             .collect()
     };
-    let includes = compile_all("--include")?;
-    let excludes = compile_all("--exclude")?;
+    let includes = compile_all("--include", &args.include)?;
+    let excludes = compile_all("--exclude", &args.exclude)?;
     let line_ok = |line: &str| {
         (includes.is_empty() || includes.iter().any(|re| re.is_match(line)))
             && !excludes.iter().any(|re| re.is_match(line))
     };
-    let since: Option<u64> = match opts.flag("--since") {
+    let since: Option<u64> = match &args.since {
         Some(v) => {
             let (num, mult) = match v.chars().last() {
                 Some('s') => (&v[..v.len() - 1], 1),
@@ -63,11 +66,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         }
         None => None,
     };
-    let timestamps = opts.has("--timestamps")
-        || opts
-            .rest
-            .iter()
-            .any(|a| a == "-t" || a == "-ft" || a == "-tf");
+    let timestamps = args.timestamps;
     let client = connect(opts).await?;
     let ns = if opts.all_namespaces {
         None
@@ -79,13 +78,13 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         )
     };
     let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
-    let tail: u32 = match opts.flag("--tail") {
+    let tail: u32 = match &args.tail {
         Some(v) => v
             .parse()
             .map_err(|_| anyhow::anyhow!("error: invalid --tail value: {v}"))?,
         None => 10,
     };
-    let follow = !opts.has("--no-follow");
+    let follow = !args.no_follow;
     let use_color = opts.color
         || (std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
             && std::io::IsTerminal::is_terminal(&std::io::stdout()));
@@ -225,9 +224,11 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
     // kubectl tree: ownership hierarchy.
+    let super::typed::TypedCommand::Tree(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    let positional = positionals(&opts.rest);
-    let (ty, names) = parse_type_names(&positional);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let name = names
         .first()
@@ -344,6 +345,9 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     // kube-capacity: requests/limits per node.
+    let super::typed::TypedCommand::Capacity(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     let nodes = client.list(&Gvr::new("", "v1", "nodes"), None).await?;
     let pod_ns = if opts.all_namespaces {
@@ -357,7 +361,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     let (mut t_pods, mut t_cpu_req, mut t_cpu_lim, mut t_mem_req, mut t_mem_lim) =
         (0usize, 0.0, 0.0, 0.0, 0.0);
     let (mut t_cpu_cap, mut t_mem_cap) = (0.0, 0.0);
-    let util = if opts.has("--util") {
+    let util = if args.util {
         client.metrics("nodes", None).await
     } else {
         Default::default()
@@ -458,7 +462,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
             format!("{:.0}Mi/{}", mem_req / 1048576.0, pct(mem_req, mem_cap)),
             format!("{:.0}Mi/{}", mem_lim / 1048576.0, pct(mem_lim, mem_cap)),
         ];
-        if opts.has("--util") {
+        if args.util {
             match util.get(name) {
                 Some((cpu, mem)) => {
                     row.push(format!(
@@ -513,7 +517,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
             pct(t_mem_lim, t_mem_cap)
         ),
     ];
-    if opts.has("--util") {
+    if args.util {
         total_row.push("-".into());
         total_row.push("-".into());
     }
@@ -529,12 +533,12 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if opts.has("--util") {
+    if args.util {
         headers.push("CPU UTIL".into());
         headers.push("MEM UTIL".into());
     }
     print_table(&headers, &rows, opts.no_headers);
-    if opts.has("--pods") {
+    if args.pods {
         let mut pod_rows = Vec::new();
         for pod in &pods {
             if matches!(
@@ -566,25 +570,27 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
 pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
     // kubectx/kubens: list, switch, delete, unset, current, rename, previous.
     let tool = if namespace_mode { "ns" } else { "ctx" };
-    let mut positional: Vec<String> = Vec::new();
-    let mut delete: Vec<String> = Vec::new();
-    let mut unset = false;
-    let mut current_flag = false;
-    let mut iter = opts.rest.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-d" | "--delete" if !namespace_mode => {
-                // kubectx -d <name>...: all following names.
-                delete.extend(iter.by_ref().cloned());
-            }
-            "-u" | "--unset" => unset = true,
-            "-c" | "--current" => current_flag = true,
-            "-" => positional.push("-".into()),
-            _ if arg.starts_with('-') && arg.len() > 1 => {
-                bail!("error: unknown flag {arg} for {tool}");
-            }
-            _ => positional.push(arg.clone()),
-        }
+    // Typed ctx/ns args replicate the exact-match flag scan
+    // (-d swallows following names, --flag=value is invalid).
+    let (positional, delete, unset, current_flag, invalid_flag) = match &opts.typed {
+        super::typed::TypedCommand::Ctx(a) => (
+            a.args.clone(),
+            a.delete.clone(),
+            a.unset,
+            a.current,
+            a.invalid_flag.clone(),
+        ),
+        super::typed::TypedCommand::Ns(a) => (
+            a.args.clone(),
+            Vec::new(),
+            a.unset,
+            a.current,
+            a.invalid_flag.clone(),
+        ),
+        _ => unreachable!("dispatch"),
+    };
+    if let Some(arg) = invalid_flag {
+        bail!("error: unknown flag {arg} for {tool}");
     }
     if positional.len() > 1 {
         bail!("error: expected at most one argument");

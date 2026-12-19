@@ -131,15 +131,18 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     // Offline by default (#41): built-in kinds validated against the
     // compiled registry + basic field checks, no kubeconfig/cluster.
     // --live (or -live) fetches cluster OpenAPI for full schema/CRDs.
+    let super::typed::TypedCommand::Conform(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let mut conform_opts = opts.clone();
-    for positional in positionals(&opts.rest) {
-        conform_opts.filename.push(positional);
+    for positional in &args.args {
+        conform_opts.filename.push(positional.clone());
     }
     let manifests = load_manifests(&conform_opts)?;
     if manifests.is_empty() {
         bail!("error: no manifests to validate (use -f or pass files)");
     }
-    let live = opts.has("--live") || opts.has("-live");
+    let live = args.live;
     let definitions = if live {
         let client = connect(opts).await?;
         let openapi = client
@@ -155,9 +158,8 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
         Default::default()
     };
     let builtin = registry();
-    let ignore_missing =
-        opts.has("-ignore-missing-schemas") || opts.has("--ignore-missing-schemas");
-    let summary = opts.has("-summary") || opts.has("--summary");
+    let ignore_missing = args.ignore_missing_schemas;
+    let summary = args.summary;
     let json_out = opts.output.as_deref() == Some("json");
     let mut results: Vec<Value> = Vec::new();
     let mut invalid = 0;
@@ -335,186 +337,152 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_kubecm(opts: &GlobalOpts) -> Result<()> {
     // kubecm: merge kubeconfig files.
-    let sub = opts.rest.first().cloned().unwrap_or_default();
-    match sub.as_str() {
-        "merge" => {
-            // Files: positional, -f/--filename (global parser), repeatable.
-            // Output: -o/--output (global parser puts it in opts.output).
-            let mut files: Vec<String> = Vec::new();
-            let mut output: Option<String> = opts.output.clone();
-            let mut iter = opts.rest[1..].iter();
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "-f" | "--filename" => {
-                        files.push(
-                            iter.next().cloned().ok_or_else(|| {
-                                anyhow::anyhow!("error: flag {arg} needs a value")
-                            })?,
-                        );
-                    }
-                    "-o" | "--output" => {
-                        output =
-                            Some(iter.next().cloned().ok_or_else(|| {
-                                anyhow::anyhow!("error: flag {arg} needs a value")
-                            })?);
-                    }
-                    _ if arg.starts_with("--output=") => {
-                        output = Some(arg["--output=".len()..].to_string());
-                    }
-                    _ if arg.starts_with("--filename=") => {
-                        files.push(arg["--filename=".len()..].to_string());
-                    }
-                    "-" => files.push("-".into()),
-                    _ if arg.starts_with('-') => {
-                        bail!("error: unknown flag {arg} for kubecm merge");
-                    }
-                    _ => files.push(arg.clone()),
+    let super::typed::TypedCommand::Kubecm(super::typed::KubecmCommand::Merge(args)) = &opts.typed
+    else {
+        unreachable!("dispatch")
+    };
+    // Files: positional + -f/--filename (typed, in order).
+    // Output: -o/--output (global parser puts it in opts.output).
+    let files: Vec<String> = args.files.clone();
+    let output: Option<String> = opts.output.clone();
+    if files.is_empty() {
+        bail!("error: kubecm merge <files...>");
+    }
+    let mut merged = json!({
+        "apiVersion": "v1", "kind": "Config",
+        "clusters": [], "contexts": [], "users": []
+    });
+    // Insert entry, renaming on collision with different content
+    // (identical entries dedupe). Returns the final name so
+    // context references can be rewired to the right credentials.
+    fn insert_entry(merged: &mut Value, section: &str, entry: &Value) -> String {
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target = merged[section].as_array_mut().unwrap();
+        if let Some(existing) = target
+            .iter()
+            .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
+        {
+            if existing == entry {
+                return name;
+            }
+            let mut n = 1;
+            loop {
+                let candidate = format!("{name}-{n}");
+                if !target
+                    .iter()
+                    .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(candidate.as_str()))
+                {
+                    let mut renamed = entry.clone();
+                    renamed["name"] = Value::String(candidate.clone());
+                    eprintln!(
+                        "warning: duplicate {section} entry \"{name}\" renamed to \"{candidate}\""
+                    );
+                    target.push(renamed);
+                    return candidate;
+                }
+                n += 1;
+            }
+        }
+        target.push(entry.clone());
+        name
+    }
+    for file in &files {
+        let text = if file == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        } else {
+            std::fs::read_to_string(file)?
+        };
+        let value: Value = crate::yaml::from_str(&text)?;
+        if !value.is_object() {
+            bail!("error: {file} is not a kubeconfig mapping");
+        }
+        for section in ["clusters", "contexts", "users"] {
+            if let Some(raw) = value.get(section)
+                && !raw.is_array()
+            {
+                bail!("error: {file}: {section} is not a list");
+            }
+        }
+        // Clusters/users first, recording renames for contexts.
+        let mut renames: std::collections::HashMap<(&str, String), String> =
+            std::collections::HashMap::new();
+        for section in ["clusters", "users"] {
+            if let Some(entries) = value.get(section).and_then(|v| v.as_array()) {
+                for entry in entries {
+                    let orig = entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let final_name = insert_entry(&mut merged, section, entry);
+                    renames.insert((section, orig), final_name);
                 }
             }
-            files.extend(opts.filename.iter().cloned());
-            if files.is_empty() {
-                bail!("error: kubecm merge <files...>");
-            }
-            let mut merged = json!({
-                "apiVersion": "v1", "kind": "Config",
-                "clusters": [], "contexts": [], "users": []
-            });
-            // Insert entry, renaming on collision with different content
-            // (identical entries dedupe). Returns the final name so
-            // context references can be rewired to the right credentials.
-            fn insert_entry(merged: &mut Value, section: &str, entry: &Value) -> String {
-                let name = entry
+        }
+        let mut context_renames: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(entries) = value.get("contexts").and_then(|v| v.as_array()) {
+            for entry in entries {
+                let mut entry = entry.clone();
+                for (field, section) in [("cluster", "clusters"), ("user", "users")] {
+                    if let Some(ref_name) = entry
+                        .pointer(&format!("/context/{field}"))
+                        .and_then(|v| v.as_str())
+                        && let Some(final_name) = renames.get(&(section, ref_name.to_string()))
+                    {
+                        entry["context"][field] = Value::String(final_name.clone());
+                    }
+                }
+                let orig = entry
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let target = merged[section].as_array_mut().unwrap();
-                if let Some(existing) = target
-                    .iter()
-                    .find(|e| e.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
-                {
-                    if existing == entry {
-                        return name;
-                    }
-                    let mut n = 1;
-                    loop {
-                        let candidate = format!("{name}-{n}");
-                        if !target.iter().any(|e| {
-                            e.get("name").and_then(|v| v.as_str()) == Some(candidate.as_str())
-                        }) {
-                            let mut renamed = entry.clone();
-                            renamed["name"] = Value::String(candidate.clone());
-                            eprintln!(
-                                "warning: duplicate {section} entry \"{name}\" renamed to \"{candidate}\""
-                            );
-                            target.push(renamed);
-                            return candidate;
-                        }
-                        n += 1;
-                    }
-                }
-                target.push(entry.clone());
-                name
+                let final_name = insert_entry(&mut merged, "contexts", &entry);
+                context_renames.insert(orig, final_name);
             }
-            for file in &files {
-                let text = if file == "-" {
-                    use std::io::Read;
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf)?;
-                    buf
-                } else {
-                    std::fs::read_to_string(file)?
-                };
-                let value: Value = crate::yaml::from_str(&text)?;
-                if !value.is_object() {
-                    bail!("error: {file} is not a kubeconfig mapping");
-                }
-                for section in ["clusters", "contexts", "users"] {
-                    if let Some(raw) = value.get(section)
-                        && !raw.is_array()
-                    {
-                        bail!("error: {file}: {section} is not a list");
-                    }
-                }
-                // Clusters/users first, recording renames for contexts.
-                let mut renames: std::collections::HashMap<(&str, String), String> =
-                    std::collections::HashMap::new();
-                for section in ["clusters", "users"] {
-                    if let Some(entries) = value.get(section).and_then(|v| v.as_array()) {
-                        for entry in entries {
-                            let orig = entry
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let final_name = insert_entry(&mut merged, section, entry);
-                            renames.insert((section, orig), final_name);
-                        }
-                    }
-                }
-                let mut context_renames: std::collections::HashMap<String, String> =
-                    std::collections::HashMap::new();
-                if let Some(entries) = value.get("contexts").and_then(|v| v.as_array()) {
-                    for entry in entries {
-                        let mut entry = entry.clone();
-                        for (field, section) in [("cluster", "clusters"), ("user", "users")] {
-                            if let Some(ref_name) = entry
-                                .pointer(&format!("/context/{field}"))
-                                .and_then(|v| v.as_str())
-                                && let Some(final_name) =
-                                    renames.get(&(section, ref_name.to_string()))
-                            {
-                                entry["context"][field] = Value::String(final_name.clone());
-                            }
-                        }
-                        let orig = entry
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let final_name = insert_entry(&mut merged, "contexts", &entry);
-                        context_renames.insert(orig, final_name);
-                    }
-                }
-                if merged.get("current-context").is_none()
-                    && let Some(current) = value.get("current-context").and_then(|v| v.as_str())
-                {
-                    let current = context_renames
-                        .get(current)
-                        .cloned()
-                        .unwrap_or_else(|| current.to_string());
-                    merged["current-context"] = Value::String(current);
-                }
-            }
-            let yaml = crate::yaml::to_string(&merged)?;
-            if let Some(path) = output {
-                // Credentials: write 0600, atomically via temp + rename.
-                let tmp = format!("{path}.tmp-{}", std::process::id());
-                {
-                    use std::io::Write;
-                    let mut options = std::fs::OpenOptions::new();
-                    options.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    let mut file = options.open(&tmp)?;
-                    file.write_all(yaml.as_bytes())?;
-                    file.sync_all()?;
-                }
-                std::fs::rename(&tmp, &path)?;
-                eprintln!("merged kubeconfig written to {path}");
-            } else {
-                eprintln!(
-                    "warning: merged kubeconfig below includes credentials; treat stdout as secret"
-                );
-                print!("{yaml}");
-            }
-            Ok(())
         }
-        _ => bail!("error: kubecm subcommands: merge"),
+        if merged.get("current-context").is_none()
+            && let Some(current) = value.get("current-context").and_then(|v| v.as_str())
+        {
+            let current = context_renames
+                .get(current)
+                .cloned()
+                .unwrap_or_else(|| current.to_string());
+            merged["current-context"] = Value::String(current);
+        }
     }
+    let yaml = crate::yaml::to_string(&merged)?;
+    if let Some(path) = output {
+        // Credentials: write 0600, atomically via temp + rename.
+        let tmp = format!("{path}.tmp-{}", std::process::id());
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(yaml.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        eprintln!("merged kubeconfig written to {path}");
+    } else {
+        eprintln!("warning: merged kubeconfig below includes credentials; treat stdout as secret");
+        print!("{yaml}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

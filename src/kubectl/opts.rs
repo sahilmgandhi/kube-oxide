@@ -37,6 +37,10 @@ pub struct GlobalOpts {
     pub ordered_values: Vec<String>,
     /// Verbatim argv after `--` (exec/run/debug command).
     pub after_dashdash: Vec<String>,
+    /// Typed per-command options (#84), populated by
+    /// `parse_args_for` after flag-spec validation. `Unknown` for
+    /// plugin commands / manually built opts.
+    pub typed: super::typed::TypedCommand,
 }
 
 pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
@@ -45,12 +49,6 @@ pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
         Some("false" | "0" | "no") => Ok(false),
         Some(other) => bail!("error: invalid boolean value \"{other}\" for {flag}"),
     }
-}
-
-/// Split kubectl-style args into global options and positionals.
-/// Flags may appear anywhere, like kubectl.
-pub fn parse_args(args: &[String]) -> Result<GlobalOpts> {
-    parse_args_for("", args)
 }
 
 pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
@@ -228,6 +226,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         i += 1;
     }
     validate_flags(command, &opts)?;
+    opts.typed = super::typed::TypedCommand::from_command(command, &opts);
     Ok(opts)
 }
 
@@ -860,7 +859,7 @@ mod tests {
         assert!(parse_bool("--x", None).unwrap());
         assert!(!parse_bool("--x", Some("false")).unwrap());
         assert!(parse_bool("--x", Some("banana")).is_err());
-        let o = parse_args(&["-n".into(), "prod".into(), "pods".into()]).unwrap();
+        let o = parse_args_for("", &["-n".into(), "prod".into(), "pods".into()]).unwrap();
         assert_eq!(o.namespace.as_deref(), Some("prod"));
     }
 }

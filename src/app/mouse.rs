@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Mouse, logs, watch events and port-forward keys (split from app.rs, #87).
+
+use super::*;
+
+impl App {
+    /// Drag selection in text/logs: phase 0=down,1=drag,2=up(copy).
+    pub fn mouse_select(&mut self, line: usize, phase: u8) -> Action {
+        let lines = match &self.mode {
+            Mode::Text { lines, .. } => lines.clone(),
+            Mode::Logs { lines, .. } => lines.clone(),
+            _ => return Action::None,
+        };
+        match phase {
+            0 => {
+                self.sel_start = Some(line);
+                self.sel_end = Some(line);
+                Action::None
+            }
+            1 => {
+                self.sel_end = Some(line);
+                Action::None
+            }
+            _ => {
+                let (Some(start), Some(end)) = (self.sel_start, self.sel_end) else {
+                    return Action::None;
+                };
+                self.sel_start = None;
+                self.sel_end = None;
+                let (lo, hi) = (start.min(end), start.max(end));
+                let text = lines
+                    .iter()
+                    .skip(lo)
+                    .take(hi - lo + 1)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    Action::None
+                } else {
+                    self.set_toast(format!("copied {} lines", hi - lo + 1));
+                    Action::Copy(text)
+                }
+            }
+        }
+    }
+
+    /// Mouse: scroll moves selection/log scroll; click selects a row.
+    pub fn on_mouse(&mut self, scroll_down: Option<bool>, click_row: Option<usize>) -> Action {
+        match &mut self.mode {
+            Mode::Logs {
+                scroll,
+                follow,
+                lines,
+                ..
+            } => {
+                if let Some(down) = scroll_down {
+                    *follow = false;
+                    if down {
+                        *scroll = (*scroll + 3).min(lines.len().saturating_sub(1));
+                    } else {
+                        *scroll = scroll.saturating_sub(3);
+                    }
+                }
+                Action::None
+            }
+            Mode::Table => {
+                if let Some(down) = scroll_down {
+                    let count = self.visible_count();
+                    if down && self.selected + 1 < count {
+                        self.selected += 1;
+                    } else if !down {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                }
+                if let Some(row) = click_row
+                    && row < self.visible_count()
+                {
+                    self.selected = row;
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Append streamed log lines, keeping follow pinned to the bottom.
+    pub fn push_log_lines(&mut self, new_lines: Vec<String>) {
+        if let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            ..
+        } = &mut self.mode
+        {
+            lines.extend(new_lines);
+            // Cap memory like k9s' log buffer.
+            const MAX_LOG_LINES: usize = 10_000;
+            if lines.len() > MAX_LOG_LINES {
+                let excess = lines.len() - MAX_LOG_LINES;
+                lines.drain(..excess);
+                *scroll = scroll.saturating_sub(excess);
+            }
+            if *follow {
+                *scroll = lines.len().saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn show_logs(&mut self, title: String, body: &str) {
+        let lines: Vec<String> = body.lines().map(|l| l.to_string()).collect();
+        let scroll = lines.len().saturating_sub(1);
+        self.mode = Mode::Logs {
+            title,
+            lines,
+            scroll,
+            follow: true,
+            timestamps: false,
+            wrap: false,
+            since_seconds: None,
+            h_offset: 0,
+            search: String::new(),
+            searching: false,
+        };
+    }
+
+    /// Apply one watch event to the current rows. Returns false when the
+    /// watch is broken (ERROR / gone) and the caller should relist.
+    pub fn apply_watch_event(&mut self, event: &Value) -> bool {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "BOOKMARK" => true,
+            "ERROR" => false,
+            "ADDED" | "MODIFIED" => {
+                if let Some(obj) = event.get("object") {
+                    let key = object_key(obj);
+                    if let Some(existing) = self.rows.iter_mut().find(|o| object_key(o) == key) {
+                        *existing = obj.clone();
+                    } else {
+                        self.rows.push(obj.clone());
+                    }
+                    self.clamp_selection();
+                }
+                true
+            }
+            "DELETED" => {
+                if let Some(obj) = event.get("object") {
+                    let key = object_key(obj);
+                    self.rows.retain(|o| object_key(o) != key);
+                    self.clamp_selection();
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn default_forward_port(&self) -> u16 {
+        let Some(obj) = self.selected_obj() else {
+            return 8080;
+        };
+        // Service port, else first container port, else 8080.
+        if let Some(port) = obj.pointer("/spec/ports/0/port").and_then(Value::as_u64) {
+            return port as u16;
+        }
+        if let Some(port) = obj
+            .pointer("/spec/containers/0/ports/0/containerPort")
+            .and_then(Value::as_u64)
+        {
+            return port as u16;
+        }
+        8080
+    }
+
+    pub(crate) fn on_key_port_forward(&mut self, key: KeyEvent) -> Action {
+        let Mode::PortForward { input, hint } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Enter => {
+                let input = if input.trim().is_empty() {
+                    hint.clone()
+                } else {
+                    input.clone()
+                };
+                self.mode = Mode::Table;
+                let parsed = match input.split_once(':') {
+                    Some((local, remote)) => {
+                        match (local.trim().parse::<u16>(), remote.trim().parse::<u16>()) {
+                            (Ok(l), Ok(r)) => Some((l, r)),
+                            _ => None,
+                        }
+                    }
+                    None => input.trim().parse::<u16>().ok().map(|port| (port, port)),
+                };
+                match parsed {
+                    Some((local, remote)) if local > 0 && remote > 0 => {
+                        return Action::PortForward { local, remote };
+                    }
+                    _ => {
+                        self.status = "port-forward: enter local:remote, e.g. 8080:80".into();
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() || c == ':' => input.push(c),
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub fn marked_objects(&self) -> Vec<Value> {
+        self.rows
+            .iter()
+            .filter(|o| self.marked.contains(&object_key(o)))
+            .cloned()
+            .collect()
+    }
+}

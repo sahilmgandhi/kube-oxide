@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Enter/mutation/picker/logs key actions (split from app.rs, #87).
+
+use super::*;
+
+impl App {
+    /// (resource, namespace, name) for the selected :workloads row.
+    pub fn workload_target(&self) -> Option<(String, String, String)> {
+        if self.special != Some(SpecialView::Workloads) {
+            return None;
+        }
+        let row = self.selected_synthetic()?;
+        if row.len() < 3 {
+            return None;
+        }
+        let resource = resource_for_kind(&row[1]).to_string();
+        Some((resource, row[0].clone(), row[2].clone()))
+    }
+
+    pub(crate) fn on_enter(&mut self) -> Action {
+        match self.special {
+            Some(SpecialView::Contexts) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(name) = row.first()
+                {
+                    return Action::SwitchContext(name.clone());
+                }
+                Action::None
+            }
+            Some(SpecialView::Containers) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(container) = row.first().cloned()
+                {
+                    return Action::ShowLogs {
+                        previous: false,
+                        container: Some(container),
+                    };
+                }
+                Action::None
+            }
+            Some(SpecialView::Workloads) => {
+                // Row: NAMESPACE KIND NAME READY AGE
+                if let Some(row) = self.selected_synthetic()
+                    && row.len() >= 3
+                {
+                    let (ns, kind, name) = (row[0].clone(), row[1].clone(), row[2].clone());
+                    self.scope = Scope::Namespace(ns);
+                    let resource = match resource_for_kind(&kind) {
+                        known @ ("deployments" | "statefulsets" | "daemonsets" | "replicasets"
+                        | "jobs" | "cronjobs") => known,
+                        _ => "pods",
+                    };
+                    if let Some(resolved) = resolve(resource, &self.user_aliases) {
+                        let action = self.goto(resolved);
+                        self.filter = name;
+                        return action;
+                    }
+                }
+                Action::None
+            }
+            Some(SpecialView::Helm) => {
+                if let Some(row) = self.selected_synthetic()
+                    && row.len() >= 2
+                {
+                    self.synthetic_context = Some(serde_json::json!({
+                        "metadata": {"name": row[1], "namespace": row[0]}
+                    }));
+                    self.push_history();
+                    self.special = Some(SpecialView::HelmHistory);
+                    self.selected = 0;
+                    return Action::Load;
+                }
+                Action::None
+            }
+            Some(SpecialView::HelmHistory) => Action::HelmValues,
+            Some(SpecialView::Rbac) | Some(SpecialView::Users) | Some(SpecialView::Groups) => {
+                Action::RbacPolicy
+            }
+            Some(SpecialView::Scans) => Action::ScanImage,
+            Some(SpecialView::Aliases) => {
+                if let Some(row) = self.selected_synthetic()
+                    && let Some(target) = row.get(1).cloned()
+                {
+                    return self.goto_command(&target);
+                }
+                Action::None
+            }
+            Some(_) => Action::None,
+            None => {
+                // Enter on a namespace warps into it (k9s behavior).
+                if self.def.gvr.resource == "namespaces" {
+                    if let Some(obj) = self.selected_obj() {
+                        let ns = obj_name(obj).to_string();
+                        self.scope = Scope::Namespace(ns.clone());
+                        self.status = format!("namespace: {ns}");
+                        if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                            return self.goto(resolved);
+                        }
+                    }
+                    return Action::None;
+                }
+                // Enter on a pod shows its containers (k9s behavior).
+                if self.def.gvr.resource == "pods" {
+                    if let Some(obj) = self.selected_obj().cloned() {
+                        self.push_history();
+                        self.special = Some(SpecialView::Containers);
+                        self.synthetic_context = Some(obj);
+                        self.selected = 0;
+                        self.filter.clear();
+                        return Action::Load;
+                    }
+                    return Action::None;
+                }
+                // Enter on a deployment/statefulset/daemonset/job shows its pods.
+                if matches!(
+                    self.def.gvr.resource.as_str(),
+                    "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "jobs"
+                ) {
+                    if let Some(obj) = self.selected_obj().cloned() {
+                        let ns = obj_namespace(&obj).to_string();
+                        if !ns.is_empty() {
+                            self.scope = Scope::Namespace(ns);
+                        }
+                        let name = obj_name(&obj).to_string();
+                        if let Some(resolved) = resolve("pods", &self.user_aliases) {
+                            let action = self.goto(resolved);
+                            self.filter = name;
+                            return action;
+                        }
+                    }
+                    return Action::None;
+                }
+                self.show_yaml();
+                Action::None
+            }
+        }
+    }
+
+    pub(crate) fn request_mutation(&mut self, mutation: Mutation) -> Action {
+        if self.readonly {
+            self.status = format!("read-only mode: {} disabled", mutation.label());
+            return Action::None;
+        }
+        if self.target_obj().is_none() {
+            return Action::None;
+        }
+        let resource = self.def.gvr.resource.as_str();
+        let ok = match &mutation {
+            Mutation::Restart => matches!(resource, "deployments" | "statefulsets" | "daemonsets"),
+            Mutation::Cordon(_) | Mutation::Drain => resource == "nodes",
+            Mutation::Kill => true,
+            Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob => resource == "cronjobs",
+            Mutation::RerunJob => resource == "jobs",
+            Mutation::Rollback => resource == "deployments",
+            Mutation::Label { .. } => true,
+            Mutation::SetImage(_) => {
+                matches!(resource, "deployments" | "statefulsets" | "daemonsets")
+            }
+        };
+        if !ok {
+            self.status = format!("{} not available on {resource}", mutation.label());
+            return Action::None;
+        }
+        Action::Mutate(mutation)
+    }
+
+    pub(crate) fn confirm_mutation(&mut self, mutation: Mutation) -> Action {
+        if self.readonly {
+            self.status = format!("read-only mode: {} disabled", mutation.label());
+            return Action::None;
+        }
+        if let Some(obj) = self.target_obj() {
+            self.mode = Mode::ConfirmAction {
+                label: format!(
+                    "{} {}/{}?",
+                    mutation.label(),
+                    obj_namespace(&obj),
+                    obj_name(&obj)
+                ),
+                mutation,
+            };
+        }
+        Action::None
+    }
+
+    pub(crate) fn on_key_confirm_action(&mut self, key: KeyEvent) -> Action {
+        let Mode::ConfirmAction { mutation, .. } = &self.mode else {
+            return Action::None;
+        };
+        let mutation = mutation.clone();
+        self.mode = Mode::Table;
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                if mutation == Mutation::Kill && !self.marked.is_empty() {
+                    Action::BulkDelete
+                } else {
+                    Action::Mutate(mutation)
+                }
+            }
+            _ => {
+                self.status = "cancelled".into();
+                Action::None
+            }
+        }
+    }
+
+    pub(crate) fn on_key_confirm_plugin(&mut self, key: KeyEvent) -> Action {
+        let Mode::ConfirmPlugin { idx, .. } = &self.mode else {
+            return Action::None;
+        };
+        let idx = *idx;
+        self.mode = Mode::Table;
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => Action::RunPlugin(idx),
+            _ => {
+                self.status = "cancelled".into();
+                Action::None
+            }
+        }
+    }
+
+    pub(crate) fn request_delete(&mut self) -> Action {
+        if self.readonly {
+            self.status = "read-only mode: delete disabled".into();
+            return Action::None;
+        }
+        if self.selected_obj().is_some() {
+            self.mode = Mode::ConfirmDelete;
+        }
+        Action::None
+    }
+
+    pub(crate) fn show_yaml(&mut self) {
+        if let Some(obj) = self.selected_obj().cloned() {
+            let title = format!(
+                "{} {}/{}",
+                self.def.kind,
+                obj_namespace(&obj),
+                obj_name(&obj)
+            );
+            let yaml = crate::yaml::to_string(&clean_for_display(&obj))
+                .unwrap_or_else(|_| format!("{obj:#}"));
+            self.mode = Mode::Text {
+                title,
+                lines: yaml.lines().map(|l| l.to_string()).collect(),
+                scroll: 0,
+                source: Some(Box::new(obj)),
+                decoded: false,
+                search: String::new(),
+                searching: false,
+                managed: false,
+            };
+        }
+    }
+
+    pub fn show_describe(&mut self) {
+        if let Some(obj) = self.selected_obj().cloned() {
+            let title = format!(
+                "Describe {} {}/{}",
+                self.def.kind,
+                obj_namespace(&obj),
+                obj_name(&obj)
+            );
+            self.mode = Mode::Text {
+                title,
+                lines: describe_lines(&self.def, &obj),
+                scroll: 0,
+                source: Some(Box::new(obj)),
+                decoded: false,
+                search: String::new(),
+                searching: false,
+                managed: false,
+            };
+        }
+    }
+
+    pub fn show_text(&mut self, title: String, body: &str) {
+        self.mode = Mode::Text {
+            title,
+            lines: body.lines().map(|l| l.to_string()).collect(),
+            scroll: 0,
+            source: None,
+            decoded: false,
+            search: String::new(),
+            searching: false,
+            managed: false,
+        };
+    }
+
+    /// Container names of the selected pod.
+    pub fn selected_containers(&self) -> Vec<String> {
+        self.target_obj()
+            .as_ref()
+            .and_then(|obj| obj.pointer("/spec/containers"))
+            .and_then(Value::as_array)
+            .map(|containers| {
+                containers
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pick_container(&mut self, purpose: PickerPurpose) -> Action {
+        let containers = self.selected_containers();
+        match containers.len() {
+            0 => match purpose {
+                PickerPurpose::Shell => Action::Shell { container: None },
+                PickerPurpose::Attach => Action::Attach { container: None },
+                PickerPurpose::Logs | PickerPurpose::Namespace => Action::ShowLogs {
+                    previous: false,
+                    container: None,
+                },
+            },
+            1 => {
+                let container = Some(containers[0].clone());
+                match purpose {
+                    PickerPurpose::Shell => Action::Shell { container },
+                    PickerPurpose::Attach => Action::Attach { container },
+                    PickerPurpose::Namespace | PickerPurpose::Logs => Action::ShowLogs {
+                        previous: false,
+                        container,
+                    },
+                }
+            }
+            _ => {
+                self.mode = Mode::Picker {
+                    title: "Select container".into(),
+                    items: containers,
+                    selected: 0,
+                    purpose,
+                };
+                Action::None
+            }
+        }
+    }
+
+    pub(crate) fn on_key_picker(&mut self, key: KeyEvent) -> Action {
+        let Mode::Picker {
+            items,
+            selected,
+            purpose,
+            ..
+        } = &mut self.mode
+        else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if *selected + 1 < items.len() {
+                    *selected += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+            KeyCode::Enter => {
+                let container = items.get(*selected).cloned();
+                let purpose = *purpose;
+                self.mode = Mode::Table;
+                return match purpose {
+                    PickerPurpose::Shell => Action::Shell { container },
+                    PickerPurpose::Attach => Action::Attach { container },
+                    PickerPurpose::Logs => Action::ShowLogs {
+                        previous: false,
+                        container,
+                    },
+                    PickerPurpose::Namespace => {
+                        if let Some(ns) = container {
+                            self.scope = if ns == "all" {
+                                Scope::All
+                            } else {
+                                Scope::Namespace(ns)
+                            };
+                        }
+                        Action::Load
+                    }
+                };
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub(crate) fn on_key_logs(&mut self, key: KeyEvent) -> Action {
+        let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            timestamps,
+            wrap,
+            since_seconds,
+            h_offset,
+            search,
+            searching,
+            ..
+        } = &mut self.mode
+        else {
+            return Action::None;
+        };
+        if *searching {
+            match key.code {
+                KeyCode::Esc => {
+                    *searching = false;
+                    search.clear();
+                }
+                KeyCode::Enter => {
+                    *searching = false;
+                    if let Some(idx) = lines
+                        .iter()
+                        .position(|l| l.to_lowercase().contains(&search.to_lowercase()))
+                    {
+                        *scroll = idx;
+                        *follow = false;
+                    }
+                }
+                KeyCode::Backspace => {
+                    search.pop();
+                }
+                KeyCode::Char(c) => search.push(c),
+                _ => {}
+            }
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
+            KeyCode::Char('f') => {
+                *follow = !*follow;
+                if *follow {
+                    *scroll = lines.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Char('t') => {
+                *timestamps = !*timestamps;
+                return Action::ReloadLogs {
+                    all_containers: false,
+                    timestamps: *timestamps,
+                    since_seconds: *since_seconds,
+                };
+            }
+            KeyCode::Char('a') => {
+                return Action::ReloadLogs {
+                    all_containers: true,
+                    timestamps: *timestamps,
+                    since_seconds: *since_seconds,
+                };
+            }
+            KeyCode::Char('w') => *wrap = !*wrap,
+            KeyCode::Char('l') | KeyCode::Right => *h_offset += 20,
+            KeyCode::Char('h') | KeyCode::Left => *h_offset = h_offset.saturating_sub(20),
+            KeyCode::Char('1') => {
+                // Cycle since window: all -> 1m -> 5m -> 15m -> 1h -> all.
+                *since_seconds = match *since_seconds {
+                    None => Some(60),
+                    Some(60) => Some(300),
+                    Some(300) => Some(900),
+                    Some(900) => Some(3600),
+                    _ => None,
+                };
+                return Action::ReloadLogs {
+                    all_containers: false,
+                    timestamps: *timestamps,
+                    since_seconds: *since_seconds,
+                };
+            }
+            KeyCode::Char('/') => {
+                *searching = true;
+                search.clear();
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if !search.is_empty() {
+                    let needle = search.to_lowercase();
+                    let range: Vec<usize> = lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if let Some(next) = if key.code == KeyCode::Char('n') {
+                        range.iter().find(|&&i| i > *scroll).or(range.first())
+                    } else {
+                        range.iter().rev().find(|&&i| i < *scroll).or(range.last())
+                    } {
+                        *scroll = *next;
+                        *follow = false;
+                    }
+                }
+            }
+            KeyCode::Char('s') => return Action::SaveLogs,
+            KeyCode::Down | KeyCode::Char('j') => {
+                *follow = false;
+                if *scroll + 1 < lines.len() {
+                    *scroll += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                *follow = false;
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                *follow = false;
+                *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => {
+                *follow = false;
+                *scroll = scroll.saturating_sub(20);
+            }
+            KeyCode::Char('g') => {
+                *follow = false;
+                *scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                *follow = true;
+                *scroll = lines.len().saturating_sub(1);
+            }
+            _ => {}
+        }
+        Action::None
+    }
+}

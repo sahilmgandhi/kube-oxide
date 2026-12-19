@@ -208,7 +208,7 @@ impl Agent {
     ) -> Result<Value> {
         let def = self.resolve_def(resource)?;
         let obj = self.get(resource, namespace, name).await?;
-        let lines = crate::app::describe_lines(&def, &obj);
+        let lines = crate::describe::describe_lines(&def, &obj);
         // Related events, like kubectl describe.
         let mut events = Vec::new();
         if !self.demo
@@ -679,47 +679,73 @@ const MCP_MAX_LINE: usize = 1_000_000;
 /// at most `limit + 2` bytes are buffered; an oversized line is
 /// discarded in small chunks up to its newline so the next request
 /// still parses. Returns Ok(None) at EOF, Err(()) if too large.
-fn read_bounded_line(
-    reader: &mut impl std::io::BufRead,
+/// Async (#89): MCP stdio must not block the executor while a
+/// client holds the pipe open between requests.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
     limit: usize,
 ) -> std::io::Result<Option<std::result::Result<String, ()>>> {
-    use std::io::{BufRead, Read};
-    let mut buf = Vec::new();
-    let n = reader
-        .by_ref()
-        .take(limit as u64 + 2)
-        .read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
+    use tokio::io::AsyncBufReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut too_large = false;
+    let mut saw_any = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            // EOF.
+            if too_large || buf.len() > limit {
+                return Ok(Some(Err(())));
+            }
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
         }
-        if buf.len() > limit {
-            return Ok(Some(Err(())));
-        }
-    } else if buf.len() > limit {
-        // Oversized line without newline yet: discard the rest.
-        loop {
-            let mut chunk = Vec::new();
-            let m = reader.by_ref().take(8192).read_until(b'\n', &mut chunk)?;
-            if m == 0 || chunk.last() == Some(&b'\n') {
-                break;
+        saw_any = true;
+        let (take, newline) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !too_large {
+            let end = if newline { take - 1 } else { take };
+            let room = (limit + 2).saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..end.min(room)]);
+            // +1 tolerates a trailing \r whose \n is in the next chunk.
+            if end > room || (!newline && buf.len() > limit + 1) {
+                too_large = true;
+                buf.clear();
             }
         }
-        return Ok(Some(Err(())));
+        reader.consume(take);
+        if newline {
+            if too_large {
+                return Ok(Some(Err(())));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            if buf.len() > limit {
+                return Ok(Some(Err(())));
+            }
+            break;
+        }
     }
     String::from_utf8(buf)
         .map(|s| Some(Ok(s)))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+async fn write_mcp_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    stdout.write_all(line.as_bytes()).await?;
+    stdout.write_all(b"\n").await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
 /// MCP server over stdio: newline-delimited JSON-RPC 2.0.
 /// Handles initialize, ping, tools/list, tools/call.
 pub async fn run_mcp(mut agent: Agent) -> Result<()> {
-    use std::io::Write;
     // MCP secret reveal requires --write and non-readonly, whatever
     // --show-secrets was passed at startup (#45).
     if !agent.write || agent.readonly {
@@ -728,20 +754,19 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
     // structuredContent arrived in MCP 2025-06-18; don't emit it to
     // clients that negotiated an older version (no outputSchema either).
     let mut structured_ok = false;
-    let stdin = std::io::stdin();
-    let mut reader = std::io::BufReader::new(stdin.lock());
-    let mut stdout = std::io::stdout();
-    while let Some(line) = read_bounded_line(&mut reader, MCP_MAX_LINE)? {
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = read_bounded_line(&mut reader, MCP_MAX_LINE).await? {
         let line = match line {
             Ok(line) => line,
             Err(()) => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({"jsonrpc": "2.0", "id": null,
+                write_mcp_line(
+                    &mut stdout,
+                    &json!({"jsonrpc": "2.0", "id": null,
                            "error": {"code": -32600, "message": "request too large"}})
-                )?;
-                stdout.flush()?;
+                    .to_string(),
+                )
+                .await?;
                 continue;
             }
         };
@@ -751,24 +776,19 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
         let req = match serde_json::from_str::<Value>(&line) {
             Ok(req) => req,
             Err(e) => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({"jsonrpc": "2.0", "id": null,
+                write_mcp_line(
+                    &mut stdout,
+                    &json!({"jsonrpc": "2.0", "id": null,
                            "error": {"code": -32700, "message": format!("parse error: {e}")}})
-                )?;
-                stdout.flush()?;
+                    .to_string(),
+                )
+                .await?;
                 continue;
             }
         };
         if !req.is_object() {
-            writeln!(
-                stdout,
-                "{}",
-                json!({"jsonrpc": "2.0", "id": null,
-                       "error": {"code": -32600, "message": "invalid request: expected a JSON-RPC object"}})
-            )?;
-            stdout.flush()?;
+            write_mcp_line(&mut stdout, &json!({"jsonrpc": "2.0", "id": null,
+                       "error": {"code": -32600, "message": "invalid request: expected a JSON-RPC object"}}).to_string()).await?;
             continue;
         }
         let id = req.get("id").cloned();
@@ -859,8 +879,7 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
                 "error": {"code": code, "message": message},
             }),
         };
-        writeln!(stdout, "{response}")?;
-        stdout.flush()?;
+        write_mcp_line(&mut stdout, &response.to_string()).await?;
     }
     Ok(())
 }
@@ -999,30 +1018,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_line_reader_discards_oversized() {
+    #[tokio::test]
+    async fn bounded_line_reader_discards_oversized() {
         // #52: oversized line is rejected without buffering it all,
         // and the following line still parses.
         let input = format!("{}\n{{\"ok\":true}}\nlast", "x".repeat(5000));
         let mut reader = std::io::Cursor::new(input.into_bytes());
-        assert_eq!(read_bounded_line(&mut reader, 100).unwrap(), Some(Err(())));
         assert_eq!(
-            read_bounded_line(&mut reader, 100).unwrap(),
+            read_bounded_line(&mut reader, 100).await.unwrap(),
+            Some(Err(()))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 100).await.unwrap(),
             Some(Ok("{\"ok\":true}".to_string()))
         );
         assert_eq!(
-            read_bounded_line(&mut reader, 100).unwrap(),
+            read_bounded_line(&mut reader, 100).await.unwrap(),
             Some(Ok("last".to_string()))
         );
-        assert_eq!(read_bounded_line(&mut reader, 100).unwrap(), None);
+        assert_eq!(read_bounded_line(&mut reader, 100).await.unwrap(), None);
         // Exactly at limit is accepted; limit+1 rejected.
         let input = format!("{}\n{}\n", "a".repeat(100), "b".repeat(101));
         let mut reader = std::io::Cursor::new(input.into_bytes());
         assert!(matches!(
-            read_bounded_line(&mut reader, 100).unwrap(),
+            read_bounded_line(&mut reader, 100).await.unwrap(),
             Some(Ok(_))
         ));
-        assert_eq!(read_bounded_line(&mut reader, 100).unwrap(), Some(Err(())));
+        assert_eq!(
+            read_bounded_line(&mut reader, 100).await.unwrap(),
+            Some(Err(()))
+        );
     }
 
     #[tokio::test]

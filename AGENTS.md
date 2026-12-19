@@ -56,5 +56,5 @@ the same commit as the work.
   tools/conform/helm_cmd/krew_cmd submodules), extra tools, and the
   helm/krew command implementations.
 - `src/helm.rs` — Helm chart loading and Go-template/Sprig subset.
-- `src/main.rs, src/tui.rs, src/krew.rs`, `src/bin/*` — binary entry points (k9s-oxide/k9so,
-  kubectl-oxide/ko-ctl, helm-oxide/h-o, krew-oxide/k-o).
+- `src/main.rs` + `src/multicall.rs` — single `kube-oxide` multicall binary,
+  dispatched by argv[0] symlink name or `kube-oxide <tool>` selector.

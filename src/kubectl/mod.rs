@@ -28,7 +28,7 @@ mod krew_cmd;
 mod kustomize;
 mod opts;
 mod tools;
-pub(crate) mod typed;
+pub mod typed;
 mod write;
 
 pub(crate) use cluster::*;
@@ -44,13 +44,13 @@ pub(crate) use opts::*;
 pub(crate) use tools::*;
 pub(crate) use write::*;
 
-// Public API preserved from the monolithic module.
-pub use describe::{describe_kubectl, three_way_patch};
-pub use get::parse_type_names;
-pub use helpers::{jsonpath, selector_matches};
-pub use kustomize::{apply_json6902, go_template, strategic_merge};
-pub use opts::{GlobalOpts, parse_args, parse_args_for};
-pub use write::{base64_encode, chrono_now, flag_value, positionals};
+// Crate-internal API preserved from the monolithic module (#90).
+pub(crate) use describe::{describe_kubectl, three_way_patch};
+pub(crate) use get::parse_type_names;
+pub(crate) use helpers::{jsonpath, selector_matches};
+pub(crate) use kustomize::go_template;
+pub(crate) use opts::{GlobalOpts, parse_args_for};
+pub(crate) use write::{base64_encode, chrono_now, flag_value, positionals};
 
 #[cfg(unix)]
 unsafe fn libc_signal_pipe() {
@@ -528,59 +528,62 @@ pub async fn run(args: Vec<String>) -> i32 {
             return 2;
         }
     };
-    let result = match command.as_str() {
-        "get" => cmd_get(&opts).await,
-        "describe" => cmd_describe(&opts).await,
-        "api-resources" => cmd_api_resources(&opts).await,
-        "api-versions" => cmd_api_versions(&opts).await,
-        "version" => cmd_version(&opts).await,
-        "cluster-info" => cmd_cluster_info(&opts).await,
-        "events" => cmd_events(&opts).await,
-        "top" => cmd_top(&opts).await,
-        "auth" => cmd_auth(&opts).await,
-        "explain" => cmd_explain(&opts).await,
-        "cordon" => cmd_cordon(&opts, true).await,
-        "uncordon" => cmd_cordon(&opts, false).await,
-        "completion" => cmd_completion(&opts),
-        "kustomize" => cmd_kustomize(&opts).await,
-        "config" => cmd_config(&opts).await,
-        "certificate" => cmd_certificate(&opts).await,
-        "taint" => cmd_taint(&opts).await,
-        "drain" => cmd_drain(&opts).await,
-        "proxy" => cmd_proxy(&opts).await,
-        "debug" => cmd_debug(&opts).await,
-        "cp" => cmd_cp(&opts).await,
-        "port-forward" => cmd_port_forward(&opts).await,
-        "attach" => cmd_attach(&opts).await,
-        "exec" => cmd_exec(&opts).await,
-        "logs" => cmd_logs(&opts).await,
-        "label" => cmd_label_annotate(&opts, false).await,
-        "annotate" => cmd_label_annotate(&opts, true).await,
-        "edit" => cmd_edit(&opts).await,
-        "diff" => cmd_diff(&opts).await,
-        "wait" => cmd_wait(&opts).await,
-        "autoscale" => cmd_autoscale(&opts).await,
-        "run" => cmd_run(&opts).await,
-        "expose" => cmd_expose(&opts).await,
-        "set" => cmd_set(&opts).await,
-        "rollout" => cmd_rollout(&opts).await,
-        "scale" => cmd_scale(&opts).await,
-        "patch" => cmd_patch(&opts).await,
-        "delete" => cmd_delete(&opts).await,
-        "replace" => cmd_replace(&opts).await,
-        "apply" => cmd_apply(&opts).await,
-        "create" => cmd_create(&opts).await,
-        "stern" => cmd_stern(&opts).await,
-        "tree" => cmd_tree(&opts).await,
-        "capacity" => cmd_capacity(&opts).await,
-        "ctx" => cmd_ctx_ns(&opts, false).await,
-        "ns" => cmd_ctx_ns(&opts, true).await,
-        "popeye" => cmd_popeye(&opts).await,
-        "conform" | "validate" => cmd_conform(&opts).await,
-        "kubecm" => cmd_kubecm(&opts).await,
-        "helm" => cmd_helm(&opts).await,
-        "krew" => cmd_krew(&opts).await,
-        "plugin" => {
+    // Dispatch through the typed command struct (#84): the variant
+    // is the command, populated by parse_args_for after strict
+    // flag validation. Unknown = kubectl plugin forwarding.
+    let result = match &opts.typed {
+        typed::TypedCommand::Get(_) => cmd_get(&opts).await,
+        typed::TypedCommand::Describe(_) => cmd_describe(&opts).await,
+        typed::TypedCommand::ApiResources(_) => cmd_api_resources(&opts).await,
+        typed::TypedCommand::ApiVersions(_) => cmd_api_versions(&opts).await,
+        typed::TypedCommand::Version(_) => cmd_version(&opts).await,
+        typed::TypedCommand::ClusterInfo(_) => cmd_cluster_info(&opts).await,
+        typed::TypedCommand::Events(_) => cmd_events(&opts).await,
+        typed::TypedCommand::Top(_) => cmd_top(&opts).await,
+        typed::TypedCommand::Auth(_) => cmd_auth(&opts).await,
+        typed::TypedCommand::Explain(_) => cmd_explain(&opts).await,
+        typed::TypedCommand::Cordon(_) => cmd_cordon(&opts, true).await,
+        typed::TypedCommand::Uncordon(_) => cmd_cordon(&opts, false).await,
+        typed::TypedCommand::Completion(_) => cmd_completion(&opts),
+        typed::TypedCommand::Kustomize(_) => cmd_kustomize(&opts).await,
+        typed::TypedCommand::Config(_) => cmd_config(&opts).await,
+        typed::TypedCommand::Certificate(_) => cmd_certificate(&opts).await,
+        typed::TypedCommand::Taint(_) => cmd_taint(&opts).await,
+        typed::TypedCommand::Drain(_) => cmd_drain(&opts).await,
+        typed::TypedCommand::Proxy(_) => cmd_proxy(&opts).await,
+        typed::TypedCommand::Debug(_) => cmd_debug(&opts).await,
+        typed::TypedCommand::Cp(_) => cmd_cp(&opts).await,
+        typed::TypedCommand::PortForward(_) => cmd_port_forward(&opts).await,
+        typed::TypedCommand::Attach(_) => cmd_attach(&opts).await,
+        typed::TypedCommand::Exec(_) => cmd_exec(&opts).await,
+        typed::TypedCommand::Logs(_) => cmd_logs(&opts).await,
+        typed::TypedCommand::Label(_) => cmd_label_annotate(&opts, false).await,
+        typed::TypedCommand::Annotate(_) => cmd_label_annotate(&opts, true).await,
+        typed::TypedCommand::Edit(_) => cmd_edit(&opts).await,
+        typed::TypedCommand::Diff(_) => cmd_diff(&opts).await,
+        typed::TypedCommand::Wait(_) => cmd_wait(&opts).await,
+        typed::TypedCommand::Autoscale(_) => cmd_autoscale(&opts).await,
+        typed::TypedCommand::Run(_) => cmd_run(&opts).await,
+        typed::TypedCommand::Expose(_) => cmd_expose(&opts).await,
+        typed::TypedCommand::Set(_) => cmd_set(&opts).await,
+        typed::TypedCommand::Rollout(_) => cmd_rollout(&opts).await,
+        typed::TypedCommand::Scale(_) => cmd_scale(&opts).await,
+        typed::TypedCommand::Patch(_) => cmd_patch(&opts).await,
+        typed::TypedCommand::Delete(_) => cmd_delete(&opts).await,
+        typed::TypedCommand::Replace(_) => cmd_replace(&opts).await,
+        typed::TypedCommand::Apply(_) => cmd_apply(&opts).await,
+        typed::TypedCommand::Create(_) => cmd_create(&opts).await,
+        typed::TypedCommand::Stern(_) => cmd_stern(&opts).await,
+        typed::TypedCommand::Tree(_) => cmd_tree(&opts).await,
+        typed::TypedCommand::Capacity(_) => cmd_capacity(&opts).await,
+        typed::TypedCommand::Ctx(_) => cmd_ctx_ns(&opts, false).await,
+        typed::TypedCommand::Ns(_) => cmd_ctx_ns(&opts, true).await,
+        typed::TypedCommand::Popeye(_) => cmd_popeye(&opts).await,
+        typed::TypedCommand::Conform(_) => cmd_conform(&opts).await,
+        typed::TypedCommand::Kubecm(_) => cmd_kubecm(&opts).await,
+        typed::TypedCommand::Helm(_) => cmd_helm(&opts).await,
+        typed::TypedCommand::Krew(_) => cmd_krew(&opts).await,
+        typed::TypedCommand::Plugin(_) => {
             // kubectl plugin list: kubectl-* executables on PATH.
             let mut seen = std::collections::BTreeSet::new();
             if let Some(path) = std::env::var_os("PATH") {
@@ -597,7 +600,8 @@ pub async fn run(args: Vec<String>) -> i32 {
             }
             Ok(())
         }
-        other => {
+        typed::TypedCommand::Unknown => {
+            let other = command.as_str();
             if other.contains('/') || other.starts_with('-') || other.contains("..") {
                 Err(anyhow::anyhow!("error: unknown command \"{other}\""))
             } else {
@@ -719,7 +723,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(opts.flag("--timeout").as_deref(), Some("60s"));
+        assert_eq!(opts.typed.timeout(), Some("60s"));
         // Mixed regular + hook file splits per document.
         let rendered = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: regular\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: hook\n  annotations:\n    helm.sh/hook: pre-install\n";
         let docs = split_manifest_docs(rendered);
@@ -755,10 +759,10 @@ mod tests {
     #[test]
     fn boolean_flag_equals_syntax() {
         let opts = parse_args_for("logs", &["pod".into(), "--all-containers=true".into()]).unwrap();
-        assert!(opts.has("--all-containers"));
+        assert!(matches!(&opts.typed, typed::TypedCommand::Logs(a) if a.all_containers));
         let opts =
             parse_args_for("logs", &["pod".into(), "--all-containers=false".into()]).unwrap();
-        assert!(!opts.has("--all-containers"));
+        assert!(matches!(&opts.typed, typed::TypedCommand::Logs(a) if !a.all_containers));
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 
@@ -857,7 +861,7 @@ mod tests {
             &["template", "rel", "./c", "-s", "templates/a.yaml"],
         )
         .unwrap();
-        assert_eq!(opts.flag_all("--show-only"), vec!["templates/a.yaml"]);
+        assert_eq!(opts.typed.helm().show_only(), vec!["templates/a.yaml"]);
         assert!(parse("helm", &["list", "-q"]).is_ok());
         assert!(parse("helm", &["list", "--short"]).is_ok());
         let opts = parse(

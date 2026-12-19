@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Renderer: template execution (split from helm.rs, #87).
+
+use super::*;
+
+impl Renderer {
+    pub fn new(chart: &Chart) -> Self {
+        Self::new_with_values(chart, &chart.values)
+    }
+
+    pub fn new_with_values(chart: &Chart, values: &Value) -> Self {
+        let mut files = BTreeMap::new();
+        Self::collect_files(chart, values, &mut files, 0);
+        // Parse each unique template body once: collect_files keys
+        // every file twice (bare + chart-prefixed) for include lookup.
+        let mut by_content: std::collections::HashMap<u64, Rc<Vec<Node>>> =
+            std::collections::HashMap::new();
+        let mut parsed_files: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
+        for (path, content) in &files {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            content.hash(&mut hasher);
+            let key = hasher.finish();
+            let nodes = by_content.entry(key).or_insert_with(|| {
+                let tokens = tokenize(content);
+                let mut pos = 0;
+                Rc::new(parse_nodes(&tokens, &mut pos).0)
+            });
+            parsed_files.insert(path.clone(), Rc::clone(nodes));
+        }
+        // Defines come from the already-parsed files (previously every
+        // template was tokenized/parsed a second time here). Deeper
+        // paths (subcharts) first so parent defines win collisions,
+        // matching collect_defines' subchart-then-parent order.
+        let mut defines: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
+        let mut paths: Vec<&String> = parsed_files.keys().collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
+        for path in paths {
+            let nodes = &parsed_files[path];
+            for node in nodes.iter() {
+                if let Node::Define { name, body } = node {
+                    defines.insert(name.clone(), Rc::new(body.clone()));
+                }
+            }
+        }
+        Self {
+            defines: std::cell::RefCell::new(defines),
+            parsed_files,
+            ast_cache: Default::default(),
+            root_override: Default::default(),
+        }
+    }
+
+    pub(crate) fn collect_files(
+        chart: &Chart,
+        values: &Value,
+        files: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) {
+        if depth > 10 {
+            return;
+        }
+        for (path, content) in &chart.templates {
+            files.insert(format!("{}/{}", chart.name, path), content.clone());
+            // Bare paths belong to the outermost chart that has them:
+            // a subchart's templates/deployment.yaml (or _helpers.tpl)
+            // must not overwrite the parent's (#72).
+            files.entry(path.clone()).or_insert_with(|| content.clone());
+        }
+        let charts_dir = chart.dir.join("charts");
+        if let Ok(entries) = std::fs::read_dir(&charts_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("Chart.yaml").exists())
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                if let Ok(subchart) = load_chart(&subdir) {
+                    // Disabled subcharts contribute no defines either:
+                    // their _helpers.tpl must not shadow the parent's.
+                    if dependency_disabled(chart, &subchart.name, values) {
+                        continue;
+                    }
+                    let sub_values = merge_values(
+                        &subchart.values,
+                        values.get(&subchart.name).unwrap_or(&json!({})),
+                    );
+                    Self::collect_files(&subchart, &sub_values, files, depth + 1);
+                }
+            }
+        }
+    }
+
+    pub fn render(&self, template: &str, ctx: &Value) -> Result<String> {
+        self.render_inner(template, ctx, Some("$".into()))
+    }
+
+    /// Render a pre-parsed template file by path (render_chart hot
+    /// path: no template hashing, no AST clone).
+    pub(crate) fn render_file(&self, path: &str, ctx: &Value) -> Option<Result<String>> {
+        let nodes = Rc::clone(self.parsed_files.get(path)?);
+        Some(self.render_nodes_top(&nodes, ctx, Some("$".into())))
+    }
+
+    pub(crate) fn render_inner(
+        &self,
+        template: &str,
+        ctx: &Value,
+        ctx_abs: Option<String>,
+    ) -> Result<String> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        template.hash(&mut hasher);
+        let key = hasher.finish();
+        let cached = self.ast_cache.borrow().get(&key).cloned();
+        let nodes = match cached {
+            Some(nodes) => nodes,
+            None => {
+                let tokens = tokenize(template);
+                let mut pos = 0;
+                let nodes = Rc::new(parse_nodes(&tokens, &mut pos).0);
+                self.ast_cache.borrow_mut().insert(key, Rc::clone(&nodes));
+                nodes
+            }
+        };
+        self.render_nodes_top(&nodes, ctx, ctx_abs)
+    }
+
+    pub(crate) fn render_nodes_top(
+        &self,
+        nodes: &[Node],
+        ctx: &Value,
+        ctx_abs: Option<String>,
+    ) -> Result<String> {
+        let mut out = String::new();
+        let depth = RENDER_DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        let top = depth == 1;
+        if top {
+            ALIASES.with(|a| a.borrow_mut().clear());
+            CTX_PATH.with(|c| c.borrow_mut().clear());
+            WRITE_LOG.with(|l| l.borrow_mut().clear());
+            DECLARED.with(|d| d.borrow_mut().clear());
+            SAVED_FRAMES.with(|f| f.borrow_mut().clear());
+        }
+        // Top-level: reuse the chart root so $.Values mutations from
+        // earlier template files persist. Nested (tpl): the passed
+        // context is the new root, restored afterwards. Rc-shared:
+        // per-file cost is a refcount bump, not a values deep clone;
+        // mutation copy-on-writes via Rc::make_mut in write_path.
+        let effective: Rc<Value> = if top {
+            self.root_override
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| Rc::new(ctx.clone()))
+        } else {
+            Rc::new(ctx.clone())
+        };
+        let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(Rc::clone(&effective)));
+        // variables are scoped to one template file; save/restore for tpl
+        let (saved, mark) = begin_frame();
+        if !top {
+            // tpl: $ is the passed context, alias of the caller's path
+            if let Some(abs) = &ctx_abs
+                && abs != "$"
+            {
+                register_alias("$", abs);
+            }
+        }
+        CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
+        let result = self.render_nodes(nodes, &effective, &effective, &mut out);
+        CTX_PATH.with(|c| {
+            c.borrow_mut().pop();
+        });
+        if top {
+            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
+            *self.root_override.borrow_mut() = mutated;
+            VARS.with(|v| *v.borrow_mut() = saved);
+            DECLARED.with(|d| {
+                d.borrow_mut().pop();
+            });
+            SAVED_FRAMES.with(|f| {
+                f.borrow_mut().pop();
+            });
+        } else {
+            remove_alias_paths(|p| p == "$");
+            end_frame(saved, mark);
+        }
+        ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        RENDER_DEPTH.with(|d| d.set(d.get() - 1));
+        result?;
+        Ok(out)
+    }
+
+    pub(crate) fn render_nodes(
+        &self,
+        nodes: &[Node],
+        ctx: &Value,
+        root: &Value,
+        out: &mut String,
+    ) -> Result<()> {
+        for node in nodes {
+            if FLOW.with(|f| f.get()) != 0 {
+                return Ok(());
+            }
+            match node {
+                Node::Text(text) => out.push_str(text),
+                Node::Define { name, body } => {
+                    self.defines
+                        .borrow_mut()
+                        .insert(name.clone(), Rc::new(body.clone()));
+                }
+                Node::Action(action) => {
+                    if action == "break" {
+                        FLOW.with(|f| f.set(1));
+                        return Ok(());
+                    }
+                    if action == "continue" {
+                        FLOW.with(|f| f.set(2));
+                        return Ok(());
+                    }
+                    if action.starts_with("/*") {
+                        continue;
+                    }
+                    if let Some((var, expr)) = action.split_once(":=") {
+                        let var = var.trim();
+                        if var.starts_with('$') {
+                            let value = self.eval(expr.trim(), ctx, root)?;
+                            assign_var(var, expr.trim(), value, true);
+                            continue;
+                        }
+                    }
+                    // reassignment: $d = expr (Go templates; not ==)
+                    if let Some((var, expr)) = action.split_once('=') {
+                        let var = var.trim();
+                        if var.starts_with('$')
+                            && !var.contains('.')
+                            && !var.contains(char::is_whitespace)
+                            && !expr.starts_with('=')
+                        {
+                            let value = self.eval(expr.trim(), ctx, root)?;
+                            assign_var(var, expr.trim(), value, false);
+                            continue;
+                        }
+                    }
+                    let value = self.eval(action, ctx, root)?;
+                    out.push_str(&value_to_string(&value));
+                }
+                Node::If { cond, then, els } => {
+                    let shadowed = declared_var(cond).map(|v| {
+                        let old = take_var(&v);
+                        (v, old)
+                    });
+                    let value = self.eval_decl(cond, ctx, root)?;
+                    let result = if truthy(&value) {
+                        self.render_nodes(then, ctx, root, out)
+                    } else {
+                        self.render_nodes(els, ctx, root, out)
+                    };
+                    if let Some((var, old)) = shadowed {
+                        break_var_aliases(&var);
+                        restore_var(&var, old);
+                    }
+                    result?;
+                }
+                Node::Range { expr, body, els } => {
+                    let (range_vars, range_expr) = match expr.split_once(":=") {
+                        Some((vars, rest)) => (
+                            vars.split(',')
+                                .map(|v| v.trim().to_string())
+                                .collect::<Vec<_>>(),
+                            rest.trim().to_string(),
+                        ),
+                        None => (Vec::new(), expr.clone()),
+                    };
+                    let value = self.eval(&range_expr, ctx, root)?;
+                    // Item storage: $list[i] / $.Values.items[i] /
+                    // $map.key, so set $item / set . propagates.
+                    let (base, synthetic) = if value.is_array() || value.is_object() {
+                        ctx_for(&range_expr, &value)
+                    } else {
+                        (None, None)
+                    };
+                    let items: Vec<(Value, Value, Option<String>)> = match &value {
+                        Value::Number(n) => (0..n.as_i64().unwrap_or(0).clamp(0, 100000))
+                            .map(|i| (json!(i), json!(i), None))
+                            .collect(),
+                        Value::Array(items) => items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                (
+                                    json!(i),
+                                    v.clone(),
+                                    base.as_ref().map(|b| format!("{b}[{i}]")),
+                                )
+                            })
+                            .collect(),
+                        Value::Object(map) => map
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    Value::String(k.clone()),
+                                    v.clone(),
+                                    base.as_ref().map(|b| join_field(b, k)),
+                                )
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut result = Ok(());
+                    if items.is_empty() {
+                        result = self.render_nodes(els, ctx, root, out);
+                    }
+                    for (key, item, item_abs) in &items {
+                        if result.is_err() {
+                            break;
+                        }
+                        // fresh copy: an earlier iteration may have
+                        // mutated this item through an alias
+                        let item = item_abs
+                            .as_ref()
+                            .and_then(|abs| read_path(abs))
+                            .unwrap_or_else(|| item.clone());
+                        if range_vars.len() == 2 {
+                            break_var_aliases(&range_vars[0]);
+                            declare_var(&range_vars[0], key.clone());
+                            break_var_aliases(&range_vars[1]);
+                            declare_var(&range_vars[1], item.clone());
+                            if let Some(abs) = item_abs {
+                                register_alias(&range_vars[1], abs);
+                            }
+                        } else if range_vars.len() == 1 {
+                            // Go templates: one variable is the element
+                            // value, not the index/key (#72).
+                            break_var_aliases(&range_vars[0]);
+                            declare_var(&range_vars[0], item.clone());
+                            if let Some(abs) = item_abs {
+                                register_alias(&range_vars[0], abs);
+                            }
+                        }
+                        CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
+                        result = self.render_nodes(body, &item, root, out);
+                        CTX_PATH.with(|c| {
+                            c.borrow_mut().pop();
+                        });
+                        let flow = FLOW.with(|f| f.replace(0));
+                        if flow == 1 {
+                            break;
+                        }
+                    }
+                    cleanup_synthetic(&synthetic);
+                    result?;
+                }
+                Node::With { expr, body, els } => {
+                    let shadowed = declared_var(expr).map(|v| {
+                        let old = take_var(&v);
+                        (v, old)
+                    });
+                    let value = self.eval_decl(expr, ctx, root)?;
+                    let result = if truthy(&value) {
+                        let inner_expr = match expr.split_once(":=") {
+                            Some((_, rest)) => rest.trim(),
+                            None => expr.trim(),
+                        };
+                        let (abs, synthetic) = ctx_for(inner_expr, &value);
+                        CTX_PATH.with(|c| c.borrow_mut().push(abs));
+                        let result = self.render_nodes(body, &value, root, out);
+                        CTX_PATH.with(|c| {
+                            c.borrow_mut().pop();
+                        });
+                        cleanup_synthetic(&synthetic);
+                        result
+                    } else {
+                        self.render_nodes(els, ctx, root, out)
+                    };
+                    if let Some((var, old)) = shadowed {
+                        break_var_aliases(&var);
+                        restore_var(&var, old);
+                    }
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn eval_decl(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+        if let Some((var, rest)) = expr.split_once(":=") {
+            let var = var.trim();
+            if var.starts_with('$') && !var.contains(char::is_whitespace) {
+                let value = self.eval(rest.trim(), ctx, root)?;
+                assign_var(var, rest.trim(), value.clone(), true);
+                return Ok(value);
+            }
+        }
+        self.eval(expr, ctx, root)
+    }
+
+    pub(crate) fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+        let expr = expr.trim();
+        if expr.starts_with('(') {
+            // (expr), (expr).field.subfield, and either form as the
+            // head of a pipeline: (randAlphaNum 8)|b64enc|quote,
+            // (tpl .Values.x .)|default "fallback",
+            // (include "labels" .)|nindent 10 (bitnami affinities;
+            // dropping the stages rendered matchLabels: null).
+            if let Some(close) = matching_paren(expr) {
+                let mut cur = self.eval(&expr[1..close], ctx, root)?;
+                let mut rest = expr[close + 1..].trim_start();
+                // Optional .field chain directly after the paren.
+                while let Some(field) = rest.strip_prefix('.') {
+                    let len = field
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(field.len());
+                    if len == 0 {
+                        break;
+                    }
+                    cur = cur.get(&field[..len]).cloned().unwrap_or(Value::Null);
+                    rest = field[len..].trim_start();
+                }
+                if rest.is_empty() {
+                    return Ok(cur);
+                }
+                if let Some(stages) = rest.strip_prefix('|') {
+                    for stage in split_pipeline(stages) {
+                        let stage = stage.trim();
+                        if !stage.is_empty() {
+                            cur = self.eval_call(stage, ctx, root, Some(cur))?;
+                        }
+                    }
+                    return Ok(cur);
+                }
+                bail!("error: unexpected {rest:?} after parenthesized pipeline");
+            }
+        }
+        // pipeline: a | b | c (left to right)
+        if !expr.contains('|') {
+            return self.eval_call(expr, ctx, root, None);
+        }
+        let stages = split_pipeline(expr);
+        if stages.len() > 1 {
+            let mut value = self.eval(stages[0].trim(), ctx, root)?;
+            for stage in &stages[1..] {
+                value = self.eval_call(stage.trim(), ctx, root, Some(value))?;
+            }
+            return Ok(value);
+        }
+        self.eval_call(expr, ctx, root, None)
+    }
+
+    pub(crate) fn render_include(
+        &self,
+        name: &str,
+        inner_ctx: &Value,
+        ctx_expr: &str,
+        root: &Value,
+    ) -> Result<String> {
+        let body = match self.defines.borrow().get(name) {
+            Some(body) => Rc::clone(body),
+            None => match self.parsed_files.get(name) {
+                Some(body) => Rc::clone(body),
+                None => bail!("error: template \"{name}\" not defined"),
+            },
+        };
+        thread_local! {
+            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let depth = DEPTH.with(|d| {
+            let v = d.get() + 1;
+            d.set(v);
+            v
+        });
+        if depth > 50 {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            bail!("error: template include depth exceeded");
+        }
+        let mut out = String::new();
+        let (saved, mark) = begin_frame();
+        let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
+        CTX_PATH.with(|c| c.borrow_mut().push(abs));
+        let result = self.render_nodes(&body, inner_ctx, root, &mut out);
+        CTX_PATH.with(|c| {
+            c.borrow_mut().pop();
+        });
+        cleanup_synthetic(&synthetic);
+        end_frame(saved, mark);
+        DEPTH.with(|d| d.set(d.get() - 1));
+        result?;
+        Ok(out)
+    }
+
+    pub(crate) fn eval_atom(&self, atom: &str, ctx: &Value, root: &Value) -> Result<Value> {
+        let atom = atom.trim();
+        if atom.starts_with('(') {
+            // (expr), (expr).field, (pipeline | stage): eval handles
+            // all three; bitnami fips uses `get (.fips) .tech` and
+            // `(.global).defaultFips` as arguments.
+            return self.eval(atom, ctx, root);
+        }
+        if atom.len() >= 2 && atom.starts_with('"') && atom.ends_with('"') {
+            return Ok(Value::String(unescape_go_string(&atom[1..atom.len() - 1])));
+        }
+        if atom.len() >= 2 && atom.starts_with('`') && atom.ends_with('`') {
+            return Ok(Value::String(atom[1..atom.len() - 1].to_string()));
+        }
+        if atom.starts_with('.') || atom.starts_with('$') {
+            return Ok(lookup(atom, ctx, root));
+        }
+        if let Ok(n) = atom.parse::<i64>() {
+            return Ok(json!(n));
+        }
+        if let Ok(f) = atom.parse::<f64>() {
+            return Ok(json!(f));
+        }
+        match atom {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            "nil" => Ok(Value::Null),
+            "dict" => Ok(json!({})),
+            "list" | "tuple" => Ok(json!([])),
+            _ => Ok(Value::String(atom.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_substitutes_values() {
+        let renderer = Renderer::new(&Chart::default());
+        let out = renderer
+            .render("hi {{ .Values.name }}", &json!({"Values": {"name": "web"}}))
+            .unwrap();
+        assert_eq!(out, "hi web");
+    }
+}

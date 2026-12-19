@@ -7,7 +7,7 @@
 The Kubernetes tools you use every day, rewritten in Rust:
 [k9s](https://github.com/derailed/k9s), kubectl, Helm, and Krew,
 plus a handful of smaller tools, in one small crate. Same
-keybindings, same config files, much smaller and faster binaries.
+keybindings, same config files, one much smaller, faster binary.
 
 | Binary | Short | What it is |
 |---|---|---|
@@ -34,15 +34,18 @@ matters to you and isn't working here, those files will say so.
 cargo install kube-oxide
 ```
 
-That gives you all eight binaries above. Or build from source with
-`cargo build --release`.
+That installs one `kube-oxide` multicall binary: run tools as
+`kube-oxide k9s|kubectl|helm|krew ...`, or symlink it to the names
+above (`k9s-oxide`, `k9so`, ...) and invoke those directly.
+Release tarballs, Homebrew, and Docker install the symlinks for you.
+Or build from source with `cargo build --release`.
 
 ## Try it
 
 No cluster handy? Demo mode runs against built-in fake data:
 
 ```sh
-k9s-oxide --demo -A
+kube-oxide k9s --demo -A
 ```
 
 Against a real cluster everything uses your kubeconfig, same as

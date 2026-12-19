@@ -260,7 +260,7 @@ def bench_version(binary, runs=15):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--k9s", required=True, help="path to k9s binary")
-    ap.add_argument("--kube-oxide", default="target/release/k9s-oxide")
+    ap.add_argument("--kube-oxide", default="target/release/kube-oxide")
     ap.add_argument("--pods", type=int, default=10000)
     ap.add_argument("--runs", type=int, default=3)
     args = ap.parse_args()

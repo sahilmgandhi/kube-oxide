@@ -674,6 +674,7 @@ pub fn fix_doc_separators(rendered: &str) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn render_chart(
     chart: &Chart,
     release_name: &str,
@@ -691,30 +692,6 @@ pub fn render_chart(
         is_upgrade,
         false,
     )
-}
-
-pub fn render_notes(
-    chart: &Chart,
-    release_name: &str,
-    namespace: &str,
-    values: &Value,
-    revision: u64,
-    is_upgrade: bool,
-) -> Result<String> {
-    let manifests = render_chart_opts(
-        chart,
-        release_name,
-        namespace,
-        values,
-        revision,
-        is_upgrade,
-        false,
-    )?;
-    Ok(manifests
-        .into_iter()
-        .find(|(path, _)| path.ends_with("NOTES.txt"))
-        .map(|(_, content)| content)
-        .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,4 +825,23 @@ pub fn decode_release_payload(data: &str) -> Option<Value> {
     }
     let json_bytes = b64_decode(inner.trim());
     serde_json::from_slice(&json_bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_hashes_and_release_payload_roundtrip() {
+        assert_eq!(parse_semver("v1.2.3"), (1, 2, 3));
+        assert!(semver_satisfies(">=1.2.0,<2.0.0", "1.5.0"));
+        assert!(!semver_satisfies("^1.2.0", "2.0.0"));
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let release = json!({"name": "web", "version": 3});
+        assert_eq!(
+            decode_release_payload(&release_payload(&release)),
+            Some(release)
+        );
+    }
 }

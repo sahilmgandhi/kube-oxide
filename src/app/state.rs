@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+//! App state, navigation and view switching (split from app.rs, #87).
+
+use super::*;
+
+impl App {
+    pub fn new(def: ResourceDef, scope: Scope) -> Self {
+        Self {
+            def,
+            special: None,
+            scope,
+            rows: Vec::new(),
+            synthetic: None,
+            selected: 0,
+            table_offset: std::cell::Cell::new(0),
+            filter: String::new(),
+            sort_col: None,
+            sort_reverse: false,
+            mode: Mode::Table,
+            status: String::new(),
+            error: None,
+            readonly: false,
+            no_exit_on_ctrl_c: false,
+            demo: false,
+            context_name: String::new(),
+            cluster_url: String::new(),
+            server_version: String::new(),
+            user_aliases: Vec::new(),
+            metrics: std::collections::HashMap::new(),
+            history: Vec::new(),
+            forward_history: Vec::new(),
+            command_history: Vec::new(),
+            command_history_idx: None,
+            favorite_namespaces: Vec::new(),
+            workload_resources: Vec::new(),
+            completion_state: None,
+            synthetic_context: None,
+            palette: crate::config::Palette::default(),
+            plugins: Vec::new(),
+            hotkeys: Vec::new(),
+            marked: std::collections::HashSet::new(),
+            views: Vec::new(),
+            headless: false,
+            logoless: false,
+            crumbsless: false,
+            loading: false,
+            keybindings: Vec::new(),
+            splash: false,
+            gauges: String::new(),
+            toast: None,
+            sel_start: None,
+            sel_end: None,
+        }
+    }
+
+    pub fn set_toast(&mut self, message: String) {
+        self.status = message.clone();
+        self.toast = Some(message);
+    }
+
+    pub fn title(&self) -> String {
+        if let Some(special) = self.special {
+            return match special {
+                SpecialView::Aliases => "Aliases".into(),
+                SpecialView::Contexts => "Contexts".into(),
+                SpecialView::PortForwards => "PortForwards".into(),
+                SpecialView::Workloads => "Workloads".into(),
+                SpecialView::Containers => "Containers".into(),
+                SpecialView::Pulses => "Pulse".into(),
+                SpecialView::Xrays => "XRay".into(),
+                SpecialView::Rbac => "RBAC".into(),
+                SpecialView::Users => "Users".into(),
+                SpecialView::Groups => "Groups".into(),
+                SpecialView::Dirs => "Dirs".into(),
+                SpecialView::ScreenDumps => "ScreenDumps".into(),
+                SpecialView::Cpu => "CPU".into(),
+                SpecialView::Memory => "Memory".into(),
+                SpecialView::Helm => "Helm".into(),
+                SpecialView::HelmHistory => "HelmHistory".into(),
+                SpecialView::Sanitizers => "Sanitizers".into(),
+                SpecialView::FastForwards => "FastForwards".into(),
+                SpecialView::Benchmarks => "Benchmarks".into(),
+                SpecialView::References => "References".into(),
+                SpecialView::Scans => "Scans".into(),
+                SpecialView::Help => "Help".into(),
+                other => other.name().to_string(),
+            };
+        }
+        self.def.title()
+    }
+
+    pub fn all_namespaces(&self) -> bool {
+        self.def.namespaced && self.scope == Scope::All
+    }
+
+    pub fn custom_view(&self) -> Option<&crate::config::CustomView> {
+        let gvr_key = if self.def.gvr.group.is_empty() {
+            format!("{}/{}", self.def.gvr.version, self.def.gvr.resource)
+        } else {
+            format!(
+                "{}/{}/{}",
+                self.def.gvr.group, self.def.gvr.version, self.def.gvr.resource
+            )
+        };
+        self.views
+            .iter()
+            .find(|v| v.key == gvr_key || v.key == self.def.gvr.resource)
+    }
+
+    pub fn columns(&self) -> Vec<String> {
+        if let Some((cols, _)) = &self.synthetic {
+            return cols.clone();
+        }
+        let all: Vec<String> = columns_for(&self.def, self.all_namespaces())
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        if let Some(view) = self.custom_view()
+            && !view.columns.is_empty()
+        {
+            let picked: Vec<String> = view
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| {
+                    all.contains(c) || view.column_exprs.get(*i).is_some_and(|e| e.is_some())
+                })
+                .map(|(_, c)| c.clone())
+                .collect();
+            if !picked.is_empty() {
+                return picked;
+            }
+        }
+        all
+    }
+
+    /// Indices into `rows` after filter + sort, in display order.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, obj)| matches_filter(obj, &self.filter))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(col) = self.sort_col {
+            let now = now_unix();
+            let all_ns = self.all_namespaces();
+            idx.sort_by(|&a, &b| {
+                let ra = row_for(&self.def, &self.rows[a], all_ns, now);
+                let rb = row_for(&self.def, &self.rows[b], all_ns, now);
+                let va = ra.get(col).cloned().unwrap_or_default();
+                let vb = rb.get(col).cloned().unwrap_or_default();
+                let ord = natural_cmp(&va, &vb);
+                if self.sort_reverse {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+        } else {
+            idx.sort_by(|&a, &b| {
+                obj_namespace(&self.rows[a])
+                    .cmp(obj_namespace(&self.rows[b]))
+                    .then_with(|| obj_name(&self.rows[a]).cmp(obj_name(&self.rows[b])))
+            });
+        }
+        idx
+    }
+
+    pub fn visible_count(&self) -> usize {
+        if let Some((_, rows)) = &self.synthetic {
+            return rows
+                .iter()
+                .filter(|r| {
+                    self.filter.is_empty()
+                        || r.iter()
+                            .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
+                })
+                .count();
+        }
+        self.visible_indices().len()
+    }
+
+    pub fn selected_obj(&self) -> Option<&Value> {
+        let idx = self.visible_indices();
+        idx.get(self.selected).map(|&i| &self.rows[i])
+    }
+
+    /// Object actions operate on: synthetic context (containers view)
+    /// or the selected table row.
+    pub fn target_obj(&self) -> Option<Value> {
+        if let Some(ctx) = &self.synthetic_context {
+            return Some(ctx.clone());
+        }
+        self.selected_obj().cloned()
+    }
+
+    pub fn selected_synthetic(&self) -> Option<Vec<String>> {
+        let (_, rows) = self.synthetic.as_ref()?;
+        let filtered: Vec<&Vec<String>> = rows
+            .iter()
+            .filter(|r| {
+                self.filter.is_empty()
+                    || r.iter()
+                        .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
+            })
+            .collect();
+        filtered.get(self.selected).map(|r| (*r).clone())
+    }
+
+    pub(crate) fn clamp_selection(&mut self) {
+        let count = self.visible_count();
+        if count == 0 {
+            self.selected = 0;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
+    }
+
+    pub fn set_rows(&mut self, rows: Vec<Value>) {
+        // Preserve selection by name across refreshes, like k9s.
+        let prev = self
+            .selected_obj()
+            .map(|o| (obj_namespace(o).to_string(), obj_name(o).to_string()));
+        self.rows = rows;
+        self.synthetic = None;
+        if let Some((ns, name)) = prev
+            && let Some(pos) = self.visible_indices().iter().position(|&i| {
+                obj_namespace(&self.rows[i]) == ns && obj_name(&self.rows[i]) == name
+            })
+        {
+            self.selected = pos;
+        }
+        self.clamp_selection();
+    }
+
+    pub(crate) fn push_history(&mut self) {
+        self.history
+            .push((self.def.clone(), self.scope.clone(), self.special));
+        if self.history.len() > 50 {
+            self.history.remove(0);
+        }
+        self.forward_history.clear();
+    }
+
+    pub(crate) fn apply_history_entry(
+        &mut self,
+        entry: (ResourceDef, Scope, Option<SpecialView>),
+    ) -> Action {
+        let (def, scope, special) = entry;
+        self.def = def;
+        self.scope = scope;
+        self.special = special;
+        self.synthetic = None;
+        self.synthetic_context = None;
+        self.rows.clear();
+        self.selected = 0;
+        self.filter.clear();
+        self.marked.clear();
+        match special {
+            Some(SpecialView::Aliases) => self.goto_special(SpecialView::Aliases),
+            _ => Action::Load,
+        }
+    }
+
+    pub(crate) fn go_back(&mut self) -> Action {
+        if let Some(entry) = self.history.pop() {
+            self.forward_history
+                .push((self.def.clone(), self.scope.clone(), self.special));
+            return self.apply_history_entry(entry);
+        }
+        Action::None
+    }
+
+    pub(crate) fn go_forward(&mut self) -> Action {
+        if let Some(entry) = self.forward_history.pop() {
+            self.history
+                .push((self.def.clone(), self.scope.clone(), self.special));
+            return self.apply_history_entry(entry);
+        }
+        Action::None
+    }
+
+    /// Switch to a resolved command target. Returns an action for main.
+    pub fn goto(&mut self, resolved: Resolved) -> Action {
+        self.marked.clear();
+        match resolved {
+            Resolved::Resource(def) => {
+                self.push_history();
+                self.def = def;
+                self.special = None;
+                self.synthetic = None;
+                self.rows.clear();
+                self.selected = 0;
+                self.filter.clear();
+                self.sort_col = None;
+                Action::Load
+            }
+            Resolved::Dynamic(gvr) => {
+                self.push_history();
+                self.def = ResourceDef {
+                    kind: gvr.resource.clone(),
+                    namespaced: true,
+                    aliases: &[],
+                    gvr,
+                };
+                self.special = None;
+                self.synthetic = None;
+                self.rows.clear();
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            Resolved::Special(special) => self.goto_special(special),
+        }
+    }
+
+    pub fn goto_special(&mut self, special: SpecialView) -> Action {
+        self.marked.clear();
+        match special {
+            SpecialView::Quit => Action::Quit,
+            SpecialView::Help => {
+                self.mode = Mode::Text {
+                    title: "Help".into(),
+                    lines: help_lines(),
+                    scroll: 0,
+                    source: None,
+                    decoded: false,
+                    search: String::new(),
+                    searching: false,
+                    managed: false,
+                };
+                Action::None
+            }
+            SpecialView::Aliases => {
+                self.push_history();
+                self.special = Some(special);
+                let mut rows: Vec<Vec<String>> = crate::config::builtin_aliases()
+                    .into_iter()
+                    .map(|(a, t)| vec![a, t])
+                    .collect();
+                for (a, t) in &self.user_aliases {
+                    rows.push(vec![a.clone(), t.clone()]);
+                }
+                rows.sort();
+                rows.dedup();
+                self.synthetic = Some((vec!["ALIAS".into(), "RESOURCE".into()], rows));
+                self.selected = 0;
+                self.filter.clear();
+                Action::None
+            }
+            SpecialView::PortForwards => {
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            SpecialView::Workloads
+            | SpecialView::Containers
+            | SpecialView::Pulses
+            | SpecialView::Xrays
+            | SpecialView::Rbac
+            | SpecialView::Users
+            | SpecialView::Groups
+            | SpecialView::Dirs
+            | SpecialView::ScreenDumps
+            | SpecialView::Cpu
+            | SpecialView::Memory
+            | SpecialView::Helm
+            | SpecialView::HelmHistory
+            | SpecialView::Sanitizers
+            | SpecialView::FastForwards
+            | SpecialView::Benchmarks
+            | SpecialView::References
+            | SpecialView::Scans => {
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+            SpecialView::Contexts => {
+                // main fills synthetic rows (needs kubeconfig access).
+                self.push_history();
+                self.special = Some(special);
+                self.selected = 0;
+                self.filter.clear();
+                Action::Load
+            }
+        }
+    }
+
+    pub(crate) fn goto_command(&mut self, input: &str) -> Action {
+        let mut parts = input.split_whitespace();
+        let Some(cmd) = parts.next() else {
+            return Action::None;
+        };
+        // `:po kube-system` scopes to a namespace; `:ns default` too.
+        if let Some(ns) = parts.next() {
+            if ns == "all" {
+                self.scope = Scope::All;
+            } else {
+                self.scope = Scope::Namespace(ns.to_string());
+            }
+        }
+        match resolve(cmd, &self.user_aliases) {
+            Some(resolved) => self.goto(resolved),
+            None => {
+                // Unknown word: treat as a resource name for discovery in
+                // main (CRDs). Encode as dynamic v1 guess; main refines.
+                self.goto(Resolved::Dynamic(Gvr::new("", "v1", cmd)))
+            }
+        }
+    }
+}

@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Display/parse helpers (split from app.rs, #87).
+
+use super::*;
+
+/// Decode base64 `data:` values (secrets) for display.
+pub fn decode_secret_data(obj: &Value) -> Value {
+    let mut out = clean_for_display(obj);
+    if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
+        for (_, value) in data.iter_mut() {
+            if let Some(encoded) = value.as_str()
+                && let Some(decoded) = base64_decode(encoded)
+            {
+                *value = Value::String(String::from_utf8_lossy(&decoded).into_owned());
+            }
+        }
+    }
+    out
+}
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    crate::util::base64_decode(input)
+}
+
+/// k9s shortcut name for a key event: "Shift-L", "Ctrl-X", or the char.
+pub fn key_name(key: KeyEvent) -> String {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char(c) if ctrl => format!("Ctrl-{}", c.to_ascii_uppercase()),
+        KeyCode::Char(c) if c.is_ascii_uppercase() => format!("Shift-{c}"),
+        KeyCode::Char(c) => c.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub fn object_key(obj: &Value) -> String {
+    if let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) {
+        return uid.to_string();
+    }
+    format!("{}/{}", obj_namespace(obj), obj_name(obj))
+}
+
+/// Parse a k8s-ish quantity for sorting: 250m, 0.5, 10Gi, 128Mi, 50%.
+pub(crate) fn parse_quantity(s: &str) -> Option<f64> {
+    crate::util::parse_quantity(s)
+}
+
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_quantity(a), parse_quantity(b)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => a.cmp(b),
+    }
+}
+
+/// Strip managedFields etc. for YAML display, like k9s does by default.
+pub fn clean_for_display(obj: &Value) -> Value {
+    let mut obj = obj.clone();
+    if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+    }
+    obj
+}
+
+/// A kubectl-describe-flavored summary; shared core in
+/// `crate::describe` (#88), also used by kubectl/agent describe.
+pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
+    crate::describe::describe_lines(def, obj)
+}
+
+pub fn help_lines() -> Vec<String> {
+    [
+        "k9s-oxide key bindings (k9s-compatible subset; see PARITY.md)",
+        "",
+        "  :              command mode (e.g. :po, :deploy, :ns, :ctx, :quit)",
+        "  /              filter (substring, or label=value, or -l label=value)",
+        "  ?              this help",
+        "  ctrl-c         quit",
+        "  esc / [        back",
+        "  j/k, arrows    move        g/G  top/bottom    pgup/pgdn  page",
+        "  enter          drill in (namespace -> pods, workload -> pods, else YAML)",
+        "  d              describe    y    YAML          e  edit ($EDITOR)",
+        "  l              pod logs (follow)   p  previous logs",
+        "  s              shell (pods) / scale (workloads)   a  attach",
+        "  ctrl-d/ctrl-k  delete (with confirm; disabled in read-only)",
+        "  f              port-forward pod/service (local:remote), :pf lists",
+        "  ctrl-r restart rollout   c cordon/uncordon node   D drain node",
+        "  K kill (force)   t trigger cronjob/rerun job   u suspend cronjob",
+        "  Y copy name    ctrl-s screen dump   [ ] back/forward   - last view",
+        "  1-9 favorite namespaces   filter: !inverse re:regex fz:fuzzy -l k=v",
+        "  space mark rows, ctrl-d bulk delete   L label   A annotate",
+        "  i set image   B rollback deployment   :pulse :xray :rbac :helm",
+        "  0              all namespaces",
+        "  r              refresh now",
+        "  S              cycle sort column    R  reverse sort",
+        "  ctrl-a         aliases     ctrl-e  toggle header   ctrl-g  toggle crumbs",
+        "",
+        "Commands: any resource or alias (po, svc, deploy, sts, ds, job, cj,",
+        "cm, sec, ing, ns, no, pvc, pv, sa, crd, ...), full GVRs",
+        "(apps/v1/deployments), CRDs by name, plus aliases, contexts, help,",
+        "quit. `:po kube-system` scopes to a namespace; `:po all` is all.",
+        "",
+        "Views: :pulse :xray :rbac :helm :workloads :containers :pf",
+        "Logs: t timestamps, a all-containers, w wrap, / search, s save, 1 since",
+        "b benchmark service   mouse: scroll/click, drag-select in text/logs",
+        "ctrl-u clear input   * mark all   shift-up/down page",
+        "ctrl-left/right cycle contexts   double-click row = enter",
+        "Text: / search, n/N next/prev, m managedFields, x decode secret",
+    ]
+    .iter()
+    .map(|l| l.to_string())
+    .collect()
+}
+
+/// Per-kind describe sections; shared core in `crate::describe` (#88).
+/// Kept as the app-level entry point (tests + future views); the
+/// describe view itself goes through `describe_lines`.
+#[allow(dead_code)]
+pub fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
+    crate::describe::describe_sections(def, obj)
+}
+
+/// Popeye-style lint checks over a set of objects. Returns issue lines.
+pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
+    let mut issues = Vec::new();
+    let mut push = |obj: &Value, level: &str, issue: &str| {
+        issues.push(vec![
+            level.to_string(),
+            crate::resource::obj_namespace(obj).to_string(),
+            crate::resource::obj_name(obj).to_string(),
+            issue.to_string(),
+        ]);
+    };
+    for obj in objects {
+        match def.gvr.resource.as_str() {
+            "pods" => {
+                if let Some(containers) = obj.pointer("/spec/containers").and_then(Value::as_array)
+                {
+                    for container in containers {
+                        let name = container.get("name").and_then(Value::as_str).unwrap_or("");
+                        let image = container.get("image").and_then(Value::as_str).unwrap_or("");
+                        if image.ends_with(":latest") || !image.contains(':') {
+                            push(
+                                obj,
+                                "WARN",
+                                &format!("container {name} uses unpinned image {image}"),
+                            );
+                        }
+                        if container.pointer("/resources/limits").is_none() {
+                            push(
+                                obj,
+                                "WARN",
+                                &format!("container {name} has no resource limits"),
+                            );
+                        }
+                        if container.pointer("/resources/requests").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no resource requests"),
+                            );
+                        }
+                        if container.get("livenessProbe").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no liveness probe"),
+                            );
+                        }
+                        if container.get("readinessProbe").is_none() {
+                            push(
+                                obj,
+                                "INFO",
+                                &format!("container {name} has no readiness probe"),
+                            );
+                        }
+                        if container
+                            .pointer("/securityContext/runAsUser")
+                            .and_then(Value::as_u64)
+                            == Some(0)
+                        {
+                            push(obj, "WARN", &format!("container {name} runs as root"));
+                        }
+                    }
+                }
+                let restarts: u64 = obj
+                    .pointer("/status/containerStatuses")
+                    .and_then(Value::as_array)
+                    .map(|statuses| {
+                        statuses
+                            .iter()
+                            .filter_map(|s| s.get("restartCount").and_then(Value::as_u64))
+                            .sum()
+                    })
+                    .unwrap_or(0);
+                if restarts > 5 {
+                    push(obj, "WARN", &format!("high restart count ({restarts})"));
+                }
+            }
+            "services" => {
+                if obj.pointer("/spec/selector").is_none()
+                    && obj.pointer("/spec/type").and_then(Value::as_str) != Some("ExternalName")
+                {
+                    push(obj, "WARN", "service has no selector");
+                }
+            }
+            "deployments" | "statefulsets" => {
+                if obj.pointer("/spec/replicas").and_then(Value::as_u64) == Some(1) {
+                    push(obj, "INFO", "single replica (no HA)");
+                }
+                if obj
+                    .pointer("/spec/template/spec/containers/0/resources/limits")
+                    .is_none()
+                {
+                    push(obj, "WARN", "pod template has no resource limits");
+                }
+            }
+            "namespaces"
+                if obj.pointer("/status/phase").and_then(Value::as_str) == Some("Terminating") =>
+            {
+                push(obj, "WARN", "namespace stuck terminating");
+            }
+            _ => {}
+        }
+    }
+    issues
+}
+
+/// Parse "Shift-L", "Ctrl-X", or a single char into a key event.
+pub fn parse_key_name(name: &str) -> Option<KeyEvent> {
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    let (code, modifiers) = if let Some(rest) = name.strip_prefix("Ctrl-") {
+        (
+            KeyCode::Char(rest.chars().next()?.to_ascii_lowercase()),
+            KeyModifiers::CONTROL,
+        )
+    } else if let Some(rest) = name.strip_prefix("Shift-") {
+        (
+            KeyCode::Char(rest.chars().next()?.to_ascii_uppercase()),
+            KeyModifiers::SHIFT,
+        )
+    } else if name.chars().count() == 1 {
+        (KeyCode::Char(name.chars().next()?), KeyModifiers::NONE)
+    } else {
+        return None;
+    };
+    Some(KeyEvent {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
+}

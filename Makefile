@@ -26,7 +26,7 @@ fmt:
 	cargo fmt
 
 demo:
-	cargo run --bin k9s-oxide -- --demo -A
+	cargo run --bin kube-oxide -- k9s --demo -A
 
 clean:
 	cargo clean

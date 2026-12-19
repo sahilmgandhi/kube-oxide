@@ -8,8 +8,13 @@ class KubeOxide < Formula
   depends_on "rust" => :build
   def install
     system "cargo", "install", *std_cargo_args
+    # One multicall binary (#86); the eight tool names are symlinks.
+    %w[k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o].each do |name|
+      bin.install_symlink bin/"kube-oxide" => name
+    end
   end
   test do
     assert_match "k9s-oxide", shell_output("#{bin}/k9s-oxide version")
+    assert_match "k9s-oxide", shell_output("#{bin}/kube-oxide k9s version")
   end
 end

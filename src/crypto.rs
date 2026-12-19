@@ -12,12 +12,25 @@
 //! provider explicitly and refuses to start unless it reports FIPS
 //! mode, instead of trusting crate-feature wiring alone. See
 //! SECURITY.md for the network/hashing paths this does *not* cover
-//! (system `curl`/`git`, pure-Rust `sha2`).
+//! (system `git`, pure-Rust `sha2`).
 
 /// Install (and, for `fips` builds, verify) the process-default
 /// rustls crypto provider. Idempotent: entry points nest (the TUI's
 /// `kubectl` subcommand re-enters `kubectl::run`), so a second call
 /// re-checks the already-installed provider instead of failing.
+/// The provider selected by the `ring`/`fips` feature, for
+/// explicit `ClientConfig::builder_with_provider` use.
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "fips")]
+    {
+        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    }
+}
+
 pub fn install_crypto_provider() -> anyhow::Result<()> {
     #[cfg(feature = "fips")]
     {

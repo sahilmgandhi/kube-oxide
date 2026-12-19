@@ -4,7 +4,7 @@ version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, small fast binaries, plus an agent-friendly CLI/MCP surface"
+description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, one small fast binary, plus an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
 homepage = "https://www.sahilmgandhi.com/kube-oxide/"
 readme = "README.md"
@@ -12,24 +12,12 @@ keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["dist/", "docs/", "scripts/", "Dockerfile", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "PARITY.md", "KUBECTL_PARITY.md", "AGENTS.md", "packaging/", ".github/"]
 
+# One multicall binary (#86): tool names are symlinks / a first
+# argument (`kube-oxide k9s|kubectl|helm|krew ...`); see
+# src/multicall.rs. `cargo install kube-oxide` installs only this.
 [[bin]]
-name = "k9s-oxide"
+name = "kube-oxide"
 path = "src/main.rs"
-
-
-[[bin]]
-name = "kubectl-oxide"
-path = "src/bin/kubectl-oxide.rs"
-
-
-[[bin]]
-name = "helm-oxide"
-path = "src/bin/helm-oxide.rs"
-
-
-[[bin]]
-name = "krew-oxide"
-path = "src/bin/krew-oxide.rs"
 
 
 [dependencies]
@@ -43,9 +31,14 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 futures = "0.3"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 k8s-openapi = { version = "0.29", features = ["v1_34"] }
 kube = { version = "5", default-features = false, features = ["client", "config", "rustls-tls", "ws", "http-proxy", "gzip"] }
-rustls = { version = "0.23", default-features = false, optional = true, features = ["aws-lc-rs", "fips", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 ratatui = "0.30"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -60,12 +53,12 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 
 [features]
 default = ["ring"]
-ring = ["kube/ring", "rcgen/ring"]
+ring = ["kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:
 #   cargo build --no-default-features --features fips
-fips = ["kube/aws-lc-rs", "dep:rustls", "rcgen/aws_lc_rs", "rcgen/fips"]
+fips = ["kube/aws-lc-rs", "rustls/aws-lc-rs", "rustls/fips", "tokio-rustls/aws_lc_rs", "tokio-rustls/fips", "rcgen/aws_lc_rs", "rcgen/fips"]
 
 [profile.release]
 lto = true

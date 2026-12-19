@@ -4,14 +4,17 @@
 use super::*;
 
 pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Get(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    if opts.rest.is_empty() {
+    if args.resources.is_empty() {
         bail!("error: You must specify the type of resource to get.");
     }
     // `get all` = pods, services, daemonsets, deployments, replicasets,
     // statefulsets, jobs, cronjobs (kubectl's list).
     let mut targets: Vec<(String, Vec<String>)> = Vec::new();
-    for arg in &opts.rest {
+    for arg in &args.resources {
         if let Some((ty, name)) = arg.split_once('/') {
             // `get cm/a cm/b` is one combined table.
             if let Some(existing) = targets.iter_mut().find(|(t, _)| t == ty) {
@@ -323,11 +326,14 @@ pub(crate) async fn watch_objects(
 }
 
 pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Describe(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
-    if opts.rest.is_empty() {
+    if args.args.is_empty() {
         bail!("error: You must specify the type of resource to describe.");
     }
-    let (ty, names) = parse_type_names(&opts.rest);
+    let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &def);
     let objects = if names.is_empty() {
@@ -499,22 +505,8 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
             .await
             && !events.is_empty()
         {
-            println!("\nEvents:");
-            println!("  Type\tReason\tAge\tFrom\tMessage");
-            for event in &events {
-                println!(
-                    "  {}\t{}\t{}\t{}\t{}",
-                    event.get("type").and_then(|v| v.as_str()).unwrap_or(""),
-                    event.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
-                    crate::resource::obj_age(event, now_unix()),
-                    event
-                        .pointer("/source/component")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    crate::ui::clean_text(
-                        event.get("message").and_then(|v| v.as_str()).unwrap_or(""),
-                    ),
-                );
+            for line in crate::describe::event_table_lines(&events, now_unix()) {
+                println!("{line}");
             }
         }
     }
@@ -537,12 +529,10 @@ pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
 pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
     // Aggregated discovery + disk cache (#54); --cached=false
     // forces a refetch, like kubectl.
-    let use_cache = !opts.rest.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--cached=false" | "--cached=0" | "--cached=no"
-        )
-    });
+    let super::typed::TypedCommand::ApiResources(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let use_cache = args.cached;
     // #75: warm cache must not invoke exec auth plugin
     let discovered = match use_cache
         .then(|| crate::client::cached_discovery(&make_cli(opts)))
@@ -634,7 +624,10 @@ pub(crate) async fn cmd_api_versions(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_version(opts: &GlobalOpts) -> Result<()> {
-    let client_only = opts.has("--client");
+    let super::typed::TypedCommand::Version(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let client_only = args.client;
     println!("Client Version: kube-oxide {}", env!("CARGO_PKG_VERSION"));
     println!(
         "Kustomize Version: kube-oxide {}",
@@ -746,7 +739,10 @@ pub(crate) fn top_mem(text: &str) -> String {
 
 pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let what = opts.rest.first().map(|s| s.as_str()).unwrap_or("pods");
+    let super::typed::TypedCommand::Top(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let what = args.what.as_deref().unwrap_or("pods");
     let ns = if opts.all_namespaces {
         None
     } else {
@@ -754,7 +750,7 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
     };
     match what {
         "pods" | "pod" | "po" => {
-            if opts.has("--containers") {
+            if args.containers {
                 let rows = client.metrics_containers(ns).await;
                 if rows.is_empty() {
                     bail!("error: Metrics API not available");
@@ -885,8 +881,14 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    match opts.rest.first().map(|s| s.as_str()) {
-        Some("can-i") if opts.has("--list") && positionals(&opts.rest).len() <= 1 => {
+    let super::typed::TypedCommand::Auth(auth) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    match auth.subcommand() {
+        "can-i"
+            if matches!(auth, super::typed::AuthCommand::CanI(a) if a.list)
+                && positionals(&opts.rest).len() <= 1 =>
+        {
             let ns = opts.namespace.clone().unwrap_or_else(|| "default".into());
             let body = json!({
                 "apiVersion": "authorization.k8s.io/v1",
@@ -933,7 +935,7 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
             print_table(header, body, false);
             Ok(())
         }
-        Some("can-i") => {
+        "can-i" => {
             // kubectl auth can-i VERB RESOURCE [NAME]
             let verb = opts.rest.get(1).cloned().unwrap_or_default();
             let resource = opts.rest.get(2).cloned().unwrap_or_default();
@@ -969,7 +971,7 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
             }
             Ok(())
         }
-        Some("whoami") => {
+        "whoami" => {
             let body = json!({
                 "apiVersion": "authentication.k8s.io/v1",
                 "kind": "SelfSubjectReview"
@@ -1035,7 +1037,10 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     let Some(target) = positional.first() else {
         bail!("error: You must specify the type of resource to explain.");
     };
-    let recursive = opts.has("--recursive");
+    let super::typed::TypedCommand::Explain(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let recursive = args.recursive;
     let parts: Vec<&str> = target.split('.').collect();
     // Fully-qualified CRD: <plural>.<group>[.field...]; otherwise the
     // first segment is the resource and the rest is a field path.

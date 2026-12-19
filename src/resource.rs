@@ -656,14 +656,16 @@ pub fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
 // ---------- object field helpers ----------
 
 pub fn obj_name(obj: &Value) -> &str {
-    obj.pointer("/metadata/name")
-        .and_then(Value::as_str)
+    crate::types::KubeObject::parse(obj)
+        .metadata
+        .name
         .unwrap_or("")
 }
 
 pub fn obj_namespace(obj: &Value) -> &str {
-    obj.pointer("/metadata/namespace")
-        .and_then(Value::as_str)
+    crate::types::KubeObject::parse(obj)
+        .metadata
+        .namespace
         .unwrap_or("")
 }
 
@@ -687,9 +689,9 @@ pub fn event_last_seen(e: &Value) -> Option<&str> {
 }
 
 pub fn obj_age(obj: &Value, now_unix: i64) -> String {
-    match obj
-        .pointer("/metadata/creationTimestamp")
-        .and_then(Value::as_str)
+    match crate::types::KubeObject::parse(obj)
+        .metadata
+        .creation_timestamp
     {
         Some(ts) => match parse_rfc3339_unix(ts) {
             Some(created) => format_age(now_unix - created),
@@ -813,21 +815,20 @@ pub fn columns_for(def: &ResourceDef, all_namespaces: bool) -> Vec<&'static str>
     cols
 }
 
-fn s(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(x)) => x.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => b.to_string(),
-        _ => String::new(),
-    }
+fn os(v: Option<&str>) -> String {
+    v.unwrap_or_default().to_string()
 }
 
-fn i(v: Option<&Value>) -> i64 {
-    v.and_then(Value::as_i64).unwrap_or(0)
+fn oi(v: Option<i64>) -> i64 {
+    v.unwrap_or(0)
 }
 
 /// Render one object as a table row matching `columns_for`.
+/// Each known kind parses its typed projection (#85); unknown
+/// kinds (CRDs) only get NAME/AGE from metadata — the generic
+/// engine stays `Value`-based for schemaless resources.
 pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -> Vec<String> {
+    use crate::types as t;
     let mut row: Vec<String> = Vec::new();
     if def.namespaced && all_namespaces {
         row.push(obj_namespace(obj).to_string());
@@ -836,24 +837,16 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
     let age = obj_age(obj, now);
     match def.gvr.resource.as_str() {
         "pods" => {
-            let statuses = obj
-                .pointer("/status/containerStatuses")
-                .and_then(Value::as_array);
-            let total = obj
-                .pointer("/spec/containers")
-                .and_then(Value::as_array)
+            let pod = t::Pod::parse(obj);
+            let statuses = &pod.status.container_statuses;
+            let total = pod
+                .spec
+                .containers
+                .as_ref()
                 .map(|c| c.len())
-                .unwrap_or_else(|| statuses.map(|a| a.len()).unwrap_or(0));
-            let ready = statuses
-                .map(|a| {
-                    a.iter()
-                        .filter(|c| c.get("ready").and_then(Value::as_bool) == Some(true))
-                        .count()
-                })
-                .unwrap_or(0);
-            let restarts: i64 = statuses
-                .map(|a| a.iter().map(|c| i(c.get("restartCount"))).sum::<i64>())
-                .unwrap_or(0);
+                .unwrap_or_else(|| statuses.len());
+            let ready = statuses.iter().filter(|c| c.ready).count();
+            let restarts: u64 = statuses.iter().map(|c| c.restart_count.unwrap_or(0)).sum();
             row.push(format!("{ready}/{total}"));
             row.push(pod_status(obj));
             row.push(restarts.to_string());
@@ -862,63 +855,60 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push(age);
         }
         "deployments" | "statefulsets" => {
-            let desired = i(obj.pointer("/spec/replicas"));
-            let ready = i(obj.pointer("/status/readyReplicas"));
-            row.push(format!("{ready}/{desired}"));
-            row.push(i(obj.pointer("/status/updatedReplicas")).to_string());
-            row.push(i(obj.pointer("/status/availableReplicas")).to_string());
+            let (spec, status) = if def.gvr.resource == "deployments" {
+                let d = t::Deployment::parse(obj);
+                (d.spec, d.status)
+            } else {
+                let d = t::StatefulSet::parse(obj);
+                (d.spec, d.status)
+            };
+            row.push(format!(
+                "{}/{}",
+                oi(status.ready_replicas),
+                oi(spec.replicas)
+            ));
+            row.push(oi(status.updated_replicas).to_string());
+            row.push(oi(status.available_replicas).to_string());
             row.push(age);
         }
         "daemonsets" => {
-            row.push(i(obj.pointer("/status/desiredNumberScheduled")).to_string());
-            row.push(i(obj.pointer("/status/currentNumberScheduled")).to_string());
-            row.push(i(obj.pointer("/status/numberReady")).to_string());
+            let status = t::DaemonSet::parse(obj).status;
+            row.push(oi(status.desired_number_scheduled).to_string());
+            row.push(oi(status.current_number_scheduled).to_string());
+            row.push(oi(status.number_ready).to_string());
             row.push(age);
         }
         "replicasets" => {
-            row.push(i(obj.pointer("/spec/replicas")).to_string());
-            row.push(i(obj.pointer("/status/replicas")).to_string());
-            row.push(i(obj.pointer("/status/readyReplicas")).to_string());
+            let rs = t::ReplicaSet::parse(obj);
+            row.push(oi(rs.spec.replicas).to_string());
+            row.push(oi(rs.status.replicas).to_string());
+            row.push(oi(rs.status.ready_replicas).to_string());
             row.push(age);
         }
         "services" => {
-            row.push(s(obj.pointer("/spec/type")));
-            row.push(s(obj.pointer("/spec/clusterIP")));
-            let ext = obj
-                .pointer("/status/loadBalancer/ingress")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .map(|e| {
-                    let ip = s(e.get("ip"));
-                    if ip.is_empty() {
-                        s(e.get("hostname"))
-                    } else {
-                        ip
-                    }
-                })
+            let svc = t::Service::parse(obj);
+            row.push(os(svc.spec.type_));
+            row.push(os(svc.spec.cluster_ip));
+            let ext = svc
+                .status
+                .load_balancer
+                .ingress
+                .first()
+                .map(|e| e.display().to_string())
                 .unwrap_or_else(|| "<none>".into());
             row.push(ext);
-            let ports = obj
-                .pointer("/spec/ports")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|p| {
-                            format!(
-                                "{}/{}",
-                                i(p.get("port")),
-                                s(p.get("protocol")).if_empty("TCP")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let ports = svc
+                .spec
+                .ports
+                .iter()
+                .map(|p| format!("{}/{}", oi(p.port), os(p.protocol).if_empty("TCP")))
+                .collect::<Vec<_>>()
+                .join(",");
             row.push(ports);
             row.push(age);
         }
         "namespaces" => {
-            row.push(s(obj.pointer("/status/phase")));
+            row.push(os(t::Namespace::parse(obj).status.phase));
             row.push(age);
         }
         "nodes" => {
@@ -927,12 +917,12 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push("n/a".into()); // CPU
             row.push("n/a".into()); // MEM
             row.push(age);
-            row.push(s(obj.pointer("/status/nodeInfo/kubeletVersion")));
+            row.push(os(t::Node::parse(obj).status.node_info.kubelet_version));
         }
         "jobs" => {
-            let completions = obj.pointer("/spec/completions").and_then(Value::as_i64);
-            let succeeded = i(obj.pointer("/status/succeeded"));
-            row.push(match completions {
+            let job = t::Job::parse(obj);
+            let succeeded = oi(job.status.succeeded);
+            row.push(match job.spec.completions {
                 Some(c) => format!("{succeeded}/{c}"),
                 None => succeeded.to_string(),
             });
@@ -940,23 +930,13 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push(age);
         }
         "cronjobs" => {
-            row.push(s(obj.pointer("/spec/schedule")));
+            let cj = t::CronJob::parse(obj);
+            row.push(os(cj.spec.schedule));
+            row.push(cj.spec.suspend.to_string());
+            row.push(cj.status.active.len().to_string());
             row.push(
-                obj.pointer("/spec/suspend")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    .to_string(),
-            );
-            row.push(
-                obj.pointer("/status/active")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0)
-                    .to_string(),
-            );
-            row.push(
-                obj.pointer("/status/lastScheduleTime")
-                    .and_then(Value::as_str)
+                cj.status
+                    .last_schedule_time
                     .and_then(parse_rfc3339_unix)
                     .map(|t| format_age(now - t))
                     .unwrap_or_else(|| "<none>".into()),
@@ -964,130 +944,120 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
             row.push(age);
         }
         "persistentvolumeclaims" => {
-            row.push(s(obj.pointer("/status/phase")));
-            row.push(s(obj.pointer("/spec/volumeName")));
-            row.push(s(obj.pointer("/status/capacity/storage")));
-            row.push(join_strs(obj.pointer("/spec/accessModes")));
-            row.push(s(obj.pointer("/spec/storageClassName")));
+            let pvc = t::PersistentVolumeClaim::parse(obj);
+            row.push(os(pvc.status.phase));
+            row.push(os(pvc.spec.volume_name));
+            row.push(os(pvc.status.capacity.get("storage").copied()));
+            row.push(pvc.spec.access_modes.join(","));
+            row.push(os(pvc.spec.storage_class_name));
             row.push(age);
         }
         "persistentvolumes" => {
-            row.push(s(obj.pointer("/spec/capacity/storage")));
-            row.push(join_strs(obj.pointer("/spec/accessModes")));
-            row.push(s(obj.pointer("/spec/persistentVolumeReclaimPolicy")));
-            row.push(s(obj.pointer("/status/phase")));
-            let claim_ns = s(obj.pointer("/spec/claimRef/namespace"));
-            let claim_name = s(obj.pointer("/spec/claimRef/name"));
+            let pv = t::PersistentVolume::parse(obj);
+            row.push(os(pv.spec.capacity.get("storage").copied()));
+            row.push(pv.spec.access_modes.join(","));
+            row.push(os(pv.spec.persistent_volume_reclaim_policy));
+            row.push(os(pv.status.phase));
+            let claim = pv.spec.claim_ref.as_ref();
+            let claim_ns = claim.and_then(|c| c.namespace).unwrap_or("");
+            let claim_name = claim.and_then(|c| c.name).unwrap_or("");
             row.push(if claim_name.is_empty() {
                 String::new()
             } else {
                 format!("{claim_ns}/{claim_name}")
             });
-            row.push(s(obj.pointer("/spec/storageClassName")));
+            row.push(os(pv.spec.storage_class_name));
             row.push(age);
         }
         "ingresses" => {
-            row.push(s(obj.pointer("/spec/ingressClassName")));
-            let hosts = obj
-                .pointer("/spec/rules")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|r| s(r.get("host")))
-                        .filter(|h| !h.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let ing = t::Ingress::parse(obj);
+            row.push(os(ing.spec.ingress_class_name));
+            let hosts = ing
+                .spec
+                .rules
+                .iter()
+                .filter_map(|r| r.host)
+                .filter(|h| !h.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
             row.push(if hosts.is_empty() { "*".into() } else { hosts });
-            let addr = obj
-                .pointer("/status/loadBalancer/ingress")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .map(|e| {
-                    let ip = s(e.get("ip"));
-                    if ip.is_empty() {
-                        s(e.get("hostname"))
-                    } else {
-                        ip
-                    }
-                })
+            let addr = ing
+                .status
+                .load_balancer
+                .ingress
+                .first()
+                .map(|e| e.display().to_string())
                 .unwrap_or_default();
             row.push(addr);
             row.push("80".into());
             row.push(age);
         }
         "configmaps" => {
-            row.push(count_keys(obj.pointer("/data")).to_string());
+            row.push(t::ConfigMap::parse(obj).data.len().to_string());
             row.push(age);
         }
         "secrets" => {
-            row.push(count_keys(obj.pointer("/data")).to_string());
+            row.push(t::Secret::parse(obj).data.len().to_string());
             row.push(age);
         }
         "serviceaccounts" => {
-            row.push(
-                obj.get("secrets")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0)
-                    .to_string(),
-            );
+            row.push(t::ServiceAccount::parse(obj).secrets.len().to_string());
             row.push(age);
         }
         "events" => {
-            let last = event_last_seen(obj)
-                .or_else(|| {
-                    obj.pointer("/metadata/creationTimestamp")
-                        .and_then(Value::as_str)
-                })
+            let event = t::Event::parse(obj).unwrap_or_default();
+            let last = event
+                .last_seen()
+                .or(event.metadata.creation_timestamp)
                 .and_then(parse_rfc3339_unix)
                 .map(|t| format_age(now - t))
                 .unwrap_or_default();
             row.push(last);
-            row.push(s(obj.get("type")));
-            row.push(s(obj.get("reason")));
-            let (kind, name) = event_object(obj);
+            row.push(os(event.type_));
+            row.push(os(event.reason));
+            let (kind, name) = event.object();
             row.push(format!(
                 "{}/{}",
                 kind.unwrap_or_default().to_lowercase(),
                 name.unwrap_or_default()
             ));
-            row.push(event_message(obj).unwrap_or_default().to_string());
+            row.push(event.message().unwrap_or_default().to_string());
         }
         "horizontalpodautoscalers" => {
+            let hpa = t::HorizontalPodAutoscaler::parse(obj);
+            let target = hpa.spec.scale_target_ref.as_ref();
             row.push(format!(
                 "{}/{}",
-                s(obj.pointer("/spec/scaleTargetRef/kind")),
-                s(obj.pointer("/spec/scaleTargetRef/name"))
+                target.and_then(|r| r.kind).unwrap_or(""),
+                target.and_then(|r| r.name).unwrap_or("")
             ));
             row.push(String::new()); // TARGETS needs metrics math; see PARITY.md
-            row.push(i(obj.pointer("/spec/minReplicas")).to_string());
-            row.push(i(obj.pointer("/spec/maxReplicas")).to_string());
-            row.push(i(obj.pointer("/status/currentReplicas")).to_string());
+            row.push(oi(hpa.spec.min_replicas).to_string());
+            row.push(oi(hpa.spec.max_replicas).to_string());
+            row.push(oi(hpa.status.current_replicas).to_string());
             row.push(age);
         }
         "customresourcedefinitions" => {
-            row.push(s(obj.pointer("/spec/group")));
-            let versions = obj
-                .pointer("/spec/versions")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .map(|v| s(v.get("name")))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
+            let crd = t::CustomResourceDefinition::parse(obj);
+            row.push(os(crd.spec.group));
+            let versions = crd
+                .spec
+                .versions
+                .iter()
+                .map(|v| v.name.unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(",");
             row.push(versions);
-            row.push(s(obj.pointer("/spec/scope")));
+            row.push(os(crd.spec.scope));
             row.push(age);
         }
         "rolebindings" | "clusterrolebindings" => {
+            let binding = t::RoleBinding::parse(obj);
+            let role = binding.role_ref.as_ref();
             row.push(format!(
                 "{}/{}",
-                s(obj.pointer("/roleRef/kind")),
-                s(obj.pointer("/roleRef/name"))
+                role.and_then(|r| r.kind).unwrap_or(""),
+                role.and_then(|r| r.name).unwrap_or("")
             ));
             row.push(age);
         }
@@ -1109,80 +1079,58 @@ impl IfEmpty for String {
     }
 }
 
-fn join_strs(v: Option<&Value>) -> String {
-    v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default()
-}
-
-fn count_keys(v: Option<&Value>) -> usize {
-    v.and_then(Value::as_object).map(|o| o.len()).unwrap_or(0)
-}
-
 /// Pod STATUS the way kubectl/k9s derive it: waiting/terminated reason wins
 /// over phase.
 pub fn pod_status(obj: &Value) -> String {
-    if obj.pointer("/metadata/deletionTimestamp").is_some() {
+    let pod = crate::types::Pod::parse(obj);
+    if pod.metadata.deletion_timestamp.is_some() {
         return "Terminating".into();
     }
-    if let Some(statuses) = obj
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-    {
-        for c in statuses {
-            if let Some(reason) = c.pointer("/state/waiting/reason").and_then(Value::as_str)
-                && (reason != "ContainerCreating" || statuses.len() == 1)
-            {
-                return reason.to_string();
-            }
-            if let Some(reason) = c
-                .pointer("/state/terminated/reason")
-                .and_then(Value::as_str)
-                && reason != "Completed"
-            {
-                return reason.to_string();
-            }
+    let statuses = &pod.status.container_statuses;
+    for c in statuses {
+        if let Some(reason) = c.state.waiting.as_ref().and_then(|w| w.reason)
+            && (reason != "ContainerCreating" || statuses.len() == 1)
+        {
+            return reason.to_string();
+        }
+        if let Some(reason) = c.state.terminated.as_ref().and_then(|t| t.reason)
+            && reason != "Completed"
+        {
+            return reason.to_string();
         }
     }
-    if let Some(reason) = obj.pointer("/status/reason").and_then(Value::as_str) {
+    if let Some(reason) = pod.status.reason {
         return reason.to_string();
     }
-    s(obj.pointer("/status/phase")).if_empty("Unknown")
+    os(pod.status.phase).if_empty("Unknown")
 }
 
 fn node_status(obj: &Value) -> String {
+    let node = crate::types::Node::parse(obj);
     let mut status = "Unknown".to_string();
-    if let Some(conds) = obj.pointer("/status/conditions").and_then(Value::as_array) {
-        for c in conds {
-            if s(c.get("type")) == "Ready" {
-                status = if s(c.get("status")) == "True" {
-                    "Ready".into()
-                } else {
-                    "NotReady".into()
-                };
-            }
+    for c in &node.status.conditions {
+        if c.type_ == Some("Ready") {
+            status = if c.status == Some("True") {
+                "Ready".into()
+            } else {
+                "NotReady".into()
+            };
         }
     }
-    if obj.pointer("/spec/unschedulable").and_then(Value::as_bool) == Some(true) {
+    if node.spec.unschedulable {
         status.push_str(",SchedulingDisabled");
     }
     status
 }
 
 fn node_roles(obj: &Value) -> String {
+    let node = crate::types::Node::parse(obj);
     let mut roles = Vec::new();
-    if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
-        for key in labels.keys() {
-            if let Some(role) = key.strip_prefix("node-role.kubernetes.io/")
-                && !role.is_empty()
-            {
-                roles.push(role.to_string());
-            }
+    for key in node.metadata.labels.keys() {
+        if let Some(role) = key.strip_prefix("node-role.kubernetes.io/")
+            && !role.is_empty()
+        {
+            roles.push(role.to_string());
         }
     }
     if roles.is_empty() {
@@ -1193,13 +1141,11 @@ fn node_roles(obj: &Value) -> String {
 }
 
 fn job_duration(obj: &Value, now: i64) -> String {
-    let start = obj
-        .pointer("/status/startTime")
-        .and_then(Value::as_str)
-        .and_then(parse_rfc3339_unix);
-    let end = obj
-        .pointer("/status/completionTime")
-        .and_then(Value::as_str)
+    let job = crate::types::Job::parse(obj);
+    let start = job.status.start_time.and_then(parse_rfc3339_unix);
+    let end = job
+        .status
+        .completion_time
         .and_then(parse_rfc3339_unix)
         .unwrap_or(now);
     match start {
@@ -1211,6 +1157,7 @@ fn job_duration(obj: &Value, now: i64) -> String {
 /// Is this row in a "bad" state k9s would paint red/yellow?
 /// Returns 0 = ok, 1 = warn, 2 = error.
 pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
+    use crate::types as t;
     match def.gvr.resource.as_str() {
         "pods" => match pod_status(obj).as_str() {
             "Running" | "Succeeded" | "Completed" => 0,
@@ -1218,8 +1165,22 @@ pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
             _ => 2,
         },
         "deployments" | "statefulsets" | "replicasets" => {
-            let desired = i(obj.pointer("/spec/replicas"));
-            let ready = i(obj.pointer("/status/readyReplicas"));
+            let (spec, status) = match def.gvr.resource.as_str() {
+                "deployments" => {
+                    let d = t::Deployment::parse(obj);
+                    (d.spec, d.status)
+                }
+                "statefulsets" => {
+                    let d = t::StatefulSet::parse(obj);
+                    (d.spec, d.status)
+                }
+                _ => {
+                    let d = t::ReplicaSet::parse(obj);
+                    (d.spec, d.status)
+                }
+            };
+            let desired = oi(spec.replicas);
+            let ready = oi(status.ready_replicas);
             if desired == 0 || ready >= desired {
                 0
             } else if ready == 0 {
@@ -1236,20 +1197,20 @@ pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
             }
         }
         "namespaces" => {
-            if s(obj.pointer("/status/phase")) == "Active" {
+            if t::Namespace::parse(obj).status.phase == Some("Active") {
                 0
             } else {
                 1
             }
         }
         "persistentvolumeclaims" => {
-            if s(obj.pointer("/status/phase")) == "Bound" {
+            if t::PersistentVolumeClaim::parse(obj).status.phase == Some("Bound") {
                 0
             } else {
                 1
             }
         }
-        "events" if s(obj.get("type")) == "Warning" => 1,
+        "events" if t::Event::parse(obj).and_then(|e| e.type_) == Some("Warning") => 1,
         _ => 0,
     }
 }
@@ -1280,19 +1241,17 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
         && !key.contains(' ')
         && !key.contains(':')
     {
-        return obj
-            .pointer("/metadata/labels")
-            .and_then(Value::as_object)
-            .and_then(|labels| labels.get(key.trim()))
-            .and_then(Value::as_str)
+        return crate::types::KubeObject::parse(obj)
+            .metadata
+            .labels
+            .get(key.trim())
+            .copied()
             == Some(val.trim());
     }
     let mut haystacks = vec![obj_name(obj).to_string(), obj_namespace(obj).to_string()];
-    if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
-        for (k, v) in labels {
-            haystacks.push(k.clone());
-            haystacks.push(v.as_str().unwrap_or("").to_string());
-        }
+    for (k, v) in crate::types::KubeObject::parse(obj).metadata.labels {
+        haystacks.push(k.to_string());
+        haystacks.push(v.to_string());
     }
     // Name-only filter: "name:web" (k9s #4199).
     if let Some(pattern) = f.strip_prefix("name:") {

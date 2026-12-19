@@ -81,15 +81,13 @@ in a FIPS build, these paths bypass `rustls` and are **not**
 covered by the AWS-LC FIPS
 module; evaluate them separately for regulated use:
 
-- **System `curl`** does the TLS for Helm chart-repo index
-  fetches and chart downloads, Helm OCI registry pulls, and
-  Krew plugin archive downloads. That TLS is whatever your
-  system `curl`/libcurl was built against (typically OpenSSL),
-  not the validated module. Repo index fetches also accept
+- **Plain-HTTP downloads**: Helm chart-repo index fetches accept
   plain `http://` repo URLs, and OCI pulls accept
   `--plain-http` (and default to HTTP for localhost
   registries); chart and plugin downloads themselves require
-  HTTPS.
+  HTTPS. All other download TLS (repo indexes, charts, OCI
+  registries, Krew plugins) is in-process `rustls` on the same
+  provider as the Kubernetes client.
 - **System `git`** clones/pulls Krew plugin indexes (default
   and custom), so index-fetch TLS is `git`'s, not `rustls`'.
 - **Kubeconfig exec credential plugins** are external programs;

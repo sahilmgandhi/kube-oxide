@@ -1,10 +1,9 @@
 //! OCI registry chart pull (oci://host/repo/chart[:tag]), split
 //! from helm.rs (#87).
 
-use super::{Chart, b64_encode, load_chart_bytes};
+use super::{Chart, b64_encode};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::PathBuf;
 
 // ---- OCI registry chart pull (oci://host/repo/chart[:tag]) ----
@@ -72,28 +71,8 @@ pub(crate) fn parse_oci_ref(chart_ref: &str) -> Result<OciRef> {
     })
 }
 
-pub(crate) struct HttpResponse {
-    status: u32,
-    headers: String,
-    body: Vec<u8>,
-}
+pub(crate) type HttpResponse = crate::http_client::Response;
 
-impl HttpResponse {
-    fn header(&self, name: &str) -> Option<String> {
-        // Last occurrence wins: a proxy CONNECT block may precede the
-        // real response headers.
-        self.headers
-            .lines()
-            .rev()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.trim().to_string())
-    }
-}
-
-/// One HTTP GET via curl (same transport as chart/repo downloads).
-/// Redirects are NOT followed; callers handle 3xx so credentials are
-/// never forwarded to a redirect target (e.g. S3 blob storage).
 /// Normalized host from a URL authority or bare `host[:port]`:
 /// lowercased, brackets/port/trailing dot stripped. `None` for
 /// userinfo (`@`), percent-encoding, or malformed authorities —
@@ -122,7 +101,7 @@ pub(crate) fn oci_url_host(url: &str) -> Option<String> {
     oci_normalize_host(authority)
 }
 
-/// Parse a host as an IP the way curl/inet_aton would, including
+/// Parse a host as an IP the way inet_aton would, including
 /// non-dotted-decimal IPv4 forms: single integer (`2130706433`),
 /// hex (`0x7f000001`), octal (`0177.0.0.1`), shorthand (`127.1`,
 /// `0`) (#80). `None` for ordinary hostnames.
@@ -330,15 +309,13 @@ pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
     }
 }
 
-pub(crate) fn oci_http_get_proto(
+pub(crate) async fn oci_http_get_proto(
     url: &str,
     headers: &[(&str, &str)],
     max_bytes: u64,
     plain_http: bool,
 ) -> Result<HttpResponse> {
     oci_validate_url(url, plain_http)?;
-    // #70: curl -K reads newline-delimited directives; a header
-    // name/value with CR/LF/NUL would inject arbitrary config.
     for (name, value) in headers {
         if name.is_empty()
             || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -347,69 +324,20 @@ pub(crate) fn oci_http_get_proto(
             bail!("Error: refusing OCI request with malformed header");
         }
     }
-    // Private random dir: header/body files can carry auth material
-    // and must not be predictable or shared (#65).
-    let dir_guard = crate::fsutil::private_temp_dir("helm-oci")?;
-    let header_file = dir_guard.path().join("headers");
-    let body_file = dir_guard.path().join("body");
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "120",
-        "--max-filesize",
-        &max_bytes.to_string(),
-        "-D",
-        &header_file.to_string_lossy(),
-        "-o",
-        &body_file.to_string_lossy(),
-        "-w",
-        "%{http_code}",
-    ]);
-    // Headers (incl. Authorization) via curl config on stdin, never argv
-    // (visible in ps / /proc/<pid>/cmdline).
-    cmd.args([
-        "--proto",
-        if plain_http { "=https,http" } else { "=https" },
-        "-K",
-        "-",
-    ]);
-    cmd.args(["--", url]);
-    cmd.env_remove("KUBE_OXIDE_TOKEN");
-    cmd.stdin(std::process::Stdio::piped());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("Error: running curl for {url}: {e}"))?;
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for (name, value) in headers {
-            let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(stdin, "header = \"{name}: {esc}\"");
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow::anyhow!("Error: running curl for {url}: {e}"))?;
-    if !output.status.success() {
-        bail!(
-            "Error: fetching {url}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let status: u32 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    let headers = std::fs::read_to_string(&header_file).unwrap_or_default();
-    let body = std::fs::read(&body_file).unwrap_or_default();
-    drop(dir_guard);
-    Ok(HttpResponse {
-        status,
+    // In-process hyper/rustls (#83): redirects are NOT followed
+    // here; callers handle 3xx so credentials are never forwarded
+    // to a redirect target (e.g. S3 blob storage).
+    crate::http_client::get(
+        url,
         headers,
-        body,
-    })
+        &crate::http_client::Options {
+            max_bytes,
+            timeout: std::time::Duration::from_secs(120),
+            allow_http: plain_http,
+            block_private_dns: !plain_http,
+        },
+    )
+    .await
 }
 
 pub(crate) fn url_query_escape(value: &str) -> String {
@@ -424,14 +352,16 @@ pub(crate) fn url_query_escape(value: &str) -> String {
 
 /// Stored registry credentials from `helm registry login`
 /// (~/.config/helm/registry/config.json, Docker config format).
-pub(crate) fn oci_stored_auth(host: &str) -> Option<String> {
+pub(crate) async fn oci_stored_auth(host: &str) -> Option<String> {
     let config_home = std::env::var("HELM_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             let home = std::env::var("HOME").unwrap_or_default();
             PathBuf::from(home).join(".config/helm")
         });
-    let text = std::fs::read_to_string(config_home.join("registry/config.json")).ok()?;
+    let text = tokio::fs::read_to_string(config_home.join("registry/config.json"))
+        .await
+        .ok()?;
     let config: Value = serde_json::from_str(&text).ok()?;
     let auths = config.get("auths")?.as_object()?;
     for key in [host, &format!("https://{host}"), &format!("http://{host}")] {
@@ -485,7 +415,7 @@ pub(crate) struct OciClient {
 }
 
 impl OciClient {
-    fn get(&mut self, url: &str, accept: &str, max_bytes: u64) -> Result<HttpResponse> {
+    async fn get(&mut self, url: &str, accept: &str, max_bytes: u64) -> Result<HttpResponse> {
         let auth_header;
         let mut headers: Vec<(&str, &str)> = vec![("Accept", accept)];
         if let Some(token) = &self.bearer {
@@ -495,7 +425,7 @@ impl OciClient {
             auth_header = format!("Basic {basic}");
             headers.push(("Authorization", &auth_header));
         }
-        let resp = oci_http_get_proto(url, &headers, max_bytes, self.plain_http)?;
+        let resp = oci_http_get_proto(url, &headers, max_bytes, self.plain_http).await?;
         if resp.status != 401 {
             return Ok(resp);
         }
@@ -527,7 +457,7 @@ impl OciClient {
         }
         oci_validate_url(&token_url, self.plain_http)?;
         let token_resp =
-            oci_http_get_proto(&token_url, &token_headers, 1024 * 1024, self.plain_http)?;
+            oci_http_get_proto(&token_url, &token_headers, 1024 * 1024, self.plain_http).await?;
         if token_resp.status != 200 {
             bail!(
                 "Error: registry token request failed (HTTP {}) for {}",
@@ -550,11 +480,17 @@ impl OciClient {
             max_bytes,
             self.plain_http,
         )
+        .await
     }
 
     /// GET following redirects without forwarding credentials.
-    fn get_follow(&mut self, url: &str, accept: &str, max_bytes: u64) -> Result<HttpResponse> {
-        let mut resp = self.get(url, accept, max_bytes)?;
+    async fn get_follow(
+        &mut self,
+        url: &str,
+        accept: &str,
+        max_bytes: u64,
+    ) -> Result<HttpResponse> {
+        let mut resp = self.get(url, accept, max_bytes).await?;
         for _ in 0..5 {
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
@@ -563,8 +499,8 @@ impl OciClient {
                 return Ok(resp);
             };
             oci_validate_url(&location, self.plain_http)?;
-            resp =
-                oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)?;
+            resp = oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)
+                .await?;
         }
         Ok(resp)
     }
@@ -577,7 +513,7 @@ const OCI_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.cncf.helm.chart.manifest.v1+json";
 
 /// Pull a chart from an OCI registry and load it.
-pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
+pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     let parsed = parse_oci_ref(chart_ref)?;
     let plain = opts.plain_http
         || oci_normalize_host(&parsed.host)
@@ -592,7 +528,7 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     let scheme = if plain { "http" } else { "https" };
     let basic = match (&opts.username, &opts.password) {
         (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
-        _ => oci_stored_auth(&parsed.host),
+        _ => oci_stored_auth(&parsed.host).await,
     };
     let mut client = OciClient {
         host: parsed.host.clone(),
@@ -608,7 +544,9 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             // No tag: pick the highest semver-ish tag, like `helm pull`
             // resolving the latest chart version.
             let url = format!("{}/tags/list?n=1000", client.base);
-            let resp = client.get(&url, "application/json", 4 * 1024 * 1024)?;
+            let resp = client
+                .get(&url, "application/json", 4 * 1024 * 1024)
+                .await?;
             if resp.status != 200 {
                 bail!(
                     "Error: listing tags for {chart_ref} failed (HTTP {}); specify --version",
@@ -651,7 +589,9 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             bail!("Error: OCI manifest index cycle or too deep for {chart_ref}");
         }
         let url = format!("{}/manifests/{manifest_ref}", client.base);
-        let resp = client.get(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)?;
+        let resp = client
+            .get(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)
+            .await?;
         if resp.status != 200 {
             bail!(
                 "Error: fetching manifest {chart_ref}:{reference} failed (HTTP {}): {}",
@@ -718,7 +658,9 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         })?
         .to_ascii_lowercase();
     let url = format!("{}/blobs/{digest}", client.base);
-    let resp = client.get_follow(&url, "application/octet-stream", 100 * 1024 * 1024)?;
+    let resp = client
+        .get_follow(&url, "application/octet-stream", 100 * 1024 * 1024)
+        .await?;
     if resp.status != 200 {
         bail!(
             "Error: downloading chart layer for {chart_ref} failed (HTTP {})",
@@ -735,6 +677,33 @@ pub fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             bail!("Error: chart layer digest verification failed for {chart_ref}");
         }
     }
-    // Unpack from the verified in-memory layer bytes (#76).
-    load_chart_bytes(&resp.body)
+    // Unpack from the verified in-memory layer bytes (#76), on
+    // the blocking pool (#89).
+    super::load_chart_bytes_async(resp.body).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oci_ref_parsing_and_escaping() {
+        let r = parse_oci_ref("oci://registry.example.com:5000/team/chart:1.2.3").unwrap();
+        assert_eq!(r.host, "registry.example.com:5000");
+        assert_eq!(r.repository, "team/chart");
+        assert_eq!(r.reference.as_deref(), Some("1.2.3"));
+        let r = parse_oci_ref("oci://ghcr.io/team/chart").unwrap();
+        assert_eq!(r.reference, None);
+        assert!(parse_oci_ref("https://ghcr.io/team/chart").is_err());
+        assert!(parse_oci_ref("oci://ghcr.io/Team/Chart").is_err());
+        assert_eq!(url_query_escape("a b/c"), "a%20b%2Fc");
+        assert_eq!(
+            oci_challenge_field(
+                "Bearer realm=\"https://auth.example/token\", service=\"reg\"",
+                "service"
+            )
+            .as_deref(),
+            Some("reg")
+        );
+    }
 }

@@ -27,22 +27,27 @@ compile_error!(
 pub(crate) mod agent;
 pub(crate) mod app;
 pub(crate) mod cli;
+// `client`/`resource` stay public only for the integration tests
+// (tests/mock_apiserver.rs, tests/issue31_mock.rs); every binary
+// goes through `multicall`, the sole other public module (#90).
 pub mod client;
 pub(crate) mod config;
 pub(crate) mod crypto;
 pub(crate) mod demo;
+pub(crate) mod describe;
 pub(crate) mod fsutil;
-pub mod helm;
-pub mod krew;
-pub mod kubectl;
+pub(crate) mod helm;
+pub(crate) mod http_client;
+pub(crate) mod krew;
+pub(crate) mod kubectl;
 pub mod multicall;
 pub mod resource;
-pub mod tui;
-pub mod types;
+pub(crate) mod tui;
+pub(crate) mod types;
 pub(crate) mod ui;
 pub(crate) mod util;
 pub(crate) mod yaml;
 
-pub fn exit_code_of(e: &anyhow::Error) -> Option<i32> {
+pub(crate) fn exit_code_of(e: &anyhow::Error) -> Option<i32> {
     util::exit_code_of(e)
 }

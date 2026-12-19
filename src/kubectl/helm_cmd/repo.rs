@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: Apache-2.0
+//! helm repo/search, rollback, dirs (split from helm_cmd.rs, #87).
+
+use super::*;
+
+pub(crate) fn helm_config_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("HELM_CONFIG_HOME") {
+        return std::path::PathBuf::from(dir);
+    }
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
+        });
+    base.join("helm")
+}
+
+pub(crate) fn helm_cache_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("HELM_CACHE_HOME") {
+        return std::path::PathBuf::from(dir).join("repository");
+    }
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
+        });
+    base.join("helm/repository")
+}
+
+pub(crate) fn helm_data_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("HELM_DATA_HOME") {
+        return std::path::PathBuf::from(dir);
+    }
+    let base = std::env::var("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share")
+        });
+    base.join("helm")
+}
+
+pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
+    let (sub, args) = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Repo(repo) => {
+            (repo.subcommand().to_string(), repo.args().to_vec())
+        }
+        _ => unreachable!("dispatch"),
+    };
+    let dir = helm_config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("repositories.yaml");
+    let mut repos: crate::types::HelmRepositoriesFile = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| crate::yaml::from_str(&t).ok())
+        .unwrap_or_else(crate::types::HelmRepositoriesFile::fresh);
+    match sub.as_str() {
+        "add" => {
+            if args.len() < 2 {
+                bail!("error: helm repo add NAME URL");
+            }
+            let (name, url) = (args[0].clone(), args[1].clone());
+            if !valid_name(&name) {
+                bail!("error: invalid repository name");
+            }
+            let existing_url = repos
+                .repositories
+                .iter()
+                .find(|r| r.name.as_deref() == Some(&name))
+                .and_then(|r| r.url.clone());
+            if let Some(existing) = existing_url {
+                if existing != url && !opts.typed.helm().force_update() {
+                    bail!(
+                        "Error: repository name ({name}) already exists, please specify a different name"
+                    );
+                }
+                if existing == url {
+                    println!("\"{name}\" already exists with the same configuration, skipping");
+                    return Ok(());
+                }
+            }
+            let index = fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await?;
+            let _: Value = crate::yaml::from_str(&index).map_err(|_| {
+                anyhow::anyhow!("Error: looks like \"{url}\" is not a valid chart repository")
+            })?;
+            let cache = helm_cache_dir();
+            std::fs::create_dir_all(&cache)?;
+            std::fs::write(cache.join(format!("{name}-index.yaml")), &index)?;
+            // repositories: null / {} in an existing file reads
+            // as an empty list in the typed struct (#66).
+            repos
+                .repositories
+                .retain(|r| r.name.as_deref() != Some(&name));
+            repos.repositories.push(crate::types::HelmRepository {
+                name: Some(name.clone()),
+                url: Some(url.clone()),
+                ..Default::default()
+            });
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
+            println!("\"{name}\" has been added to your repositories");
+            Ok(())
+        }
+        "list" => {
+            let rows: Vec<Vec<String>> = repos
+                .repositories
+                .iter()
+                .map(|r| {
+                    vec![
+                        r.name.clone().unwrap_or_default(),
+                        r.url.clone().unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            if rows.is_empty() {
+                bail!("Error: no repositories to show");
+            }
+            if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+                let items: Vec<Value> = rows
+                    .iter()
+                    .map(|row| json!({"name": row[0], "url": row[1]}))
+                    .collect();
+                if opts.output.as_deref() == Some("json") {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else {
+                    print!("{}", crate::yaml::to_string(&Value::Array(items))?);
+                }
+                return Ok(());
+            }
+            print_table(&["NAME".into(), "URL".into()], &rows, false);
+            Ok(())
+        }
+        "update" => {
+            let cache = helm_cache_dir();
+            std::fs::create_dir_all(&cache)?;
+            println!("Hang tight while we grab the latest from your chart repositories...");
+            {
+                for repo in &repos.repositories {
+                    let name = repo.name.as_deref().unwrap_or("");
+                    let url = repo.url.as_deref().unwrap_or("");
+                    match fetch_text(&format!("{}/index.yaml", url.trim_end_matches('/'))).await {
+                        Ok(index) => {
+                            std::fs::write(cache.join(format!("{name}-index.yaml")), index)?;
+                            println!(
+                                "...Successfully got an update from the \"{name}\" chart repository"
+                            );
+                        }
+                        Err(e) => println!(
+                            "...Unable to get an update from the \"{name}\" chart repository:\n\t{e}"
+                        ),
+                    }
+                }
+            }
+            println!("Update Complete. ⎈Happy Helming!⎈");
+            Ok(())
+        }
+        "remove" => {
+            let name = args.first().cloned().unwrap_or_default();
+            let exists = repos
+                .repositories
+                .iter()
+                .any(|r| r.name.as_deref() == Some(&name));
+            if !exists {
+                bail!("Error: no repo named \"{name}\" found");
+            }
+            repos
+                .repositories
+                .retain(|r| r.name.as_deref() != Some(&name));
+            std::fs::write(&file, crate::yaml::to_string(&repos)?)?;
+            println!("\"{name}\" has been removed from your repositories");
+            Ok(())
+        }
+        _ => bail!("error: helm repo add|list|update|remove"),
+    }
+}
+
+/// Roll a release back to `target` revision (0 = previous),
+/// running pre/post-rollback hooks unless `no_hooks`. Shared by
+/// `helm-oxide rollback` and the k9s-oxide TUI (#83: no external
+/// `helm` binary).
+pub(crate) async fn helm_rollback_release(
+    client: &crate::client::KubeClient,
+    namespace: &str,
+    release_name: &str,
+    target: u64,
+    hook_timeout: u64,
+    no_hooks: bool,
+) -> Result<()> {
+    let releases = helm_releases(client, Some(namespace)).await?;
+    let Some(latest) = helm_latest(&releases, release_name) else {
+        bail!("Error: release: not found");
+    };
+    let revision = latest.version.unwrap_or(1);
+    let target = if target == 0 {
+        revision.saturating_sub(1)
+    } else {
+        target
+    };
+    let Some(mut rolled) = releases
+        .iter()
+        .find(|r| r.name() == release_name && r.version == Some(target))
+        .cloned()
+    else {
+        bail!("Error: release: not found");
+    };
+    // pre/post-rollback hooks from the target revision (#82).
+    if !no_hooks {
+        helm_run_stored_hooks(client, &rolled, "pre-rollback", namespace, hook_timeout).await?;
+    }
+    let manifest = rolled.manifest().to_string();
+    for mut object in helm_apply_manifests(&[("manifest".into(), manifest.clone())]) {
+        let def = def_for_object(client, &object).await?;
+        ensure_object_namespace(&mut object, def.namespaced, namespace);
+        stamp_ownership(&mut object, release_name, namespace);
+        let name = obj_name(&object).to_string();
+        let obj_ns = object_namespace(&object, def.namespaced, namespace);
+        match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
+            Ok(existing_obj) => {
+                stamp_resource_version(&mut object, &existing_obj);
+                client
+                    .replace(&def.gvr, obj_ns.as_deref(), &name, object.clone())
+                    .await?;
+            }
+            Err(_) => {
+                client
+                    .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                    .await?;
+            }
+        }
+    }
+    let current_manifest = latest.manifest().to_string();
+    helm_prune(
+        client,
+        &current_manifest,
+        &[("manifest".into(), manifest.clone())],
+        namespace,
+    )
+    .await;
+    let mut prev = latest.clone();
+    prev.set_status("superseded");
+    let _ = helm_store_release(client, &prev).await;
+    rolled.version = Some(revision + 1);
+    rolled.set_status("deployed");
+    rolled.set_info_description(format!("Rollback to {target}"));
+    rolled.set_last_deployed(chrono_now());
+    helm_store_release(client, &rolled).await?;
+    if !no_hooks {
+        helm_run_stored_hooks(client, &rolled, "post-rollback", namespace, hook_timeout).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn fetch_text(url: &str) -> Result<String> {
+    // An https repo must not redirect-downgrade to http (#65); an
+    // explicitly http repo stays http-capable.
+    let response = crate::http_client::get_follow(
+        url,
+        &[],
+        &crate::http_client::Options {
+            max_bytes: 64 * 1024 * 1024,
+            timeout: std::time::Duration::from_secs(30),
+            allow_http: !url.starts_with("https://"),
+            block_private_dns: false,
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("error: fetching {url}: {e}"))?;
+    if response.status != 200 {
+        bail!("error: fetching {url}: HTTP {}", response.status);
+    }
+    Ok(String::from_utf8_lossy(&response.body).to_string())
+}
+
+pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
+    if opts.rest.get(1).map(|s| s.as_str()) == Some("hub") {
+        bail!("Error: search hub is not supported (Artifact Hub); use search repo");
+    }
+    let keyword = opts
+        .typed
+        .helm()
+        .args()
+        .first()
+        .cloned()
+        .unwrap_or_default()
+        .to_lowercase();
+    let cache = helm_cache_dir();
+    let mut rows = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&cache) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(repo) = name.strip_suffix("-index.yaml") else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(index) = crate::yaml::from_str::<crate::types::HelmIndex>(&text) else {
+                continue;
+            };
+            for (chart, versions) in &index.entries {
+                if !keyword.is_empty() && !chart.to_lowercase().contains(&keyword) {
+                    continue;
+                }
+                if let Some(latest) = versions.first() {
+                    rows.push(vec![
+                        format!("{repo}/{chart}"),
+                        latest.version.clone().unwrap_or_default(),
+                        latest.app_version.clone().unwrap_or_default(),
+                        latest.description.clone().unwrap_or_default(),
+                    ]);
+                }
+            }
+        }
+    }
+    rows.sort();
+    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row[0], "chart_version": row[1],
+                    "app_version": row[2], "description": row[3],
+                })
+            })
+            .collect();
+        if opts.output.as_deref() == Some("json") {
+            println!("{}", serde_json::to_string_pretty(&items)?);
+        } else {
+            print!("{}", crate::yaml::to_string(&Value::Array(items))?);
+        }
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No results found");
+        return Ok(());
+    }
+    print_table(
+        &[
+            "NAME".into(),
+            "CHART VERSION".into(),
+            "APP VERSION".into(),
+            "DESCRIPTION".into(),
+        ],
+        &rows,
+        false,
+    );
+    Ok(())
+}

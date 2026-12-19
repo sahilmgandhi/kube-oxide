@@ -244,58 +244,52 @@ impl AppConfig {
     /// full k9s config loads even where kube-oxide doesn't implement a knob
     /// yet (those are tracked in PARITY.md).
     pub fn apply_yaml(&mut self, text: &str) {
-        let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+        let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sConfigFile>(text) else {
             return;
         };
-        let k9s = doc.get("k9s").unwrap_or(&doc);
-        if let Some(v) = k9s.get("refreshRate").and_then(|v| v.as_f64())
+        let k9s = file.into_config();
+        if let Some(v) = k9s.refresh_rate
             && v.is_finite()
             && v > 0.0
             && v <= crate::client::MAX_DURATION_SECS
         {
             self.refresh_rate_secs = v;
         }
-        if let Some(v) = k9s.get("readOnly").and_then(|v| v.as_bool()) {
+        if let Some(v) = k9s.read_only {
             self.read_only = v;
         }
-        if let Some(v) = k9s.get("noExitOnCtrlC").and_then(|v| v.as_bool()) {
+        if let Some(v) = k9s.no_exit_on_ctrl_c {
             self.no_exit_on_ctrl_c = v;
         }
-        if let Some(v) = k9s.get("defaultView").and_then(|v| v.as_str()) {
-            self.default_view = v.to_string();
+        if let Some(v) = k9s.default_view {
+            self.default_view = v;
         }
-        if let Some(list) = k9s.get("favoriteNamespaces").and_then(|v| v.as_array()) {
-            self.favorite_namespaces = list
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
+        if let Some(list) = k9s.favorite_namespaces {
+            self.favorite_namespaces = list;
         }
-        if let Some(list) = k9s.get("workloads").and_then(|v| v.as_array()) {
-            self.workload_resources = list
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect();
+        if let Some(list) = k9s.workloads {
+            self.workload_resources = list;
         }
-        if let Some(v) = k9s.get("defaultNamespace").and_then(|v| v.as_str()) {
-            self.default_namespace = Some(v.to_string());
+        if let Some(v) = k9s.default_namespace {
+            self.default_namespace = Some(v);
         }
-        if let Some(ui) = k9s.get("ui") {
-            if let Some(v) = ui.get("skin").and_then(|v| v.as_str()) {
-                self.skin = Some(v.to_string());
+        if let Some(ui) = k9s.ui {
+            if let Some(v) = ui.skin {
+                self.skin = Some(v);
             }
-            if let Some(v) = ui.get("headless").and_then(|v| v.as_bool()) {
+            if let Some(v) = ui.headless {
                 self.headless = v;
             }
-            if let Some(v) = ui.get("logoless").and_then(|v| v.as_bool()) {
+            if let Some(v) = ui.logoless {
                 self.logoless = v;
             }
-            if let Some(v) = ui.get("crumbsless").and_then(|v| v.as_bool()) {
+            if let Some(v) = ui.crumbsless {
                 self.crumbsless = v;
             }
-            if let Some(v) = ui.get("splashless").and_then(|v| v.as_bool()) {
+            if let Some(v) = ui.splashless {
                 self.splashless = v;
             }
-            if let Some(v) = ui.get("enableMouse").and_then(|v| v.as_bool()) {
+            if let Some(v) = ui.enable_mouse {
                 self.mouse = v;
             }
         }
@@ -308,25 +302,19 @@ impl AppConfig {
 ///   dp: deployments
 /// ```
 pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sAliasesFile>(text) else {
         return Vec::new();
     };
-    let Some(map) = doc
-        .get("aliases")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.as_object())
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, String)> = map
-        .iter()
+    let mut out: Vec<(String, String)> = file
+        .into_entries()
+        .into_iter()
         .filter_map(|(k, v)| {
-            let (k, v) = (k.as_str(), v.as_str()?);
+            let v = v?;
             // `quit: Q` is action -> key; invert to pressed -> canonical.
-            if let Some(canonical) = canonical_key_for_action(k) {
-                Some((normalize_key_name(v), canonical.to_string()))
+            if let Some(canonical) = canonical_key_for_action(&k) {
+                Some((normalize_key_name(&v), canonical.to_string()))
             } else {
-                Some((k.to_string(), v.to_string()))
+                Some((k, v))
             }
         })
         .collect();
@@ -553,46 +541,53 @@ fn parse_color(text: &str) -> Option<(u8, u8, u8)> {
     })
 }
 
-fn yaml_color(doc: &serde_json::Value, path: &[&str]) -> Option<(u8, u8, u8)> {
-    let mut cur = doc;
-    for key in path {
-        cur = cur.get(key)?;
-    }
-    parse_color(cur.as_str()?)
-}
-
 /// Parse a k9s skin YAML into a palette (unknown keys ignored).
 pub fn parse_skin(text: &str) -> Palette {
     let mut palette = Palette::default();
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sSkinFile>(text) else {
         return palette;
     };
-    let k9s = doc.get("k9s").unwrap_or(&doc);
-    if let Some(c) = yaml_color(k9s, &["body", "fgColor"]) {
-        palette.fg = c;
+    let skin = file.into_skin();
+    let color = |value: &Option<String>| value.as_deref().and_then(parse_color);
+    if let Some(body) = &skin.body {
+        if let Some(c) = color(&body.fg_color) {
+            palette.fg = c;
+        }
+        if let Some(c) = color(&body.bg_color) {
+            palette.bg = c;
+        }
     }
-    if let Some(c) = yaml_color(k9s, &["body", "bgColor"]) {
-        palette.bg = c;
-    }
-    if let Some(c) = yaml_color(k9s, &["frame", "title", "highlightColor"])
-        .or_else(|| yaml_color(k9s, &["info", "sectionColor"]))
-        .or_else(|| yaml_color(k9s, &["body", "logoColor"]))
+    if let Some(c) = skin
+        .frame
+        .as_ref()
+        .and_then(|f| f.title.as_ref())
+        .and_then(|t| color(&t.highlight_color))
+        .or_else(|| skin.info.as_ref().and_then(|i| color(&i.section_color)))
+        .or_else(|| skin.body.as_ref().and_then(|b| color(&b.logo_color)))
     {
         palette.accent = c;
     }
-    if let Some(c) = yaml_color(k9s, &["frame", "menu", "fgColor"]) {
+    if let Some(c) = skin
+        .frame
+        .as_ref()
+        .and_then(|f| f.menu.as_ref())
+        .and_then(|m| color(&m.fg_color))
+    {
         palette.dim = c;
     }
-    if let Some(c) = yaml_color(k9s, &["frame", "status", "completedColor"])
-        .or_else(|| yaml_color(k9s, &["frame", "status", "addColor"]))
+    let status = skin.frame.as_ref().and_then(|f| f.status.as_ref());
+    if let Some(c) = status
+        .and_then(|st| color(&st.completed_color))
+        .or_else(|| status.and_then(|st| color(&st.add_color)))
     {
         palette.good = c;
     }
-    if let Some(c) = yaml_color(k9s, &["frame", "status", "modifyColor"]) {
+    if let Some(c) = status.and_then(|st| color(&st.modify_color)) {
         palette.warn = c;
     }
-    if let Some(c) = yaml_color(k9s, &["frame", "status", "errorColor"])
-        .or_else(|| yaml_color(k9s, &["frame", "status", "killColor"]))
+    if let Some(c) = status
+        .and_then(|st| color(&st.error_color))
+        .or_else(|| status.and_then(|st| color(&st.kill_color)))
     {
         palette.bad = c;
     }
@@ -781,52 +776,23 @@ pub struct Plugin {
 
 /// Parse k9s `plugins.yaml`.
 pub fn parse_plugins(text: &str) -> Vec<Plugin> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sPluginsFile>(text) else {
         return Vec::new();
     };
-    let Some(map) = doc
-        .get("plugins")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.as_object())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, spec) in map {
-        let name = name.as_str();
-        let get_str = |key: &str| {
-            spec.get(key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-        let get_list = |key: &str| -> Vec<String> {
-            spec.get(key)
-                .and_then(|v| v.as_array())
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        out.push(Plugin {
-            name: name.to_string(),
-            shortcut: get_str("shortCut"),
-            description: get_str("description"),
-            scopes: get_list("scopes"),
-            command: get_str("command"),
-            args: get_list("args"),
-            background: spec
-                .get("background")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            confirm: spec
-                .get("confirm")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-        });
-    }
+    let mut out: Vec<Plugin> = file
+        .into_entries()
+        .into_iter()
+        .map(|(name, spec)| Plugin {
+            name,
+            shortcut: spec.short_cut,
+            description: spec.description,
+            scopes: spec.scopes,
+            command: spec.command,
+            args: spec.args,
+            background: spec.background,
+            confirm: spec.confirm,
+        })
+        .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
@@ -840,38 +806,23 @@ pub struct Hotkey {
 
 /// Parse k9s `hotkeys.yaml`.
 pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sHotkeysFile>(text) else {
         return Vec::new();
     };
-    let Some(map) = doc
-        .get("hotKeys")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.get("hotkeys").and_then(|v| v.as_object()))
-        .or_else(|| doc.as_object())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (key, spec) in map {
-        let key = key.as_str();
-        // k9s hotkeys.yaml: map key is a name, binding is shortCut
-        // (e.g. view-secrets: {shortCut: Shift-Y, ...}); legacy
-        // entries keyed by the shortcut itself still work (#52).
-        let shortcut = spec.get("shortCut").and_then(|v| v.as_str()).unwrap_or(key);
-        out.push(Hotkey {
-            key: shortcut.to_string(),
-            description: spec
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            command: spec
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-        });
-    }
+    let mut out: Vec<Hotkey> = file
+        .into_entries()
+        .into_iter()
+        .map(|(key, spec)| {
+            // k9s hotkeys.yaml: map key is a name, binding is shortCut
+            // (e.g. view-secrets: {shortCut: Shift-Y, ...}); legacy
+            // entries keyed by the shortcut itself still work (#52).
+            Hotkey {
+                key: spec.short_cut.unwrap_or(key),
+                description: spec.description,
+                command: spec.command,
+            }
+        })
+        .collect();
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }
@@ -891,68 +842,42 @@ pub struct CustomView {
 
 /// Parse k9s `views.yaml` (custom columns, sort, jumps).
 pub fn parse_views(text: &str) -> Vec<CustomView> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sViewsFile>(text) else {
         return Vec::new();
     };
-    let Some(map) = doc
-        .get("views")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.as_object())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (key, spec) in map {
-        let key = key.as_str();
-        let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
-            .get("columns")
-            .and_then(|v| v.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| {
-                        // k9s: `NAME:.metadata.name`, `AGE|R` (modifier).
-                        let (head, expr) = match s.split_once(':') {
-                            Some((h, e)) if e.trim_start().starts_with('.') => {
-                                (h, Some(e.trim().to_string()))
-                            }
-                            _ => (s, None),
-                        };
-                        let head = head.split('|').next().unwrap_or(head).trim();
-                        (head.to_uppercase(), expr)
-                    })
-                    .unzip()
-            })
-            .unwrap_or_default();
-        let jumps = spec
-            .get("jumps")
-            .and_then(|v| v.as_object())
-            .map(|jumps| {
-                jumps
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        let target = v
-                            .get("resource")
-                            .and_then(|r| r.as_str())
-                            .or_else(|| v.get("command").and_then(|r| r.as_str()))
-                            .or_else(|| v.as_str())?;
-                        Some((k.to_string(), target.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(CustomView {
-            key: key.to_string(),
-            columns,
-            column_exprs,
-            sort_column: spec
-                .get("sortColumn")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            jumps,
-        });
-    }
-    out
+    file.into_entries()
+        .into_iter()
+        .map(|(key, spec)| {
+            let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
+                .columns
+                .iter()
+                .map(|s| {
+                    // k9s: `NAME:.metadata.name`, `AGE|R` (modifier).
+                    let (head, expr) = match s.split_once(':') {
+                        Some((h, e)) if e.trim_start().starts_with('.') => {
+                            (h, Some(e.trim().to_string()))
+                        }
+                        _ => (s.as_str(), None),
+                    };
+                    let head = head.split('|').next().unwrap_or(head).trim();
+                    (head.to_uppercase(), expr)
+                })
+                .unzip();
+            let jumps = spec
+                .jumps
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, jump)| jump.target().map(|target| (k, target.to_string())))
+                .collect();
+            CustomView {
+                key,
+                columns,
+                column_exprs,
+                sort_column: spec.sort_column,
+                jumps,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -965,30 +890,17 @@ pub struct FastForward {
 
 /// Parse `fastforwards.yaml`: list of {namespace, pod|service, local, remote}.
 pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sFastForwardsFile>(text) else {
         return Vec::new();
     };
-    let list = doc
-        .get("fastForwards")
-        .and_then(|v| v.as_array())
-        .or_else(|| doc.as_array());
-    let Some(list) = list else { return Vec::new() };
-    list.iter()
+    file.into_specs()
+        .into_iter()
         .filter_map(|item| {
             Some(FastForward {
-                namespace: item
-                    .get("namespace")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("default")
-                    .to_string(),
-                target: item
-                    .get("pod")
-                    .or_else(|| item.get("service"))
-                    .or_else(|| item.get("target"))
-                    .and_then(|v| v.as_str())?
-                    .to_string(),
-                local: item.get("local").and_then(|v| v.as_u64())? as u16,
-                remote: item.get("remote").and_then(|v| v.as_u64())? as u16,
+                namespace: item.namespace.unwrap_or_else(|| "default".to_string()),
+                target: item.pod.or(item.service).or(item.target)?,
+                local: item.local? as u16,
+                remote: item.remote? as u16,
             })
         })
         .collect()
@@ -996,46 +908,40 @@ pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
 
 /// Parse flat `keybindings.yaml`: map of pressed key -> action key.
 pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
-    let Ok(doc) = crate::yaml::from_str_strict::<serde_json::Value>(text) else {
+    let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sKeybindingsFile>(text) else {
         return Vec::new();
     };
     // k9s format: views: {all: {keyBindings: {quit: {key: ctrl-c}}}}
-    if let Some(views) = doc.get("views").and_then(|v| v.as_object()) {
+    if let Some(views) = file.views {
         let mut out = Vec::new();
         for (_, view) in views {
-            if let Some(bindings) = view.get("keyBindings").and_then(|v| v.as_object()) {
-                for (action, spec) in bindings {
-                    let key = spec
-                        .get("key")
-                        .or_else(|| spec.get("shortCut"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| spec.as_str());
-                    let (action, Some(key)) = (action.as_str(), key) else {
-                        continue;
-                    };
-                    if let Some(canonical) = canonical_key_for_action(action) {
-                        out.push((normalize_key_name(key), canonical.to_string()));
-                    }
+            for (action, spec) in view.key_bindings.unwrap_or_default() {
+                let Some(key) = spec.key() else {
+                    continue;
+                };
+                if let Some(canonical) = canonical_key_for_action(&action) {
+                    out.push((normalize_key_name(key), canonical.to_string()));
                 }
             }
         }
         out.sort();
         return out;
     }
-    let map = doc
-        .get("keyBindings")
-        .and_then(|v| v.as_object())
-        .or_else(|| doc.as_object());
-    let Some(map) = map else { return Vec::new() };
-    let mut out: Vec<(String, String)> = map
-        .iter()
-        .filter_map(|(k, v)| {
-            let (k, v) = (k.as_str(), v.as_str()?);
+    let entries = match file.key_bindings {
+        Some(entries) => entries,
+        None => crate::types::spec_entries(file.rest),
+    };
+    let mut out: Vec<(String, String)> = entries
+        .into_iter()
+        .filter_map(|(k, spec)| {
+            // Flat form values are bare key strings; a map-form
+            // value here was ignored by the old walker (as_str).
+            let v = spec.bare?;
             // `quit: Q` is action -> key; invert to pressed -> canonical.
-            if let Some(canonical) = canonical_key_for_action(k) {
-                Some((normalize_key_name(v), canonical.to_string()))
+            if let Some(canonical) = canonical_key_for_action(&k) {
+                Some((normalize_key_name(&v), canonical.to_string()))
             } else {
-                Some((k.to_string(), v.to_string()))
+                Some((k, v))
             }
         })
         .collect();

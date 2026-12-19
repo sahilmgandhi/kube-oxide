@@ -11,7 +11,7 @@ except ImportError:
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "docs", "images")
 BIN = os.environ.get("K9S_OXIDE_BIN",
-                     os.path.join(ROOT, "target", "debug", "k9s-oxide"))
+                     os.path.join(ROOT, "target", "debug", "kube-oxide"))
 
 def find_font(env_var, candidates):
     override = os.environ.get(env_var)

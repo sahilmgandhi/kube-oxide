@@ -106,7 +106,7 @@ A few k9s-oxide-specific bits:
 ## How is this different from k9s?
 
 Same idea, same keys, same `~/.config/k9s` files. The differences:
-~10 MB binaries instead of 133 MB, startup in milliseconds, and a
+a ~10 MB binary instead of 133 MB, startup in milliseconds, and a
 scripting surface k9s doesn't have (JSON CLI subcommands and an MCP
 server, read-only by default). What's missing or partial is tracked
 honestly in [PARITY.md](../PARITY.md).
@@ -125,4 +125,4 @@ other destructive actions ask first.
 **Does it phone home?** No telemetry, no update checks. It only
 talks to your cluster.
 
-**Why "oxide"?** Rust. The short binary is `k9so`.
+**Why "oxide"?** Rust. The short name is `k9so` (a symlink to the one `kube-oxide` binary).

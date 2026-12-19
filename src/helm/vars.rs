@@ -1,0 +1,650 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Template variables, aliasing and path writes (split from helm.rs, #87).
+
+use super::*;
+
+thread_local! {
+    pub(crate) static FLOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; // 1=break 2=continue
+    pub(crate) static VARS: std::cell::RefCell<std::collections::BTreeMap<String, Value>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+pub(crate) fn set_var(name: &str, value: Value) {
+    VARS.with(|v| v.borrow_mut().insert(name.to_string(), value));
+}
+
+pub(crate) fn take_var(name: &str) -> Option<Value> {
+    VARS.with(|v| v.borrow_mut().remove(name))
+}
+
+pub(crate) fn restore_var(name: &str, value: Option<Value>) {
+    VARS.with(|v| match value {
+        Some(value) => {
+            v.borrow_mut().insert(name.to_string(), value);
+        }
+        None => {
+            v.borrow_mut().remove(name);
+        }
+    });
+}
+
+pub(crate) fn declared_var(expr: &str) -> Option<String> {
+    let (var, _) = expr.split_once(":=")?;
+    let var = var.trim();
+    if var.starts_with('$') && !var.contains(char::is_whitespace) && !var.contains(',') {
+        Some(var.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn get_var(name: &str) -> Option<Value> {
+    VARS.with(|v| v.borrow().get(name).cloned())
+}
+
+// ---------------------------------------------------------------------
+// Dict aliasing.
+//
+// Go maps are reference types: `$e := $d; set $e "k" v` mutates $d,
+// a dict passed to `include` can be mutated via `.`, and a range item
+// shares storage with the ranged list. serde_json::Value clones, so
+// instead we track alias groups over absolute paths ("$d", "$d.sub",
+// "$list[0]", "$.Values.x"). Mutating functions (set/unset/merge*)
+// write their result back to the destination path and every
+// equivalent path (same group, or an alias substituted for a prefix).
+// `.` is resolved through a ctx-path stack pushed by with/range/
+// include/tpl, and root mutations ($.Values...) land in ROOT_OVERRIDE
+// so later lookups and later template files see them.
+// ---------------------------------------------------------------------
+
+thread_local! {
+    pub(crate) static ALIASES: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static CTX_PATH: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static ROOT_OVERRIDE: std::cell::RefCell<Option<Rc<Value>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static WRITE_LOG: std::cell::RefCell<Vec<(String, Value)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static DECLARED: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Variable names saved by each enclosing include/tpl frame, so
+    /// nested-include mutations replay frame by frame to the caller.
+    pub(crate) static SAVED_FRAMES: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static RENDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SYNTHETIC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn ctx_path() -> Option<String> {
+    CTX_PATH.with(|c| c.borrow().last().cloned().flatten())
+}
+
+pub(crate) fn join_field(base: &str, key: &str) -> String {
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        format!("{base}.{key}")
+    } else {
+        format!("{base}[{}]", serde_json::to_string(key).unwrap_or_default())
+    }
+}
+
+/// Canonical absolute path for a template path expression, if it has
+/// one: `$d.sub`, `$.Values.x`, `.` / `.sub` via the ctx stack.
+pub(crate) fn strip_outer_parens(expr: &str) -> &str {
+    let expr = expr.trim();
+    if expr.starts_with('(') && expr.ends_with(')') && expr.len() >= 2 {
+        let mut depth = 0i32;
+        let mut in_string = false;
+        for (i, c) in expr.char_indices() {
+            match c {
+                '"' => in_string = !in_string,
+                '(' if !in_string => depth += 1,
+                ')' if !in_string => {
+                    depth -= 1;
+                    if depth == 0 && i != expr.len() - 1 {
+                        return expr;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return expr[1..expr.len() - 1].trim();
+        }
+    }
+    expr
+}
+
+/// Index of the `)` matching the `(` at the start of `expr`,
+/// ignoring parentheses inside quoted/raw strings.
+pub(crate) fn matching_paren(expr: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut in_raw = false;
+    let mut prev_backslash = false;
+    for (i, c) in expr.char_indices() {
+        match c {
+            '`' if !in_string => in_raw = !in_raw,
+            '"' if !in_raw && !prev_backslash => in_string = !in_string,
+            '(' if !in_string && !in_raw => depth += 1,
+            ')' if !in_string && !in_raw => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        prev_backslash = c == '\\' && !prev_backslash;
+    }
+    None
+}
+
+pub(crate) fn canonical_path(expr: &str) -> Option<String> {
+    let expr = strip_outer_parens(expr);
+    if expr == "$" {
+        return Some("$".into());
+    }
+    if let Some(rest) = expr.strip_prefix("$.") {
+        if valid_field_path(rest) {
+            return Some(format!("$.{rest}"));
+        }
+        return None;
+    }
+    if expr.starts_with('$') {
+        let (var, rest) = match expr.split_once('.') {
+            Some((var, rest)) => (var, Some(rest)),
+            None => (expr, None),
+        };
+        if var.len() < 2
+            || !var[1..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        return match rest {
+            None => Some(var.to_string()),
+            Some(rest) if valid_field_path(rest) => Some(format!("{var}.{rest}")),
+            _ => None,
+        };
+    }
+    if expr == "." {
+        return ctx_path();
+    }
+    if let Some(rest) = expr.strip_prefix('.')
+        && valid_field_path(rest)
+    {
+        return ctx_path().map(|base| format!("{base}.{rest}"));
+    }
+    None
+}
+
+pub(crate) fn valid_field_path(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+pub(crate) fn literal_string(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if expr.len() >= 2 && expr.starts_with('"') && expr.ends_with('"') {
+        Some(unescape_go_string(&expr[1..expr.len() - 1]))
+    } else if expr.len() >= 2 && expr.starts_with('`') && expr.ends_with('`') {
+        Some(expr[1..expr.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// The existing dict/list an expression evaluates to (same storage in
+/// Go), if statically known: paths, get/index/first, and the
+/// destination of set/unset/merge (which return their destination).
+pub(crate) fn resolve_alias_expr(expr: &str) -> Option<String> {
+    let expr = strip_outer_parens(expr);
+    if let Some(path) = canonical_path(expr) {
+        return Some(path);
+    }
+    let stages = split_pipeline(expr);
+    if stages.len() > 1 {
+        // `$_ := $src | mergeOverwrite $d` evaluates to $d.
+        let parts = split_args(stages[stages.len() - 1].trim());
+        if matches!(
+            parts.first().copied(),
+            Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
+        ) {
+            return parts.get(1).and_then(|d| resolve_alias_expr(d));
+        }
+        return None;
+    }
+    let parts = split_args(expr);
+    match parts.first().copied() {
+        Some("get") if parts.len() >= 3 => {
+            let base = resolve_alias_expr(parts[1])?;
+            let key = literal_string(parts[2])?;
+            Some(join_field(&base, &key))
+        }
+        Some("index") if parts.len() >= 3 => {
+            let mut base = resolve_alias_expr(parts[1])?;
+            for key in &parts[2..] {
+                if let Some(s) = literal_string(key) {
+                    base = join_field(&base, &s);
+                } else if let Ok(i) = key.parse::<usize>() {
+                    base = format!("{base}[{i}]");
+                } else {
+                    return None;
+                }
+            }
+            Some(base)
+        }
+        Some("first" | "mustFirst") if parts.len() >= 2 => {
+            Some(format!("{}[0]", resolve_alias_expr(parts[1])?))
+        }
+        Some("set" | "unset" | "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite")
+            if parts.len() >= 2 =>
+        {
+            resolve_alias_expr(parts[1])
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn register_alias(a: &str, b: &str) {
+    if a == b {
+        return;
+    }
+    ALIASES.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        let mut merged = std::collections::BTreeSet::new();
+        merged.insert(a.to_string());
+        merged.insert(b.to_string());
+        groups.retain(|g| {
+            if g.contains(a) || g.contains(b) {
+                merged.extend(g.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        groups.push(merged);
+    });
+}
+
+pub(crate) fn remove_alias_paths(pred: impl Fn(&str) -> bool) {
+    ALIASES.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        for group in groups.iter_mut() {
+            group.retain(|p| !pred(p));
+        }
+        groups.retain(|g| g.len() > 1);
+    });
+}
+
+/// A variable is being (re)bound to a fresh value: its old aliases
+/// (and aliases of its fields) no longer describe the same storage.
+pub(crate) fn break_var_aliases(var: &str) {
+    remove_alias_paths(|p| {
+        p == var
+            || p.strip_prefix(var)
+                .map(|rest| rest.starts_with('.') || rest.starts_with('['))
+                .unwrap_or(false)
+    });
+}
+
+/// All paths equivalent to `path` under the alias groups, including
+/// substituting an alias for any prefix: $e.sub ~ $d.sub ~ $f.
+pub(crate) fn equivalent_paths(path: &str) -> Vec<String> {
+    let mut out = vec![path.to_string()];
+    let mut seen = std::collections::BTreeSet::from([path.to_string()]);
+    let mut queue = vec![path.to_string()];
+    while let Some(cur) = queue.pop() {
+        let groups = ALIASES.with(|g| g.borrow().clone());
+        for group in &groups {
+            for member in group {
+                let suffix = if cur == *member {
+                    Some("")
+                } else {
+                    cur.strip_prefix(member.as_str())
+                        .filter(|rest| rest.starts_with('.') || rest.starts_with('['))
+                };
+                if let Some(suffix) = suffix {
+                    for other in group {
+                        let equiv = format!("{other}{suffix}");
+                        if seen.insert(equiv.clone()) {
+                            out.push(equiv.clone());
+                            queue.push(equiv);
+                        }
+                    }
+                }
+            }
+        }
+        if out.len() > 256 {
+            break;
+        }
+    }
+    out
+}
+
+/// Replacing dest[key] detaches aliases of the old dest.key storage.
+pub(crate) fn detach_child(dest: &str, key: &str) {
+    let child = join_field(dest, key);
+    let equivs: std::collections::BTreeSet<String> = equivalent_paths(&child).into_iter().collect();
+    remove_alias_paths(|p| equivs.contains(p));
+}
+
+pub(crate) enum Seg {
+    Field(String),
+    Index(usize),
+}
+
+pub(crate) fn parse_abs(path: &str) -> Option<(Option<String>, Vec<Seg>)> {
+    // (None = root $, Some(var) = variable)
+    let (root, mut rest) = if path == "$" {
+        (None, "")
+    } else if let Some(rest) = path.strip_prefix("$.") {
+        (None, rest)
+    } else if path.starts_with('$') {
+        let end = path.find(['.', '[']).unwrap_or(path.len());
+        (Some(path[..end].to_string()), &path[end..])
+    } else {
+        return None;
+    };
+    let mut segs = Vec::new();
+    if !rest.is_empty() && !rest.starts_with('.') && !rest.starts_with('[') {
+        // "$.Values" stripped to "Values"
+        let end = rest.find(['.', '[']).unwrap_or(rest.len());
+        segs.push(Seg::Field(rest[..end].to_string()));
+        rest = &rest[end..];
+    }
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            if end == 0 {
+                return None;
+            }
+            segs.push(Seg::Field(after[..end].to_string()));
+            rest = &after[end..];
+        } else if rest.starts_with('[') {
+            let close = rest.find(']')?;
+            let inner = &rest[1..close];
+            if let Ok(i) = inner.parse::<usize>() {
+                segs.push(Seg::Index(i));
+            } else {
+                segs.push(Seg::Field(literal_string(inner)?));
+            }
+            rest = &rest[close + 1..];
+        } else {
+            return None;
+        }
+    }
+    Some((root, segs))
+}
+
+pub(crate) fn read_path(path: &str) -> Option<Value> {
+    let (root, segs) = parse_abs(path)?;
+    match root {
+        None => ROOT_OVERRIDE.with(|r| {
+            let slot = r.borrow();
+            let mut cur: &Value = slot.as_ref()?;
+            for seg in &segs {
+                cur = match seg {
+                    Seg::Field(f) => cur.get(f)?,
+                    Seg::Index(i) => cur.get(*i)?,
+                };
+            }
+            Some(cur.clone())
+        }),
+        Some(var) => VARS.with(|v| {
+            let vars = v.borrow();
+            let mut cur: &Value = vars.get(&var)?;
+            for seg in &segs {
+                cur = match seg {
+                    Seg::Field(f) => cur.get(f)?,
+                    Seg::Index(i) => cur.get(*i)?,
+                };
+            }
+            Some(cur.clone())
+        }),
+    }
+}
+
+/// Read `$.a.b.c` (rest = "a.b.c") from the root override without
+/// cloning the whole root (the .Values hot path).
+pub(crate) fn read_root_fields(rest: &str) -> Option<Value> {
+    ROOT_OVERRIDE.with(|r| {
+        let slot = r.borrow();
+        let mut cur: &Value = slot.as_ref()?;
+        for part in rest.split('.').filter(|p| !p.is_empty()) {
+            cur = cur.get(part)?;
+        }
+        Some(cur.clone())
+    })
+}
+
+pub(crate) fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
+    if segs.is_empty() {
+        *cur = value;
+        return;
+    }
+    match &segs[0] {
+        Seg::Field(f) => {
+            if !cur.is_object() {
+                *cur = json!({});
+            }
+            let entry = cur
+                .as_object_mut()
+                .unwrap()
+                .entry(f.clone())
+                .or_insert(Value::Null);
+            write_into(entry, &segs[1..], value);
+        }
+        Seg::Index(i) => {
+            if !cur.is_array() {
+                *cur = json!([]);
+            }
+            let arr = cur.as_array_mut().unwrap();
+            while arr.len() <= *i {
+                arr.push(Value::Null);
+            }
+            write_into(&mut arr[*i], &segs[1..], value);
+        }
+    }
+}
+
+pub(crate) fn write_path(path: &str, value: Value) {
+    let Some((root, segs)) = parse_abs(path) else {
+        return;
+    };
+    match root {
+        None => ROOT_OVERRIDE.with(|r| {
+            let mut slot = r.borrow_mut();
+            let rc = slot.get_or_insert_with(|| Rc::new(json!({})));
+            write_into(Rc::make_mut(rc), &segs, value.clone());
+        }),
+        Some(var) => {
+            let mut cur = get_var(&var).unwrap_or(Value::Null);
+            write_into(&mut cur, &segs, value.clone());
+            set_var(&var, cur);
+        }
+    }
+    WRITE_LOG.with(|log| log.borrow_mut().push((path.to_string(), value)));
+}
+
+/// Write a mutated dict to its destination and every alias of it.
+pub(crate) fn propagate_write(dest: &str, value: &Value) {
+    for path in equivalent_paths(dest) {
+        write_path(&path, value.clone());
+    }
+}
+
+pub(crate) fn declare_var(name: &str, value: Value) {
+    DECLARED.with(|frames| {
+        if let Some(frame) = frames.borrow_mut().last_mut() {
+            frame.insert(name.to_string());
+        }
+    });
+    set_var(name, value);
+}
+
+/// Bind $var to the already-evaluated value of `expr`, recording
+/// aliasing ($e := $d, $e := get $d "sub") and containment
+/// ($o := dict "inner" $d) so later mutations propagate.
+pub(crate) fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
+    let alias = resolve_alias_expr(expr);
+    if alias.as_deref() != Some(var) {
+        break_var_aliases(var);
+    }
+    if declare {
+        declare_var(var, value.clone());
+    } else {
+        set_var(var, value.clone());
+    }
+    if let Some(alias) = alias
+        && alias != var
+    {
+        register_alias(var, &alias);
+    }
+    register_containment(var, expr, &value);
+}
+
+pub(crate) fn register_containment(base: &str, expr: &str, value: &Value) {
+    let expr = strip_outer_parens(expr);
+    if split_pipeline(expr).len() > 1 {
+        return;
+    }
+    let parts = split_args(expr);
+    match parts.first().copied() {
+        Some("dict") => {
+            let mut iter = parts[1..].iter();
+            while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                let Some(key) = literal_string(k) else {
+                    continue;
+                };
+                let child = join_field(base, &key);
+                if let Some(alias) = resolve_alias_expr(v) {
+                    register_alias(&child, &alias);
+                }
+                let child_value = value.get(&key).cloned().unwrap_or(Value::Null);
+                register_containment(&child, v, &child_value);
+            }
+        }
+        Some("list" | "tuple") => {
+            for (i, v) in parts[1..].iter().enumerate() {
+                let child = format!("{base}[{i}]");
+                if let Some(alias) = resolve_alias_expr(v) {
+                    register_alias(&child, &alias);
+                }
+                let child_value = value.get(i).cloned().unwrap_or(Value::Null);
+                register_containment(&child, v, &child_value);
+            }
+        }
+        Some("append" | "mustAppend" | "push" | "mustPush") if parts.len() >= 3 => {
+            let len = value.as_array().map(|a| a.len()).unwrap_or(0);
+            if len == 0 {
+                return;
+            }
+            if let Some(list) = resolve_alias_expr(parts[1]) {
+                for i in 0..len - 1 {
+                    register_alias(&format!("{base}[{i}]"), &format!("{list}[{i}]"));
+                }
+            }
+            if let Some(alias) = resolve_alias_expr(parts[2]) {
+                register_alias(&format!("{base}[{}]", len - 1), &alias);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Absolute path for a new dot context. Computed dicts/lists get a
+/// synthetic variable so containment aliasing still works; caller
+/// must clean it up with `cleanup_synthetic`.
+pub(crate) fn ctx_for(expr: &str, value: &Value) -> (Option<String>, Option<String>) {
+    if let Some(path) = canonical_path(expr) {
+        return (Some(path), None);
+    }
+    if value.is_object() || value.is_array() {
+        let n = SYNTHETIC.with(|s| {
+            let v = s.get() + 1;
+            s.set(v);
+            v
+        });
+        let name = format!("$__ctx{n}");
+        set_var(&name, value.clone());
+        register_containment(&name, expr, value);
+        return (Some(name.clone()), Some(name));
+    }
+    (None, None)
+}
+
+pub(crate) fn cleanup_synthetic(name: &Option<String>) {
+    if let Some(name) = name {
+        break_var_aliases(name);
+        take_var(name);
+    }
+}
+
+/// include/tpl run with a fresh variable scope. Mutations of caller
+/// storage (via dot/aliases) are logged and replayed into the
+/// caller's scope afterwards; define-local declarations are not.
+pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
+    DECLARED.with(|frames| frames.borrow_mut().push(Default::default()));
+    let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    SAVED_FRAMES.with(|frames| frames.borrow_mut().push(saved.keys().cloned().collect()));
+    let mark = WRITE_LOG.with(|log| log.borrow().len());
+    (saved, mark)
+}
+
+pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
+    let declared = DECLARED
+        .with(|frames| frames.borrow_mut().pop())
+        .unwrap_or_default();
+    let entries: Vec<(String, Value)> = WRITE_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        let start = mark.min(log.len());
+        log.drain(start..).collect()
+    });
+    VARS.with(|v| *v.borrow_mut() = saved);
+    if entries.is_empty() {
+        SAVED_FRAMES.with(|frames| {
+            frames.borrow_mut().pop();
+        });
+        return;
+    }
+    let known: std::collections::BTreeSet<String> = SAVED_FRAMES.with(|frames| {
+        frames
+            .borrow()
+            .iter()
+            .flat_map(|f| f.iter().cloned())
+            .collect()
+    });
+    SAVED_FRAMES.with(|frames| {
+        frames.borrow_mut().pop();
+    });
+    for (path, value) in entries {
+        let Some((Some(var), _)) = parse_abs(&path) else {
+            continue; // root writes already landed in ROOT_OVERRIDE
+        };
+        if known.contains(&var) && !declared.contains(&var) {
+            write_path(&path, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn var_roundtrip_and_expr_helpers() {
+        set_var("$kube_oxide_test_var", json!(42));
+        assert_eq!(get_var("$kube_oxide_test_var"), Some(json!(42)));
+        assert_eq!(take_var("$kube_oxide_test_var"), Some(json!(42)));
+        assert_eq!(get_var("$kube_oxide_test_var"), None);
+        assert_eq!(declared_var("$x := 1").as_deref(), Some("$x"));
+        assert_eq!(declared_var(".Values.x"), None);
+        assert_eq!(strip_outer_parens("((.x))"), "(.x)");
+        assert_eq!(strip_outer_parens("(.x) (.y)"), "(.x) (.y)");
+    }
+}

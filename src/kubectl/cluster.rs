@@ -211,6 +211,9 @@ pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
 }
 
 pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Drain(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     // `--timeout=5m` must parse as 300s, not silently fall back
     // (#61); explicit 0 means no timeout. One deadline is shared
     // by every pod/node below, not reset per pod.
@@ -239,9 +242,9 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             let name = obj_name(pod).to_string();
             match drain_pod_action(
                 pod,
-                opts.has("--ignore-daemonsets"),
-                opts.has("--delete-emptydir-data"),
-                opts.has("--force"),
+                args.ignore_daemonsets,
+                args.delete_emptydir_data,
+                args.force,
             ) {
                 DrainAction::Skip(_) => {}
                 DrainAction::Blocked(why) => bail!("error: {why}: {ns}/{name}"),
@@ -386,6 +389,9 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Taint(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
     let mut positional = positionals(&opts.rest);
@@ -404,7 +410,7 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        apply_taints(&mut current, &taints, opts.has("--overwrite"))?;
+        apply_taints(&mut current, &taints, args.overwrite)?;
         obj["spec"]["taints"] = json!(current);
         let replaced = replace_maybe_dry(opts, &client, &def, None, node, obj).await?;
         result_line(&def, &replaced, &dry_verb(opts, "tainted"), opts);
@@ -414,13 +420,13 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
-    let sub = opts.rest.first().cloned().unwrap_or_default();
-    if sub != "approve" && sub != "deny" {
-        bail!("error: certificate subcommands: approve, deny");
-    }
+    let super::typed::TypedCommand::Certificate(cert) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let sub = cert.subcommand();
     let def = resolve_def(&client, "certificatesigningrequests").await?;
-    for name in positionals(opts.rest.get(1..).unwrap_or(&[])) {
-        let mut csr = client.get(&def.gvr, None, &name).await?;
+    for name in cert.args() {
+        let mut csr = client.get(&def.gvr, None, name).await?;
         let condition = csr_condition(sub == "approve", &chrono_now());
         csr["status"]["conditions"] = json!([condition]);
         let verb = if sub == "approve" {

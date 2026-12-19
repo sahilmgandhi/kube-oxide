@@ -1,7 +1,8 @@
 # Extra tools
 
-In the `kubectl-oxide` binary (`ko-ctl <tool>`), with `helm-oxide`
-(`h-o`) and `krew-oxide` (`k-o`) as their own binaries:
+Via `kubectl-oxide` (`ko-ctl <tool>`, or `kube-oxide kubectl <tool>`),
+in the same single `kube-oxide` binary as `helm-oxide` (`h-o`) and
+`krew-oxide` (`k-o`) — those names are symlinks to it:
 
 - `stern <query>` — multi-pod log tail with colored prefixes
 - `tree <type>/<name>` — ownership hierarchy

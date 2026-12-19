@@ -74,7 +74,7 @@ if ! curl -s http://127.0.0.1:2379/health | grep -q true; then
   done
 fi
 if curl -sk https://127.0.0.1:6443/healthz | grep -q ok; then
-  echo "apiserver already up. KUBECONFIG=$WORK/kubeconfig cargo run --bin k9s-oxide -- -A"
+  echo "apiserver already up. KUBECONFIG=$WORK/kubeconfig cargo run --bin kube-oxide -- k9s -A"
   exit 0
 fi
 nohup "$BIN/kube-apiserver" \
@@ -106,5 +106,5 @@ if ! running cm; then
     > "$WORK/cm.log" 2>&1 &
   echo $! > "$WORK/pids/cm.pid"
 fi
-echo "apiserver up. KUBECONFIG=$WORK/kubeconfig cargo run --bin k9s-oxide -- -A"
+echo "apiserver up. KUBECONFIG=$WORK/kubeconfig cargo run --bin kube-oxide -- k9s -A"
 echo "stop with: scripts/envtest.sh --stop"

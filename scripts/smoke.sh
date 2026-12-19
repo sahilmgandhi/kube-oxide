@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Cross-platform smoke test (#31): every binary starts, reports a
-# version, and works offline where it should. No cluster needed.
+# Cross-platform smoke test (#31): the multicall binary starts
+# under every tool name, reports a version, and works offline
+# where it should. No cluster needed.
 #   ./scripts/smoke.sh [--docker] [bindir]
 # bindir defaults to target/debug (build first: cargo build).
 # --docker additionally builds the Dockerfile and runs a TLS-capable
@@ -29,11 +30,17 @@ check() { # name, then command...
   fi
 }
 
-# Short names are symlinks to the multicall binaries (#86).
-for pair in "k9so k9s-oxide" "ko-ctl kubectl-oxide" "h-o helm-oxide" "k-o krew-oxide"; do
-  set -- $pair; [ -x "$BINDIR/$1" ] || ln -sf "$2" "$BINDIR/$1"
-done
+# One multicall binary (#86): all eight tool names are symlinks to
+# kube-oxide. (Re)link names that are missing or already symlinks;
+# a regular file is left alone (e.g. an installed copy).
+if [ ! -x "$BINDIR/kube-oxide" ]; then
+  echo "FAIL kube-oxide missing/not executable in $BINDIR" >&2
+  fail=1
+fi
 for bin in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+  if [ -x "$BINDIR/kube-oxide" ] && { [ -L "$BINDIR/$bin" ] || [ ! -e "$BINDIR/$bin" ]; }; then
+    ln -sf kube-oxide "$BINDIR/$bin"
+  fi
   if [ ! -x "$BINDIR/$bin" ]; then
     echo "FAIL $bin missing/not executable in $BINDIR" >&2
     fail=1
@@ -48,9 +55,15 @@ check "helm-oxide version"   "$BINDIR/helm-oxide" version
 check "h-o help"             "$BINDIR/h-o" --help
 check "krew-oxide version"   "$BINDIR/krew-oxide" version
 check "k-o help"             "$BINDIR/k-o" --help
+check "kube-oxide usage"     "$BINDIR/kube-oxide" --help
+check "kube-oxide k9s version"    "$BINDIR/kube-oxide" k9s version
+check "kube-oxide kubectl version" "$BINDIR/kube-oxide" kubectl version --client
+check "kube-oxide helm version"   "$BINDIR/kube-oxide" helm version
+check "kube-oxide krew version"   "$BINDIR/kube-oxide" krew version
 
 # Offline surfaces: demo data, conform without a cluster, strict flags.
 check "k9s-oxide demo pulse" "$BINDIR/k9s-oxide" --demo pulse
+check "kube-oxide k9s demo pulse" "$BINDIR/kube-oxide" k9s --demo pulse
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/cm.yaml" <<'YAML'
@@ -71,7 +84,9 @@ if [ "$DOCKER" = 1 ]; then
   if command -v docker >/dev/null; then
     echo "== docker build"
     docker build -t kube-oxide-smoke .
-    check "docker k9s-oxide version" docker run --rm kube-oxide-smoke version
+    check "docker kube-oxide version" docker run --rm kube-oxide-smoke version
+    check "docker kube-oxide helm version" docker run --rm kube-oxide-smoke helm version
+    check "docker kubectl-oxide symlink" docker run --rm --entrypoint kubectl-oxide kube-oxide-smoke version --client
     # TLS smoke: CA bundle present so https apiservers verify.
     check "docker ca-certificates" docker run --rm --entrypoint sh kube-oxide-smoke \
       -c 'test -s /etc/ssl/certs/ca-certificates.crt && echo ca-bundle-present'

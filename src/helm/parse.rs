@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Go-template tokenizer/parser (split from helm.rs, #87).
+
+use super::*;
+
+// ---- Go template subset ----
+
+#[derive(Debug, Clone)]
+pub(crate) enum Node {
+    Text(String),
+    Action(String),
+    If {
+        cond: String,
+        then: Vec<Node>,
+        els: Vec<Node>,
+    },
+    Range {
+        expr: String,
+        body: Vec<Node>,
+        els: Vec<Node>,
+    },
+    With {
+        expr: String,
+        body: Vec<Node>,
+        els: Vec<Node>,
+    },
+    Define {
+        name: String,
+        body: Vec<Node>,
+    },
+}
+
+pub(crate) fn find_action_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut in_raw = false;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'`' if !in_string => in_raw = !in_raw,
+            b'"' if !in_raw => {
+                let mut backslashes = 0;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    in_string = !in_string;
+                }
+            }
+            b'}' if !in_string && !in_raw && bytes[i + 1] == b'}' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
+    // (is_action, content, trim_left, trim_right)
+    let mut out = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            out.push((false, rest[..start].to_string(), false, false));
+        }
+        let after = &rest[start + 2..];
+        let trim_left = after.starts_with('-');
+        let after = after.strip_prefix('-').unwrap_or(after);
+        // Comment action: {{/* ... */}}, {{- /* ... {{- if }} ... */ -}}.
+        // The body may contain whole actions (bitnami helpers document
+        // usage inside comments), so it ends at the first `*/`
+        // followed by an optional trim marker and `}}`, not at the
+        // first `}}`.
+        let probe = after.trim_start_matches([' ', '\t']);
+        if let Some(comment) = probe.strip_prefix("/*")
+            && let Some(close) = comment.find("*/")
+        {
+            let tail = comment[close + 2..].trim_start_matches([' ', '\t', '\r', '\n']);
+            let (trim_right, tail) = match tail.strip_prefix('-') {
+                Some(tail) => (true, tail),
+                None => (false, tail),
+            };
+            if let Some(tail) = tail.strip_prefix("}}") {
+                out.push((true, "/* */".to_string(), trim_left, trim_right));
+                rest = if trim_right {
+                    tail.trim_start_matches([' ', '\t', '\r', '\n'])
+                } else {
+                    tail
+                };
+                continue;
+            }
+        }
+        let Some(end) = find_action_end(after) else {
+            out.push((false, rest[start..].to_string(), false, false));
+            return out;
+        };
+        let mut action = &after[..end];
+        let trim_right = action.ends_with('-');
+        if trim_right {
+            action = &action[..action.len() - 1];
+        }
+        out.push((true, action.trim().to_string(), trim_left, trim_right));
+        rest = &after[end + 2..];
+        if trim_right {
+            rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        }
+    }
+    if !rest.is_empty() {
+        out.push((false, rest.to_string(), false, false));
+    }
+    // apply trim_left to preceding text
+    for i in 0..out.len() {
+        if out[i].0 && out[i].2 && i > 0 && !out[i - 1].0 {
+            let trimmed = out[i - 1].1.trim_end().to_string();
+            out[i - 1].1 = trimmed;
+        }
+    }
+    out
+}
+
+/// Split a leading Go-template keyword from its argument. The
+/// keyword need not be followed by whitespace: `{{with.Values.x}}`,
+/// `{{if.Values.x}}` and `{{else if.Values.x}}` are valid, while a
+/// function whose name merely starts with a keyword (`withValue`)
+/// is not one.
+pub(crate) fn keyword_split<'a>(content: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = content.strip_prefix(keyword)?;
+    match rest.chars().next() {
+        None => Some(rest),
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => None,
+        Some(_) => Some(rest.trim_start()),
+    }
+}
+
+pub(crate) fn parse_else(
+    tokens: &[(bool, String, bool, bool)],
+    pos: &mut usize,
+    terminator: Option<String>,
+) -> Vec<Node> {
+    let Some(term) = terminator.as_deref() else {
+        return Vec::new();
+    };
+    let Some(rest) = keyword_split(term, "else") else {
+        return Vec::new();
+    };
+    if let Some(cond) = keyword_split(rest, "if") {
+        let cond = cond.to_string();
+        let (then, term2) = parse_nodes(tokens, pos);
+        let els = parse_else(tokens, pos, term2);
+        vec![Node::If { cond, then, els }]
+    } else {
+        let (els, _) = parse_nodes(tokens, pos);
+        els
+    }
+}
+
+pub(crate) fn parse_nodes(
+    tokens: &[(bool, String, bool, bool)],
+    pos: &mut usize,
+) -> (Vec<Node>, Option<String>) {
+    let mut nodes = Vec::new();
+    while *pos < tokens.len() {
+        let (is_action, content, _, _) = &tokens[*pos];
+        if !is_action {
+            nodes.push(Node::Text(content.clone()));
+            *pos += 1;
+            continue;
+        }
+        if keyword_split(content, "end").is_some() || keyword_split(content, "else").is_some() {
+            *pos += 1;
+            return (nodes, Some(content.clone()));
+        }
+        let block = ["if", "range", "with"]
+            .into_iter()
+            .find_map(|keyword| keyword_split(content, keyword).map(|rest| (keyword, rest)));
+        if let Some((keyword, expr)) = block {
+            let expr = expr.to_string();
+            *pos += 1;
+            let (body, terminator) = parse_nodes(tokens, pos);
+            let els = parse_else(tokens, pos, terminator);
+            nodes.push(match keyword {
+                "if" => Node::If {
+                    cond: expr,
+                    then: body,
+                    els,
+                },
+                "range" => Node::Range { expr, body, els },
+                _ => Node::With { expr, body, els },
+            });
+        } else if let Some(rest) = keyword_split(content, "define") {
+            let name = rest.trim().trim_matches('"').to_string();
+            *pos += 1;
+            let (body, _) = parse_nodes(tokens, pos);
+            nodes.push(Node::Define { name, body });
+        } else if let Some(rest) = keyword_split(content, "block") {
+            // {{block "name" pipeline}}body{{end}}: define + execute.
+            let parts = split_args(rest);
+            let name = parts
+                .first()
+                .map(|part| part.trim_matches('"').to_string())
+                .unwrap_or_default();
+            let pipeline = parts.get(1).copied().unwrap_or(".");
+            *pos += 1;
+            let (body, _) = parse_nodes(tokens, pos);
+            nodes.push(Node::Define {
+                name: name.clone(),
+                body,
+            });
+            nodes.push(Node::Action(format!("include \"{name}\" {pipeline}")));
+        } else if let Some(rest) = keyword_split(content, "template") {
+            // Normalize {{template"name" .}} for split_args.
+            nodes.push(Node::Action(format!("template {rest}")));
+            *pos += 1;
+        } else {
+            nodes.push(Node::Action(content.clone()));
+            *pos += 1;
+        }
+    }
+    (nodes, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_splits_text_and_actions() {
+        let toks = tokenize("a {{ .Values.x }} b");
+        assert_eq!(toks.len(), 3);
+        assert!(!toks[0].0 && toks[0].1 == "a ");
+        assert!(toks[1].0 && toks[1].1.contains(".Values.x"));
+        assert!(!toks[2].0 && toks[2].1 == " b");
+        assert_eq!(keyword_split("if .x", "if"), Some(".x"));
+        assert_eq!(keyword_split("iffy", "if"), None);
+    }
+}

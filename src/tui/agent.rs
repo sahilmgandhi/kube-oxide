@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Non-interactive agent/MCP commands (split from tui.rs, #87).
+
+use super::*;
+
+pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
+    let cfg = load_config_async().await;
+    let client = if cli.demo {
+        None
+    } else {
+        Some(KubeClient::connect(cli).await?)
+    };
+    // Effective read-only: --write overrides config, --readonly or
+    // config readOnly otherwise (#45).
+    let readonly = if cli.write {
+        false
+    } else if cli.readonly {
+        true
+    } else {
+        cfg.read_only
+    };
+    let is_mcp = matches!(cli.subcommand, Some(Sub::Mcp));
+    let agent = crate::agent::Agent {
+        client,
+        demo: cli.demo,
+        write: cli.write,
+        readonly,
+        aliases: cfg.aliases.clone(),
+        // CLI --show-secrets is explicit; MCP additionally needs
+        // --write, and read-only always redacts (#45).
+        show_secrets: cli.show_secrets && !readonly && (!is_mcp || cli.write),
+    };
+    let ns = if cli.all_namespaces {
+        None
+    } else {
+        cli.namespace.as_deref()
+    };
+    let default_ns = cli.namespace.as_deref().unwrap_or("default");
+    let (value, output) = match &cli.subcommand {
+        Some(Sub::List {
+            resource,
+            filter,
+            raw,
+            output,
+        }) => (
+            agent.list(resource, ns, filter.as_deref(), *raw).await,
+            output.clone(),
+        ),
+        Some(Sub::Get {
+            resource,
+            name,
+            output,
+        }) => (agent.get(resource, ns, name).await, output.clone()),
+        Some(Sub::Describe {
+            resource,
+            name,
+            output,
+        }) => (agent.describe(resource, ns, name).await, output.clone()),
+        Some(Sub::Logs {
+            pod,
+            container,
+            tail,
+            previous,
+            since_seconds,
+            output,
+        }) => (
+            agent
+                .logs(
+                    default_ns,
+                    pod,
+                    container.as_deref(),
+                    *tail,
+                    *previous,
+                    *since_seconds,
+                )
+                .await,
+            output.clone(),
+        ),
+        Some(Sub::Events {
+            warnings_only,
+            output,
+        }) => (agent.events(ns, *warnings_only).await, output.clone()),
+        Some(Sub::Pulse { output }) => (agent.pulse(ns).await, output.clone()),
+        Some(Sub::Sanitize { output }) => (agent.sanitize(ns).await, output.clone()),
+        Some(Sub::Resources { output }) => (Ok(agent.resources()), output.clone()),
+        Some(Sub::Scale {
+            resource,
+            name,
+            replicas,
+        }) => (
+            agent.scale(resource, default_ns, name, *replicas).await,
+            "json".into(),
+        ),
+        Some(Sub::Restart { resource, name }) => (
+            agent.restart(resource, default_ns, name).await,
+            "json".into(),
+        ),
+        Some(Sub::Delete { resource, name }) => {
+            (agent.delete(resource, ns, name).await, "json".into())
+        }
+        Some(Sub::Mcp) => return crate::agent::run_mcp(agent).await,
+        _ => unreachable!("handled above"),
+    };
+    match value {
+        Ok(value) => {
+            print_agent_output(&value, &output)?;
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
+            Err(crate::util::ExitError(1).into())
+        }
+    }
+}
+
+pub(crate) fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
+    match output {
+        "json" => println!("{}", serde_json::to_string_pretty(value)?),
+        "yaml" => print!("{}", crate::yaml::to_string(value)?),
+        "table" => print_table(value),
+        other => anyhow::bail!("unknown output {other} (json|yaml|table)"),
+    }
+    Ok(())
+}
+
+/// `-o table` for every agent shape (list/events/resources/findings/
+/// pulse/get/describe/logs), never raw JSON (#23). Cluster-controlled
+/// text is cleaned so crafted names can't inject terminal codes.
+pub(crate) fn print_table(value: &serde_json::Value) {
+    use serde_json::Value;
+    let cell = |v: Option<&Value>| -> String {
+        let s = match v {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        crate::ui::clean_text(&s)
+    };
+    let render = |headers: Vec<String>, rows: Vec<Vec<String>>| {
+        let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+        for row in &rows {
+            for (i, c) in row.iter().enumerate() {
+                if i < widths.len() {
+                    widths[i] = widths[i].max(c.chars().count());
+                }
+            }
+        }
+        let line = |row: &[String]| {
+            row.iter()
+                .enumerate()
+                .map(|(i, c)| format!("{c:<width$}", width = widths.get(i).copied().unwrap_or(0)))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_string()
+        };
+        println!("{}", line(&headers));
+        for row in &rows {
+            println!("{}", line(row));
+        }
+    };
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(items) = arr("items") {
+        // list: column_order from agent, no duplicated name/namespace.
+        let headers: Vec<String> = value
+            .get("column_order")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["NAMESPACE".into(), "NAME".into()]);
+        let rows = items
+            .iter()
+            .map(|item| {
+                headers
+                    .iter()
+                    .map(|h| {
+                        let key = h.to_lowercase();
+                        if key == "name" || key == "namespace" {
+                            cell(item.get(&key))
+                        } else {
+                            cell(item.get("columns").and_then(|c| c.get(&key)))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
+        // Describe carries an events array too; checking events
+        // first dropped the description text (#52).
+        // Clean per line: clean_text strips newlines too.
+        for line in text.lines() {
+            println!("{}", crate::ui::clean_text(line));
+        }
+        if let Some(events) = arr("events").filter(|e| !e.is_empty()) {
+            println!();
+            println!("Events:");
+            let headers = ["TYPE", "REASON", "COUNT", "LAST SEEN", "MESSAGE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let rows = events
+                .iter()
+                .map(|e| {
+                    vec![
+                        cell(e.get("type")),
+                        cell(e.get("reason")),
+                        crate::resource::event_count(e)
+                            .map(|c| c.to_string())
+                            .unwrap_or_default(),
+                        crate::resource::event_last_seen(e)
+                            .unwrap_or_default()
+                            .to_string(),
+                        crate::resource::event_message(e)
+                            .map(crate::ui::clean_text)
+                            .unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            render(headers, rows);
+        }
+    } else if let Some(events) = arr("events") {
+        let headers = [
+            "NAMESPACE",
+            "TYPE",
+            "REASON",
+            "OBJECT",
+            "COUNT",
+            "LAST SEEN",
+            "MESSAGE",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = events
+            .iter()
+            .map(|e| {
+                vec![
+                    cell(e.get("namespace")),
+                    cell(e.get("type")),
+                    cell(e.get("reason")),
+                    match (cell(e.get("object_kind")), cell(e.get("object"))) {
+                        (k, n) if !k.is_empty() => format!("{}/{n}", k.to_lowercase()),
+                        (_, n) => n,
+                    },
+                    cell(e.get("count")),
+                    cell(e.get("last_seen")),
+                    cell(e.get("message")),
+                ]
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(resources) = arr("resources") {
+        let headers = [
+            "RESOURCE",
+            "GROUP",
+            "VERSION",
+            "KIND",
+            "NAMESPACED",
+            "ALIASES",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rows = resources
+            .iter()
+            .map(|r| {
+                [
+                    "resource",
+                    "group",
+                    "version",
+                    "kind",
+                    "namespaced",
+                    "aliases",
+                ]
+                .iter()
+                .map(|k| cell(r.get(k)))
+                .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(findings) = arr("findings") {
+        let headers = ["NAMESPACE", "POD", "CONTAINER", "SEVERITY", "ISSUE"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let rows = findings
+            .iter()
+            .map(|f| {
+                ["namespace", "pod", "container", "severity", "issue"]
+                    .iter()
+                    .map(|k| cell(f.get(k)))
+                    .collect()
+            })
+            .collect();
+        render(headers, rows);
+    } else if let Some(lines) = arr("lines") {
+        for line in lines {
+            println!("{}", cell(Some(line)));
+        }
+    } else if let Some(obj) = value.as_object() {
+        // pulse / get / misc: key-value table, nested flattened one level.
+        let mut rows = Vec::new();
+        for (k, v) in obj {
+            match v {
+                Value::Object(inner) => {
+                    for (ik, iv) in inner {
+                        rows.push(vec![format!("{k}.{ik}"), cell(Some(iv))]);
+                    }
+                }
+                Value::Array(_) => rows.push(vec![
+                    k.clone(),
+                    format!("[{} items]", v.as_array().map(|a| a.len()).unwrap_or(0)),
+                ]),
+                _ => rows.push(vec![k.clone(), cell(Some(v))]),
+            }
+        }
+        render(vec!["KEY".into(), "VALUE".into()], rows);
+    } else {
+        println!("{}", cell(Some(value)));
+    }
+}
+
+pub(crate) async fn print_info(cli: &Cli) {
+    let cfg = load_config_async().await;
+    println!("k9s-oxide {}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Config:  {}",
+        cfg.config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| {
+                "none found (checked K9S_CONFIG_DIR, kube-oxide/ then k9s/ XDG and macOS dirs)"
+                    .into()
+            })
+    );
+    println!(
+        "Aliases: {}",
+        cfg.aliases_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none found".into())
+    );
+    println!(
+        "Log:     {}",
+        cli.log_file
+            .clone()
+            .unwrap_or_else(|| "stderr (default)".into())
+    );
+    let cli_for_contexts = cli.clone();
+    let contexts = tokio::task::spawn_blocking(move || list_contexts(&cli_for_contexts))
+        .await
+        .unwrap_or_default();
+    if contexts.is_empty() {
+        println!("Contexts: none (no kubeconfig found; --demo works without one)");
+    } else {
+        println!("Contexts:");
+        for ctx in contexts {
+            println!(
+                "  {}{} cluster={} user={} namespace={}",
+                if ctx.current { "* " } else { "  " },
+                ctx.name,
+                ctx.cluster,
+                ctx.user,
+                if ctx.namespace.is_empty() {
+                    "default"
+                } else {
+                    &ctx.namespace
+                }
+            );
+        }
+    }
+}
