@@ -3,12 +3,79 @@
 
 use super::*;
 
-#[allow(unused_variables)]
+/// Index clone source: https/file/ssh URL, scp-like `git@host:path`,
+/// or an existing local path. Whitespace/control is refused, and
+/// the host must not start with `-` (ssh would read it as an
+/// option, e.g. `-oProxyCommand=...`).
+fn valid_index_url(url: &str, local: bool) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    for scheme in ["https://", "file://", "ssh://"] {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or("");
+            return !host.is_empty() && !host.starts_with('-');
+        }
+    }
+    if let Some(rest) = url.strip_prefix("git@") {
+        let Some((host, path)) = rest.split_once(':') else {
+            return false;
+        };
+        return !host.is_empty() && !host.starts_with('-') && !path.is_empty();
+    }
+    local
+}
+
+/// Hardened git invocation for index clone/pull. `update` pulls
+/// every directory under the index root, so a planted `.git/config`
+/// must not be able to execute code via `ext::` transport,
+/// `core.sshCommand`, `core.fsmonitor`, hooks, pager, or a
+/// credential helper; command-line `-c` overrides repo config.
+/// Bounded in time, and never prompts on the terminal for
+/// credentials (a hostile server must not hang or phish).
+fn git_args(args: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.fd.allow=never",
+        "-c",
+        "core.fsmonitor=",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.sshCommand=ssh",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "credential.helper=",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    out.extend(args.iter().map(|s| s.to_string()));
+    out
+}
+
+async fn run_git(args: &[&str]) -> Result<std::process::ExitStatus> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(git_args(args))
+        .env_remove("KUBE_OXIDE_TOKEN")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(300), cmd.status())
+        .await
+        .map_err(|_| anyhow::anyhow!("error: git operation timed out"))?
+        .map_err(Into::into)
+}
+
 pub(crate) async fn krew_cmd_index(
-    opts: &GlobalOpts,
+    _opts: &GlobalOpts,
     args: &[String],
     root: &std::path::Path,
-    index_dir: &std::path::Path,
+    _index_dir: &std::path::Path,
 ) -> Result<()> {
     let action = args.first().cloned().unwrap_or_default();
     match action.as_str() {
@@ -29,7 +96,13 @@ pub(crate) async fn krew_cmd_index(
                                 config
                                     .lines()
                                     .find(|l| l.trim_start().starts_with("url ="))
-                                    .map(|l| l.split('=').nth(1).unwrap_or("").trim().to_string())
+                                    .map(|l| {
+                                        // Never print credentials
+                                        // embedded in the clone URL.
+                                        crate::util::strip_url_userinfo(
+                                            l.split_once('=').map(|(_, v)| v).unwrap_or("").trim(),
+                                        )
+                                    })
                             })
                             .unwrap_or_default();
                     rows.push(vec![name, url]);
@@ -42,14 +115,7 @@ pub(crate) async fn krew_cmd_index(
             let name = args.get(1).cloned().unwrap_or_default();
             let url = args.get(2).cloned().unwrap_or_default();
             let local = std::path::Path::new(&url).exists();
-            if !valid_name(&name)
-                || name == "default"
-                || !(url.starts_with("https://")
-                    || url.starts_with("file://")
-                    || url.starts_with("git@")
-                    || url.starts_with("ssh://")
-                    || local)
-            {
+            if !valid_name(&name) || name == "default" || !valid_index_url(&url, local) {
                 bail!("error: usage: krew index add <name> <https-url|local-path>");
             }
             let dir = root.join("index").join(&name);
@@ -57,11 +123,17 @@ pub(crate) async fn krew_cmd_index(
                 bail!("error: index {name} already exists");
             }
             std::fs::create_dir_all(root.join("index"))?;
-            let status = tokio::process::Command::new("git")
-                .args(["clone", "--depth", "1", "--", &url, &dir.to_string_lossy()])
-                .env_remove("KUBE_OXIDE_TOKEN")
-                .status()
-                .await?;
+            let dir_arg = dir.to_string_lossy().to_string();
+            let status = run_git(&[
+                "clone",
+                "--depth",
+                "1",
+                "--no-recurse-submodules",
+                "--",
+                &url,
+                &dir_arg,
+            ])
+            .await?;
             if !status.success() {
                 bail!("error: cloning index {name} failed");
             }
@@ -95,35 +167,30 @@ pub(crate) async fn krew_cmd_index(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn krew_cmd_update(
-    opts: &GlobalOpts,
-    args: &[String],
+    _opts: &GlobalOpts,
+    _args: &[String],
     root: &std::path::Path,
     index_dir: &std::path::Path,
 ) -> Result<()> {
     std::fs::create_dir_all(root.join("index"))?;
     if index_dir.join(".git").exists() {
-        let status = tokio::process::Command::new("git")
-            .args(["-C", &index_dir.to_string_lossy(), "pull", "--ff-only"])
-            .env_remove("KUBE_OXIDE_TOKEN")
-            .status()
-            .await?;
+        let dir_arg = index_dir.to_string_lossy().to_string();
+        let status = run_git(&["-C", &dir_arg, "pull", "--ff-only"]).await?;
         if !status.success() {
             bail!("error: updating krew index failed");
         }
     } else {
-        let status = tokio::process::Command::new("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "https://github.com/kubernetes-sigs/krew-index.git",
-                &index_dir.to_string_lossy(),
-            ])
-            .env_remove("KUBE_OXIDE_TOKEN")
-            .status()
-            .await?;
+        let dir_arg = index_dir.to_string_lossy().to_string();
+        let status = run_git(&[
+            "clone",
+            "--depth",
+            "1",
+            "--no-recurse-submodules",
+            "https://github.com/kubernetes-sigs/krew-index.git",
+            &dir_arg,
+        ])
+        .await?;
         if !status.success() {
             bail!("error: cloning krew index failed");
         }
@@ -133,11 +200,8 @@ pub(crate) async fn krew_cmd_update(
         for entry in entries.flatten() {
             let dir = entry.path();
             if dir.is_dir() && dir != index_dir && dir.join(".git").exists() {
-                let _ = tokio::process::Command::new("git")
-                    .args(["-C", &dir.to_string_lossy(), "pull", "--ff-only"])
-                    .env_remove("KUBE_OXIDE_TOKEN")
-                    .status()
-                    .await;
+                let dir_arg = dir.to_string_lossy().to_string();
+                let _ = run_git(&["-C", &dir_arg, "pull", "--ff-only"]).await;
             }
         }
     }
@@ -145,12 +209,11 @@ pub(crate) async fn krew_cmd_update(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn krew_cmd_search(
-    opts: &GlobalOpts,
+    _opts: &GlobalOpts,
     args: &[String],
     root: &std::path::Path,
-    index_dir: &std::path::Path,
+    _index_dir: &std::path::Path,
 ) -> Result<()> {
     let keyword = args
         .first()
@@ -186,12 +249,11 @@ pub(crate) async fn krew_cmd_search(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn krew_cmd_info(
-    opts: &GlobalOpts,
+    _opts: &GlobalOpts,
     args: &[String],
     root: &std::path::Path,
-    index_dir: &std::path::Path,
+    _index_dir: &std::path::Path,
 ) -> Result<()> {
     let raw = args.first().cloned().unwrap_or_default();
     let (index_name, name) = match raw.split_once('/') {
@@ -222,7 +284,6 @@ pub(crate) async fn krew_cmd_info(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn krew_cmd_install(
     opts: &GlobalOpts,
     args: &[String],
@@ -239,12 +300,11 @@ pub(crate) async fn krew_cmd_install(
     Ok(())
 }
 
-#[allow(unused_variables)]
 async fn krew_install_one(
-    opts: &GlobalOpts,
+    _opts: &GlobalOpts,
     raw: &str,
     root: &std::path::Path,
-    index_dir: &std::path::Path,
+    _index_dir: &std::path::Path,
 ) -> Result<()> {
     let raw = raw.to_string();
     let (index_name, name) = match raw.split_once('/') {
@@ -377,10 +437,7 @@ fn krew_install_archive(
     let staging = root.join(format!(
         "store/.staging-{name}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        crate::fsutil::random_suffix()
     ));
     std::fs::create_dir(&staging)?;
     let store = staging.clone();
@@ -420,20 +477,30 @@ fn krew_install_archive(
                     }
                     extracted += copied;
                     // Preserve executable bits (helper binaries in
-                    // the archive), stripping setuid/setgid.
+                    // the archive), stripping setuid/setgid and
+                    // group/other write: a world-writable plugin
+                    // binary is replaceable by any local user.
                     #[cfg(unix)]
                     if let Some(mode) = entry.unix_mode() {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = std::fs::set_permissions(
                             &dest,
-                            std::fs::Permissions::from_mode(mode & 0o777),
+                            std::fs::Permissions::from_mode(mode & 0o755),
                         );
                     }
                 }
             }
         } else {
+            // Cap the decompressed stream too: PAX/GNU-longname
+            // extension headers are read fully into memory by the
+            // tar parser before per-entry accounting runs, so a
+            // gzip bomb there must not expand unbounded. Slack
+            // covers headers/padding around the extracted cap.
             let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
-            let mut tar = tar::Archive::new(gz);
+            let limited = std::io::Read::take(gz, 512 * 1024 * 1024 + 128 * 1024 * 1024);
+            let mut tar = tar::Archive::new(limited);
+            // Never group/other-writable, whatever the umask.
+            tar.set_mask(0o022);
             let mut extracted: u64 = 0;
             let mut entries: usize = 0;
             for entry in tar.entries()? {
@@ -450,7 +517,11 @@ fn krew_install_archive(
                 if !kind.is_file() && !kind.is_dir() {
                     bail!("error: non-regular entry in plugin archive");
                 }
-                extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
+                // Effective size (entry.size()), not the raw
+                // header field: a PAX `size=` override replaces
+                // the header size, and accounting the raw field
+                // let a tiny gzip unpack far past the cap.
+                extracted = extracted.saturating_add(entry.size());
                 if extracted > 512 * 1024 * 1024 {
                     bail!("error: plugin archive too large");
                 }
@@ -461,11 +532,27 @@ fn krew_install_archive(
         }
         // Honor files: from/to mappings (glob * in from) inside the
         // staging store, before bin validation.
+        if platform.files.len() > 1000 {
+            bail!("error: too many files mappings in plugin manifest");
+        }
         for mapping in &platform.files {
             let from = mapping.from.as_deref().unwrap_or("");
             let to = mapping.to.as_deref().unwrap_or(".");
-            let unsafe_path =
-                |path: &str| path.starts_with('/') || path.split('/').any(|c| c == "..");
+            // Backslash is a separator on Windows, and a drive
+            // prefix (`C:...`) is absolute there; both must be
+            // refused on every platform. Length/component caps
+            // bound the glob walk a hostile manifest can force.
+            let unsafe_path = |path: &str| {
+                path.starts_with('/')
+                    || path.contains('\\')
+                    || path.contains('\0')
+                    || path.len() > 1024
+                    || path.split('/').count() > 32
+                    || path.split('/').any(|c| c == "..")
+                    || path.get(1..2).is_some_and(|c| {
+                        c == ":" && path[..1].chars().all(|c| c.is_ascii_alphabetic())
+                    })
+            };
             if unsafe_path(from) || unsafe_path(to) {
                 bail!("error: unsafe files mapping in plugin manifest");
             }
@@ -483,7 +570,12 @@ fn krew_install_archive(
                 }
             }
         }
-        if bin.is_empty() || bin.starts_with('/') || bin.split('/').any(|c| c == "..") {
+        if bin.is_empty()
+            || bin.starts_with('/')
+            || bin.contains('\\')
+            || bin.contains('\0')
+            || bin.split('/').any(|c| c == "..")
+        {
             bail!("error: invalid plugin bin path");
         }
         let staged_target = store.join(bin);
@@ -501,11 +593,19 @@ fn krew_install_archive(
         return Err(e);
     }
     // Swap staging into place; keep the old store until the new
-    // one is in, and restore it if the swap fails.
-    let backup = root.join(format!("store/.backup-{name}-{}", std::process::id()));
+    // one is in, and restore it if the swap fails. The backup
+    // name is unpredictable: a stale/planted `.backup-<name>-<pid>`
+    // from a crashed install must not break (or be clobbered by)
+    // this swap.
+    let backup = root.join(format!(
+        "store/.backup-{name}-{}-{}",
+        std::process::id(),
+        crate::fsutil::random_suffix()
+    ));
     let had_old = final_store.exists();
-    if had_old {
-        std::fs::rename(&final_store, &backup)?;
+    if had_old && let Err(e) = std::fs::rename(&final_store, &backup) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e.into());
     }
     if let Err(e) = std::fs::rename(&staging, &final_store) {
         if had_old {
@@ -543,12 +643,11 @@ fn krew_install_archive(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn krew_cmd_upgrade(
     opts: &GlobalOpts,
     args: &[String],
     root: &std::path::Path,
-    index_dir: &std::path::Path,
+    _index_dir: &std::path::Path,
 ) -> Result<()> {
     let names = if args.is_empty() {
         krew_installed(root)
@@ -666,5 +765,254 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn git_invocation_hardened() {
+        let args = git_args(&["-C", "/tmp/index", "pull", "--ff-only"]);
+        let joined = args.join(" ");
+        for needle in [
+            "protocol.ext.allow=never",
+            "core.sshCommand=ssh",
+            "core.hooksPath=/dev/null",
+            "credential.helper=",
+        ] {
+            assert!(joined.contains(needle), "{joined}");
+        }
+        // Overrides precede the subcommand so repo config loses.
+        assert!(args.iter().position(|a| a == "pull").unwrap() > 10);
+        assert!(!valid_index_url(
+            "ssh://git@-oProxyCommand=evil/repo",
+            false
+        ));
+        assert!(!valid_index_url("ext::sh -c evil", false));
+        assert!(valid_index_url("https://github.com/org/index.git", false));
+    }
+
+    fn install_with(
+        root: &std::path::Path,
+        platform: &crate::types::KrewPlatform,
+        bin: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        krew_install_archive(
+            root,
+            "foo",
+            None,
+            platform,
+            bin,
+            "https://example.com/foo.tar.gz",
+            bytes,
+            &crate::types::KrewPlugin::default(),
+        )
+    }
+
+    #[test]
+    fn tar_pax_size_cannot_bypass_extracted_cap() {
+        // PAX `size=` overrides the header size field; accounting
+        // must use the effective entry size or a tiny gzip of
+        // zeros unpacks far past the extracted-size cap.
+        use std::io::Write;
+        let size: u64 = 600 * 1024 * 1024;
+        let mut record = format!(" size={size}\n");
+        record = format!("{}{record}", record.len() + 2);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let write_entry = |gz: &mut flate2::write::GzEncoder<Vec<u8>>,
+                           path: &str,
+                           kind: tar::EntryType,
+                           data: &[u8]| {
+            let mut header = tar::Header::new_ustar();
+            header.set_path(path).unwrap();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_entry_type(kind);
+            header.set_cksum();
+            gz.write_all(header.as_bytes()).unwrap();
+            gz.write_all(data).unwrap();
+            let pad = (512 - data.len() % 512) % 512;
+            gz.write_all(&vec![0u8; pad]).unwrap();
+        };
+        write_entry(
+            &mut gz,
+            "PaxHeaders/kubectl-foo",
+            tar::EntryType::XHeader,
+            record.as_bytes(),
+        );
+        let mut header = tar::Header::new_ustar();
+        header.set_path("kubectl-foo").unwrap();
+        header.set_size(0); // effective size comes from PAX above
+        header.set_mode(0o755);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        gz.write_all(header.as_bytes()).unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..(size / zeros.len() as u64) {
+            gz.write_all(&zeros).unwrap();
+        }
+        gz.write_all(&[0u8; 1024]).unwrap();
+        let bytes = gz.finish().unwrap();
+        let root = crate::fsutil::private_temp_dir("krew-pax-test").unwrap();
+        let result = install_with(
+            root.path(),
+            &crate::types::KrewPlatform::default(),
+            "kubectl-foo",
+            &bytes,
+        );
+        assert!(
+            result.is_err_and(|e| e.to_string().contains("too large")),
+            "PAX size override bypassed the extracted cap"
+        );
+    }
+
+    #[test]
+    fn files_mapping_backslash_and_count_rejected() {
+        let root = crate::fsutil::private_temp_dir("krew-mapping-test").unwrap();
+        let bytes = plugin_tgz(&[("kubectl-foo", b"v1")]);
+        // Backslash is a path separator on Windows: a mapping
+        // target of `..\..\evil` must not escape the store there.
+        let platform = crate::types::KrewPlatform {
+            files: vec![crate::types::KrewFileMapping {
+                from: Some("kubectl-foo".into()),
+                to: Some("..\\..\\evil".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(install_with(root.path(), &platform, "kubectl-foo", &bytes).is_err());
+        // An index manifest with unbounded mappings is a CPU sink
+        // (each one walks the store); cap the count.
+        let platform = crate::types::KrewPlatform {
+            files: (0..1001)
+                .map(|_| crate::types::KrewFileMapping {
+                    from: Some("nope*".into()),
+                    to: Some(".".into()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(install_with(root.path(), &platform, "kubectl-foo", &bytes).is_err());
+    }
+
+    #[test]
+    fn install_survives_stale_backup_dir() {
+        let root = crate::fsutil::private_temp_dir("krew-backup-test").unwrap();
+        let platform = crate::types::KrewPlatform::default();
+        install_with(
+            root.path(),
+            &platform,
+            "kubectl-foo",
+            &plugin_tgz(&[("kubectl-foo", b"v1")]),
+        )
+        .unwrap();
+        // A leftover backup from a crashed install (same pid name
+        // the swap used to pick) must not break or leak staging.
+        let stale = root
+            .path()
+            .join(format!("store/.backup-foo-{}", std::process::id()));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("leftover"), b"x").unwrap();
+        install_with(
+            root.path(),
+            &platform,
+            "kubectl-foo",
+            &plugin_tgz(&[("kubectl-foo", b"v2")]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            b"v2"
+        );
+        let staging: Vec<String> = std::fs::read_dir(root.path().join("store"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".staging-"))
+            .collect();
+        assert!(staging.is_empty(), "{staging:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_modes_not_group_or_other_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::fsutil::private_temp_dir("krew-mode-test").unwrap();
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for path in ["kubectl-foo", "helper"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder.append_data(&mut header, path, &b"v1"[..]).unwrap();
+        }
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+        install_with(
+            root.path(),
+            &crate::types::KrewPlatform::default(),
+            "kubectl-foo",
+            &bytes,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(root.path().join("store/foo/helper"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o022,
+            0,
+            "helper mode {mode:o} is writable by others"
+        );
+    }
+
+    #[test]
+    fn index_url_validation() {
+        assert!(valid_index_url("https://github.com/org/index.git", false));
+        assert!(valid_index_url("git@github.com:org/index.git", false));
+        assert!(valid_index_url("/local/path", true));
+        assert!(!valid_index_url("ssh://-oProxyCommand=evil/repo", false));
+        assert!(!valid_index_url("git@-oProxyCommand=evil:repo", false));
+        assert!(!valid_index_url("https://exa mple.com/repo", false));
+        assert!(!valid_index_url("ext::sh -c evil", false));
+        assert!(!valid_index_url("http://example.com/repo", false));
+        assert!(!valid_index_url("", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_modes_not_group_or_other_writable() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+        for path in ["kubectl-foo", "helper"] {
+            writer.start_file(path, options).unwrap();
+            writer.write_all(b"v1").unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let root = crate::fsutil::private_temp_dir("krew-zip-mode-test").unwrap();
+        krew_install_archive(
+            root.path(),
+            "foo",
+            None,
+            &crate::types::KrewPlatform::default(),
+            "kubectl-foo",
+            "https://example.com/foo.zip",
+            &bytes,
+            &crate::types::KrewPlugin::default(),
+        )
+        .unwrap();
+        let mode = std::fs::metadata(root.path().join("store/foo/helper"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o022,
+            0,
+            "helper mode {mode:o} is writable by others"
+        );
+        assert_ne!(mode & 0o100, 0, "helper lost its executable bit");
     }
 }

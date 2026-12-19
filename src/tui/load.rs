@@ -170,7 +170,7 @@ pub(crate) async fn load(app: &mut App, runtime: &mut Runtime) {
         return;
     }
 
-    let Some(client) = &runtime.client else {
+    let Some(client) = runtime.client.clone() else {
         app.loading = false;
         return;
     };
@@ -182,6 +182,12 @@ pub(crate) async fn load(app: &mut App, runtime: &mut Runtime) {
     match client.list_with_rv(&app.def.gvr, ns).await {
         Ok((rows, rv)) => {
             app.set_rows(rows);
+            if app.def.gvr.resource != "nodes" {
+                app.gauges.clear();
+            }
+            if !matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+                app.metrics.clear();
+            }
             if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
                 let ns = if app.def.namespaced {
                     app.scope.as_option()
@@ -194,15 +200,15 @@ pub(crate) async fn load(app: &mut App, runtime: &mut Runtime) {
                         (0.0, 0.0, 0.0, 0.0);
                     for node in &app.rows {
                         if let Some((cpu, mem)) = app.metrics.get(obj_name(node)) {
-                            cpu_used += crate::client::parse_cpu_millis(cpu);
-                            mem_used += crate::client::parse_memory_bytes(mem);
+                            cpu_used += crate::util::parse_cpu_millis(cpu);
+                            mem_used += crate::util::parse_memory_bytes(mem);
                         }
-                        cpu_total += crate::client::parse_cpu_millis(
+                        cpu_total += crate::util::parse_cpu_millis(
                             node.pointer("/status/allocatable/cpu")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("0"),
                         );
-                        mem_total += crate::client::parse_memory_bytes(
+                        mem_total += crate::util::parse_memory_bytes(
                             node.pointer("/status/allocatable/memory")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("0"),
@@ -225,6 +231,9 @@ pub(crate) async fn load(app: &mut App, runtime: &mut Runtime) {
             start_watch(app, runtime, rv).await;
         }
         Err(first_err) => {
+            // The old view's watch must not keep feeding events
+            // into this view's rows.
+            runtime.stop_watch();
             // Dynamic/CRD guess may have wrong scope or version: discover
             // and retry once with the real GVR.
             let mut recovered = false;
@@ -294,12 +303,19 @@ pub(crate) async fn edit_selected(
     disable_raw_mode()?;
     let _ = execute!(
         terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture
     );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    let editor = std::env::var("EDITOR")
-        .or_else(|_| std::env::var("VISUAL"))
-        .unwrap_or_else(|_| "vi".into());
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "vi".into());
     let mut parts = editor.split_whitespace();
     let program = parts.next().unwrap_or("vi").to_string();
     let editor_args: Vec<String> = parts.map(str::to_string).collect();
@@ -312,6 +328,13 @@ pub(crate) async fn edit_selected(
         .status()
         .await;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::EnableBracketedPaste
+    );
+    if app.mouse {
+        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
+    }
     enable_raw_mode()?;
     terminal.clear()?;
 
@@ -327,6 +350,13 @@ pub(crate) async fn edit_selected(
         }
     }
 
+    if tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|m| m.len() > 4 * 1024 * 1024)
+    {
+        app.error = Some("edited YAML too large (>4 MiB); no changes applied".into());
+        return Ok(());
+    }
     let edited = tokio::fs::read_to_string(&path).await?;
     drop(dir_guard);
     if edited == yaml {
@@ -334,6 +364,34 @@ pub(crate) async fn edit_selected(
         return Ok(());
     }
     let value: serde_json::Value = crate::yaml::from_str(&edited).context("parsing edited YAML")?;
+    // The edited document must still be the same object; a
+    // renamed/re-kinded document is not applied to the original.
+    if !value.is_object()
+        || obj_name(&value) != name
+        || (app.def.namespaced && obj_namespace(&value) != ns)
+        || value
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .is_some_and(|k| k != app.def.kind && !app.def.kind.is_empty())
+    {
+        app.error = Some("edited YAML changed name/namespace/kind; no changes applied".into());
+        return Ok(());
+    }
+    // Honor a readOnly lockdown flipped in config while the
+    // editor was open (hot-reload only runs in the event loop).
+    let cfg = load_config_async().await;
+    let readonly_now = if runtime.cli.write {
+        false
+    } else if runtime.cli.readonly {
+        true
+    } else {
+        cfg.read_only
+    };
+    if readonly_now {
+        app.readonly = true;
+        app.status = "read-only mode: edit not applied".into();
+        return Ok(());
+    }
     if runtime.demo {
         app.status = format!("edited {name} (demo, not applied)");
         return Ok(());
@@ -440,16 +498,19 @@ pub(crate) async fn shell_or_attach(
     // Suspend TUI; keep raw mode so keystrokes pass through untouched.
     let _ = execute!(
         terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture
     );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     println!(
-        "\r\n{} {ns}/{name}{} — exit the shell to return to k9s-oxide\r",
+        "\r\n{} {}/{}{} — exit the shell to return to k9s-oxide\r",
         if attach { "Attaching to" } else { "Shell in" },
+        crate::ui::clean_text(&ns),
+        crate::ui::clean_text(&name),
         container
             .as_ref()
-            .map(|c| format!(" [{c}]"))
+            .map(|c| format!(" [{}]", crate::ui::clean_text(c)))
             .unwrap_or_default()
     );
 
@@ -502,6 +563,13 @@ pub(crate) async fn shell_or_attach(
     resize_task.abort();
 
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::EnableBracketedPaste
+    );
+    if app.mouse {
+        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
+    }
     terminal.clear()?;
     app.status = format!("{} session ended", if attach { "attach" } else { "shell" });
     load(app, runtime).await;
@@ -510,7 +578,12 @@ pub(crate) async fn shell_or_attach(
 
 /// Start a local TCP listener forwarding to a pod port. Services resolve
 /// to a backing pod via their selector.
-pub(crate) async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u16, remote: u16) {
+pub(crate) async fn start_forward(
+    app: &mut App,
+    runtime: &mut Runtime,
+    local: u16,
+    mut remote: u16,
+) {
     let Some(obj) = app.target_obj() else {
         return;
     };
@@ -531,6 +604,14 @@ pub(crate) async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u
         match client.list(&pods_gvr, Some(&ns)).await {
             Ok(pods) => {
                 let matched = pods.iter().find(|candidate| {
+                    if candidate.pointer("/status/phase").and_then(|v| v.as_str())
+                        != Some("Running")
+                        || candidate
+                            .pointer("/metadata/deletionTimestamp")
+                            .is_some_and(|v| !v.is_null())
+                    {
+                        return false;
+                    }
                     let Some(selector) = selector.as_ref().and_then(|s| s.as_object()) else {
                         return false;
                     };
@@ -542,7 +623,55 @@ pub(crate) async fn start_forward(app: &mut App, runtime: &mut Runtime, local: u
                     })
                 });
                 match matched {
-                    Some(candidate) => pod = obj_name(candidate).to_string(),
+                    Some(candidate) => {
+                        pod = obj_name(candidate).to_string();
+                        // Map service port -> targetPort (int or
+                        // named container port) on the backing pod.
+                        if let Some(svc_port) = obj
+                            .pointer("/spec/ports")
+                            .and_then(|v| v.as_array())
+                            .and_then(|ports| {
+                                ports.iter().find(|p| {
+                                    p.get("port").and_then(|v| v.as_u64()) == Some(remote as u64)
+                                })
+                            })
+                        {
+                            match svc_port.get("targetPort") {
+                                Some(serde_json::Value::Number(n)) => {
+                                    if let Some(tp) = n.as_u64().filter(|p| (1..=65535).contains(p))
+                                    {
+                                        remote = tp as u16;
+                                    }
+                                }
+                                Some(serde_json::Value::String(port_name)) => {
+                                    if let Some(tp) = candidate
+                                        .pointer("/spec/containers")
+                                        .and_then(|v| v.as_array())
+                                        .and_then(|containers| {
+                                            containers.iter().find_map(|c| {
+                                                c.pointer("/ports")
+                                                    .and_then(|v| v.as_array())
+                                                    .and_then(|ports| {
+                                                        ports.iter().find(|p| {
+                                                            p.get("name").and_then(|v| v.as_str())
+                                                                == Some(port_name.as_str())
+                                                        })
+                                                    })
+                                            })
+                                        })
+                                        .and_then(|p| {
+                                            p.get("containerPort")
+                                                .and_then(|v| v.as_u64())
+                                                .filter(|p| (1..=65535).contains(p))
+                                        })
+                                    {
+                                        remote = tp as u16;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     None => {
                         app.error = Some(format!("no backing pod found for service {pod}"));
                         return;

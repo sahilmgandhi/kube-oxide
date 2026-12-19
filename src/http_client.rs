@@ -90,6 +90,18 @@ pub(crate) async fn get_follow(
     let redacted = crate::util::redact_url(url);
     tokio::time::timeout(opts.timeout, async {
         let initial_parsed = parse_url(url, opts.allow_http)?;
+        // Redirect hops away from the initial origin get private-
+        // DNS vetting even when the caller allowed a private
+        // initial origin (local repo/registry): the literal-host
+        // check below cannot see a hostname that resolves to
+        // loopback/LAN, and get_inner connects to the vetted
+        // addresses so the name cannot rebind between check and
+        // connect.
+        let mut hop_opts = opts.clone();
+        // Once a chain leaves the initial origin it stays vetted:
+        // an external hop must not redirect back into the initial
+        // internal origin at an arbitrary path.
+        let mut left_initial_origin = false;
         let mut current = url.to_string();
         let mut current_headers: Vec<(String, String)> = headers
             .iter()
@@ -100,7 +112,7 @@ pub(crate) async fn get_follow(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let resp = get_inner(&current, &refs, opts).await?;
+            let resp = get_inner(&current, &refs, &hop_opts).await?;
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
             }
@@ -114,7 +126,8 @@ pub(crate) async fn get_follow(
             // within itself); a redirect to any other internal
             // host/port is SSRF, even from a loopback start.
             if host_is_internal(&next_parsed.host)
-                && (next_parsed.host != initial_parsed.host
+                && (left_initial_origin
+                    || next_parsed.host != initial_parsed.host
                     || next_parsed.port != initial_parsed.port)
             {
                 bail!(
@@ -122,6 +135,21 @@ pub(crate) async fn get_follow(
                     next_parsed.host
                 );
             }
+            if (next_parsed.https, &next_parsed.host, next_parsed.port)
+                != (
+                    initial_parsed.https,
+                    &initial_parsed.host,
+                    initial_parsed.port,
+                )
+            {
+                left_initial_origin = true;
+            }
+            hop_opts.block_private_dns = left_initial_origin
+                || redirect_needs_private_vet(
+                    &initial_parsed,
+                    &next_parsed,
+                    opts.block_private_dns,
+                );
             let current_parsed = parse_url(&current, opts.allow_http)?;
             if (next_parsed.https, &next_parsed.host, next_parsed.port)
                 != (
@@ -133,7 +161,16 @@ pub(crate) async fn get_follow(
                 // Cross-origin (incl. https->http downgrade and
                 // port change): credentials must not follow.
                 current_headers.retain(|(k, _)| {
-                    !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+                    ![
+                        "authorization",
+                        "cookie",
+                        "x-api-key",
+                        "api-key",
+                        "x-auth-token",
+                        "x-amz-security-token",
+                    ]
+                    .iter()
+                    .any(|sensitive| k.eq_ignore_ascii_case(sensitive))
                 });
             }
             current = next;
@@ -142,6 +179,15 @@ pub(crate) async fn get_follow(
     })
     .await
     .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
+}
+
+/// Private-DNS vetting for a redirect hop: always when the caller
+/// asked, and for any hop that leaves the initial origin (a
+/// hostname resolving to loopback/LAN is SSRF even though it is
+/// not a literal internal host).
+fn redirect_needs_private_vet(initial: &Parsed, next: &Parsed, caller_block: bool) -> bool {
+    caller_block
+        || (next.https, &next.host, next.port) != (initial.https, &initial.host, initial.port)
 }
 
 struct Parsed {
@@ -179,6 +225,9 @@ fn parse_url(url: &str, allow_http: bool) -> Result<Parsed> {
     }
     if host_is_metadata(&host) {
         bail!("Error: refusing URL to metadata host: {host}");
+    }
+    if authority.port_u16() == Some(0) {
+        bail!("Error: refusing URL with port 0: {redacted}");
     }
     Ok(Parsed {
         https,
@@ -225,23 +274,39 @@ fn host_ip(host: &str) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok().map(normalize_ip)
 }
 
-/// IPv4-mapped (`::ffff:127.0.0.1`) and deprecated IPv4-compatible
-/// (`::127.0.0.1`) addresses reach the embedded IPv4 when
-/// connected to, so classify them as that IPv4. DNS answers get
+/// IPv4-mapped (`::ffff:127.0.0.1`), deprecated IPv4-compatible
+/// (`::127.0.0.1`), IPv4-translated (`::ffff:0:127.0.0.1`), and
+/// NAT64 well-known-prefix (`64:ff9b::a9fe:a9fe`) addresses reach
+/// the embedded IPv4 when connected to (directly or through a
+/// NAT64 gateway), so classify them as that IPv4. DNS answers get
 /// the same treatment as literal hosts.
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return IpAddr::V4(v4);
             }
             let seg = v6.segments();
-            if seg[..6] == [0; 6] && v6 != std::net::Ipv6Addr::LOCALHOST && !v6.is_unspecified() {
+            let embedded =
+                (seg[..6] == [0; 6] && v6 != std::net::Ipv6Addr::LOCALHOST && !v6.is_unspecified())
+                    || seg[..6] == [0, 0, 0, 0, 0xffff, 0]
+                    || seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+            if embedded {
                 return IpAddr::V4(std::net::Ipv4Addr::new(
                     (seg[6] >> 8) as u8,
                     seg[6] as u8,
                     (seg[7] >> 8) as u8,
                     seg[7] as u8,
+                ));
+            }
+            // 6to4 (`2002:<ipv4>::/48`) routes through a relay to
+            // the embedded IPv4.
+            if seg[0] == 0x2002 {
+                return IpAddr::V4(std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
                 ));
             }
             IpAddr::V6(v6)
@@ -261,10 +326,15 @@ fn ip_is_metadata(ip: IpAddr) -> bool {
 }
 
 fn host_is_metadata(host: &str) -> bool {
-    host == "metadata.google.internal" || host_ip(host).is_some_and(ip_is_metadata)
+    // Short names resolve to the metadata service through the
+    // cloud search domains (GCP `metadata`, EC2 `instance-data`).
+    matches!(
+        host,
+        "metadata.google.internal" | "metadata" | "instance-data"
+    ) || host_ip(host).is_some_and(ip_is_metadata)
 }
 
-fn ip_is_internal(ip: IpAddr) -> bool {
+pub(crate) fn ip_is_internal(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -277,15 +347,22 @@ fn ip_is_internal(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64/10
                 || (o[0] == 198 && (18..20).contains(&o[1])) // benchmarking 198.18/15
+                || o[..3] == [192, 0, 0] // IETF special-purpose 192.0.0.0/24
                 || o[0] >= 240 // reserved 240/4
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
-                || (v6.segments()[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
-                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8) // documentation
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local
+                || (seg[0] & 0xfe00) == 0xfc00 // unique-local
+                || (seg[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                || seg[..4] == [0x0100, 0, 0, 0] // discard-only 100::/64
+                || seg[..3] == [0x2001, 0x0002, 0] // benchmarking 2001:2::/48
+                || seg[..3] == [0x0064, 0xff9b, 0x0001] // local-use NAT64 64:ff9b:1::/48
+                || seg[..2] == [0x2001, 0] // Teredo 2001::/32 (tunnel endpoint)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2 2001:20::/28
         }
     }
 }
@@ -293,7 +370,7 @@ fn ip_is_internal(ip: IpAddr) -> bool {
 fn host_is_internal(host: &str) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
-        || host == "metadata.google.internal"
+        || host_is_metadata(host)
         || host_ip(host).is_some_and(ip_is_internal)
 }
 
@@ -385,6 +462,10 @@ fn no_proxy_matches(host: &str, port: u16) -> bool {
     let Some(list) = env_first(&["NO_PROXY", "no_proxy"]) else {
         return false;
     };
+    no_proxy_list_matches(&list, host, port)
+}
+
+fn no_proxy_list_matches(list: &str, host: &str, port: u16) -> bool {
     list.split(',').any(|entry| {
         let entry = entry.trim().to_ascii_lowercase();
         if entry.is_empty() {
@@ -392,6 +473,36 @@ fn no_proxy_matches(host: &str, port: u16) -> bool {
         }
         if entry == "*" {
             return true;
+        }
+        // CIDR entries (curl supports them): a LAN range the user
+        // exempted must not be sent to the proxy after all.
+        if let Some((network, prefix)) = entry.split_once('/')
+            && let (Ok(network), Ok(prefix), Some(host_ip)) = (
+                network.trim_matches(['[', ']']).parse::<IpAddr>(),
+                prefix.parse::<u32>(),
+                host_ip(host),
+            )
+        {
+            let (network, host_ip) = (normalize_ip(network), host_ip);
+            return match (network, host_ip) {
+                (IpAddr::V4(net), IpAddr::V4(ip)) if prefix <= 32 => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    u32::from(net) & mask == u32::from(ip) & mask
+                }
+                (IpAddr::V6(net), IpAddr::V6(ip)) if prefix <= 128 => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    u128::from(net) & mask == u128::from(ip) & mask
+                }
+                _ => false,
+            };
         }
         let (entry_host, entry_port) = match entry.rsplit_once(':') {
             // host:port (but not a bare IPv6 literal)
@@ -442,20 +553,26 @@ fn parse_proxy(raw: &str) -> Option<Proxy> {
     };
     let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
         let (inside, after) = bracketed.split_once(']')?;
-        (
-            inside.to_string(),
-            after
-                .strip_prefix(':')
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(8080),
-        )
+        let port = if after.is_empty() {
+            8080
+        } else {
+            after.strip_prefix(':')?.parse().ok()?
+        };
+        (inside.to_string(), port)
     } else {
         match hostport.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.parse().ok()?),
             None => (hostport.to_string(), 8080),
         }
     };
-    if host.is_empty() {
+    // A malformed proxy must fail loudly (proxy_for turns None
+    // into an error), not silently connect somewhere unintended:
+    // bare IPv6 without brackets, whitespace/control, or port 0.
+    if host.is_empty()
+        || port == 0
+        || host.contains([' ', '\t', '\r', '\n', '\0', '@', '/', '?', '#'])
+        || (!hostport.starts_with('[') && host.contains(':'))
+    {
         return None;
     }
     let basic_auth =
@@ -685,7 +802,8 @@ async fn get_inner(url: &str, headers: &[(&str, &str)], opts: &Options) -> Resul
     };
 
     let request_uri = if absolute_form {
-        url.to_string()
+        // Fragments are client-side only; never send one to a proxy.
+        url.split('#').next().unwrap_or(url).to_string()
     } else {
         parsed.path_and_query.clone()
     };
@@ -804,6 +922,55 @@ mod tests {
         assert!(ip_is_metadata("::ffff:169.254.169.254".parse().unwrap()));
         assert!(ip_is_internal("100.64.0.1".parse().unwrap())); // CGNAT
         assert!(ip_is_internal("fd00::1".parse().unwrap())); // ULA
+        // Embedded-IPv4 forms reach the embedded address.
+        assert!(ip_is_internal("::127.0.0.1".parse().unwrap()));
+        assert!(ip_is_internal("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(ip_is_internal("64:ff9b::7f00:1".parse().unwrap())); // NAT64
+        assert!(ip_is_metadata("64:ff9b::a9fe:a9fe".parse().unwrap()));
+        assert!(ip_is_internal("64:ff9b:1::1".parse().unwrap()));
+        assert!(!ip_is_internal("64:ff9b::808:808".parse().unwrap()));
+        assert!(parse_url("https://metadata/latest", true).is_err());
+        assert!(parse_url("http://instance-data/latest", true).is_err());
+        assert!(parse_url("https://example.com:0/x", false).is_err());
+        // 6to4 embeds the IPv4 in segments 1-2; Teredo/ORCHID are
+        // tunnel/identifier space, and 192.0.0.0/24 is IETF
+        // special-purpose (incl. NAT64 DNS64 well-known addresses).
+        assert!(ip_is_internal("2002:7f00:1::1".parse().unwrap())); // 6to4 127.0.0.1
+        assert!(ip_is_metadata("2002:a9fe:a9fe::1".parse().unwrap()));
+        assert!(!ip_is_internal("2002:808:808::1".parse().unwrap())); // 6to4 8.8.8.8
+        assert!(ip_is_internal("2001:0:4136:e378::1".parse().unwrap())); // Teredo
+        assert!(ip_is_internal("2001:20::1".parse().unwrap())); // ORCHIDv2
+        assert!(ip_is_internal("192.0.0.170".parse().unwrap()));
+    }
+
+    #[test]
+    fn no_proxy_cidr_and_proxy_validation() {
+        assert!(no_proxy_list_matches("10.0.0.0/8", "10.1.2.3", 443));
+        assert!(!no_proxy_list_matches("10.0.0.0/8", "11.1.2.3", 443));
+        assert!(no_proxy_list_matches("fd00::/8", "fd00::1", 443));
+        assert!(no_proxy_list_matches(".example.com", "a.example.com", 443));
+        assert!(!no_proxy_list_matches(
+            "example.com:8443",
+            "example.com",
+            443
+        ));
+        assert!(parse_proxy("http://[::1]:bad").is_none());
+        assert!(parse_proxy("http://::1").is_none());
+        assert!(parse_proxy("http://proxy.example:0").is_none());
+        assert!(parse_proxy("http://pro xy.example:3128").is_none());
+        assert_eq!(parse_proxy("http://[::1]").unwrap().port, 8080);
+    }
+
+    #[test]
+    fn redirect_private_vet_decision() {
+        let initial = parse_url("http://127.0.0.1:5000/index.yaml", true).unwrap();
+        let same = parse_url("http://127.0.0.1:5000/chart.tgz", true).unwrap();
+        let other_name = parse_url("http://evil.example/chart.tgz", true).unwrap();
+        let other_port = parse_url("http://127.0.0.1:2375/version", true).unwrap();
+        assert!(!redirect_needs_private_vet(&initial, &same, false));
+        assert!(redirect_needs_private_vet(&initial, &other_name, false));
+        assert!(redirect_needs_private_vet(&initial, &other_port, false));
+        assert!(redirect_needs_private_vet(&initial, &same, true));
     }
 
     #[test]

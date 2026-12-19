@@ -244,6 +244,33 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         }
         i += 1;
     }
+    // Space-form empty values (`--context ''`, `-n ''`, `--token ''`)
+    // bypass the inline `--flag=` check in take(). An empty context
+    // or token silently falling back to the default context /
+    // unauthenticated identity is a wrong-cluster hazard, so reject
+    // empty identity/target values outright. (Empty selectors stay
+    // legal: they match everything, like kubectl.)
+    for (flag, value) in [
+        ("-n/--namespace", &opts.namespace),
+        ("-o/--output", &opts.output),
+        ("--sort-by", &opts.sort_by),
+        ("--context", &opts.context),
+        ("--kubeconfig", &opts.kubeconfig),
+        ("--cluster", &opts.cluster),
+        ("--user", &opts.user),
+        ("--as", &opts.impersonate),
+        ("--token", &opts.token),
+        ("--server", &opts.server),
+    ] {
+        if value.as_deref() == Some("") {
+            bail!("error: flag {flag} needs a value");
+        }
+    }
+    if opts.impersonate_groups.iter().any(|g| g.is_empty())
+        || opts.filename.iter().any(|f| f.is_empty())
+    {
+        bail!("error: flag needs a value");
+    }
     validate_flags(command, &opts)?;
     opts.typed = super::typed::TypedCommand::from_command(command, &opts);
     Ok(opts)
@@ -651,6 +678,9 @@ fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
                     sub,
                     "repo" | "package" | "pull" | "create" | "plugin" | "registry"
                         | "dependency" | "dependencies"
+                        // rollback/test mutate the cluster and do
+                        // not honor --dry-run yet.
+                        | "rollback" | "test"
                 ));
         if !DRY_RUN_OK.contains(&command) || ignored_sub {
             bail!("error: unknown flag: --dry-run for {command}");
@@ -716,64 +746,67 @@ fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// Every command the kubectl front-end implements (unknown names
+/// fall through to kubectl plugin discovery).
+pub(crate) const KNOWN_COMMANDS: &[&str] = &[
+    "get",
+    "describe",
+    "create",
+    "apply",
+    "delete",
+    "edit",
+    "patch",
+    "replace",
+    "scale",
+    "rollout",
+    "set",
+    "expose",
+    "run",
+    "autoscale",
+    "wait",
+    "diff",
+    "label",
+    "annotate",
+    "logs",
+    "exec",
+    "attach",
+    "port-forward",
+    "cp",
+    "stern",
+    "tree",
+    "capacity",
+    "ctx",
+    "ns",
+    "popeye",
+    "conform",
+    "validate",
+    "kubecm",
+    "debug",
+    "proxy",
+    "top",
+    "events",
+    "explain",
+    "api-resources",
+    "api-versions",
+    "cluster-info",
+    "version",
+    "auth",
+    "cordon",
+    "uncordon",
+    "drain",
+    "taint",
+    "certificate",
+    "config",
+    "completion",
+    "kustomize",
+    "helm",
+    "krew",
+    "plugin",
+];
+
 pub(crate) fn validate_flags(command: &str, opts: &GlobalOpts) -> Result<()> {
     // Unknown commands go to kubectl plugin discovery; their flags
     // belong to the plugin, not us.
-    const KNOWN_COMMANDS: &[&str] = &[
-        "get",
-        "describe",
-        "create",
-        "apply",
-        "delete",
-        "edit",
-        "patch",
-        "replace",
-        "scale",
-        "rollout",
-        "set",
-        "expose",
-        "run",
-        "autoscale",
-        "wait",
-        "diff",
-        "label",
-        "annotate",
-        "logs",
-        "exec",
-        "attach",
-        "port-forward",
-        "cp",
-        "stern",
-        "tree",
-        "capacity",
-        "ctx",
-        "ns",
-        "popeye",
-        "conform",
-        "validate",
-        "kubecm",
-        "debug",
-        "proxy",
-        "top",
-        "events",
-        "explain",
-        "api-resources",
-        "api-versions",
-        "cluster-info",
-        "version",
-        "auth",
-        "cordon",
-        "uncordon",
-        "drain",
-        "taint",
-        "certificate",
-        "config",
-        "completion",
-        "kustomize",
-        "helm",
-        "krew",
-        "plugin",
-    ];
     if !KNOWN_COMMANDS.contains(&command) {
         return Ok(());
     }
@@ -905,9 +938,38 @@ pub(crate) fn make_cli(opts: &GlobalOpts) -> Cli {
     cli
 }
 
+/// `--server` builds an anonymous client against that URL; it
+/// cannot honor kubeconfig/context/token/impersonation/TLS flags.
+/// Refuse the combination instead of silently dropping the auth
+/// the user asked for (wrong identity, or unauthenticated).
+pub(crate) fn validate_server_combo(opts: &GlobalOpts) -> Result<()> {
+    if opts.server.is_some()
+        && (opts.context.is_some()
+            || opts.kubeconfig.is_some()
+            || opts.cluster.is_some()
+            || opts.user.is_some()
+            || opts.impersonate.is_some()
+            || !opts.impersonate_groups.is_empty()
+            || opts.token.is_some()
+            || opts.insecure)
+    {
+        bail!(
+            "error: --server cannot be combined with --context/--kubeconfig/--cluster/--user/--as/--as-group/--token/--insecure-skip-tls-verify (auth would be dropped)"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
+    validate_server_combo(opts)?;
     if let Some(server) = &opts.server {
-        return KubeClient::from_url(server, opts.namespace.as_deref().unwrap_or("default"));
+        return KubeClient::from_url(
+            server,
+            opts.namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default"),
+        );
     }
     KubeClient::connect(&make_cli(opts)).await
 }
@@ -922,5 +984,60 @@ mod tests {
         assert!(parse_bool("--x", Some("banana")).is_err());
         let o = parse_args_for("", &["-n".into(), "prod".into(), "pods".into()]).unwrap();
         assert_eq!(o.namespace.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn empty_identity_values_and_server_combo_rejected() {
+        for args in [
+            vec!["pods", "--context", ""],
+            vec!["pods", "-n", ""],
+            vec!["pods", "--token", ""],
+            vec!["pods", "--kubeconfig", ""],
+            vec!["pods", "--as", ""],
+            vec!["pods", "--server", ""],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args_for("get", &args).is_err(), "{args:?}");
+        }
+        // --server + auth flags would silently drop the auth.
+        let o = parse_args_for(
+            "get",
+            &[
+                "pods".into(),
+                "--server".into(),
+                "https://example.com:6443".into(),
+                "--token".into(),
+                "secret".into(),
+            ],
+        )
+        .unwrap();
+        assert!(validate_server_combo(&o).is_err());
+        let o = parse_args_for(
+            "get",
+            &[
+                "pods".into(),
+                "--server".into(),
+                "https://example.com:6443".into(),
+                "-n".into(),
+                "prod".into(),
+            ],
+        )
+        .unwrap();
+        assert!(validate_server_combo(&o).is_ok());
+        // Helm rollback/test ignore --dry-run in their
+        // implementations; reject rather than mutate.
+        for sub in ["rollback", "test"] {
+            assert!(
+                parse_args_for("helm", &[sub.into(), "rel".into(), "--dry-run".into()]).is_err(),
+                "{sub}"
+            );
+        }
+        assert!(
+            parse_args_for(
+                "helm",
+                &["uninstall".into(), "rel".into(), "--dry-run".into()]
+            )
+            .is_ok()
+        );
     }
 }

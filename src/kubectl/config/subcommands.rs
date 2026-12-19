@@ -23,11 +23,16 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
                     || [
                         "token",
                         "password",
+                        "passwd",
                         "secret",
                         "privatekey",
                         "apikey",
                         "clientkeydata",
                         "clientcertificatedata",
+                        "credential",
+                        "authorization",
+                        "bearer",
+                        "keydata",
                     ]
                     .iter()
                     .any(|needle| norm.contains(needle))
@@ -36,6 +41,10 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
                 } else if matches!(k.as_str(), "server" | "proxy-url")
                     && let Some(url) = v.as_str()
                 {
+                    // Strip query/fragment first: they can carry a
+                    // signed token, and strip_url_userinfo keeps a
+                    // query that has no preceding path.
+                    let url = url.split(['?', '#']).next().unwrap_or(url);
                     *v = Value::String(crate::util::strip_url_userinfo(url));
                 } else {
                     redact_kubeconfig(v);
@@ -47,14 +56,17 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
     }
 }
 
-#[allow(unused_variables)]
+/// Only `--raw` disables redaction; `--flatten`/`--minify` do not.
+pub(crate) fn config_view_redacts(opts: &GlobalOpts) -> bool {
+    !opts.has("--raw")
+}
+
 pub(crate) fn config_cmd_view(
     opts: &GlobalOpts,
     config: &mut Value,
-    save_path: &str,
-    path: &str,
+    _save_path: &str,
+    _path: &str,
 ) -> Result<()> {
-    let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let mut view = config.clone();
     if opts.has("--minify") {
         let current = view
@@ -110,10 +122,11 @@ pub(crate) fn config_cmd_view(
         // Relative cert paths resolve against the kubeconfig's
         // directory, not the process cwd. An unreadable file keeps
         // its path entry instead of silently vanishing.
-        let dirs: Vec<std::path::PathBuf> = kubeconfig_paths(opts)
-            .iter()
-            .filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()))
-            .collect();
+        let dirs: Vec<std::path::PathBuf> =
+            crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
+                .iter()
+                .filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()))
+                .collect();
         fn flatten(value: &mut Value, dirs: &[std::path::PathBuf]) {
             match value {
                 Value::Object(map) => {
@@ -149,7 +162,11 @@ pub(crate) fn config_cmd_view(
         }
         flatten(&mut view, &dirs);
     }
-    if !opts.has("--raw") && !opts.has("--flatten") {
+    // --flatten alone is not --raw: kubectl still redacts secrets
+    // (flattened cert/key data becomes DATA+OMITTED/REDACTED).
+    // Treating flatten as raw printed tokens and private keys to
+    // anyone capturing `config view --flatten` output.
+    if config_view_redacts(opts) {
         redact_kubeconfig(&mut view);
     }
     match opts.output.as_deref() {
@@ -167,14 +184,12 @@ pub(crate) fn config_cmd_view(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) fn config_cmd_get_contexts(
     opts: &GlobalOpts,
     config: &mut Value,
-    save_path: &str,
-    path: &str,
+    _save_path: &str,
+    _path: &str,
 ) -> Result<()> {
-    let save_config = |config: &Value| save_kubeconfig(save_path, config);
     if let Some(name) = opts.rest.get(1) {
         if opts.rest.len() > 2 {
             bail!("error: unexpected argument \"{}\"", opts.rest[2]);
@@ -189,7 +204,10 @@ pub(crate) fn config_cmd_get_contexts(
     if opts.output.as_deref() == Some("name") {
         if let Some(ctxs) = config.get("contexts").and_then(|v| v.as_array()) {
             for c in ctxs {
-                println!("{}", c.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                println!(
+                    "{}",
+                    crate::ui::clean_text(c.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+                );
             }
         }
     } else {
@@ -260,12 +278,11 @@ pub(crate) fn ensure_entry_object<'a>(
     Ok(value)
 }
 
-#[allow(unused_variables)]
 pub(crate) fn config_cmd_set_context(
     opts: &GlobalOpts,
     config: &mut Value,
     save_path: &str,
-    path: &str,
+    _path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = if opts.has("--current") {
@@ -330,12 +347,11 @@ pub(crate) fn config_cmd_set_context(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) fn config_cmd_set_cluster(
     opts: &GlobalOpts,
     config: &mut Value,
     save_path: &str,
-    path: &str,
+    _path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = opts.rest.get(1).cloned().unwrap_or_default();
@@ -389,12 +405,11 @@ pub(crate) fn config_cmd_set_cluster(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) fn config_cmd_set_credentials(
     opts: &GlobalOpts,
     config: &mut Value,
     save_path: &str,
-    path: &str,
+    _path: &str,
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = opts.rest.get(1).cloned().unwrap_or_default();
@@ -473,5 +488,34 @@ mod redact_tests {
         }
         assert!(text.contains("https://host:6443/k8s"), "{text}");
         assert!(text.contains("DATA+OMITTED"), "{text}");
+    }
+
+    #[test]
+    fn flatten_without_raw_still_redacts() {
+        // Regression: --flatten used to skip redaction entirely,
+        // printing tokens/private keys like --raw.
+        let opts = |rest: &[&str]| GlobalOpts {
+            rest: rest.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(config_view_redacts(&opts(&["view", "--flatten"])));
+        assert!(config_view_redacts(&opts(&["view", "--minify"])));
+        assert!(!config_view_redacts(&opts(&["view", "--flatten", "--raw"])));
+        // Query-string credentials and generic credential fields.
+        let mut view = json!({
+            "clusters": [{"name": "c", "cluster": {
+                "server": "https://host:6443?token=querysecret",
+                "proxy-url": "http://proxy:3128#fragsecret"
+            }}],
+            "users": [{"name": "u", "user": {
+                "authorization": "Bearer abc", "credential": "c1",
+                "key-data": "kdata"
+            }}]
+        });
+        redact_kubeconfig(&mut view);
+        let text = view.to_string();
+        for leaked in ["querysecret", "fragsecret", "Bearer abc", "\"c1\"", "kdata"] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
     }
 }

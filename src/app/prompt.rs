@@ -5,7 +5,13 @@ use super::*;
 
 impl App {
     pub(crate) fn on_key_prompt(&mut self, key: KeyEvent) -> Action {
-        let Mode::Prompt { input, kind, .. } = &mut self.mode else {
+        let Mode::Prompt {
+            input,
+            kind,
+            target,
+            ..
+        } = &mut self.mode
+        else {
             return Action::None;
         };
         match key.code {
@@ -13,7 +19,14 @@ impl App {
             KeyCode::Enter => {
                 let input = input.clone();
                 let kind = *kind;
+                let target = target.clone();
                 self.mode = Mode::Table;
+                if let Some(target) = target
+                    && self.target_key().as_deref() != Some(target.as_str())
+                {
+                    self.status = "cancelled: selection changed".into();
+                    return Action::None;
+                }
                 return match kind {
                     PromptKind::Benchmark => Action::Benchmark(input),
                     PromptKind::SetImage => {
@@ -40,7 +53,9 @@ impl App {
             KeyCode::Backspace => {
                 input.pop();
             }
-            KeyCode::Char(c) => input.push(c),
+            KeyCode::Char(c) if input.len() < 4096 => {
+                input.push(c);
+            }
             _ => {}
         }
         Action::None
@@ -48,9 +63,14 @@ impl App {
 
     pub(crate) fn match_plugin_or_hotkey(&mut self, key: KeyEvent) -> Option<Action> {
         let pressed = key_name(key);
+        // An empty shortcut (missing shortCut in config) must not
+        // match every non-char key (arrows/Enter/Esc).
+        if pressed.is_empty() {
+            return None;
+        }
         if let Some(view) = self.custom_view().cloned() {
             for (jump_key, target) in &view.jumps {
-                if jump_key.eq_ignore_ascii_case(&pressed) {
+                if !jump_key.is_empty() && jump_key.eq_ignore_ascii_case(&pressed) {
                     let name = self
                         .target_obj()
                         .as_ref()
@@ -65,7 +85,8 @@ impl App {
             }
         }
         for (idx, plugin) in self.plugins.iter().enumerate() {
-            if plugin.shortcut.eq_ignore_ascii_case(&pressed)
+            if !plugin.shortcut.is_empty()
+                && plugin.shortcut.eq_ignore_ascii_case(&pressed)
                 && (plugin.scopes.is_empty()
                     || plugin.scopes.iter().any(|s| {
                         s == &self.def.gvr.resource
@@ -77,6 +98,12 @@ impl App {
                     self.mode = Mode::ConfirmPlugin {
                         label: format!("run plugin {}?", plugin.name),
                         idx,
+                        target: self.target_key().unwrap_or_default(),
+                        plugin: (
+                            plugin.name.clone(),
+                            plugin.command.clone(),
+                            plugin.args.clone(),
+                        ),
                     };
                     return Some(Action::None);
                 }
@@ -84,7 +111,7 @@ impl App {
             }
         }
         for hotkey in self.hotkeys.clone() {
-            if hotkey.key.eq_ignore_ascii_case(&pressed) {
+            if !hotkey.key.is_empty() && hotkey.key.eq_ignore_ascii_case(&pressed) {
                 return Some(self.goto_command(&hotkey.command));
             }
         }
@@ -106,6 +133,9 @@ impl App {
                 self.command_history_idx = None;
                 if !input.trim().is_empty() && self.command_history.last() != Some(&input) {
                     self.command_history.push(input.clone());
+                    if self.command_history.len() > 100 {
+                        self.command_history.remove(0);
+                    }
                 }
                 return self.goto_command(&input);
             }
@@ -179,9 +209,14 @@ impl App {
             KeyCode::Backspace => {
                 input.pop();
                 self.filter = input.clone();
+                self.error = crate::resource::validate_filter(input).err();
+                self.selected = 0;
                 self.clamp_selection();
             }
             KeyCode::Char(c) => {
+                if input.len() >= 4096 {
+                    return Action::None;
+                }
                 input.push(c);
                 self.filter = input.clone();
                 self.error = crate::resource::validate_filter(input).err();
@@ -271,11 +306,7 @@ impl App {
             } = &mut self.mode
             {
                 *managed = !*managed;
-                let obj = if *managed {
-                    (**source).clone()
-                } else {
-                    clean_for_display(source)
-                };
+                let obj = display_obj(source, self.readonly, *managed);
                 let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();
                 self.status = if *managed {
@@ -309,7 +340,7 @@ impl App {
                 let obj = if *decoded {
                     decode_secret_data(source)
                 } else {
-                    clean_for_display(source)
+                    display_obj(source, self.readonly, false)
                 };
                 let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();
@@ -346,8 +377,17 @@ impl App {
     pub(crate) fn on_key_confirm(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
+                let target = match &self.mode {
+                    Mode::ConfirmDelete { target } => target.clone(),
+                    _ => String::new(),
+                };
                 self.mode = Mode::Table;
-                Action::DeleteSelected
+                if self.selected_obj().map(object_key).as_deref() != Some(target.as_str()) {
+                    self.status = "cancelled: selection changed".into();
+                    Action::None
+                } else {
+                    Action::DeleteSelected
+                }
             }
             _ => {
                 self.mode = Mode::Table;
@@ -358,14 +398,43 @@ impl App {
     }
 
     pub(crate) fn on_key_scale(&mut self, key: KeyEvent) -> Action {
-        let Mode::Scale { input, .. } = &mut self.mode else {
+        let Mode::Scale { input, target, .. } = &mut self.mode else {
             return Action::None;
         };
         match key.code {
-            KeyCode::Esc => self.mode = Mode::Table,
+            KeyCode::Esc => {
+                self.mode = Mode::Table;
+                // Drop the :workloads scale context so a later
+                // scale cannot land on this workload by mistake.
+                if self
+                    .synthetic_context
+                    .as_ref()
+                    .is_some_and(|c| c.get("workload").is_some())
+                {
+                    self.synthetic_context = None;
+                }
+            }
             KeyCode::Enter => {
                 let parsed: Result<i64, _> = input.parse();
+                let target = target.clone();
                 self.mode = Mode::Table;
+                let current = match self.workload_target() {
+                    Some((resource, namespace, name)) => {
+                        Some(format!("workload:{resource}/{namespace}/{name}"))
+                    }
+                    None => self.target_key(),
+                };
+                if target.is_some() && target != current {
+                    self.status = "cancelled: selection changed".into();
+                    if self
+                        .synthetic_context
+                        .as_ref()
+                        .is_some_and(|c| c.get("workload").is_some())
+                    {
+                        self.synthetic_context = None;
+                    }
+                    return Action::None;
+                }
                 match parsed {
                     Ok(n) if n >= 0 => return Action::ScaleSelected(n),
                     _ => self.status = "scale: enter a non-negative number".into(),

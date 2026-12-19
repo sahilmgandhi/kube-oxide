@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn random_suffix() -> String {
+pub(crate) fn random_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut buf = [0u8; 8];
     let filled = std::fs::File::open("/dev/urandom")
@@ -56,6 +56,16 @@ impl Drop for TempDir {
 /// Create a fresh 0o700 directory under the system temp dir with an
 /// unpredictable name. Fails rather than reusing an existing path.
 pub fn private_temp_dir(prefix: &str) -> Result<TempDir> {
+    // The prefix becomes one path component under the temp dir;
+    // a separator in it would create the "private" dir elsewhere.
+    if prefix.is_empty()
+        || !prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || prefix.starts_with('.')
+    {
+        bail!("error: invalid temp dir prefix {prefix:?}");
+    }
     for _ in 0..16 {
         let path = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
@@ -90,7 +100,13 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(contents)?;
+    if let Err(e) = file.write_all(contents) {
+        // Never leave a partial (possibly credential-bearing)
+        // file behind on a failed write.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e).context(format!("writing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -126,10 +142,21 @@ pub fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
                         let _ = file.sync_all();
                     }
                 }
-                return std::fs::rename(&tmp, path).map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    anyhow::Error::new(e).context(format!("replacing {}", path.display()))
-                });
+                return std::fs::rename(&tmp, path)
+                    .map(|()| {
+                        // fsync the parent so the rename itself
+                        // survives a crash.
+                        #[cfg(unix)]
+                        if let Some(dir) = parent
+                            && let Ok(dir_file) = std::fs::File::open(dir)
+                        {
+                            let _ = dir_file.sync_all();
+                        }
+                    })
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp);
+                        anyhow::Error::new(e).context(format!("replacing {}", path.display()))
+                    });
             }
             Err(e)
                 if e.root_cause()
@@ -149,6 +176,9 @@ pub fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
 /// names from files/archives). Lexical only: a pre-existing symlink
 /// inside `base` is the caller's responsibility.
 pub fn join_contained(base: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.contains('\0') {
+        bail!("error: unsafe path {rel:?}");
+    }
     let rel_path = Path::new(rel);
     let mut out = base.to_path_buf();
     let mut any = false;
@@ -168,6 +198,121 @@ pub fn join_contained(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn nofollow_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0o400000
+    }
+}
+
+/// Open `path` for writing (create/truncate), refusing to follow
+/// a symlink at the final component. A pre-planted symlink where
+/// a chart archive or rendered manifest is about to be written
+/// must not redirect the write at an arbitrary file.
+pub fn create_file_no_follow(path: &Path) -> Result<std::fs::File> {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        bail!(
+            "error: refusing to write through symlink {}",
+            path.display()
+        );
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nofollow_flag());
+    }
+    options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Create `rel` as a directory under `base`, refusing symlinked
+/// components below `base` (a pre-planted `base/<chart>` symlink
+/// must not redirect rendered output outside `base`). `base`
+/// itself is user-chosen and may be a symlink; it is created if
+/// missing.
+pub fn ensure_contained_dir(base: &Path, rel: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
+    let mut out = base.to_path_buf();
+    let mut any = false;
+    for component in Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                any = true;
+                match std::fs::symlink_metadata(&out) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            bail!("error: refusing to write through {}", out.display());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&out) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                if std::fs::symlink_metadata(&out)
+                                    .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                                    .unwrap_or(true)
+                                {
+                                    bail!("error: refusing to write through {}", out.display());
+                                }
+                            }
+                            Err(e) => {
+                                return Err(e).context(format!("creating {}", out.display()));
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e).context(format!("checking {}", out.display())),
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => bail!("error: unsafe path {rel:?}"),
+        }
+    }
+    if !any {
+        bail!("error: unsafe path {rel:?}");
+    }
+    Ok(out)
+}
+
+/// Write `contents` to `rel` under `base`: lexical containment,
+/// no symlinked directory components below `base`, and no
+/// symlink at the final file. Returns the written path.
+pub fn write_contained(base: &Path, rel: &str, contents: &[u8]) -> Result<PathBuf> {
+    if rel.contains('\0') {
+        bail!("error: unsafe path {rel:?}");
+    }
+    let rel_path = Path::new(rel);
+    let file_name = rel_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("error: unsafe path {rel:?}"))?;
+    let parent_rel = rel_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir = if parent_rel.is_empty() || parent_rel == "." {
+        std::fs::create_dir_all(base).with_context(|| format!("creating {}", base.display()))?;
+        base.to_path_buf()
+    } else {
+        ensure_contained_dir(base, &parent_rel)?
+    };
+    let out = dir.join(file_name);
+    let mut file = create_file_no_follow(&out)?;
+    file.write_all(contents)
+        .with_context(|| format!("writing {}", out.display()))?;
+    Ok(out)
+}
+
 /// Ensure `path` is a private (0o700) directory we can write to:
 /// create it 0o700 if missing; if it already exists, refuse symlinks
 /// and tighten permissions. A directory pre-created by another user
@@ -178,13 +323,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 bail!("error: {} is not a directory", path.display());
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                    .with_context(|| format!("securing {}", path.display()))?;
-            }
-            Ok(())
+            secure_dir(path)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = std::fs::DirBuilder::new();
@@ -197,16 +336,79 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
             builder
                 .create(path)
                 .with_context(|| format!("creating {}", path.display()))?;
-            // recursive(true) may have raced another creator; re-check.
-            if std::fs::symlink_metadata(path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-            {
-                bail!("error: {} is not a directory", path.display());
-            }
-            Ok(())
+            // recursive(true) may have raced another creator (or a
+            // planted symlink); verify + tighten through an
+            // O_NOFOLLOW fd rather than trusting the path again.
+            secure_dir(path)
         }
         Err(e) => Err(e).context("checking private dir"),
+    }
+}
+
+/// Tighten `path` to 0o700, refusing symlinks. On Linux/macOS the
+/// chmod goes through an O_NOFOLLOW directory fd, so swapping the
+/// path for a symlink between the check and the chmod cannot
+/// redirect it at another directory.
+fn secure_dir(path: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        let open_dir = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW)
+                .open(path)
+        };
+        let dir = match open_dir() {
+            Ok(dir) => dir,
+            // An owned but unreadable (0o000) dir cannot be opened
+            // to fchmod it; chmod by path (after re-checking it is
+            // not a symlink) and retry through the fd.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if std::fs::symlink_metadata(path)
+                    .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                    .unwrap_or(true)
+                {
+                    bail!("error: {} is not a directory", path.display());
+                }
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("securing {}", path.display()))?;
+                open_dir().with_context(|| format!("securing {}", path.display()))?
+            }
+            Err(e) => {
+                return Err(e).context(format!("securing {}", path.display()));
+            }
+        };
+        if !dir.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            bail!("error: {} is not a directory", path.display());
+        }
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+    ))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            bail!("error: {} is not a directory", path.display());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing {}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -226,7 +428,9 @@ pub fn safe_file_stem(name: &str) -> String {
     if cleaned.is_empty() || cleaned == ".." {
         "object".to_string()
     } else {
-        cleaned.to_string()
+        // Cap the component length so an untrusted long name
+        // cannot fail (or overflow) filename limits downstream.
+        cleaned.chars().take(128).collect()
     }
 }
 
@@ -314,5 +518,71 @@ mod tests {
         assert_eq!(safe_file_stem("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe_file_stem(".."), "object");
         assert_eq!(safe_file_stem("web-1"), "web-1");
+        assert_eq!(safe_file_stem(&"a".repeat(500)).len(), 128);
+    }
+
+    #[test]
+    fn private_temp_dir_rejects_traversal_prefix() {
+        assert!(private_temp_dir("../evil").is_err());
+        assert!(private_temp_dir("a/b").is_err());
+        assert!(private_temp_dir("").is_err());
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_symlink_and_tightens() {
+        let base = private_temp_dir("kube-oxide-test").unwrap();
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let link = base.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(ensure_private_dir(&link).is_err());
+            // The symlink target must not have been chmodded.
+            let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+            ensure_private_dir(&real).unwrap();
+            let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // Nested creation ends up private too.
+            let nested = base.path().join("a/b/c");
+            ensure_private_dir(&nested).unwrap();
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn write_contained_refuses_symlink_escape() {
+        let base = private_temp_dir("kube-oxide-test").unwrap();
+        let out = base.path().join("out");
+        let victim = base.path().join("victim");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("cm.yaml"), b"original").unwrap();
+        // Normal contained write works, creating parents.
+        let written = write_contained(&out, "chart/templates/cm.yaml", b"rendered").unwrap();
+        assert_eq!(std::fs::read(&written).unwrap(), b"rendered");
+        // Traversal is refused lexically.
+        assert!(write_contained(&out, "../victim/cm.yaml", b"x").is_err());
+        #[cfg(unix)]
+        {
+            // Pre-planted symlinked chart dir must not redirect.
+            std::os::unix::fs::symlink(&victim, out.join("evil")).unwrap();
+            assert!(write_contained(&out, "evil/cm.yaml", b"pwned").is_err());
+            assert_eq!(std::fs::read(victim.join("cm.yaml")).unwrap(), b"original");
+            // Pre-planted symlinked final file must not redirect.
+            std::os::unix::fs::symlink(
+                victim.join("cm.yaml"),
+                out.join("chart/templates/link.yaml"),
+            )
+            .unwrap();
+            assert!(write_contained(&out, "chart/templates/link.yaml", b"pwned").is_err());
+            assert_eq!(std::fs::read(victim.join("cm.yaml")).unwrap(), b"original");
+            // create_file_no_follow refuses a symlinked archive path.
+            assert!(create_file_no_follow(&out.join("chart/templates/link.yaml")).is_err());
+        }
     }
 }

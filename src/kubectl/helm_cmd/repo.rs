@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Repository URL safe to display: scheme, host, and path, with
+/// any userinfo, query, or fragment stripped. Repo URLs are
+/// commonly stored with embedded credentials
+/// (`https://user:token@host/charts`); `helm repo list` output
+/// ends up in terminal scrollback and CI logs.
+pub(crate) fn display_repo_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<url>".to_string();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    format!("{scheme}://{host}{path}")
+}
+
+/// Read a config/cache text file with a size cap: these files
+/// live in user-writable dirs and may be planted, symlinked, or
+/// simply huge; never read one whole without bound.
+pub(crate) fn read_text_capped(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 pub(crate) fn helm_config_dir() -> std::path::PathBuf {
     if let Ok(dir) = std::env::var("HELM_CONFIG_HOME") {
         return std::path::PathBuf::from(dir);
@@ -49,8 +87,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
     let dir = helm_config_dir();
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("repositories.yaml");
-    let mut repos: crate::types::HelmRepositoriesFile = std::fs::read_to_string(&file)
-        .ok()
+    let mut repos: crate::types::HelmRepositoriesFile = read_text_capped(&file, 16 * 1024 * 1024)
         .and_then(|t| crate::yaml::from_str(&t).ok())
         .unwrap_or_else(crate::types::HelmRepositoriesFile::fresh);
     match sub.as_str() {
@@ -112,7 +149,7 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
                 .map(|r| {
                     vec![
                         r.name.clone().unwrap_or_default(),
-                        r.url.clone().unwrap_or_default(),
+                        display_repo_url(r.url.as_deref().unwrap_or_default()),
                     ]
                 })
                 .collect();
@@ -256,7 +293,7 @@ pub(crate) async fn helm_rollback_release(
     rolled.version = Some(revision + 1);
     rolled.set_status("deployed");
     rolled.set_info_description(format!("Rollback to {target}"));
-    rolled.set_last_deployed(chrono_now());
+    rolled.set_last_deployed(crate::util::now_rfc3339());
     helm_store_release(client, &rolled).await?;
     if !no_hooks {
         helm_run_stored_hooks(client, &rolled, "post-rollback", namespace, hook_timeout).await?;
@@ -309,7 +346,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
             let Some(repo) = name.strip_suffix("-index.yaml") else {
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            let Some(text) = read_text_capped(&entry.path(), 64 * 1024 * 1024) else {
                 continue;
             };
             let Ok(index) = crate::yaml::from_str::<crate::types::HelmIndex>(&text) else {
@@ -363,4 +400,21 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         false,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_repo_url_strips_credentials() {
+        assert_eq!(
+            display_repo_url("https://user:token@charts.example.com/stable?sig=abc#x"),
+            "https://charts.example.com/stable"
+        );
+        assert_eq!(
+            display_repo_url("https://charts.example.com/stable"),
+            "https://charts.example.com/stable"
+        );
+    }
 }

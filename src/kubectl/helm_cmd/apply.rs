@@ -29,12 +29,13 @@ pub(crate) async fn helm_load_chart_ref(
         && valid_name(chart_name)
     {
         let cache = helm_cache_dir();
-        let index_text = tokio::fs::read_to_string(cache.join(format!("{repo}-index.yaml")))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
-            })?;
-        let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)?;
+        let index_text =
+            read_text_capped(&cache.join(format!("{repo}-index.yaml")), 64 * 1024 * 1024)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Error: repo \"{repo}\" not found; run helm repo add/update")
+                })?;
+        let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)
+            .map_err(|_| anyhow::anyhow!("Error: repo \"{repo}\" index is invalid YAML"))?;
         let entry = index
             .entries
             .get(chart_name)
@@ -49,9 +50,11 @@ pub(crate) async fn helm_load_chart_ref(
             url.to_string()
         } else {
             // relative to repo URL from repositories.yaml
-            let repos_text = tokio::fs::read_to_string(helm_config_dir().join("repositories.yaml"))
-                .await
-                .unwrap_or_default();
+            let repos_text = read_text_capped(
+                &helm_config_dir().join("repositories.yaml"),
+                16 * 1024 * 1024,
+            )
+            .unwrap_or_default();
             let repos: crate::types::HelmRepositoriesFile =
                 crate::yaml::from_str(&repos_text).unwrap_or_default();
             let base = repos
@@ -113,11 +116,11 @@ pub(crate) async fn helm_load_chart_ref(
 }
 
 pub(crate) fn context_namespace(opts: &GlobalOpts) -> Option<String> {
-    let path = kubeconfig_paths(opts)
+    let path = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
         .into_iter()
         .next()
         .unwrap_or_default();
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_text_capped(std::path::Path::new(&path), 16 * 1024 * 1024)?;
     let config: crate::types::Kubeconfig = crate::yaml::from_str(&text).ok()?;
     let current = opts.context.clone().or(config.current_context)?;
     config

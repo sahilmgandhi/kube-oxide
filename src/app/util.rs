@@ -3,13 +3,57 @@
 
 use super::*;
 
+/// Minimal JSONPath for views.yaml columns: `.a.b`, `.a[0].b`,
+/// `.a['key']`.
+pub fn jsonpath_cell(obj: &Value, expr: &str) -> String {
+    let mut cur = obj;
+    let mut rest = expr.trim().trim_start_matches('$');
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('.') {
+            let end = r.find(['.', '[']).unwrap_or(r.len());
+            let key = &r[..end];
+            if key.is_empty() {
+                return String::new();
+            }
+            match cur.get(key) {
+                Some(v) => cur = v,
+                None => return String::new(),
+            }
+            rest = &r[end..];
+        } else if let Some(r) = rest.strip_prefix('[') {
+            let Some(end) = r.find(']') else {
+                return String::new();
+            };
+            let inner = r[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+            match inner.parse::<usize>() {
+                Ok(i) => match cur.get(i) {
+                    Some(v) => cur = v,
+                    None => return String::new(),
+                },
+                Err(_) => match cur.get(inner) {
+                    Some(v) => cur = v,
+                    None => return String::new(),
+                },
+            }
+            rest = &r[end + 1..];
+        } else {
+            return String::new();
+        }
+    }
+    match cur {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 /// Decode base64 `data:` values (secrets) for display.
 pub fn decode_secret_data(obj: &Value) -> Value {
     let mut out = clean_for_display(obj);
     if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
         for (_, value) in data.iter_mut() {
             if let Some(encoded) = value.as_str()
-                && let Some(decoded) = base64_decode(encoded)
+                && let Some(decoded) = crate::util::base64_decode(encoded)
             {
                 *value = Value::String(String::from_utf8_lossy(&decoded).into_owned());
             }
@@ -18,19 +62,31 @@ pub fn decode_secret_data(obj: &Value) -> Value {
     out
 }
 
-pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    crate::util::base64_decode(input)
-}
-
 /// k9s shortcut name for a key event: "Shift-L", "Ctrl-X", or the char.
 pub fn key_name(key: KeyEvent) -> String {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
+        KeyCode::Char(c) if ctrl && alt => {
+            format!("Ctrl-Alt-{}", c.to_ascii_uppercase())
+        }
         KeyCode::Char(c) if ctrl => format!("Ctrl-{}", c.to_ascii_uppercase()),
+        KeyCode::Char(c) if alt => format!("Alt-{}", c.to_ascii_uppercase()),
         KeyCode::Char(c) if c.is_ascii_uppercase() => format!("Shift-{c}"),
         KeyCode::Char(c) => c.to_string(),
         _ => String::new(),
     }
+}
+
+/// `name` + `suffix` truncated to the 63-char DNS label limit
+/// for generated Job names (cronjob trigger / job rerun).
+pub fn suffixed_name(name: &str, suffix: &str) -> String {
+    let max_base = 63usize.saturating_sub(suffix.len());
+    let mut base: String = name.chars().take(max_base).collect();
+    while base.ends_with(['-', '.']) {
+        base.pop();
+    }
+    format!("{base}{suffix}")
 }
 
 pub fn object_key(obj: &Value) -> String {
@@ -40,13 +96,11 @@ pub fn object_key(obj: &Value) -> String {
     format!("{}/{}", obj_namespace(obj), obj_name(obj))
 }
 
-/// Parse a k8s-ish quantity for sorting: 250m, 0.5, 10Gi, 128Mi, 50%.
-pub(crate) fn parse_quantity(s: &str) -> Option<f64> {
-    crate::util::parse_quantity(s)
-}
-
 pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (parse_quantity(a), parse_quantity(b)) {
+    match (
+        crate::util::parse_quantity(a),
+        crate::util::parse_quantity(b),
+    ) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
         _ => a.cmp(b),
     }
@@ -61,15 +115,24 @@ pub fn clean_for_display(obj: &Value) -> Value {
     obj
 }
 
-/// A kubectl-describe-flavored summary; shared core in
-/// `crate::describe` (#88), also used by kubectl/agent describe.
-pub fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    crate::describe::describe_lines(def, obj)
+/// YAML display object honoring read-only secret redaction:
+/// base64 `data:` in the YAML view (or via `m` managedFields /
+/// `Y` copy) must not bypass the read-only secret-decode gate.
+pub fn display_obj(obj: &Value, readonly: bool, managed: bool) -> Value {
+    let mut out = if managed {
+        obj.clone()
+    } else {
+        clean_for_display(obj)
+    };
+    if readonly {
+        crate::agent::redact_secrets(&mut out);
+    }
+    out
 }
 
 pub fn help_lines() -> Vec<String> {
     [
-        "k9s-oxide key bindings (k9s-compatible subset; see PARITY.md)",
+        "k9s-oxide key bindings (k9s-compatible subset)",
         "",
         "  :              command mode (e.g. :po, :deploy, :ns, :ctx, :quit)",
         "  /              filter (substring, or label=value, or -l label=value)",
@@ -109,14 +172,6 @@ pub fn help_lines() -> Vec<String> {
     .iter()
     .map(|l| l.to_string())
     .collect()
-}
-
-/// Per-kind describe sections; shared core in `crate::describe` (#88).
-/// Kept as the app-level entry point (tests + future views); the
-/// describe view itself goes through `describe_lines`.
-#[allow(dead_code)]
-pub fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    crate::describe::describe_sections(def, obj)
 }
 
 /// Popeye-style lint checks over a set of objects. Returns issue lines.
@@ -228,15 +283,31 @@ pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
 /// Parse "Shift-L", "Ctrl-X", or a single char into a key event.
 pub fn parse_key_name(name: &str) -> Option<KeyEvent> {
     use crossterm::event::{KeyEventKind, KeyEventState};
-    let (code, modifiers) = if let Some(rest) = name.strip_prefix("Ctrl-") {
+    // Prefixes are case-insensitive (`ctrl-x` in config), and the
+    // remainder must be exactly one char: `Ctrl-Delete` must not
+    // silently truncate to Ctrl-D (delete).
+    let lower = name.to_ascii_lowercase();
+    let single = |rest: &str| -> Option<char> {
+        let mut chars = rest.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    };
+    let (code, modifiers) = if let Some(rest) = lower.strip_prefix("ctrl-") {
         (
-            KeyCode::Char(rest.chars().next()?.to_ascii_lowercase()),
+            KeyCode::Char(single(rest)?.to_ascii_lowercase()),
             KeyModifiers::CONTROL,
         )
-    } else if let Some(rest) = name.strip_prefix("Shift-") {
+    } else if let Some(rest) = lower.strip_prefix("shift-") {
         (
-            KeyCode::Char(rest.chars().next()?.to_ascii_uppercase()),
+            KeyCode::Char(single(rest)?.to_ascii_uppercase()),
             KeyModifiers::SHIFT,
+        )
+    } else if let Some(rest) = lower.strip_prefix("alt-") {
+        (
+            KeyCode::Char(single(rest)?.to_ascii_lowercase()),
+            KeyModifiers::ALT,
         )
     } else if name.chars().count() == 1 {
         (KeyCode::Char(name.chars().next()?), KeyModifiers::NONE)

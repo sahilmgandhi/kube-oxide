@@ -1265,7 +1265,6 @@ macro_rules! helm_chart_args {
         // flags are not acted on yet, and config/krew bodies still
         // read rest (see #84 report), hence dead_code allowance.
         #[allow(dead_code)]
-        #[allow(dead_code)]
         #[derive(Parser, Debug, Clone, Default)]
         #[command(name = $cmd, disable_help_flag = true)]
         pub struct $name {

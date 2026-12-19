@@ -21,6 +21,11 @@ pub(crate) fn readonly_blocked(action: &Action) -> Option<&'static str> {
         Action::NodeShell => "node shell",
         Action::Benchmark(_) => "benchmark",
         Action::HelmRollback => "helm rollback",
+        // Local exec (trivy/grype) on a cluster-controlled image,
+        // and Helm values decoded from a release Secret: both are
+        // outside read-only's no-exec/no-secret-reveal contract.
+        Action::ScanImage => "image scan",
+        Action::HelmValues => "helm values (secret-derived)",
         Action::EditSelected => "edit",
         Action::ScaleSelected(_) => "scale",
         Action::WorkloadRestart { .. } => "restart",
@@ -125,6 +130,7 @@ pub(crate) async fn handle_action(
                 items,
                 selected: 0,
                 purpose: crate::app::PickerPurpose::Namespace,
+                target: None,
             };
             Ok(false)
         }
@@ -260,7 +266,8 @@ pub(crate) async fn action_delete_selected(app: &mut App, runtime: &mut Runtime)
         let ns = obj_namespace(&obj).to_string();
         let name = obj_name(&obj).to_string();
         if runtime.demo {
-            app.rows.retain(|o| obj_name(o) != name);
+            app.rows
+                .retain(|o| !(obj_name(o) == name && obj_namespace(o) == ns));
             app.set_toast(format!("deleted {name} (demo)"));
         } else if let Some(client) = &runtime.client {
             let ns_opt = if app.def.namespaced {
@@ -352,7 +359,12 @@ pub(crate) async fn action_workload_restart(
     } else if let Some(client) = &runtime.client {
         let gvr = match resolve(&resource, &app.user_aliases) {
             Some(Resolved::Resource(def)) => def.gvr,
-            _ => crate::resource::Gvr::new("apps", "v1", "deployments"),
+            // Never fall back to patching a same-named Deployment
+            // when the workload kind does not resolve.
+            _ => {
+                app.error = Some(format!("restart: unknown workload resource {resource}"));
+                return Ok(false);
+            }
         };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -399,7 +411,10 @@ pub(crate) async fn action_scale_selected(
         } else if let Some(client) = &runtime.client {
             let gvr = match resolve(resource, &app.user_aliases) {
                 Some(Resolved::Resource(def)) => def.gvr,
-                _ => crate::resource::Gvr::new("apps", "v1", resource),
+                _ => {
+                    app.error = Some(format!("scale: unknown workload resource {resource}"));
+                    return Ok(false);
+                }
             };
             let patch = serde_json::json!({"spec": {"replicas": replicas}});
             match client.merge_patch(&gvr, Some(&ns), &name, patch).await {
@@ -449,6 +464,8 @@ mod readonly_tests {
             Action::NodeShell,
             Action::Benchmark("http://svc/".into()),
             Action::HelmRollback,
+            Action::ScanImage,
+            Action::HelmValues,
             Action::EditSelected,
             Action::ScaleSelected(2),
             Action::WorkloadRestart {

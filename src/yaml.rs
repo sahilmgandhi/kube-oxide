@@ -9,9 +9,15 @@ fn options(strict_booleans: bool) -> Options {
     o.duplicate_keys = DuplicateKeyPolicy::LastWins;
     o.strict_booleans = strict_booleans;
     let mut b = Budget::default();
-    b.max_nodes = 50_000_000;
-    b.max_events = 100_000_000;
-    b.max_documents = 100_000;
+    // Raised from the library defaults (250k nodes / 1M events /
+    // 1024 docs) for large manifests and values files, but not
+    // unbounded: 50M nodes from a ~100 MB input expands to
+    // gigabytes of Value. Alias/anchor/scalar-byte/depth caps
+    // stay at the library defaults, which bound anchor-expansion
+    // (billion-laughs) inputs.
+    b.max_nodes = 10_000_000;
+    b.max_events = 20_000_000;
+    b.max_documents = 50_000;
     o.budget = Some(b);
     o
 }
@@ -48,5 +54,20 @@ mod tests {
         let docs: Vec<serde_json::Value> =
             super::from_str_multiple(&"a: 1\n---\n".repeat(1030)).unwrap();
         assert_eq!(docs.len(), 1030);
+        // Document-count bomb is capped.
+        assert!(
+            super::from_str_multiple::<serde_json::Value>(&"a: 1\n---\n".repeat(50_001)).is_err()
+        );
+        // Anchor-expansion (billion laughs) stays bounded.
+        let bomb = "a: &a [\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\"]\n\
+                     b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n\
+                     c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n\
+                     d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n\
+                     e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\n\
+                     f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\n\
+                     g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\n\
+                     h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\n\
+                     i: [*h,*h,*h,*h,*h,*h,*h,*h,*h]\n";
+        assert!(super::from_str::<serde_json::Value>(bomb).is_err());
     }
 }

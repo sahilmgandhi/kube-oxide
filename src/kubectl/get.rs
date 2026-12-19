@@ -439,10 +439,10 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
                                 .unwrap_or("0")
                                 .to_string()
                         };
-                        pc_r += crate::client::parse_cpu_millis(&q("/resources/requests/cpu"));
-                        pc_l += crate::client::parse_cpu_millis(&q("/resources/limits/cpu"));
-                        pm_r += crate::client::parse_memory_bytes(&q("/resources/requests/memory"));
-                        pm_l += crate::client::parse_memory_bytes(&q("/resources/limits/memory"));
+                        pc_r += crate::util::parse_cpu_millis(&q("/resources/requests/cpu"));
+                        pc_l += crate::util::parse_cpu_millis(&q("/resources/limits/cpu"));
+                        pm_r += crate::util::parse_memory_bytes(&q("/resources/requests/memory"));
+                        pm_l += crate::util::parse_memory_bytes(&q("/resources/limits/memory"));
                     }
                 }
                 cpu_req += pc_r;
@@ -466,8 +466,8 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
                     .unwrap_or("0")
                     .to_string()
             };
-            let cpu_cap = crate::client::parse_cpu_millis(&alloc("/status/allocatable/cpu"));
-            let mem_cap = crate::client::parse_memory_bytes(&alloc("/status/allocatable/memory"));
+            let cpu_cap = crate::util::parse_cpu_millis(&alloc("/status/allocatable/cpu"));
+            let mem_cap = crate::util::parse_memory_bytes(&alloc("/status/allocatable/memory"));
             let pct = |used: f64, cap: f64| {
                 if cap > 0.0 {
                     format!("{}%", (used / cap * 100.0).round() as i64)
@@ -727,14 +727,14 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
 
 pub(crate) fn top_cpu(text: &str) -> String {
     // kubectl always millicores: 1001m, never unitless 1.0.
-    format!("{}m", crate::client::parse_cpu_millis(text).round() as i64)
+    format!("{}m", crate::util::parse_cpu_millis(text).round() as i64)
 }
 
 pub(crate) fn top_mem(text: &str) -> String {
     // kubectl top: consistent Mi.
     format!(
         "{}Mi",
-        (crate::client::parse_memory_bytes(text) / 1048576.0).round() as i64
+        (crate::util::parse_memory_bytes(text) / 1048576.0).round() as i64
     )
 }
 
@@ -843,15 +843,15 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
                     let (cpu_pct, mem_pct) = match node {
                         Some(node) => (
                             pct(
-                                crate::client::parse_cpu_millis(cpu),
-                                crate::client::parse_cpu_millis(&quantity(
+                                crate::util::parse_cpu_millis(cpu),
+                                crate::util::parse_cpu_millis(&quantity(
                                     node,
                                     "/status/allocatable/cpu",
                                 )),
                             ),
                             pct(
-                                crate::client::parse_memory_bytes(mem),
-                                crate::client::parse_memory_bytes(&quantity(
+                                crate::util::parse_memory_bytes(mem),
+                                crate::util::parse_memory_bytes(&quantity(
                                     node,
                                     "/status/allocatable/memory",
                                 )),
@@ -890,7 +890,18 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
             if matches!(auth, super::typed::AuthCommand::CanI(a) if a.list)
                 && positionals(&opts.rest).len() <= 1 =>
         {
-            let ns = opts.namespace.clone().unwrap_or_else(|| "default".into());
+            // Context namespace, not hardcoded default.
+            let ns = opts
+                .namespace
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if client.default_namespace.is_empty() {
+                        "default".into()
+                    } else {
+                        client.default_namespace.clone()
+                    }
+                });
             let body = json!({
                 "apiVersion": "authorization.k8s.io/v1",
                 "kind": "SelfSubjectRulesReview",
@@ -941,13 +952,25 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
             let verb = opts.rest.get(1).cloned().unwrap_or_default();
             let resource = opts.rest.get(2).cloned().unwrap_or_default();
             let name = opts.rest.get(3).cloned().unwrap_or_default();
+            if verb.is_empty() || resource.is_empty() || opts.rest.len() > 4 {
+                bail!("error: usage: auth can-i VERB RESOURCE [NAME]");
+            }
             let def = resolve_def(&client, &resource).await?;
             let body = json!({
                 "apiVersion": "authorization.k8s.io/v1",
                 "kind": "SelfSubjectAccessReview",
                 "spec": {"resourceAttributes": {
                     "namespace": if def.namespaced && !opts.all_namespaces {
-                        opts.namespace.as_deref().unwrap_or("default")
+                        opts.namespace
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                if client.default_namespace.is_empty() {
+                                    "default"
+                                } else {
+                                    &client.default_namespace
+                                }
+                            })
                     } else { "" },
                     "verb": verb,
                     "group": def.gvr.group,

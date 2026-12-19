@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Shared helpers (#88/#89): one base64, one quantity parser, a
-//! bounded regex cache, and a typed exit-code error so library code
-//! never calls `std::process::exit`.
+//! Shared helpers: one base64, one quantity parser, one
+//! civil-date/RFC3339 formatter, one sha256 hex, one kubeconfig
+//! path resolution, a bounded regex cache, and a typed exit-code
+//! error so library code never calls `std::process::exit`.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -106,11 +107,13 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     ] {
         if let Some(num) = s.strip_suffix(suffix)
             && let Ok(v) = num.parse::<f64>()
+            && v.is_finite()
         {
-            return Some(v * mult);
+            let out = v * mult;
+            return out.is_finite().then_some(out);
         }
     }
-    s.parse::<f64>().ok()
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 pub fn parse_cpu_millis(q: &str) -> f64 {
@@ -119,6 +122,70 @@ pub fn parse_cpu_millis(q: &str) -> f64 {
 
 pub fn parse_memory_bytes(q: &str) -> f64 {
     parse_quantity(q).unwrap_or(0.0)
+}
+
+/// Civil date from days since epoch (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Format unix seconds as RFC3339 UTC, no date crate.
+pub fn rfc3339_utc(secs: i64) -> String {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+pub fn now_rfc3339() -> String {
+    rfc3339_utc(crate::resource::now_unix())
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Kubeconfig file list: explicit flag, else $KUBECONFIG, else
+/// ~/.kube/config. Colon-separated lists split, empties dropped.
+pub fn kubeconfig_paths(explicit: Option<&str>) -> Vec<String> {
+    let raw = match explicit {
+        Some(path) => Some(path.to_string()),
+        None => std::env::var("KUBECONFIG").ok().filter(|e| !e.is_empty()),
+    };
+    match raw {
+        Some(list) => list
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        None => {
+            // No absolute HOME: don't guess `/.kube/config` or a
+            // cwd-relative path an untrusted checkout could plant.
+            let home = std::env::var("HOME").unwrap_or_default();
+            if std::path::Path::new(&home).is_absolute() {
+                vec![format!("{home}/.kube/config")]
+            } else {
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// Bounded compiled-regex cache (#89): dynamic patterns (helm
@@ -159,7 +226,13 @@ pub fn redact_url(url: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     // Strip userinfo (everything up to the last '@').
     let host = authority.rsplit('@').next().unwrap_or("");
-    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2060}' | '\u{feff}')
+        })
+    {
         return format!("{scheme}://<host>");
     }
     format!("{scheme}://{host}")
@@ -168,15 +241,36 @@ pub fn redact_url(url: &str) -> String {
 /// Strip userinfo/query/fragment from a URL but keep
 /// scheme://host[:port]/path (kubeconfig `server:` display).
 pub fn strip_url_userinfo(url: &str) -> String {
+    // Anything that is not a well-formed scheme:// URL is not
+    // echoed back: scheme-relative `//user:pass@host`, backslash
+    // authority spoofs, and control/whitespace all fail closed.
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return "<url>".to_string();
+    }
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+        return "<url>".to_string();
     };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return "<url>".to_string();
+    }
+    // Query/fragment start at the first ?/#, even with no path:
+    // `https://host?token=...` must not keep the token.
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
     let host = authority.rsplit('@').next().unwrap_or("");
-    let path = path.split(['?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return format!("{scheme}://<host>");
+    }
     format!("{scheme}://{host}{path}")
 }
 
@@ -195,6 +289,17 @@ mod tests {
         assert_eq!(parse_memory_bytes("1Gi"), 1073741824.0);
         assert!(cached_regex("^a+$").unwrap().is_match("aaa"));
         assert!(cached_regex("^a+$").unwrap().is_match("aa"));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            kubeconfig_paths(Some("/tmp/a::/tmp/b")),
+            ["/tmp/a", "/tmp/b"]
+        );
     }
 
     #[test]
@@ -211,5 +316,15 @@ mod tests {
             "https://host:6443/k8s"
         );
         assert_eq!(strip_url_userinfo("https://host:6443"), "https://host:6443");
+        // Query with no path, scheme-relative, and backslash spoofs.
+        assert_eq!(
+            strip_url_userinfo("https://user:pass@host:6443?token=x"),
+            "https://host:6443"
+        );
+        assert_eq!(strip_url_userinfo("//user:pass@host/path"), "<url>");
+        assert_eq!(strip_url_userinfo("https://evil\\@host/"), "<url>");
+        assert_eq!(redact_url("https://ho\u{202e}st/"), "https://<host>");
+        assert_eq!(parse_quantity("inf"), None);
+        assert_eq!(parse_quantity("1e999Gi"), None);
     }
 }

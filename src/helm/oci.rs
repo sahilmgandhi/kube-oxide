@@ -102,6 +102,15 @@ fn oci_validate_host_port(host: &str) -> Result<()> {
     {
         bail!("Error: invalid OCI registry host: {host}");
     }
+    // Hostname labels: no empty labels (`a..b`) or leading/
+    // trailing hyphens, which resolvers/TLS treat inconsistently.
+    if normalized.parse::<std::net::IpAddr>().is_err()
+        && normalized
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+    {
+        bail!("Error: invalid OCI registry host: {host}");
+    }
     Ok(())
 }
 
@@ -176,13 +185,9 @@ pub(crate) fn oci_url_host(url: &str) -> Option<String> {
 /// `0`) (#80). `None` for ordinary hostnames.
 pub(crate) fn oci_host_ip(host: &str) -> Option<std::net::IpAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(match ip {
-            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => std::net::IpAddr::V4(v4),
-                None => ip,
-            },
-            v4 => v4,
-        });
+        // Mapped/compatible/translated/NAT64 forms classify as
+        // the embedded IPv4 (`[::127.0.0.1]` reaches loopback).
+        return Some(crate::http_client::normalize_ip(ip));
     }
     // inet_aton forms: 1-4 dot-separated numeric parts, each decimal,
     // octal (leading 0), or hex (0x). All parts must be numeric, so
@@ -237,7 +242,10 @@ pub(crate) fn oci_host_is_nonstandard_numeric(host: &str) -> bool {
 /// `plain_http`, so a server-supplied realm/redirect cannot reach
 /// IMDS from a local-registry session (#80).
 pub(crate) fn oci_host_is_metadata(host: &str) -> bool {
-    if host == "metadata.google.internal" {
+    if matches!(
+        host,
+        "metadata.google.internal" | "metadata" | "instance-data"
+    ) {
         return true;
     }
     match oci_host_ip(host) {
@@ -253,35 +261,12 @@ pub(crate) fn oci_host_is_metadata(host: &str) -> bool {
 /// Loopback / link-local / cloud-metadata hosts that must never be
 /// reached via a server-supplied OCI URL (realm, redirect) (#70).
 pub(crate) fn oci_host_is_internal(host: &str) -> bool {
-    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+    if host == "localhost" || host.ends_with(".localhost") || oci_host_is_metadata(host) {
         return true;
     }
-    let Some(ip) = oci_host_ip(host) else {
-        return false;
-    };
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()          // 127.0.0.0/8
-                || v4.is_private()    // RFC 1918 LAN
-                || v4.is_unspecified() // 0.0.0.0
-                || o[0] == 0          // 0.0.0.0/8 "this host"
-                || v4.is_link_local() // 169.254.0.0/16 incl. IMDS/ECS
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT
-                || (o[0] == 198 && (18..20).contains(&o[1])) // benchmarking
-                || o[0] >= 240 // reserved
-        }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local
-                || (v6.segments()[0] & 0xffc0) == 0xfec0 // site-local
-                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
-        }
-    }
+    // Shared classifier with the HTTP layer (loopback/private/
+    // link-local/CGNAT/ULA/reserved/embedded-IPv4 forms).
+    oci_host_ip(host).is_some_and(crate::http_client::ip_is_internal)
 }
 
 pub(crate) fn oci_validate_url(url: &str, plain_http: bool) -> Result<()> {
@@ -409,6 +394,49 @@ pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
         "glitch.me",
         "ngrok-free.app",
         "trycloudflare.com",
+        // Tenant-per-subdomain registries/hosting: a sibling is a
+        // different customer, not the registry's auth service.
+        "jfrog.io",
+        "artifactoryonline.com",
+        "packagecloud.io",
+        "gemfury.com",
+        "bitbucket.io",
+        "atlassian.net",
+        "myshopify.com",
+        "zendesk.com",
+        "readthedocs.io",
+        "gitbook.io",
+        "notion.site",
+        "webflow.io",
+        "squarespace.com",
+        "wordpress.com",
+        "blogspot.com",
+        "wixsite.com",
+        "ghost.io",
+        "substack.com",
+        "ngrok.io",
+        "onrender.com",
+        "supabase.co",
+        "duckdns.org",
+        "railway.app",
+        "up.railway.app",
+        "koyeb.app",
+        "zeabur.app",
+        "loca.lt",
+        "serveo.net",
+        "no-ip.com",
+        "no-ip.org",
+        "dynu.com",
+        "afraid.org",
+        "firebaseio.com",
+        "convex.cloud",
+        "auth0.com",
+        "okta.com",
+        "onelogin.com",
+        "salesforce.com",
+        "force.com",
+        "service-now.com",
+        "slack.com",
     ];
     let multi_tenant = |host: &str| {
         MULTI_TENANT
@@ -427,10 +455,22 @@ pub(crate) fn oci_realm_trusted(registry_host: &str, realm_url: &str) -> bool {
         if labels.len() < 2 {
             return None;
         }
-        // Common two-level public suffixes: registrable is 3 labels.
+        // Common two-level public suffixes: registrable is 3
+        // labels. (Not the full PSL; anything missed here still
+        // requires the realm to be a sibling subdomain, and the
+        // multi-tenant list above covers tenant-per-subdomain
+        // hosts. Exact-host realms are always trusted.)
         const TWO_LEVEL: &[&str] = &[
-            "co.uk", "org.uk", "com.au", "net.au", "co.jp", "com.br", "com.cn", "co.in", "com.mx",
-            "co.nz", "co.za", "com.sg",
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "asn.au",
+            "id.au", "co.jp", "or.jp", "ne.jp", "ac.jp", "com.br", "com.cn", "net.cn", "org.cn",
+            "co.in", "net.in", "org.in", "firm.in", "com.mx", "co.nz", "org.nz", "net.nz", "ac.nz",
+            "co.za", "org.za", "com.sg", "com.hk", "com.tw", "org.tw", "co.kr", "or.kr", "co.il",
+            "org.il", "ac.il", "com.ar", "com.co", "com.pe", "com.ve", "com.my", "com.ph",
+            "com.pk", "com.bd", "com.np", "com.lk", "com.eg", "com.ng", "com.gh", "co.ke", "co.id",
+            "co.th", "com.vn", "com.ua", "com.tr", "co.ir", "com.sa", "com.ae", "com.qa", "com.kw",
+            "com.pl", "com.ru", "com.es", "com.pt", "com.gr", "com.ro", "com.hu", "co.at", "co.be",
+            "co.dk", "co.fi", "co.no", "co.se", "com.cz", "com.sk", "com.hr", "com.rs", "com.bg",
+            "com.lt", "com.lv", "com.ee", "com.is", "com.ie", "com.mt", "com.cy", "com.lu",
         ];
         let last2 = labels[labels.len() - 2..].join(".");
         let take = if TWO_LEVEL.contains(&last2.as_str()) {
@@ -452,6 +492,21 @@ pub(crate) async fn oci_http_get_proto(
     max_bytes: u64,
     plain_http: bool,
 ) -> Result<HttpResponse> {
+    oci_http_get_vetted(url, headers, max_bytes, plain_http, !plain_http).await
+}
+
+/// Like `oci_http_get_proto`, but the caller decides private-DNS
+/// vetting: server-supplied URLs (redirect hops, token realms)
+/// that leave the registry origin are vetted even under
+/// `plain_http`, so a hostname resolving to loopback/LAN cannot
+/// be reached from a local-registry session.
+pub(crate) async fn oci_http_get_vetted(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    plain_http: bool,
+    block_private_dns: bool,
+) -> Result<HttpResponse> {
     oci_validate_url(url, plain_http)?;
     for (name, value) in headers {
         if name.is_empty()
@@ -471,7 +526,7 @@ pub(crate) async fn oci_http_get_proto(
             max_bytes,
             timeout: std::time::Duration::from_secs(120),
             allow_http: plain_http,
-            block_private_dns: !plain_http,
+            block_private_dns,
         },
     )
     .await
@@ -492,7 +547,10 @@ pub(crate) fn url_query_escape(value: &str) -> String {
 
 /// Stored registry credentials from `helm registry login`
 /// (~/.config/helm/registry/config.json, Docker config format).
-pub(crate) async fn oci_stored_auth(host: &str) -> Option<String> {
+/// A credential stored under an `https://` key must not be sent
+/// over plain HTTP to the same host (and vice versa): the scheme
+/// in the key is part of what the user logged in to.
+pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<String> {
     let config_home = std::env::var("HELM_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -503,12 +561,22 @@ pub(crate) async fn oci_stored_auth(host: &str) -> Option<String> {
         .await
         .ok()?;
     let config: Value = serde_json::from_str(&text).ok()?;
+    oci_stored_auth_from(&config, host, plain_http)
+}
+
+fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool) -> Option<String> {
     let auths = config.get("auths")?.as_object()?;
-    for key in [host, &format!("https://{host}"), &format!("http://{host}")] {
+    let scheme_key = if plain_http {
+        format!("http://{host}")
+    } else {
+        format!("https://{host}")
+    };
+    for key in [host, scheme_key.as_str()] {
         if let Some(auth) = auths
             .get(key)
             .and_then(|v| v.get("auth"))
             .and_then(|v| v.as_str())
+            .filter(|auth| !auth.is_empty())
         {
             return Some(auth.to_string());
         }
@@ -575,6 +643,36 @@ pub(crate) fn oci_challenge_field(challenge: &str, name: &str) -> Option<String>
     None
 }
 
+/// Is `url` on the registry's own scheme://host:port authority?
+/// Server-supplied URLs (realms, redirects) on any other
+/// authority get private-DNS vetting even in plain-http
+/// local-registry mode. Scheme and each side's own default port
+/// matter: a plain-http registry on `127.0.0.1` (port 80) must
+/// not treat `https://127.0.0.1/...` (port 443, a different
+/// service) as itself.
+fn oci_same_authority(registry_host: &str, plain_http: bool, url: &str) -> bool {
+    let (Some(registry), Some(host)) = (oci_normalize_host(registry_host), oci_url_host(url))
+    else {
+        return false;
+    };
+    if registry != host {
+        return false;
+    }
+    let url_https = url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if url_https == plain_http {
+        return false;
+    }
+    let authority = url
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    oci_authority_port(registry_host, if plain_http { 80 } else { 443 })
+        == oci_authority_port(authority, if url_https { 443 } else { 80 })
+}
+
 pub(crate) struct OciClient {
     host: String,
     base: String,
@@ -605,7 +703,9 @@ impl OciClient {
         let Some(realm) = field("realm") else {
             return Ok(resp);
         };
-        let mut token_url = realm;
+        // A fragment in the realm would swallow the query params
+        // appended below (and must never be sent on the wire).
+        let mut token_url = realm.split('#').next().unwrap_or("").to_string();
         let mut params = Vec::new();
         if let Some(service) = field("service") {
             params.push(format!("service={}", url_query_escape(&service)));
@@ -626,8 +726,20 @@ impl OciClient {
             token_headers.push(("Authorization", &basic_header));
         }
         oci_validate_url(&token_url, self.plain_http)?;
-        let token_resp =
-            oci_http_get_proto(&token_url, &token_headers, 1024 * 1024, self.plain_http).await?;
+        // The realm is server-supplied: unless it is the registry
+        // authority itself, vet its DNS answers even under
+        // plain_http (a hostname resolving to loopback/LAN is
+        // SSRF from a local-registry session).
+        let block_private =
+            !self.plain_http || !oci_same_authority(&self.host, self.plain_http, &token_url);
+        let token_resp = oci_http_get_vetted(
+            &token_url,
+            &token_headers,
+            1024 * 1024,
+            self.plain_http,
+            block_private,
+        )
+        .await?;
         if token_resp.status != 200 {
             bail!(
                 "Error: registry token request failed (HTTP {}) for {}",
@@ -661,6 +773,14 @@ impl OciClient {
         max_bytes: u64,
     ) -> Result<HttpResponse> {
         let mut resp = self.get(url, accept, max_bytes).await?;
+        // Relative Locations resolve against the current hop, not
+        // the original registry URL (a CDN hop redirecting
+        // relatively must stay on the CDN).
+        let mut current = url.to_string();
+        // Once a chain leaves the registry authority it stays
+        // vetted: an external hop must not redirect back into a
+        // local registry at an arbitrary path.
+        let mut left_registry = false;
         for _ in 0..5 {
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
@@ -669,27 +789,34 @@ impl OciClient {
                 return Ok(resp);
             };
             // Registries also emit relative Location headers.
-            let location = crate::http_client::resolve_redirect(url, &location)?;
+            let location = crate::http_client::resolve_redirect(&current, &location)?;
             oci_validate_url(&location, self.plain_http)?;
             // Plain-http local registries may redirect within
             // themselves, never to another internal host/port
             // (SSRF to other loopback/LAN services).
+            let same_authority = oci_same_authority(&self.host, self.plain_http, &location);
             if let Some(host) = oci_url_host(&location)
                 && oci_host_is_internal(&host)
+                && (!same_authority || left_registry)
             {
-                let authority = location
-                    .split("://")
-                    .nth(1)
-                    .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
-                    .unwrap_or("");
-                let same = oci_normalize_host(&self.host).as_deref() == Some(host.as_str())
-                    && oci_authority_port(&self.host, 80) == oci_authority_port(authority, 80);
-                if !same {
-                    bail!("Error: refusing OCI redirect to internal host: {host}");
-                }
+                bail!("Error: refusing OCI redirect to internal host: {host}");
             }
-            resp = oci_http_get_proto(&location, &[("Accept", accept)], max_bytes, self.plain_http)
-                .await?;
+            if !same_authority {
+                left_registry = true;
+            }
+            // Cross-authority hops also get private-DNS vetting:
+            // a hostname resolving to loopback/LAN is the same
+            // SSRF with a DNS name instead of a literal.
+            let block_private = !self.plain_http || left_registry;
+            resp = oci_http_get_vetted(
+                &location,
+                &[("Accept", accept)],
+                max_bytes,
+                self.plain_http,
+                block_private,
+            )
+            .await?;
+            current = location;
         }
         Ok(resp)
     }
@@ -701,6 +828,28 @@ const OCI_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
     application/vnd.cncf.helm.chart.manifest.v1+json";
 
+/// Verify `body` hashes to a `sha256:<hex>` digest reference.
+/// A digest-pinned manifest (user `@sha256:...` or an index
+/// entry) that is not checked is not pinned at all: a registry
+/// or redirect target can substitute a different manifest whose
+/// layer then verifies against itself.
+fn oci_verify_digest(body: &[u8], digest: &str) -> Result<()> {
+    let expected = digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow::anyhow!("Error: unsupported OCI digest {digest}"))?
+        .to_ascii_lowercase();
+    use sha2::Digest;
+    let actual: String = sha2::Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected {
+        bail!("Error: OCI digest verification failed for {digest}");
+    }
+    Ok(())
+}
+
 /// Pull a chart from an OCI registry and load it.
 pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
     let parsed = parse_oci_ref(chart_ref)?;
@@ -709,15 +858,13 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             .map(|h| {
                 h == "localhost"
                     || h.ends_with(".localhost")
-                    || h.parse::<std::net::IpAddr>()
-                        .map(|ip| ip.is_loopback())
-                        .unwrap_or(false)
+                    || oci_host_ip(&h).map(|ip| ip.is_loopback()).unwrap_or(false)
             })
             .unwrap_or(false);
     let scheme = if plain { "http" } else { "https" };
     let basic = match (&opts.username, &opts.password) {
         (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
-        _ => oci_stored_auth(&parsed.host).await,
+        _ => oci_stored_auth(&parsed.host, plain).await,
     };
     let mut client = OciClient {
         host: parsed.host.clone(),
@@ -785,11 +932,18 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             .get_follow(&url, OCI_MANIFEST_ACCEPT, 16 * 1024 * 1024)
             .await?;
         if resp.status != 200 {
+            // Registry-controlled body: strip terminal escapes
+            // and cap the echo (the body cap is 16 MiB).
+            let body = crate::ui::clean_text(&String::from_utf8_lossy(&resp.body));
+            let body: String = body.trim().chars().take(512).collect();
             bail!(
-                "Error: fetching manifest {chart_ref}:{reference} failed (HTTP {}): {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body).trim()
+                "Error: fetching manifest {chart_ref}:{reference} failed (HTTP {}): {body}",
+                resp.status
             );
+        }
+        if manifest_ref.starts_with("sha256:") {
+            oci_verify_digest(&resp.body, &manifest_ref)
+                .map_err(|e| anyhow::anyhow!("{e} (manifest for {chart_ref})"))?;
         }
         let json: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| anyhow::anyhow!("Error: parsing OCI manifest: {e}"))?;
@@ -856,13 +1010,20 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
         .to_string();
     // #80: validate digest format BEFORE fetching with credentials,
     // so a hostile manifest cannot steer the request path.
-    let expected = digest
+    if digest
         .strip_prefix("sha256:")
         .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            anyhow::anyhow!("Error: unsupported OCI layer digest {digest} for {chart_ref}")
-        })?
-        .to_ascii_lowercase();
+        .is_none()
+    {
+        bail!("Error: unsupported OCI layer digest {digest} for {chart_ref}");
+    }
+    // A declared layer size over the cap (or mismatching the
+    // downloaded body) is a hostile/broken manifest; check the
+    // cheap declaration before spending the download.
+    let declared_size = layer.get("size").and_then(|v| v.as_u64());
+    if declared_size.is_some_and(|size| size > 100 * 1024 * 1024) {
+        bail!("Error: OCI chart layer for {chart_ref} exceeds size limit");
+    }
     let url = format!("{}/blobs/{digest}", client.base);
     let resp = client
         .get_follow(&url, "application/octet-stream", 100 * 1024 * 1024)
@@ -873,16 +1034,12 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
             resp.status
         );
     }
-    {
-        use sha2::Digest;
-        let actual: String = sha2::Sha256::digest(&resp.body)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if actual != expected {
-            bail!("Error: chart layer digest verification failed for {chart_ref}");
-        }
+    if declared_size.is_some_and(|size| size != resp.body.len() as u64) {
+        bail!("Error: OCI chart layer size mismatch for {chart_ref}");
     }
+    oci_verify_digest(&resp.body, &digest).map_err(|_| {
+        anyhow::anyhow!("Error: chart layer digest verification failed for {chart_ref}")
+    })?;
     // Unpack from the verified in-memory layer bytes (#76), on
     // the blocking pool (#89).
     super::load_chart_bytes_async(resp.body).await
@@ -910,6 +1067,234 @@ mod tests {
             )
             .as_deref(),
             Some("reg")
+        );
+    }
+
+    #[test]
+    fn digest_and_stored_auth_and_authority() {
+        // sha256("abc")
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(oci_verify_digest(b"abc", digest).is_ok());
+        assert!(oci_verify_digest(b"evil", digest).is_err());
+        assert!(oci_verify_digest(b"abc", "sha256:xyz").is_err());
+
+        let config = json!({"auths": {
+            "https://reg.example.com": {"auth": "aHR0cHM="},
+            "http://plain.example.com": {"auth": "cGxhaW4="},
+            "bare.example.com": {"auth": "YmFyZQ=="},
+        }});
+        // https-keyed credential is not sent over plain HTTP.
+        assert_eq!(
+            oci_stored_auth_from(&config, "reg.example.com", false).as_deref(),
+            Some("aHR0cHM=")
+        );
+        assert_eq!(oci_stored_auth_from(&config, "reg.example.com", true), None);
+        assert_eq!(
+            oci_stored_auth_from(&config, "plain.example.com", true).as_deref(),
+            Some("cGxhaW4=")
+        );
+        assert_eq!(
+            oci_stored_auth_from(&config, "bare.example.com", true).as_deref(),
+            Some("YmFyZQ==")
+        );
+
+        assert!(oci_same_authority(
+            "localhost:5000",
+            true,
+            "http://localhost:5000/token"
+        ));
+        assert!(!oci_same_authority(
+            "localhost:5000",
+            true,
+            "http://localhost:2375/token"
+        ));
+        assert!(oci_same_authority(
+            "reg.example.com",
+            false,
+            "https://reg.example.com/token"
+        ));
+        assert!(!oci_same_authority(
+            "reg.example.com",
+            false,
+            "https://auth.example.com/token"
+        ));
+        // Scheme/default-port confusion: plain-http registry on
+        // 127.0.0.1:80 is not the https service on 127.0.0.1:443.
+        assert!(!oci_same_authority(
+            "127.0.0.1",
+            true,
+            "https://127.0.0.1/admin"
+        ));
+        assert!(oci_same_authority(
+            "127.0.0.1",
+            true,
+            "http://127.0.0.1:80/token"
+        ));
+
+        // Embedded-IPv4 literals are internal even in plain mode.
+        assert!(oci_host_is_internal("::127.0.0.1"));
+        assert!(oci_host_is_internal("64:ff9b::7f00:1"));
+        assert!(oci_host_is_metadata("64:ff9b::a9fe:a9fe"));
+        // Embedded-IPv4 literal forms are refused outright, even
+        // in plain-http mode (use the dotted-quad form instead).
+        assert!(oci_validate_url("http://[::127.0.0.1]:2375/", true).is_err());
+        assert!(oci_validate_url("http://metadata/latest", true).is_err());
+        assert!(parse_oci_ref("oci://a..b/team/chart").is_err());
+        assert!(parse_oci_ref("oci://-bad.example.com/team/chart").is_err());
+    }
+
+    #[test]
+    fn realm_trust_public_suffix_gaps() {
+        // Two-level public suffixes and multi-tenant hosts where a
+        // sibling subdomain is a different operator: registry
+        // credentials must not follow the realm there.
+        for (registry, realm) in [
+            ("registry.example.co.il", "https://auth.evil.co.il/token"),
+            ("registry.example.org.au", "https://auth.evil.org.au/token"),
+            ("registry.example.com.tw", "https://auth.evil.com.tw/token"),
+            ("myreg.ngrok.io", "https://evil.ngrok.io/token"),
+            ("myreg.onrender.com", "https://evil.onrender.com/token"),
+            ("myreg.myshopify.com", "https://evil.myshopify.com/token"),
+            ("myreg.blogspot.com", "https://evil.blogspot.com/token"),
+            ("myreg.bitbucket.io", "https://evil.bitbucket.io/token"),
+            ("myreg.supabase.co", "https://evil.supabase.co/token"),
+            ("myreg.duckdns.org", "https://evil.duckdns.org/token"),
+        ] {
+            assert!(!oci_realm_trusted(registry, realm), "{registry} {realm}");
+        }
+        // Same registrable domain under a two-level suffix is fine.
+        assert!(oci_realm_trusted(
+            "registry.example.co.il",
+            "https://auth.example.co.il/token"
+        ));
+    }
+
+    fn loopback_direct() -> bool {
+        let proxied = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()));
+        if !proxied {
+            return true;
+        }
+        ["NO_PROXY", "no_proxy"].iter().any(|name| {
+            std::env::var(name).is_ok_and(|v| v.split(',').any(|e| e.trim() == "127.0.0.1"))
+        })
+    }
+
+    /// Serve `responses` in order on loopback, recording request paths.
+    async fn serve(
+        responses: Vec<String>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let task = tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request.split_whitespace().nth(1).unwrap_or("").to_string());
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (port, paths, task)
+    }
+
+    fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn manifest_digest_reference_is_verified() {
+        if !loopback_direct() {
+            return;
+        }
+        // Pulling by digest pins the manifest: a registry (or a
+        // plain-http intermediary) returning different bytes must
+        // not be able to substitute another chart.
+        let (port, _paths, task) =
+            serve(vec![http_response("200 OK", "", r#"{"layers":[]}"#)]).await;
+        let digest = "a".repeat(64);
+        let result = load_oci_chart(
+            &format!("oci://127.0.0.1:{port}/team/chart@sha256:{digest}"),
+            &OciOpts::default(),
+        )
+        .await;
+        task.await.unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("digest verification"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redirect_relative_resolves_against_current_url() {
+        if !loopback_direct() {
+            return;
+        }
+        let (port, paths, task) = serve(vec![
+            http_response("302 Found", "Location: /other/step\r\n", ""),
+            http_response("302 Found", "Location: final\r\n", ""),
+            http_response("200 OK", "", r#"{"layers":[]}"#),
+        ])
+        .await;
+        let _ = load_oci_chart(
+            &format!("oci://127.0.0.1:{port}/team/chart:1.0.0"),
+            &OciOpts::default(),
+        )
+        .await;
+        task.await.unwrap();
+        assert_eq!(
+            *paths.lock().unwrap(),
+            vec![
+                "/v2/team/chart/manifests/1.0.0",
+                "/other/step",
+                "/other/final"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn realm_to_other_loopback_port_not_contacted() {
+        if !loopback_direct() {
+            return;
+        }
+        // A plain-http local registry must not steer even an
+        // anonymous token request at another loopback service.
+        let (target_port, target_paths, target_task) =
+            serve(vec![http_response("200 OK", "", r#"{"token":"x"}"#)]).await;
+        let challenge = format!(
+            "WWW-Authenticate: Bearer realm=\"http://127.0.0.1:{target_port}/token\",service=\"reg\"\r\n"
+        );
+        let (port, _paths, task) = serve(vec![
+            http_response("401 Unauthorized", &challenge, ""),
+            http_response("200 OK", "", r#"{"layers":[]}"#),
+        ])
+        .await;
+        let opts = OciOpts {
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            ..Default::default()
+        };
+        let _ = load_oci_chart(&format!("oci://127.0.0.1:{port}/team/chart:1.0.0"), &opts).await;
+        task.abort();
+        target_task.abort();
+        assert!(
+            target_paths.lock().unwrap().is_empty(),
+            "token realm on another loopback port was contacted"
         );
     }
 }

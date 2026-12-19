@@ -3,6 +3,25 @@
 
 use super::*;
 
+/// `# Source: <chart>/<path>` comment for a rendered manifest.
+/// Chart names and template file names are chart-controlled; a
+/// newline in either would inject extra YAML documents into the
+/// stored release manifest (later applied/deleted on rollback
+/// and uninstall), so control characters are flattened.
+pub(crate) fn clean_control(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+pub(crate) fn source_comment(chart_name: &str, path: &str) -> String {
+    format!(
+        "# Source: {}/{}",
+        clean_control(chart_name),
+        clean_control(path)
+    )
+}
+
 /// One metadata annotation off a manifest object, typed (#85).
 /// The object itself stays `Value`: it is applied to the API
 /// as-is, and CRD manifests are schemaless.
@@ -294,4 +313,19 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
         }
     }
     objects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_comment_flattens_injection() {
+        let comment = source_comment("evil\n---\nkind: Secret", "templates/cm.yaml");
+        assert!(!comment.contains('\n'), "{comment}");
+        assert_eq!(
+            source_comment("web", "templates/cm.yaml"),
+            "# Source: web/templates/cm.yaml"
+        );
+    }
 }

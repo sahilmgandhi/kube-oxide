@@ -14,7 +14,40 @@ pub(crate) async fn reload_logs(
         return;
     };
     let containers: Vec<String> = if all_containers {
-        app.selected_containers()
+        // Containers of the log target pod, not whatever row the
+        // selection has since moved to.
+        let from_target = match &runtime.client {
+            Some(client) if !runtime.demo => client
+                .get(
+                    &crate::resource::Gvr::new("", "v1", "pods"),
+                    Some(&ns),
+                    &name,
+                )
+                .await
+                .ok()
+                .and_then(|pod| {
+                    pod.pointer("/spec/containers")
+                        .and_then(|v| v.as_array())
+                        .map(|cs| {
+                            cs.iter()
+                                .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
+                                .map(|s| s.to_string())
+                                .collect::<Vec<_>>()
+                        })
+                })
+                .filter(|cs| !cs.is_empty()),
+            _ => None,
+        };
+        from_target.unwrap_or_else(|| {
+            if app
+                .selected_obj()
+                .is_some_and(|o| obj_name(o) == name && obj_namespace(o) == ns)
+            {
+                app.selected_containers()
+            } else {
+                containers.clone()
+            }
+        })
     } else {
         containers
     };
@@ -93,30 +126,78 @@ pub(crate) async fn reload_logs(
     runtime.log_target = Some((ns, name, containers));
 }
 
+/// Parse a benchmark target: `http://host[:port][/path]` (bare
+/// host[:port][/path] also accepted). Rejects other schemes,
+/// userinfo (`svc@evil` host spoofing), fragments, and any
+/// non-ASCII/control/whitespace (header injection, bidi spoof).
+fn parse_benchmark_url(url: &str) -> Option<(String, String)> {
+    if url.is_empty()
+        || url.len() > 2048
+        || !url.is_ascii()
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.contains('#')
+    {
+        return None;
+    }
+    let rest = match url.strip_prefix("http://") {
+        Some(rest) => rest,
+        None if url.contains("://") => return None,
+        None => url,
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    // Split host/port, honoring [ipv6]:port.
+    let (host, port) = if let Some(end) = authority.find(']') {
+        let (host, tail) = authority.split_at(end + 1);
+        match tail.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if tail.is_empty() => (host, None),
+            None => return None,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+    {
+        return None;
+    }
+    let port: u16 = match port {
+        Some(port) => port.parse().ok().filter(|p| *p > 0)?,
+        None => 80,
+    };
+    Some((format!("{host}:{port}"), path.to_string()))
+}
+
 pub(crate) async fn benchmark(app: &mut App, url: &str) {
     // hey-style: 200 requests, 10 concurrent, report latency percentiles.
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        app.error = Some("benchmark URL must not contain whitespace/control characters".into());
+    let Some((hostport, path)) = parse_benchmark_url(url) else {
+        app.error = Some(format!(
+            "benchmark URL must be http://host[:port][/path] with no userinfo: {url}"
+        ));
         return;
-    }
+    };
     let url = url.to_string();
     app.status = format!("benchmarking {url} ...");
     let result = tokio::task::spawn_blocking(move || {
         use std::io::{Read, Write};
-        let parsed = url
-            .strip_prefix("http://")
-            .unwrap_or(&url)
-            .trim_end_matches('/')
-            .to_string();
-        let (hostport, path) = match parsed.split_once('/') {
-            Some((h, p)) => (h.to_string(), format!("/{p}")),
-            None => (parsed.clone(), "/".to_string()),
-        };
-        let hostport = if hostport.contains(':') {
-            hostport
-        } else {
-            format!("{hostport}:80")
-        };
+        use std::net::ToSocketAddrs;
+        // Resolve once; connect with a timeout so a black-holed
+        // target cannot hang the TUI in spawn_blocking forever.
+        let addr = hostport
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addrs| addrs.next());
         // 200 requests, 10 concurrent workers (hey-style).
         let started = std::time::Instant::now();
         let (mut latencies, errors) = std::thread::scope(|scope| {
@@ -129,8 +210,15 @@ pub(crate) async fn benchmark(app: &mut App, url: &str) {
                         let mut errs = 0usize;
                         for _ in 0..20 {
                             let req_start = std::time::Instant::now();
-                            match std::net::TcpStream::connect(hostport) {
-                                Ok(mut stream) => {
+                            let connected = addr.and_then(|addr| {
+                                std::net::TcpStream::connect_timeout(
+                                    &addr,
+                                    Duration::from_secs(5),
+                                )
+                                .ok()
+                            });
+                            match connected {
+                                Some(mut stream) => {
                                     let _ =
                                         stream.set_read_timeout(Some(Duration::from_secs(5)));
                                     let request = format!(
@@ -141,14 +229,17 @@ pub(crate) async fn benchmark(app: &mut App, url: &str) {
                                         continue;
                                     }
                                     let mut buf = Vec::new();
-                                    let _ = stream.read_to_end(&mut buf);
+                                    // Cap the response: a target
+                                    // streaming forever must not OOM.
+                                    let _ = Read::take(&mut stream, 64 * 1024)
+                                        .read_to_end(&mut buf);
                                     if buf.starts_with(b"HTTP/") {
                                         lat.push(req_start.elapsed().as_secs_f64() * 1000.0);
                                     } else {
                                         errs += 1;
                                     }
                                 }
-                                Err(_) => errs += 1,
+                                None => errs += 1,
                             }
                         }
                         (lat, errs)
@@ -251,43 +342,41 @@ pub(crate) async fn node_shell(
             break;
         }
     }
+    let mut shell_result = Ok(());
     if running {
         app.synthetic_context = Some(serde_json::json!({
             "metadata": {"name": pod_name, "namespace": "default", "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
             "spec": {"containers": [{"name": "shell"}]}
         }));
-        shell_or_attach(terminal, app, runtime, Some("shell".into()), false).await?;
+        // Capture, don't `?`: the privileged debug pod must be
+        // deleted even when the shell session errors.
+        shell_result = shell_or_attach(terminal, app, runtime, Some("shell".into()), false).await;
         app.synthetic_context = None;
     } else {
         app.error = Some("node shell pod did not reach Running".into());
     }
-    let _ = client.delete(&pods_gvr, Some("default"), &pod_name).await;
-    app.status = format!("node shell on {node_name} done, debug pod deleted");
+    match client.delete(&pods_gvr, Some("default"), &pod_name).await {
+        Ok(()) => {
+            app.status = format!("node shell on {node_name} done, debug pod deleted");
+        }
+        Err(e) => {
+            app.error = Some(format!("node shell debug pod {pod_name} NOT deleted: {e}"));
+        }
+    }
     load(app, runtime).await;
-    Ok(())
+    shell_result
 }
 
 pub(crate) async fn config_mtime() -> Option<std::time::SystemTime> {
+    // Includes per-cluster/per-context overrides: a readOnly
+    // flip there must hot-reload like a top-level one.
     let mut latest = None;
-    for dir in crate::config::config_dirs()
-        .into_iter()
-        .chain(crate::config::data_dirs())
-    {
-        for file in [
-            "config.yaml",
-            "plugins.yaml",
-            "hotkeys.yaml",
-            "views.yaml",
-            "keybindings.yaml",
-            "fastforwards.yaml",
-            "aliases.yaml",
-        ] {
-            if let Ok(meta) = tokio::fs::metadata(dir.join(file)).await
-                && let Ok(modified) = meta.modified()
-                && latest.is_none_or(|l| modified > l)
-            {
-                latest = Some(modified);
-            }
+    for path in crate::config::config_watch_files() {
+        if let Ok(meta) = tokio::fs::metadata(&path).await
+            && let Ok(modified) = meta.modified()
+            && latest.is_none_or(|l| modified > l)
+        {
+            latest = Some(modified);
         }
     }
     latest
@@ -299,6 +388,7 @@ pub(crate) async fn helm_release_for_row(
 ) -> Option<(String, String, serde_json::Value)> {
     let row = app.selected_synthetic()?;
     let (ns, name) = (row.first()?.clone(), row.get(1)?.clone());
+    let revision: Option<u64> = row.get(3).and_then(|r| r.parse().ok());
     let secrets = list_or_demo(runtime, "", "v1", "secrets", Some(&ns)).await;
     for secret in &secrets {
         if secret.get("type").and_then(|v| v.as_str()) != Some("helm.sh/release.v1") {
@@ -309,6 +399,8 @@ pub(crate) async fn helm_release_for_row(
             .and_then(|v| v.as_str())
             .and_then(decode_helm_release)
             && release.get("name").and_then(|v| v.as_str()) == Some(&name)
+            && revision
+                .is_none_or(|rev| release.get("version").and_then(|v| v.as_u64()) == Some(rev))
         {
             return Some((ns, name, release));
         }
@@ -349,7 +441,14 @@ pub(crate) async fn helm_rollback(app: &mut App, runtime: &mut Runtime) {
         app.error = Some("helm rollback: not connected".into());
         return;
     };
-    match crate::kubectl::helm_rollback_release(&client, &ns, &name, 0, 300, false).await {
+    // In history view, B rolls back to the selected revision;
+    // in the release list, to the previous one (target 0).
+    let target = if app.special == Some(SpecialView::HelmHistory) {
+        row.get(3).and_then(|r| r.parse().ok()).unwrap_or(0)
+    } else {
+        0
+    };
+    match crate::kubectl::helm_rollback_release(&client, &ns, &name, target, 300, false).await {
         Ok(()) => {
             app.set_toast(format!("helm rollback {ns}/{name} done"));
             load(app, runtime).await;
@@ -366,18 +465,25 @@ pub(crate) async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
     let role = row.get(2).cloned().unwrap_or_default();
     let ns = row.get(3).cloned().unwrap_or_default();
     let mut body = String::new();
-    for (resource, scope) in [("roles", Some(ns.as_str())), ("clusterroles", None)] {
-        let roles = list_or_demo(
-            runtime,
-            "rbac.authorization.k8s.io",
-            "v1",
-            resource,
-            scope.filter(|s| !s.is_empty()),
-        )
-        .await;
+    // A namespaced binding references a Role in its namespace or
+    // a ClusterRole; a cluster binding only a ClusterRole. Never
+    // list Roles across all namespaces and take a same-named one.
+    let scopes: Vec<(&str, Option<&str>)> = if ns.is_empty() {
+        vec![("clusterroles", None)]
+    } else {
+        vec![("roles", Some(ns.as_str())), ("clusterroles", None)]
+    };
+    for (resource, scope) in scopes {
+        if !body.is_empty() {
+            break;
+        }
+        let roles = list_or_demo(runtime, "rbac.authorization.k8s.io", "v1", resource, scope).await;
         for candidate in roles {
-            if obj_name(&candidate) == role {
+            if obj_name(&candidate) == role
+                && (resource == "clusterroles" || obj_namespace(&candidate) == ns)
+            {
                 body = crate::yaml::to_string(&candidate).unwrap_or_default();
+                break;
             }
         }
     }
@@ -398,23 +504,54 @@ pub(crate) async fn scan_image(app: &mut App) {
         ("trivy", vec!["image", "--quiet", "--", image.as_str()]),
         ("grype", vec!["--", image.as_str()]),
     ] {
-        match tokio::process::Command::new(tool)
-            .args(&args)
-            .env_remove("KUBE_OXIDE_TOKEN")
-            .output()
-            .await
-        {
-            Ok(output) => {
-                let body = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+        let mut cmd = tokio::process::Command::new(tool);
+        cmd.args(&args).env_remove("KUBE_OXIDE_TOKEN");
+        match run_capped(cmd, Duration::from_secs(600)).await {
+            Ok((_status, body)) => {
                 app.show_text(format!("Scan {image} ({tool})"), &body);
                 return;
             }
-            Err(_) => continue,
+            // Tool not installed: try the next scanner. A timeout
+            // or spawn failure is reported, not retried blindly.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                app.error = Some(format!("scan {image} ({tool}): {e}"));
+                return;
+            }
         }
     }
     app.error = Some("image scan needs trivy or grype on PATH".into());
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::parse_benchmark_url;
+
+    #[test]
+    fn benchmark_url_validation() {
+        assert_eq!(
+            parse_benchmark_url("http://web.default.svc:8080/healthz"),
+            Some(("web.default.svc:8080".into(), "/healthz".into()))
+        );
+        assert_eq!(
+            parse_benchmark_url("web:80"),
+            Some(("web:80".into(), "/".into()))
+        );
+        assert_eq!(
+            parse_benchmark_url("http://[::1]:8080/"),
+            Some(("[::1]:8080".into(), "/".into()))
+        );
+        for bad in [
+            "https://web/",
+            "http://svc@evil.example/",
+            "http://web:99999/",
+            "http://web:0/",
+            "http://web/\r\nHost: evil",
+            "http://web\u{202e}.evil/",
+            "http:///path",
+            "",
+        ] {
+            assert!(parse_benchmark_url(bad).is_none(), "{bad:?}");
+        }
+    }
 }

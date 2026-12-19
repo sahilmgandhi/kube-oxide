@@ -65,6 +65,7 @@ impl App {
                     self.synthetic_context = Some(serde_json::json!({
                         "metadata": {"name": row[1], "namespace": row[0]}
                     }));
+                    self.rows.clear();
                     self.push_history();
                     self.special = Some(SpecialView::HelmHistory);
                     self.selected = 0;
@@ -105,6 +106,7 @@ impl App {
                         self.push_history();
                         self.special = Some(SpecialView::Containers);
                         self.synthetic_context = Some(obj);
+                        self.rows.clear();
                         self.selected = 0;
                         self.filter.clear();
                         return Action::Load;
@@ -170,28 +172,55 @@ impl App {
             return Action::None;
         }
         if let Some(obj) = self.target_obj() {
-            self.mode = Mode::ConfirmAction {
-                label: format!(
+            // Bulk kill confirms the marked set, not just the
+            // selected row the label would otherwise name.
+            let bulk = mutation == Mutation::Kill && !self.marked.is_empty();
+            let label = if bulk {
+                format!("{} {} marked objects?", mutation.label(), self.marked.len())
+            } else {
+                format!(
                     "{} {}/{}?",
                     mutation.label(),
                     obj_namespace(&obj),
                     obj_name(&obj)
-                ),
+                )
+            };
+            let target = if bulk {
+                self.marked_key()
+            } else {
+                object_key(&obj)
+            };
+            self.mode = Mode::ConfirmAction {
+                label,
                 mutation,
+                target,
             };
         }
         Action::None
     }
 
     pub(crate) fn on_key_confirm_action(&mut self, key: KeyEvent) -> Action {
-        let Mode::ConfirmAction { mutation, .. } = &self.mode else {
+        let Mode::ConfirmAction {
+            mutation, target, ..
+        } = &self.mode
+        else {
             return Action::None;
         };
         let mutation = mutation.clone();
+        let target = target.clone();
         self.mode = Mode::Table;
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                if mutation == Mutation::Kill && !self.marked.is_empty() {
+                let bulk = mutation == Mutation::Kill && !self.marked.is_empty();
+                let current = if bulk {
+                    self.marked_key()
+                } else {
+                    self.target_key().unwrap_or_default()
+                };
+                if current != target {
+                    self.status = "cancelled: selection changed".into();
+                    Action::None
+                } else if bulk {
                     Action::BulkDelete
                 } else {
                     Action::Mutate(mutation)
@@ -205,13 +234,35 @@ impl App {
     }
 
     pub(crate) fn on_key_confirm_plugin(&mut self, key: KeyEvent) -> Action {
-        let Mode::ConfirmPlugin { idx, .. } = &self.mode else {
+        let Mode::ConfirmPlugin {
+            idx,
+            target,
+            plugin,
+            ..
+        } = &self.mode
+        else {
             return Action::None;
         };
         let idx = *idx;
+        let target = target.clone();
+        let plugin = plugin.clone();
         self.mode = Mode::Table;
         match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => Action::RunPlugin(idx),
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let current = self
+                    .plugins
+                    .get(idx)
+                    .map(|p| (p.name.clone(), p.command.clone(), p.args.clone()));
+                if self.target_key().unwrap_or_default() != target {
+                    self.status = "cancelled: selection changed".into();
+                    Action::None
+                } else if current.as_ref() != Some(&plugin) {
+                    self.status = "cancelled: plugin changed".into();
+                    Action::None
+                } else {
+                    Action::RunPlugin(idx)
+                }
+            }
             _ => {
                 self.status = "cancelled".into();
                 Action::None
@@ -224,22 +275,31 @@ impl App {
             self.status = "read-only mode: delete disabled".into();
             return Action::None;
         }
-        if self.selected_obj().is_some() {
-            self.mode = Mode::ConfirmDelete;
+        if let Some(obj) = self.selected_obj() {
+            let target = object_key(obj);
+            self.mode = Mode::ConfirmDelete { target };
         }
         Action::None
     }
 
     pub(crate) fn show_yaml(&mut self) {
-        if let Some(obj) = self.selected_obj().cloned() {
+        if !matches!(
+            self.special,
+            None | Some(SpecialView::Containers)
+                | Some(SpecialView::Xrays)
+                | Some(SpecialView::References)
+        ) {
+            return;
+        }
+        if let Some(obj) = self.target_obj() {
             let title = format!(
                 "{} {}/{}",
                 self.def.kind,
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let yaml = crate::yaml::to_string(&clean_for_display(&obj))
-                .unwrap_or_else(|_| format!("{obj:#}"));
+            let shown = display_obj(&obj, self.readonly, false);
+            let yaml = crate::yaml::to_string(&shown).unwrap_or_else(|_| format!("{shown:#}"));
             self.mode = Mode::Text {
                 title,
                 lines: yaml.lines().map(|l| l.to_string()).collect(),
@@ -254,16 +314,25 @@ impl App {
     }
 
     pub fn show_describe(&mut self) {
-        if let Some(obj) = self.selected_obj().cloned() {
+        if !matches!(
+            self.special,
+            None | Some(SpecialView::Containers)
+                | Some(SpecialView::Xrays)
+                | Some(SpecialView::References)
+        ) {
+            return;
+        }
+        if let Some(obj) = self.target_obj() {
             let title = format!(
                 "Describe {} {}/{}",
                 self.def.kind,
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
+            let shown = display_obj(&obj, self.readonly, true);
             self.mode = Mode::Text {
                 title,
-                lines: describe_lines(&self.def, &obj),
+                lines: crate::describe::describe_lines(&self.def, &shown),
                 scroll: 0,
                 source: Some(Box::new(obj)),
                 decoded: false,
@@ -331,6 +400,7 @@ impl App {
                     items: containers,
                     selected: 0,
                     purpose,
+                    target: self.target_key(),
                 };
                 Action::None
             }
@@ -342,6 +412,7 @@ impl App {
             items,
             selected,
             purpose,
+            target,
             ..
         } = &mut self.mode
         else {
@@ -358,7 +429,18 @@ impl App {
             KeyCode::Enter => {
                 let container = items.get(*selected).cloned();
                 let purpose = *purpose;
+                let target = target.clone();
                 self.mode = Mode::Table;
+                if purpose != PickerPurpose::Namespace && container.is_none() {
+                    self.status = "nothing to select".into();
+                    return Action::None;
+                }
+                if let Some(target) = target
+                    && self.target_key().as_deref() != Some(target.as_str())
+                {
+                    self.status = "cancelled: selection changed".into();
+                    return Action::None;
+                }
                 return match purpose {
                     PickerPurpose::Shell => Action::Shell { container },
                     PickerPurpose::Attach => Action::Attach { container },

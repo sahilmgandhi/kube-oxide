@@ -9,11 +9,24 @@ pub(crate) async fn resolve_pod(
     target: &str,
 ) -> Result<(String, String)> {
     // pod name, or deploy/name, svc/name, job/name -> a pod behind it.
+    if target.is_empty() {
+        bail!("error: You must specify a pod name.");
+    }
     let ns = opts
         .namespace
         .clone()
-        .unwrap_or_else(|| client.default_namespace.clone());
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if client.default_namespace.is_empty() {
+                "default".into()
+            } else {
+                client.default_namespace.clone()
+            }
+        });
     if let Some((ty, name)) = target.split_once('/') {
+        if ty.is_empty() || name.is_empty() {
+            bail!("error: You must specify a pod name.");
+        }
         let def = resolve_def(client, ty).await?;
         if def.gvr.resource == "pods" {
             return Ok((ns, name.to_string()));
@@ -85,8 +98,8 @@ pub(crate) async fn default_container(
     if names.len() > 1 {
         eprintln!(
             "Defaulted container \"{}\" out of: {}",
-            names[0],
-            names.join(", ")
+            crate::ui::clean_text(&names[0]),
+            crate::ui::clean_text(&names.join(", "))
         );
     }
     Ok(names.into_iter().next())
@@ -103,6 +116,26 @@ pub(crate) fn pod_container_names(pod: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `--tail`/`--since` validation: invalid values error instead of
+/// silently meaning "all logs" / "no since filter".
+pub(crate) fn parse_logs_tail(tail: Option<&str>) -> Result<u32> {
+    match tail {
+        None | Some("-1") => Ok(u32::MAX),
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("error: invalid --tail value \"{v}\"")),
+    }
+}
+
+pub(crate) fn parse_logs_since(since: Option<&str>) -> Result<Option<u64>> {
+    match since {
+        None => Ok(None),
+        Some(v) => crate::client::parse_duration_secs(v)
+            .map(|s| Some(s as u64))
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --since value \"{v}\"")),
+    }
+}
+
 pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Logs(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -114,23 +147,23 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         let ns = opts
             .namespace
             .as_deref()
-            .unwrap_or(&client.default_namespace)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if client.default_namespace.is_empty() {
+                    "default"
+                } else {
+                    &client.default_namespace
+                }
+            })
             .to_string();
         let pods = client.list(&Gvr::new("", "v1", "pods"), Some(&ns)).await?;
-        let tail: u32 = args
-            .tail
-            .as_deref()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(u32::MAX);
+        let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
         let all_containers = args.all_containers;
         let prefix = args.prefix;
         let container = &args.container;
         let previous = args.previous;
         let timestamps = args.timestamps;
-        let since = args
-            .since
-            .as_deref()
-            .and_then(|v| crate::client::parse_duration_secs(v).map(|s| s as u64));
+        let since = parse_logs_since(args.since.as_deref())?;
         for pod in pods {
             let labels = pod
                 .pointer("/metadata/labels")
@@ -154,7 +187,11 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
                     .unwrap_or_default();
                 for line in text.lines() {
                     if prefix {
-                        println!("[pod/{name}/{c}] {line}");
+                        println!(
+                            "[pod/{}/{}] {line}",
+                            crate::ui::clean_text(&name),
+                            crate::ui::clean_text(&c)
+                        );
                     } else {
                         println!("{line}");
                     }
@@ -169,24 +206,11 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
     let container = args.container.clone();
-    let tail: u32 = args
-        .tail
-        .as_deref()
-        .and_then(|v| {
-            if v == "-1" {
-                Some(u32::MAX)
-            } else {
-                v.parse().ok()
-            }
-        })
-        .unwrap_or(u32::MAX);
+    let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
     let previous = args.previous;
     let follow = args.follow;
     let timestamps = args.timestamps;
-    let since = args
-        .since
-        .as_deref()
-        .and_then(|v| crate::client::parse_duration_secs(v).map(|s| s as u64));
+    let since = parse_logs_since(args.since.as_deref())?;
     let all_containers = args.all_containers;
     let prefix = args.prefix;
     if all_containers {
@@ -212,7 +236,11 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
                 .await?;
             for line in text.lines() {
                 if prefix {
-                    println!("[pod/{pod}/{c}] {line}");
+                    println!(
+                        "[pod/{}/{}] {line}",
+                        crate::ui::clean_text(&pod),
+                        crate::ui::clean_text(&c)
+                    );
                 } else {
                     println!("{line}");
                 }
@@ -375,7 +403,7 @@ pub(crate) async fn run_attached(
         if let Some(message) = &status.message
             && !message.is_empty()
         {
-            eprintln!("{message}");
+            eprintln!("{}", crate::ui::clean_lines(message));
         }
         return Ok(1);
     }
@@ -436,6 +464,12 @@ pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// A cluster-supplied port number, validated instead of
+/// truncated with `as u16`.
+pub(crate) fn valid_port(port: u64) -> Option<u16> {
+    u16::try_from(port).ok().filter(|p| *p != 0)
+}
+
 pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::PortForward(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -452,10 +486,7 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
     if let Some((ty, name)) = target.split_once('/')
         && matches!(ty, "svc" | "service" | "services")
     {
-        let ns = opts
-            .namespace
-            .as_deref()
-            .unwrap_or(&client.default_namespace);
+        let ns = effective_namespace(opts, &client);
         let svc = client
             .get(&Gvr::new("", "v1", "services"), Some(ns), name)
             .await?;
@@ -482,7 +513,7 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
                             if port.get("name").and_then(|v| v.as_str()) == Some(name) {
                                 port.get("containerPort")
                                     .and_then(|v| v.as_u64())
-                                    .map(|p| p as u16)
+                                    .and_then(valid_port)
                             } else {
                                 None
                             }
@@ -501,17 +532,29 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
                     || svc_name == Some(spec)
                 {
                     return match port.get("targetPort") {
-                        Some(Value::Number(n)) => Ok(n.as_u64().unwrap_or(0) as u16),
+                        // No `as u16` truncation: a malformed
+                        // targetPort 70000 must not forward to 4464.
+                        Some(Value::Number(n)) => n
+                            .as_u64()
+                            .and_then(valid_port)
+                            .ok_or_else(|| anyhow::anyhow!("error: invalid targetPort")),
                         Some(Value::String(name)) => named_port(name).ok_or_else(|| {
-                            anyhow::anyhow!("error: targetPort \"{name}\" not found on pod")
+                            anyhow::anyhow!(
+                                "error: targetPort \"{}\" not found on pod",
+                                crate::ui::clean_text(name)
+                            )
                         }),
-                        _ => Ok(svc_port.unwrap_or(0) as u16),
+                        _ => svc_port
+                            .and_then(valid_port)
+                            .ok_or_else(|| anyhow::anyhow!("error: invalid service port")),
                     };
                 }
             }
             bail!("error: service does not have a port \"{spec}\"");
         }
-        if let Ok(port) = spec.parse::<u16>() {
+        if let Ok(port) = spec.parse::<u16>()
+            && port != 0
+        {
             return Ok(port);
         }
         named_port(spec).ok_or_else(|| anyhow::anyhow!("error: port \"{spec}\" not found on pod"))
@@ -681,10 +724,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
     }
     let container = args.container.clone();
     let (src, dst) = (&positional[0], &positional[1]);
-    let default_ns = opts
-        .namespace
-        .as_deref()
-        .unwrap_or(&client.default_namespace);
+    let default_ns = effective_namespace(opts, &client);
     let src_remote = parse_cp_remote(src, default_ns);
     let dst_remote = parse_cp_remote(dst, default_ns);
     if src_remote.is_some() && dst_remote.is_some() {
@@ -742,27 +782,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         // Extract to a temp dir, validating members, then move into place.
         let tmp_guard = crate::fsutil::private_temp_dir("kube-oxide-cp")?;
         let tmp = tmp_guard.path().to_path_buf();
-        let extract = (|| -> Result<()> {
-            let mut archive = tar::Archive::new(std::io::Cursor::new(&data));
-            for entry in archive.entries()? {
-                let mut entry = entry?;
-                let path = entry.path()?.into_owned();
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    bail!("error: refusing unsafe tar member {}", path.display());
-                }
-                let kind = entry.header().entry_type();
-                if !kind.is_file() && !kind.is_dir() {
-                    bail!("error: refusing non-regular tar member {}", path.display());
-                }
-                entry.unpack_in(&tmp)?;
-            }
-            Ok(())
-        })();
-        extract?;
+        extract_cp_tar(&data, &tmp, &base)?;
         let extracted = tmp.join(&base);
         if !extracted.exists() {
             bail!("error: {remote_path} not found in container");
@@ -779,24 +799,13 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             }
             dst_path.to_path_buf()
         };
-        if target.exists() {
-            if target.is_dir() {
-                std::fs::remove_dir_all(&target)?;
-            } else {
-                std::fs::remove_file(&target)?;
-            }
-        }
-        std::fs::rename(&extracted, &target).or_else(|_| -> Result<()> {
-            // Cross-filesystem fallback.
-            if extracted.is_dir() {
-                copy_dir(&extracted, &target)
-            } else {
-                std::fs::copy(&extracted, &target)?;
-                Ok(())
-            }
-        })?;
+        place_cp_download(&extracted, &target)?;
         drop(tmp_guard);
-        println!("copied {remote_path} to {dst}");
+        println!(
+            "copied {} to {}",
+            crate::ui::clean_text(&remote_path),
+            crate::ui::clean_text(dst)
+        );
     } else if let Some((ns, pod, remote_path)) = dst_remote {
         // Upload: tar basename from local parent, extract into remote
         // parent (or into remote_path itself if it ends with '/').
@@ -831,21 +840,7 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
             buf
         };
         let (remote_dir, dest_name) = cp_upload_target(&remote_path, &base)?;
-        let script = format!(
-            "mkdir -p {dir} && tar xf - -C {dir}{rename}",
-            dir = shell_quote(&remote_dir),
-            rename = if dest_name != base {
-                format!(
-                    " && mv {}/{} {}/{}",
-                    shell_quote(&remote_dir),
-                    shell_quote(&base),
-                    shell_quote(&remote_dir),
-                    shell_quote(&dest_name)
-                )
-            } else {
-                String::new()
-            }
-        );
+        let script = cp_upload_script(&remote_dir, &base, &dest_name);
         let command = vec!["sh".into(), "-c".into(), script];
         let (_, code, err) = exec_collect(
             &client,
@@ -866,7 +861,11 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
                 }
             );
         }
-        println!("copied {src} to {remote_path}");
+        println!(
+            "copied {} to {}",
+            crate::ui::clean_text(src),
+            crate::ui::clean_text(&remote_path)
+        );
     } else {
         bail!("error: one of source/destination must be pod:path");
     }
@@ -874,17 +873,135 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    // Never follow symlinks on either side: a symlink in the
+    // extracted tree or at the destination must not redirect the
+    // copy outside the target directory.
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(dst)?;
+        } else if !meta.is_dir() {
+            bail!("error: {} exists and is not a directory", dst.display());
+        }
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let target = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            bail!("error: refusing to copy symlink {}", entry.path().display());
+        } else if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else {
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    std::fs::remove_file(&target)?;
+                } else if meta.is_dir() {
+                    bail!("error: {} exists and is a directory", target.display());
+                }
+            }
             std::fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
+}
+
+/// Extract a `kubectl cp` download tarball into `tmp`. Every
+/// member must live under `base` (the requested remote basename),
+/// be a regular file or directory (no symlinks/hardlinks/devices/
+/// sparse files), and loses suid/sgid/sticky + group/world-write
+/// bits from the pod-supplied mode.
+pub(crate) fn extract_cp_tar(data: &[u8], tmp: &std::path::Path, base: &str) -> Result<()> {
+    let mut archive = tar::Archive::new(std::io::Cursor::new(data));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let mut components = path
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir));
+        let first_ok = matches!(
+            components.next(),
+            Some(std::path::Component::Normal(name)) if name == base
+        );
+        if path.is_absolute()
+            || !first_ok
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!(
+                "error: refusing unsafe tar member {}",
+                crate::ui::clean_text(&path.display().to_string())
+            );
+        }
+        // Regular file ('0'/NUL) and directory ('5') only; sparse
+        // files could expand far beyond the archive size.
+        if !matches!(entry.header().entry_type().as_byte(), b'0' | 0 | b'5') {
+            bail!(
+                "error: refusing non-regular tar member {}",
+                crate::ui::clean_text(&path.display().to_string())
+            );
+        }
+        entry.set_mask(0o7022);
+        entry.unpack_in(tmp)?;
+    }
+    Ok(())
+}
+
+/// Move an extracted download into place without ever recursively
+/// deleting an existing destination tree: a type mismatch is an
+/// error, directory-over-directory merges (tar semantics), and a
+/// destination symlink is replaced, never followed.
+pub(crate) fn place_cp_download(
+    extracted: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<()> {
+    let extracted_is_dir = extracted.is_dir();
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(target)?;
+        } else if meta.is_dir() && extracted_is_dir {
+            return copy_dir(extracted, target);
+        } else if meta.is_dir() != extracted_is_dir {
+            bail!(
+                "error: {} exists and is a {}",
+                target.display(),
+                if meta.is_dir() { "directory" } else { "file" }
+            );
+        } else {
+            std::fs::remove_file(target)?;
+        }
+    }
+    std::fs::rename(extracted, target).or_else(|_| -> Result<()> {
+        // Cross-filesystem fallback.
+        if extracted_is_dir {
+            copy_dir(extracted, target)
+        } else {
+            std::fs::copy(extracted, target)?;
+            Ok(())
+        }
+    })
+}
+
+/// Remote upload script. `--` guards mkdir/mv against a remote
+/// directory or name starting with `-` (shell quoting alone does
+/// not stop option parsing by the invoked program).
+pub(crate) fn cp_upload_script(remote_dir: &str, base: &str, dest_name: &str) -> String {
+    format!(
+        "mkdir -p -- {dir} && tar xf - -C {dir}{rename}",
+        dir = shell_quote(remote_dir),
+        rename = if dest_name != base {
+            format!(
+                " && mv -- {}/{} {}/{}",
+                shell_quote(remote_dir),
+                shell_quote(base),
+                shell_quote(remote_dir),
+                shell_quote(dest_name)
+            )
+        } else {
+            String::new()
+        }
+    )
 }
 
 pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
@@ -909,11 +1026,21 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         command
     };
     if let Some(node) = target.strip_prefix("node/") {
-        // Node debug pod like kubectl debug node/X.
+        if node.is_empty() {
+            // An empty nodeName would let the scheduler place this
+            // privileged host pod on any node.
+            bail!("error: You must specify a node name.");
+        }
+        // Node debug pod like kubectl debug node/X, in the
+        // -n/context namespace (not hardcoded default).
+        let def = resolve_def(&client, "pods").await?;
+        let ns = scope_ns(opts, &client, &def)
+            .unwrap_or("default")
+            .to_string();
         let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
         let pod = json!({
             "apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "namespace": "default"},
+            "metadata": {"name": name, "namespace": ns},
             "spec": {
                 "hostNetwork": true, "hostPID": true, "hostIPC": true,
                 "nodeName": node, "restartPolicy": "Never",
@@ -925,11 +1052,10 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
                 "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
             }
         });
-        let def = resolve_def(&client, "pods").await?;
-        client.create(&def.gvr, Some("default"), pod).await?;
+        client.create(&def.gvr, Some(&ns), pod).await?;
         println!("Creating debugging pod {name} with container debugger on node {node}.");
-        println!("Attach with: kubectl-oxide attach {name} -n default -it");
-        println!("Delete when done: kubectl-oxide delete pod {name} -n default");
+        println!("Attach with: kubectl-oxide attach {name} -n {ns} -it");
+        println!("Delete when done: kubectl-oxide delete pod {name} -n {ns}");
         return Ok(());
     }
     // Ephemeral container on a pod.
@@ -956,24 +1082,104 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// Parse and authorize one `kubectl proxy` request. Returns
+/// (method, path, JSON body) or (status, error). The proxy holds
+/// cluster credentials, so: localhost Host only (DNS rebinding),
+/// no Origin / cross-site fetch metadata (CSRF), allowlisted
+/// methods, path-absolute API paths only, no chunked/duplicate-
+/// Content-Length smuggling shapes, and a non-JSON body is
+/// rejected instead of being silently dropped before forwarding
+/// an empty mutation upstream.
+pub(crate) fn parse_proxy_request(
+    request: &str,
+) -> std::result::Result<(String, String, Option<Value>), (u16, &'static str)> {
+    let (header_block, body) = match request.split_once("\r\n\r\n") {
+        Some((h, b)) => (h, b),
+        None => (request, ""),
+    };
+    let mut lines = header_block.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err((405, "method not allowed"));
+    }
+    if crate::client::validate_api_path(path).is_err() {
+        return Err((400, "bad path"));
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    let mut content_lengths = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err((400, "bad header"));
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "host" => hosts.push(value),
+            "origin" => return Err((403, "forbidden origin")),
+            "sec-fetch-site" if !matches!(value.as_str(), "same-origin" | "none") => {
+                return Err((403, "forbidden origin"));
+            }
+            "transfer-encoding" => return Err((400, "transfer-encoding not supported")),
+            "content-length" => {
+                content_lengths += 1;
+                if content_lengths > 1
+                    || value
+                        .parse::<usize>()
+                        .map(|n| n > 10 * 1024 * 1024)
+                        .unwrap_or(true)
+                {
+                    return Err((400, "bad content-length"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let host_ok = hosts.len() == 1 && {
+        let host = hosts[0].trim();
+        let host = if let Some(rest) = host.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            host.split(':').next().unwrap_or("")
+        };
+        matches!(host, "127.0.0.1" | "localhost" | "::1")
+    };
+    if !host_ok {
+        return Err((403, "forbidden host"));
+    }
+    let body_json = if body.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(body).map_err(|_| (400, "body must be JSON"))?)
+    };
+    Ok((method.to_string(), path.to_string(), body_json))
+}
+
 pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Proxy(args) = &opts.typed else {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
-    let port: u16 = args
-        .port
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8001);
+    let port: u16 = match &args.port {
+        Some(v) => v
+            .parse()
+            .map_err(|_| anyhow::anyhow!("error: invalid --port value \"{v}\""))?,
+        None => 8001,
+    };
     let address = args.address.clone().unwrap_or_else(|| "127.0.0.1".into());
     if address != "127.0.0.1" && address != "localhost" && address != "::1" {
         eprintln!(
-            "WARNING: proxy on {address} exposes cluster credentials to the network without authentication"
+            "WARNING: proxy on {} exposes cluster credentials to the network without authentication",
+            crate::ui::clean_text(&address)
         );
     }
     let listener = tokio::net::TcpListener::bind((address.as_str(), port)).await?;
-    println!("Starting to serve on {address}:{port}");
+    println!(
+        "Starting to serve on {}:{port}",
+        crate::ui::clean_text(&address)
+    );
     loop {
         let (mut socket, _) = listener.accept().await?;
         let client = client.clone();
@@ -981,126 +1187,79 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             // Read the whole request: headers, then Content-Length
             // body bytes. A single 16 KiB read truncated large or
-            // split-across-packets requests (#66). Cap at 10 MiB.
-            let mut raw: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 16384];
-            let header_end = loop {
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-                if raw.len() > 1024 * 1024 {
-                    break None;
-                }
-                match socket.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break None,
-                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                }
-            };
-            if let Some(header_end) = header_end {
-                let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
-                let content_length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(0)
-                    .min(10 * 1024 * 1024);
-                while raw.len() < header_end + content_length {
+            // split-across-packets requests (#66). Header cap
+            // 1 MiB, body cap 10 MiB, and a read deadline so a
+            // slow-loris client cannot pin a task forever.
+            let read_request = async {
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 16384];
+                let header_end = loop {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                    if raw.len() > 1024 * 1024 {
+                        break None;
+                    }
                     match socket.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => break None,
                         Ok(n) => raw.extend_from_slice(&chunk[..n]),
                     }
-                }
-                raw.truncate(header_end + content_length);
-            }
-            let request = String::from_utf8_lossy(&raw).to_string();
-            // DNS-rebinding guard: only localhost Host headers, like
-            // kubectl's default --accept-hosts.
-            let header_block = request.split("\r\n\r\n").next().unwrap_or("");
-            let hosts: Vec<String> = header_block
-                .lines()
-                .filter_map(|line| {
-                    let lower = line.to_lowercase();
-                    lower
-                        .strip_prefix("host:")
-                        .map(|host| host.trim().to_string())
-                })
-                .collect();
-            let host_ok = hosts.len() == 1 && {
-                let host = hosts[0].trim();
-                let host = if let Some(rest) = host.strip_prefix('[') {
-                    rest.split(']').next().unwrap_or("")
-                } else {
-                    host.split(':').next().unwrap_or("")
                 };
-                matches!(host, "127.0.0.1" | "localhost" | "::1")
+                if let Some(header_end) = header_end {
+                    let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .filter(|n| *n <= 10 * 1024 * 1024)
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    raw.truncate(header_end + content_length);
+                }
+                raw
             };
-            let csrf = header_block.lines().any(|line| {
-                let lower = line.to_lowercase();
-                lower.starts_with("origin:")
-                    || (lower.starts_with("sec-fetch-site:")
-                        && !lower.contains("same-origin")
-                        && !lower.contains("none"))
-            });
-            if csrf {
-                let payload = "{\"error\": \"forbidden origin\"}";
-                let response = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            let raw = match tokio::time::timeout(std::time::Duration::from_secs(30), read_request)
+                .await
+            {
+                Ok(raw) => raw,
+                Err(_) => return,
+            };
+            let request = String::from_utf8_lossy(&raw).to_string();
+            let respond = |status: u16, payload: String| {
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    405 => "Method Not Allowed",
+                    _ => "Internal Server Error",
+                };
+                format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     payload.len(),
                     payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                return;
-            }
-            if !host_ok {
-                let payload = "{\"error\": \"forbidden host\"}";
-                let response = format!(
-                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                return;
-            }
-            let mut parts = request.split_whitespace();
-            let method = parts.next().unwrap_or("GET").to_string();
-            let path = parts.next().unwrap_or("/").to_string();
-            if !path.starts_with('/') || path.starts_with("//") {
-                let payload = "{\"error\": \"bad path\"}";
-                let response = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                return;
-            }
-            let body = request
-                .split_once("\r\n\r\n")
-                .map(|(_, b)| b.to_string())
-                .unwrap_or_default();
-            let body_json = if body.is_empty() {
-                None
-            } else {
-                serde_json::from_str(&body).ok()
+                )
+            };
+            let (method, path, body_json) = match parse_proxy_request(&request) {
+                Ok(parsed) => parsed,
+                Err((status, error)) => {
+                    let payload = serde_json::json!({"error": error}).to_string();
+                    let _ = socket.write_all(respond(status, payload).as_bytes()).await;
+                    return;
+                }
             };
             match client.raw_request(&method, &path, body_json).await {
                 Ok(value) => {
                     let payload = serde_json::to_string(&value).unwrap_or_default();
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        payload.len(),
-                        payload
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(respond(200, payload).as_bytes()).await;
                 }
                 Err(e) => {
                     let payload = serde_json::json!({"error": format!("{e}")}).to_string();
-                    let response = format!(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                        payload.len(),
-                        payload
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(respond(500, payload).as_bytes()).await;
                 }
             }
         });
@@ -1145,6 +1304,114 @@ mod tests {
         assert!(cp_upload_target("", "file").is_err());
         assert!(cp_upload_target("/tmp/..", "file").is_err());
         assert!(cp_upload_target("/tmp/.", "file").is_err());
+    }
+
+    #[test]
+    fn port_and_proxy_guards() {
+        assert_eq!(valid_port(8080), Some(8080));
+        assert_eq!(valid_port(0), None);
+        assert_eq!(valid_port(70_000), None);
+        let ok = "GET /api/v1/pods HTTP/1.1\r\nHost: 127.0.0.1:8001\r\n\r\n";
+        assert!(parse_proxy_request(ok).is_ok());
+        for bad in [
+            // DNS rebinding / CSRF shapes.
+            "GET /api/v1/pods HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+            "GET /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            // SSRF / method / smuggling shapes.
+            "GET //evil.example/api HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "CONNECT evil.example:443 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            // Non-JSON body must not be dropped and forwarded empty.
+            "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nnope",
+        ] {
+            assert!(parse_proxy_request(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cp_upload_script_option_guards() {
+        let script = cp_upload_script("-weird", "base", "-dest");
+        assert!(script.contains("mkdir -p -- '-weird'"), "{script}");
+        assert!(
+            script.contains("mv -- '-weird'/'base' '-weird'/'-dest'"),
+            "{script}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cp_tar_extraction_and_placement() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-cp-test-{}-{}",
+            std::process::id(),
+            crate::resource::now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_tar = |name: &str, mode: u32, kind: tar::EntryType, data: &[u8]| {
+            // Assemble the archive by hand: the builder refuses
+            // `..` paths, but a hostile pod's tar can contain them.
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            header.set_entry_type(kind);
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            let mut buf = header.as_bytes().to_vec();
+            buf.extend_from_slice(data);
+            buf.resize(buf.len().div_ceil(512) * 512, 0);
+            buf.resize(buf.len() + 1024, 0);
+            buf
+        };
+        // World-writable + suid bits from the pod are stripped,
+        // owner execute is kept.
+        let tar = make_tar("file", 0o7777, tar::EntryType::Regular, b"hi");
+        extract_cp_tar(&tar, &dir, "file").unwrap();
+        let mode = std::fs::metadata(dir.join("file"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7022, 0, "mode {mode:o}");
+        assert_ne!(mode & 0o100, 0, "mode {mode:o}");
+        // Members outside the requested basename, traversal, and
+        // symlinks are refused.
+        for (name, kind) in [
+            ("other", tar::EntryType::Regular),
+            ("file/../escape", tar::EntryType::Regular),
+            ("file", tar::EntryType::Symlink),
+        ] {
+            let tar = make_tar(name, 0o644, kind, b"x");
+            assert!(extract_cp_tar(&tar, &dir, "file").is_err(), "{name}");
+        }
+        // Placement: file-over-directory errors instead of
+        // recursively deleting the directory; dir-over-dir merges.
+        let extracted_file = dir.join("file");
+        let target_dir = dir.join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep"), "keep").unwrap();
+        assert!(place_cp_download(&extracted_file, &target_dir).is_err());
+        assert!(target_dir.join("keep").exists());
+        let extracted_dir = dir.join("srcdir");
+        std::fs::create_dir_all(&extracted_dir).unwrap();
+        std::fs::write(extracted_dir.join("new"), "new").unwrap();
+        place_cp_download(&extracted_dir, &target_dir).unwrap();
+        assert!(target_dir.join("keep").exists());
+        assert!(target_dir.join("new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logs_tail_since_validation() {
+        assert_eq!(parse_logs_tail(None).unwrap(), u32::MAX);
+        assert_eq!(parse_logs_tail(Some("-1")).unwrap(), u32::MAX);
+        assert_eq!(parse_logs_tail(Some("10")).unwrap(), 10);
+        assert!(parse_logs_tail(Some("banana")).is_err());
+        assert!(parse_logs_tail(Some("-2")).is_err());
+        assert_eq!(parse_logs_since(Some("5m")).unwrap(), Some(300));
+        assert!(parse_logs_since(Some("banana")).is_err());
     }
 
     #[test]

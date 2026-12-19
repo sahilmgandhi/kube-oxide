@@ -74,6 +74,16 @@ pub(crate) async fn apply_mutation_to(
                 ))
             }
             Mutation::Drain => {
+                // Field-selector values cannot be escaped; a node
+                // name carrying selector syntax must not widen
+                // the eviction set.
+                if name.is_empty()
+                    || name
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || ",=()!".contains(c))
+                {
+                    anyhow::bail!("invalid node name for drain: {name:?}");
+                }
                 let patch = serde_json::json!({"spec": {"unschedulable": true}});
                 client.merge_patch(&app.def.gvr, None, &name, patch).await?;
                 let pods_gvr = crate::resource::Gvr::new("", "v1", "pods");
@@ -127,7 +137,10 @@ pub(crate) async fn apply_mutation_to(
                 let mut job = template;
                 job["apiVersion"] = serde_json::json!("batch/v1");
                 job["kind"] = serde_json::json!("Job");
-                job["metadata"]["name"] = serde_json::json!(format!("{name}-manual-{stamp}"));
+                job["metadata"]["name"] = serde_json::json!(crate::app::suffixed_name(
+                    &name,
+                    &format!("-manual-{stamp}")
+                ));
                 job["metadata"]["namespace"] = serde_json::json!(ns);
                 if let Some(meta) = job.get_mut("metadata").and_then(|m| m.as_object_mut()) {
                     meta.remove("creationTimestamp");
@@ -159,7 +172,10 @@ pub(crate) async fn apply_mutation_to(
                 if let Some(meta) = job.get_mut("metadata").and_then(|m| m.as_object_mut()) {
                     meta.insert(
                         "name".into(),
-                        serde_json::json!(format!("{name}-rerun-{stamp}")),
+                        serde_json::json!(crate::app::suffixed_name(
+                            &name,
+                            &format!("-rerun-{stamp}"),
+                        )),
                     );
                     for key in [
                         "uid",
@@ -204,7 +220,9 @@ pub(crate) async fn apply_mutation_to(
                             .and_then(|v| v.as_array())
                             .map(|owners| {
                                 owners.iter().any(|o| {
-                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                                    o.get("kind").and_then(|v| v.as_str()) == Some("Deployment")
+                                        && o.get("name").and_then(|v| v.as_str())
+                                            == Some(name.as_str())
                                 })
                             })
                             .unwrap_or(false)
@@ -292,9 +310,12 @@ pub(crate) async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
     let objects = app.marked_objects();
     let count = objects.len();
     if runtime.demo {
-        let names: Vec<String> = objects.iter().map(|o| obj_name(o).to_string()).collect();
+        let keys: Vec<String> = objects
+            .iter()
+            .map(|o| format!("{}/{}", obj_namespace(o), obj_name(o)))
+            .collect();
         app.rows
-            .retain(|o| !names.contains(&obj_name(o).to_string()));
+            .retain(|o| !keys.contains(&format!("{}/{}", obj_namespace(o), obj_name(o))));
         app.marked.clear();
         app.status = format!("deleted {count} marked (demo)");
         return;
@@ -351,13 +372,17 @@ pub(crate) async fn run_plugin(
         .unwrap_or("")
         .to_string();
     let substitute = |text: &str| {
-        // Longest first: $NAME is a prefix of $NAMESPACE.
-        text.replace("$RESOURCE_NAME", &app.def.gvr.resource)
-            .replace("$NAMESPACE", &namespace)
-            .replace("$CONTEXT", &app.context_name)
-            .replace("$FILTER", &app.filter)
-            .replace("$IMAGE", &image)
-            .replace("$NAME", &name)
+        substitute_plugin_vars(
+            text,
+            &[
+                ("$RESOURCE_NAME", &app.def.gvr.resource),
+                ("$NAMESPACE", &namespace),
+                ("$CONTEXT", &app.context_name),
+                ("$FILTER", &app.filter),
+                ("$IMAGE", &image),
+                ("$NAME", &name),
+            ],
+        )
     };
     let command = substitute(&plugin.command);
     let args: Vec<String> = plugin.args.iter().map(|a| substitute(a)).collect();
@@ -369,13 +394,8 @@ pub(crate) async fn run_plugin(
             .env("NAMESPACE", &namespace)
             .env("CONTEXT", &app.context_name)
             .env("FILTER", &app.filter);
-        match cmd.output().await {
-            Ok(output) => {
-                let body = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+        match run_capped(cmd, Duration::from_secs(300)).await {
+            Ok((_status, body)) => {
                 app.show_text(format!("Plugin {}", plugin.name), &body);
             }
             Err(e) => app.error = Some(format!("plugin {}: {e}", plugin.name)),
@@ -386,7 +406,8 @@ pub(crate) async fn run_plugin(
     disable_raw_mode()?;
     let _ = execute!(
         terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture
     );
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     let status = tokio::process::Command::new(&command)
@@ -395,9 +416,17 @@ pub(crate) async fn run_plugin(
         .env("NAME", &name)
         .env("NAMESPACE", &namespace)
         .env("CONTEXT", &app.context_name)
+        .env("FILTER", &app.filter)
         .status()
         .await;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    let _ = execute!(
+        terminal.backend_mut(),
+        crossterm::event::EnableBracketedPaste
+    );
+    if app.mouse {
+        let _ = execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture);
+    }
     enable_raw_mode()?;
     terminal.clear()?;
     match status {
@@ -426,5 +455,54 @@ pub(crate) async fn list_or_demo(
     match &runtime.client {
         Some(client) => client.list(&gvr, ns).await.unwrap_or_default(),
         None => Vec::new(),
+    }
+}
+
+/// Single-pass plugin variable substitution: inserted values are
+/// never rescanned, so a cluster-controlled image/filter/context
+/// containing `$NAME`/`$IMAGE` cannot trigger a second round of
+/// substitution (chained `.replace()` calls could).
+fn substitute_plugin_vars(text: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        // Longest token first: $NAME is a prefix of $NAMESPACE.
+        match vars
+            .iter()
+            .filter(|(token, _)| tail.starts_with(token))
+            .max_by_key(|(token, _)| token.len())
+        {
+            Some((token, value)) => {
+                out.push_str(value);
+                rest = &tail[token.len()..];
+            }
+            None => {
+                out.push('$');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod plugin_substitute_tests {
+    use super::substitute_plugin_vars;
+
+    #[test]
+    fn substitution_is_single_pass() {
+        let vars = [
+            ("$NAMESPACE", "prod"),
+            ("$NAME", "web"),
+            ("$IMAGE", "$NAME/evil"),
+            ("$FILTER", "$IMAGE"),
+        ];
+        assert_eq!(
+            substitute_plugin_vars("$NAMESPACE/$NAME $IMAGE $FILTER $UNKNOWN", &vars),
+            "prod/web $NAME/evil $IMAGE $UNKNOWN"
+        );
     }
 }

@@ -7,6 +7,17 @@ use super::*;
 pub(crate) fn copy_osc52(text: &str) {
     use std::io::Write;
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Cap clipboard payload: terminals/multiplexers reject or
+    // choke on multi-MB OSC 52 sequences.
+    let text = if text.len() > 512 * 1024 {
+        let mut end = 512 * 1024;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
     let bytes = text.as_bytes();
     let mut encoded = String::new();
     for chunk in bytes.chunks(3) {
@@ -45,6 +56,60 @@ pub(crate) fn copy_osc52(text: &str) {
         let _ = write!(out, "\x1b]52;c;{encoded}\x07");
     }
     let _ = out.flush();
+}
+
+/// Run a local command (background plugin, image scan) capturing
+/// stdout+stderr with a byte cap and a timeout. `Command::output`
+/// buffers unbounded output: a plugin/scanner (or a crafted image
+/// making it spew) could OOM the TUI, and a hung tool froze it
+/// forever. Output past the cap is drained and discarded so the
+/// child never blocks on a full pipe.
+pub(crate) async fn run_capped(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
+    const MAX_OUTPUT: u64 = 1024 * 1024;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: R) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if (buf.len() as u64) < MAX_OUTPUT {
+                        let keep = ((MAX_OUTPUT as usize).saturating_sub(buf.len())).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
+        buf
+    }
+    let run = async {
+        let (out, err, status) =
+            tokio::join!(read_capped(stdout), read_capped(stderr), child.wait());
+        let status = status?;
+        let mut body = String::from_utf8_lossy(&out).into_owned();
+        body.push_str(&String::from_utf8_lossy(&err));
+        if out.len() as u64 >= MAX_OUTPUT || err.len() as u64 >= MAX_OUTPUT {
+            body.push_str("\n[output truncated at 1 MiB]");
+        }
+        Ok::<_, std::io::Error>((status, body))
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out after {}s", timeout.as_secs()),
+        )),
+    }
 }
 
 /// Default dump dir is under the per-user data dir and forced
@@ -101,7 +166,7 @@ pub(crate) async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
         return;
     };
     app.show_describe();
-    if runtime.demo {
+    if !matches!(app.mode, Mode::Text { .. }) || runtime.demo {
         return;
     }
     let Some(client) = &runtime.client else {
@@ -110,6 +175,14 @@ pub(crate) async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
     let name = obj_name(&obj).to_string();
     let ns = obj_namespace(&obj).to_string();
     let events_gvr = crate::resource::Gvr::new("", "v1", "events");
+    // Field-selector values cannot be escaped.
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || ",=()!".contains(c))
+    {
+        return;
+    }
     let selector = format!("involvedObject.name={name}");
     let ns_opt = if ns.is_empty() {
         None

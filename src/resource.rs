@@ -557,14 +557,28 @@ pub enum Resolved {
 /// Resolve a command word against built-in aliases, user aliases
 /// (`aliases.yaml`), special views, and full GVR syntax.
 pub fn resolve(cmd: &str, user_aliases: &[(String, String)]) -> Option<Resolved> {
+    resolve_inner(cmd, user_aliases, &mut Vec::new())
+}
+
+fn resolve_inner(
+    cmd: &str,
+    user_aliases: &[(String, String)],
+    seen: &mut Vec<String>,
+) -> Option<Resolved> {
     let cmd = cmd.trim().to_lowercase();
     if cmd.is_empty() {
         return None;
     }
-    // User aliases win over built-ins, like k9s.
+    // User aliases win over built-ins, like k9s. A cyclic alias
+    // file (a -> b -> a, or a -> a) must not recurse until the
+    // stack overflows.
     for (alias, target) in user_aliases {
         if alias.to_lowercase() == cmd {
-            return resolve(target, &[]);
+            if seen.contains(&cmd) {
+                return None;
+            }
+            seen.push(cmd.clone());
+            return resolve_inner(target, user_aliases, seen);
         }
     }
     if let Some(special) = SpecialView::from_command(&cmd) {
@@ -701,19 +715,54 @@ pub fn obj_age(obj: &Value, now_unix: i64) -> String {
     }
 }
 
-/// Parse `2026-12-14T03:18:20Z` (fractional seconds tolerated) to unix time.
+/// Parse `2026-12-14T03:18:20Z` (fractional seconds and numeric
+/// UTC offsets tolerated) to unix time. Out-of-range fields from a
+/// malformed object return `None` instead of overflowing.
 pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
     let (date, time) = ts.split_once('T')?;
     let mut d = date.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
-    let time = time.trim_end_matches('Z');
-    let time = time.split(['+', '-']).next()?;
+    if d.next().is_some() || !(0..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=days_in_month).contains(&day) {
+        return None;
+    }
+    // Split the zone designator: `Z`, `+HH:MM`, or `-HH:MM`.
+    let (time, offset_secs): (&str, i64) = if let Some(t) = time.strip_suffix('Z') {
+        (t, 0)
+    } else {
+        let idx = time.rfind(['+', '-'])?;
+        let (t, zone) = time.split_at(idx);
+        let sign: i64 = if zone.starts_with('-') { -1 } else { 1 };
+        let (zh, zm) = zone[1..].split_once(':')?;
+        let zh: i64 = zh.parse().ok()?;
+        let zm: i64 = zm.parse().ok()?;
+        if !(0..=23).contains(&zh) || !(0..=59).contains(&zm) {
+            return None;
+        }
+        (t, sign * (zh * 3600 + zm * 60))
+    };
     let mut t = time.split(':');
     let hour: i64 = t.next()?.parse().ok()?;
     let min: i64 = t.next()?.parse().ok()?;
-    let sec: i64 = t.next()?.split('.').next()?.parse().ok()?;
+    let sec_part = t.next()?;
+    if t.next().is_some() {
+        return None;
+    }
+    let sec: i64 = sec_part.split('.').next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
     // Days from civil (Howard Hinnant's algorithm).
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -722,7 +771,8 @@ pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec - offset_secs)
 }
 
 /// k9s-style compact age: `5s`, `3m`, `2h`, `4d`, `2y`.
@@ -846,7 +896,12 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
                 .map(|c| c.len())
                 .unwrap_or_else(|| statuses.len());
             let ready = statuses.iter().filter(|c| c.ready).count();
-            let restarts: u64 = statuses.iter().map(|c| c.restart_count.unwrap_or(0)).sum();
+            // Saturating: malformed restartCounts near u64::MAX
+            // must not overflow-panic the table renderer.
+            let restarts: u64 = statuses
+                .iter()
+                .map(|c| c.restart_count.unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
             row.push(format!("{ready}/{total}"));
             row.push(pod_status(obj));
             row.push(restarts.to_string());
@@ -1031,7 +1086,7 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
                 target.and_then(|r| r.kind).unwrap_or(""),
                 target.and_then(|r| r.name).unwrap_or("")
             ));
-            row.push(String::new()); // TARGETS needs metrics math; see PARITY.md
+            row.push(String::new()); // TARGETS needs metrics math
             row.push(oi(hpa.spec.min_replicas).to_string());
             row.push(oi(hpa.spec.max_replicas).to_string());
             row.push(oi(hpa.status.current_replicas).to_string());
@@ -1232,9 +1287,13 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
     if f.is_empty() {
         return true;
     }
-    // Inverse: "!web" or "-web" (k9s inverse filter).
-    if let Some(rest) = f.strip_prefix('!') {
-        return !matches_filter(obj, rest);
+    // Inverse: "!web" (k9s inverse filter). Count leading `!`
+    // iteratively: a filter of thousands of `!` must not recurse
+    // until the stack overflows.
+    let bangs = f.chars().take_while(|c| *c == '!').count();
+    if bangs > 0 {
+        let matched = matches_filter(obj, &f[bangs..]);
+        return if bangs % 2 == 1 { !matched } else { matched };
     }
     let f = f.strip_prefix("-l ").unwrap_or(f).trim();
     if let Some((key, val)) = f.split_once('=')
@@ -1489,6 +1548,37 @@ mod tests {
             let row = row_for(&def, &obj, true, now);
             assert_eq!(row[idx], expected, "{resource} {column}");
         }
+    }
+
+    #[test]
+    fn cyclic_user_alias_and_malformed_inputs_do_not_panic() {
+        let aliases = vec![
+            ("a".to_string(), "b".to_string()),
+            ("b".to_string(), "a".to_string()),
+            ("self".to_string(), "self".to_string()),
+        ];
+        assert!(resolve("a", &aliases).is_none());
+        assert!(resolve("self", &aliases).is_none());
+        // Alias chains still resolve.
+        let aliases = vec![
+            ("a".to_string(), "b".to_string()),
+            ("b".to_string(), "services".to_string()),
+        ];
+        assert!(
+            matches!(resolve("a", &aliases), Some(Resolved::Resource(d)) if d.gvr.resource == "services")
+        );
+        let obj = json!({"metadata": {"name": "web-1"}});
+        assert!(matches_filter(&obj, &"!".repeat(10_000)));
+        assert!(matches_filter(&obj, &format!("{}web", "!".repeat(10_000))));
+        // Out-of-range / overflowing timestamps are rejected, and
+        // numeric offsets are applied rather than ignored.
+        assert_eq!(parse_rfc3339_unix("2026-13-40T99:99:99Z"), None);
+        assert_eq!(parse_rfc3339_unix("999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix("2026-02-29T00:00:00Z"), None);
+        assert_eq!(
+            parse_rfc3339_unix("2026-01-01T09:00:00+09:00"),
+            parse_rfc3339_unix("2026-01-01T00:00:00Z")
+        );
     }
 
     #[test]

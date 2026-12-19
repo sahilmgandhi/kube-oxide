@@ -122,7 +122,20 @@ pub fn clean_text(text: &str) -> String {
                     | '\u{200b}'..='\u{200f}'
                     | '\u{202a}'..='\u{202e}'
                     | '\u{2066}'..='\u{2069}'
+                    | '\u{2060}'
+                    | '\u{180e}'
                     | '\u{feff}'
+                    // Line/paragraph separators, combining grapheme
+                    // joiner, Hangul/Khmer fillers, interlinear
+                    // annotation anchors, and Unicode tag characters
+                    // (invisible payload/spoofing carriers).
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{034f}'
+                    | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                    | '\u{3164}' | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
             );
             if (c.is_control() && c != '\t') || spoofing {
                 '\u{fffd}'
@@ -223,13 +236,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
             rect,
         );
     }
-    if matches!(app.mode, Mode::ConfirmDelete) {
+    if matches!(app.mode, Mode::ConfirmDelete { .. }) {
         draw_confirm(frame, app);
     }
     if let Mode::ConfirmAction { label, .. } = &app.mode {
         draw_confirm_label(frame, label);
     }
-    if let Mode::ConfirmNodeShell { label } = &app.mode {
+    if let Mode::ConfirmNodeShell { label, .. } = &app.mode {
         draw_confirm_label(frame, label);
     }
     if let Mode::ConfirmPlugin { label, .. } = &app.mode {
@@ -263,29 +276,29 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let info = vec![
         Line::from(vec![
             Span::styled("Context: ", Style::default().fg(dim())),
-            Span::raw(if app.context_name.is_empty() {
-                "n/a".into()
+            Span::raw(clean_text(if app.context_name.is_empty() {
+                "n/a"
             } else {
-                app.context_name.clone()
-            }),
+                &app.context_name
+            })),
         ]),
         Line::from(vec![
             Span::styled("Cluster: ", Style::default().fg(dim())),
-            Span::raw(if app.cluster_url.is_empty() {
-                "n/a".into()
+            Span::raw(clean_text(if app.cluster_url.is_empty() {
+                "n/a"
             } else {
-                app.cluster_url.clone()
-            }),
+                &app.cluster_url
+            })),
         ]),
         Line::from(vec![
             Span::styled("Namespace: ", Style::default().fg(dim())),
-            Span::raw(ns),
+            Span::raw(clean_text(&ns)),
             Span::styled("  K8s Rev: ", Style::default().fg(dim())),
-            Span::raw(if app.server_version.is_empty() {
-                "n/a".into()
+            Span::raw(clean_text(if app.server_version.is_empty() {
+                "n/a"
             } else {
-                app.server_version.clone()
-            }),
+                &app.server_version
+            })),
         ]),
         Line::from(vec![
             Span::styled("Mode: ", Style::default().fg(dim())),
@@ -307,7 +320,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
                 if app.gauges.is_empty() {
                     String::new()
                 } else {
-                    format!("  {}", app.gauges)
+                    clean_text(&format!("  {}", app.gauges))
                 },
                 Style::default().fg(dim()),
             ),
@@ -363,7 +376,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
     let columns: Vec<String> = keep.iter().map(|&i| all_columns[i].clone()).collect();
     let count = app.visible_count();
-    let title = format!(
+    let title = clean_text(&format!(
         " {}({}){} ",
         app.title(),
         count,
@@ -372,7 +385,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             format!(" filter:{}", app.filter)
         }
-    );
+    ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(accent()))
@@ -386,12 +399,12 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let label = if app.sort_col == Some(i) {
+                let label = if app.sort_col == keep.get(i).copied() {
                     format!("{c}{}", if app.sort_reverse { "↓" } else { "↑" })
                 } else {
                     c.clone()
                 };
-                Cell::from(label)
+                Cell::from(clean_text(&label))
             })
             .collect::<Vec<_>>(),
     )
@@ -465,7 +478,24 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
                                 && let Some(i) = view.columns.iter().position(|c| c == col)
                                 && let Some(Some(expr)) = view.column_exprs.get(i)
                             {
-                                return jsonpath_cell(obj, expr);
+                                // A views.yaml JSONPath column
+                                // (.data.token) must not reveal
+                                // Secret values in read-only mode.
+                                // Tokenise so bracket notation
+                                // (['data'], ["stringData"]) is
+                                // caught too, while .metadata
+                                // (token "metadata") is not.
+                                if app.readonly
+                                    && expr
+                                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                                        .any(|t| {
+                                            matches!(t, "data" | "stringData" | "binaryData")
+                                                || t.contains("last-applied")
+                                        })
+                                {
+                                    return "<redacted>".to_string();
+                                }
+                                return crate::app::jsonpath_cell(obj, expr);
                             }
                             full.iter()
                                 .position(|c| c == col)
@@ -538,50 +568,6 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     app.table_offset.set(state.offset());
 }
 
-/// Minimal JSONPath for views.yaml columns: `.a.b`, `.a[0].b`,
-/// `.a['key']`.
-fn jsonpath_cell(obj: &serde_json::Value, expr: &str) -> String {
-    let mut cur = obj;
-    let mut rest = expr.trim().trim_start_matches('$');
-    while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix('.') {
-            let end = r.find(['.', '[']).unwrap_or(r.len());
-            let key = &r[..end];
-            if key.is_empty() {
-                return String::new();
-            }
-            match cur.get(key) {
-                Some(v) => cur = v,
-                None => return String::new(),
-            }
-            rest = &r[end..];
-        } else if let Some(r) = rest.strip_prefix('[') {
-            let Some(end) = r.find(']') else {
-                return String::new();
-            };
-            let inner = r[..end].trim().trim_matches(|c| c == '\'' || c == '"');
-            match inner.parse::<usize>() {
-                Ok(i) => match cur.get(i) {
-                    Some(v) => cur = v,
-                    None => return String::new(),
-                },
-                Err(_) => match cur.get(inner) {
-                    Some(v) => cur = v,
-                    None => return String::new(),
-                },
-            }
-            rest = &r[end + 1..];
-        } else {
-            return String::new();
-        }
-    }
-    match cur {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
 fn status_col(app: &App) -> usize {
     app.columns()
         .iter()
@@ -617,7 +603,7 @@ fn draw_text_wrap(
         .iter()
         .skip(start)
         .take(height.max(1))
-        .map(|l| Line::from(l.chars().skip(h_offset).collect::<String>()))
+        .map(|l| Line::from(clean_text(&l.chars().skip(h_offset).collect::<String>())))
         .collect();
     let mut paragraph = Paragraph::new(visible).block(block);
     if wrap {
@@ -635,7 +621,7 @@ fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
     crumbs.push(app.title().to_lowercase());
     let text = crumbs
         .iter()
-        .map(|c| format!("<{c}>"))
+        .map(|c| format!("<{}>", clean_text(c)))
         .collect::<Vec<_>>()
         .join(" ");
     frame.render_widget(
@@ -648,37 +634,40 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
         Mode::Command { input } => Line::from(vec![
             Span::styled(":", Style::default().fg(accent())),
-            Span::raw(input.clone()),
+            Span::raw(clean_text(input)),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Filter { input } => Line::from(vec![
             Span::styled("/", Style::default().fg(accent())),
-            Span::raw(input.clone()),
+            Span::raw(clean_text(input)),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
-        Mode::Scale { input, current } => Line::from(vec![
+        Mode::Scale { input, current, .. } => Line::from(vec![
             Span::styled(
                 if current.is_empty() {
                     "Scale replicas: ".to_string()
                 } else {
-                    format!("Scale replicas (current {current}): ")
+                    clean_text(&format!("Scale replicas (current {current}): "))
                 },
                 Style::default().fg(accent()),
             ),
-            Span::raw(input.clone()),
+            Span::raw(clean_text(input)),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Prompt { label, input, .. } => Line::from(vec![
-            Span::styled(format!("{label}: "), Style::default().fg(accent())),
-            Span::raw(input.clone()),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
-        Mode::PortForward { input, hint } => Line::from(vec![
             Span::styled(
-                format!("Port-forward local:remote [{hint}]: "),
+                clean_text(&format!("{label}: ")),
                 Style::default().fg(accent()),
             ),
-            Span::raw(input.clone()),
+            Span::raw(clean_text(input)),
+            Span::styled("▌", Style::default().fg(accent())),
+        ]),
+        Mode::PortForward { input, hint, .. } => Line::from(vec![
+            Span::styled(
+                clean_text(&format!("Port-forward local:remote [{hint}]: ")),
+                Style::default().fg(accent()),
+            ),
+            Span::raw(clean_text(input)),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
         Mode::Text {
@@ -695,7 +684,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else if *searching {
                 Line::from(vec![
                     Span::styled("/", Style::default().fg(accent())),
-                    Span::raw(search.clone()),
+                    Span::raw(clean_text(search)),
                     Span::styled("▌", Style::default().fg(accent())),
                 ])
             } else {
@@ -714,7 +703,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             if *searching {
                 Line::from(vec![
                     Span::styled("/", Style::default().fg(accent())),
-                    Span::raw(search.clone()),
+                    Span::raw(clean_text(search)),
                     Span::styled("▌", Style::default().fg(accent())),
                 ])
             } else {
@@ -782,7 +771,7 @@ fn draw_confirm(frame: &mut Frame, app: &App) {
         .map(|o| format!("{}/{}", crate::resource::obj_namespace(o), obj_name(o)))
         .unwrap_or_default();
     let text = vec![
-        Line::from(format!("Delete {} {name}?", app.def.kind)),
+        Line::from(clean_text(&format!("Delete {} {name}?", app.def.kind))),
         Line::from(""),
         Line::from("<y/enter> confirm    <esc> cancel"),
     ];
@@ -807,13 +796,13 @@ fn draw_picker(frame: &mut Frame, title: &str, items: &[String], selected: usize
         .map(|(i, item)| {
             if i == selected {
                 Line::from(Span::styled(
-                    format!("▸ {item}"),
+                    clean_text(&format!("▸ {item}")),
                     Style::default()
                         .bg(Color::DarkGray)
                         .add_modifier(Modifier::BOLD),
                 ))
             } else {
-                Line::from(format!("  {item}"))
+                Line::from(clean_text(&format!("  {item}")))
             }
         })
         .collect();
@@ -823,7 +812,7 @@ fn draw_picker(frame: &mut Frame, title: &str, items: &[String], selected: usize
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(accent()))
-                .title(format!(" {title} ")),
+                .title(clean_text(&format!(" {title} "))),
         ),
         area,
     );
@@ -898,6 +887,10 @@ mod tests {
         assert!(!cleaned.contains('\u{202e}'));
         assert!(!cleaned.contains('\u{200b}'));
         assert!(cleaned.contains('\t'));
+        // Tag characters, line separators, and fillers are
+        // invisible spoofing carriers too.
+        let cleaned = clean_text("a\u{e0041}\u{2028}\u{3164}\u{034f}b");
+        assert_eq!(cleaned.chars().filter(|c| *c == '\u{fffd}').count(), 4);
     }
 
     #[test]
@@ -906,6 +899,92 @@ mod tests {
         assert_eq!(quantize_256((255, 255, 255)), 231);
         assert_eq!(quantize_256((255, 0, 0)), 196);
         assert_eq!(quantize_256((128, 128, 128)), 244);
+    }
+
+    #[test]
+    fn render_cleans_cluster_controlled_text_everywhere() {
+        // Header (kubeconfig context/cluster/ns/version), text/log
+        // lines, crumbs, footer inputs, confirm and picker must not
+        // pass escape sequences or bidi spoofing to the terminal.
+        let evil = "x\x1b]52;c;AAAA\x07\u{202e}y";
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace(evil.into()));
+        app.context_name = evil.into();
+        app.cluster_url = evil.into();
+        app.server_version = evil.into();
+        app.gauges = evil.into();
+        app.filter = evil.into();
+        app.set_rows(vec![json!({
+            "metadata": {"name": evil, "namespace": "default"},
+            "status": {"phase": "Running"}
+        })]);
+        let render = |app: &App| -> String {
+            let backend = TestBackend::new(160, 40);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        for mode in [
+            Mode::Table,
+            Mode::Text {
+                title: evil.into(),
+                lines: vec![evil.into()],
+                scroll: 0,
+                source: None,
+                decoded: false,
+                search: evil.into(),
+                searching: true,
+                managed: false,
+            },
+            Mode::Logs {
+                title: evil.into(),
+                lines: vec![evil.into()],
+                scroll: 0,
+                follow: false,
+                timestamps: false,
+                wrap: false,
+                since_seconds: None,
+                h_offset: 0,
+                search: evil.into(),
+                searching: true,
+            },
+            Mode::Picker {
+                title: evil.into(),
+                items: vec![evil.into()],
+                selected: 0,
+                purpose: crate::app::PickerPurpose::Namespace,
+                target: None,
+            },
+            Mode::Prompt {
+                label: evil.into(),
+                input: evil.into(),
+                kind: crate::app::PromptKind::Label,
+                target: None,
+            },
+        ] {
+            app.mode = mode;
+            let text = render(&app);
+            assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
+            assert!(!text.contains('\x07'), "BEL leaked: {text:?}");
+            assert!(!text.contains('\u{202e}'), "bidi leaked: {text:?}");
+        }
+        // Confirm-delete dialog shows the object name.
+        app.mode = Mode::ConfirmDelete {
+            target: crate::app::object_key(&app.rows[0]),
+        };
+        let text = render(&app);
+        assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
+        assert!(!text.contains('\u{202e}'), "bidi leaked: {text:?}");
     }
 
     #[test]

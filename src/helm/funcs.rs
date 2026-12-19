@@ -31,13 +31,219 @@ pub(crate) fn words_of(text: &str) -> Vec<String> {
     words
 }
 
-pub(crate) fn format_duration(secs: i64) -> String {
-    if secs == 0 {
+pub(crate) struct DateParts {
+    pub y: i64,
+    pub mo: i64,
+    pub d: i64,
+    pub hh: i64,
+    pub mi: i64,
+    pub ss: i64,
+    pub nanos: u32,
+    pub offset_min: i64,
+}
+
+/// Parse the date strings this engine carries: RFC3339 (from
+/// `now`/`toDate`), `YYYY-MM-DD[THH:MM:SS[.frac][offset]]`, and
+/// Go's `time.Time` String form. The UTC offset is kept, not
+/// dropped: `date "Z07:00"` and `dateInZone ... "UTC"` need it.
+pub(crate) fn parse_date_value(date: &str) -> DateParts {
+    let mut text = date.trim().to_string();
+    let mut offset_min = 0i64;
+    for suffix in [" UTC", " GMT"] {
+        if let Some(stripped) = text.strip_suffix(suffix) {
+            text = stripped.to_string();
+        }
+    }
+    if (text.ends_with('Z') || text.ends_with('z')) && text.contains('T') {
+        text.pop();
+    } else if text.len() > 10 {
+        // Trailing +hh:mm / -hh:mm / +hhmm offset after the time.
+        let bytes = text.as_bytes();
+        for i in (11..bytes.len()).rev() {
+            if bytes[i] == b'+' || bytes[i] == b'-' {
+                let tail = &text[i + 1..];
+                let digits: String = tail.chars().filter(|c| c.is_ascii_digit()).collect();
+                if (tail.len() == 5 && tail.as_bytes()[2] == b':' || tail.len() == 4)
+                    && digits.len() == 4
+                {
+                    let hh: i64 = digits[..2].parse().unwrap_or(0);
+                    let mm: i64 = digits[2..].parse().unwrap_or(0);
+                    offset_min = (hh * 60 + mm) * if bytes[i] == b'-' { -1 } else { 1 };
+                    text.truncate(i);
+                }
+                break;
+            }
+        }
+    }
+    let (date_part, time_part) = if let Some((a, b)) = text.split_once('T') {
+        (a.to_string(), b.to_string())
+    } else if let Some((a, b)) = text.split_once(' ') {
+        (
+            a.to_string(),
+            b.split_whitespace().next().unwrap_or("").to_string(),
+        )
+    } else {
+        (text.clone(), String::new())
+    };
+    let field = |part: &str, i: usize, fallback: i64| -> i64 {
+        part.split(['-', '/', ':'])
+            .filter(|f| !f.is_empty())
+            .nth(i)
+            .and_then(|f| f.parse().ok())
+            .unwrap_or(fallback)
+    };
+    let (y, mo, d) = (
+        field(&date_part, 0, 2026),
+        field(&date_part, 1, 1),
+        field(&date_part, 2, 1),
+    );
+    let (hh, mi) = (field(&time_part, 0, 0), field(&time_part, 1, 0));
+    let sec_part = time_part.split(':').nth(2).unwrap_or("0");
+    let (ss, nanos) = match sec_part.split_once('.') {
+        Some((sec, frac)) => {
+            let mut digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+            while digits.len() < 9 {
+                digits.push('0');
+            }
+            (sec.parse().unwrap_or(0), digits[..9].parse().unwrap_or(0))
+        }
+        None => (sec_part.parse().unwrap_or(0), 0),
+    };
+    DateParts {
+        y,
+        mo,
+        d,
+        hh,
+        mi,
+        ss,
+        nanos,
+        offset_min,
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm),
+/// saturating so an absurd year cannot overflow-panic.
+pub(crate) fn days_from_civil(y: i64, mo: i64, d: i64) -> i64 {
+    let y = y.clamp(-1_000_000, 1_000_000);
+    let mo = mo.clamp(1, 12);
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d.clamp(1, 31) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub(crate) fn date_unix(parts: &DateParts) -> i64 {
+    days_from_civil(parts.y, parts.mo, parts.d)
+        .saturating_mul(86400)
+        .saturating_add(parts.hh * 3600 + parts.mi * 60 + parts.ss)
+        .saturating_sub(parts.offset_min * 60)
+}
+
+pub(crate) fn rfc3339_from_unix(unix: i64, nanos: u32, offset_min: i64) -> String {
+    let local = unix.saturating_add(offset_min * 60);
+    let days = local.div_euclid(86400);
+    let rem = local.rem_euclid(86400);
+    let (y, mo, d) = crate::util::civil_from_days(days);
+    let frac = if nanos == 0 {
+        String::new()
+    } else {
+        format!(".{:09}", nanos).trim_end_matches('0').to_string()
+    };
+    let zone = if offset_min == 0 {
+        "Z".to_string()
+    } else {
+        format!(
+            "{}{:02}:{:02}",
+            if offset_min < 0 { "-" } else { "+" },
+            offset_min.abs() / 60,
+            offset_min.abs() % 60
+        )
+    };
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}{frac}{zone}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Go `time.ParseDuration`: "1h30m", "-2.5s", "300ms", "0".
+pub(crate) fn parse_go_duration_ns(text: &str) -> Option<i128> {
+    let text = text.trim();
+    if text == "0" {
+        return Some(0);
+    }
+    let (sign, mut rest) = match text.strip_prefix('-') {
+        Some(r) => (-1i128, r),
+        None => (1i128, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total: i128 = 0;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        if num_len == 0 {
+            return None;
+        }
+        let value: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let (unit_ns, unit_len): (i128, usize) = if let Some(r) = rest.strip_prefix("ns") {
+            let _ = r;
+            (1, 2)
+        } else if rest.starts_with("us") || rest.starts_with("µs") || rest.starts_with("μs") {
+            (1_000, 2)
+        } else if rest.starts_with("ms") {
+            (1_000_000, 2)
+        } else if rest.starts_with('s') {
+            (1_000_000_000, 1)
+        } else if rest.starts_with('m') {
+            (60_000_000_000, 1)
+        } else if rest.starts_with('h') {
+            (3_600_000_000_000, 1)
+        } else {
+            return None;
+        };
+        // µ/μ are two bytes; the unit length above counts chars
+        // for the ASCII units, so advance by the matched prefix.
+        let advance = if rest.starts_with("µs") || rest.starts_with("μs") {
+            "µs".len()
+        } else {
+            unit_len
+        };
+        total = total.saturating_add((value * unit_ns as f64) as i128);
+        rest = &rest[advance..];
+    }
+    Some(sign * total)
+}
+
+/// Go `time.Duration` String form.
+pub(crate) fn format_go_duration_ns(ns: i128) -> String {
+    if ns == 0 {
         return "0s".into();
     }
-    let sign = if secs < 0 { "-" } else { "" };
-    let secs = secs.unsigned_abs();
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let sign = if ns < 0 { "-" } else { "" };
+    let ns = ns.unsigned_abs();
+    if ns < 1_000_000_000 {
+        let (value, unit) = if ns >= 1_000_000 {
+            (ns as f64 / 1e6, "ms")
+        } else if ns >= 1_000 {
+            (ns as f64 / 1e3, "µs")
+        } else {
+            (ns as f64, "ns")
+        };
+        let text = format!("{value:.6}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        return format!("{sign}{text}{unit}");
+    }
+    let secs = ns / 1_000_000_000;
+    let frac_ns = ns % 1_000_000_000;
+    let (h, m, sec) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     let mut out = sign.to_string();
     if h > 0 {
         out.push_str(&format!("{h}h"));
@@ -45,22 +251,21 @@ pub(crate) fn format_duration(secs: i64) -> String {
     if m > 0 {
         out.push_str(&format!("{m}m"));
     }
-    if s > 0 || out.is_empty() || out == "-" {
-        out.push_str(&format!("{s}s"));
+    if sec > 0 || frac_ns > 0 || out.is_empty() || out == "-" {
+        if frac_ns > 0 {
+            let frac = format!("{:09}", frac_ns);
+            out.push_str(&format!("{sec}.{}s", frac.trim_end_matches('0')));
+        } else {
+            out.push_str(&format!("{sec}s"));
+        }
     }
     out
 }
 
 pub(crate) fn format_go_date(layout: &str, date: &str) -> String {
-    // date is RFC3339 (now) or YYYY-MM-DD[THH:MM:SS]
-    let digits: Vec<i64> = date
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    let get = |i: usize, fallback: i64| digits.get(i).copied().unwrap_or(fallback);
-    let (y, mo, d) = (get(0, 2026), get(1, 1), get(2, 1));
-    let (hh, mi, ss) = (get(3, 0), get(4, 0), get(5, 0));
+    let parts = parse_date_value(date);
+    let (y, mo, d) = (parts.y, parts.mo, parts.d);
+    let (hh, mi, ss) = (parts.hh, parts.mi, parts.ss);
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -84,56 +289,115 @@ pub(crate) fn format_go_date(layout: &str, date: &str) -> String {
         "Friday",
         "Saturday",
     ];
-    // days since epoch -> weekday (1970-01-01 was Thursday).
-    // Saturating: a chart can pass an absurd year (e.g. a huge
-    // integer stringified by `date`), which must not overflow-panic.
-    let days = {
-        let (yy, mm) = if mo <= 2 {
-            (y.saturating_sub(1), mo.saturating_add(12))
-        } else {
-            (y, mo)
-        };
-        365i64
-            .saturating_mul(yy)
-            .saturating_add(yy / 4)
-            .saturating_sub(yy / 100)
-            .saturating_add(yy / 400)
-            .saturating_add(
-                (153i64
-                    .saturating_mul(mm.saturating_sub(3))
-                    .saturating_add(2))
-                    / 5,
-            )
-            .saturating_add(d)
-            .saturating_sub(719469)
-    };
+    let days = days_from_civil(y, mo, d);
     let weekday = DAYS[((days % 7 + 7 + 4) % 7) as usize];
     let month = MONTHS[(mo.clamp(1, 12) - 1) as usize];
-    let hour12 = match hh % 12 {
+    let hour12 = match hh.rem_euclid(12) {
         0 => 12,
         h => h,
     };
-    let tokens: [(&str, String); 16] = [
+    let offset = parts.offset_min;
+    let sign = if offset < 0 { "-" } else { "+" };
+    let (oh, om) = (offset.abs() / 60, offset.abs() % 60);
+    let yearday = days - days_from_civil(y, 1, 1) + 1;
+    // Longest tokens first: "January" before "Jan", "15"/"01"
+    // before the single-digit "1"/"5" forms, "Z07:00" before "-07".
+    let tokens: Vec<(&str, String)> = vec![
         ("January", month.into()),
         ("Monday", weekday.into()),
+        (
+            "Z07:00",
+            if offset == 0 {
+                "Z".into()
+            } else {
+                format!("{sign}{oh:02}:{om:02}")
+            },
+        ),
+        (
+            "Z0700",
+            if offset == 0 {
+                "Z".into()
+            } else {
+                format!("{sign}{oh:02}{om:02}")
+            },
+        ),
+        (
+            "Z07",
+            if offset == 0 {
+                "Z".into()
+            } else {
+                format!("{sign}{oh:02}")
+            },
+        ),
+        ("-07:00", format!("{sign}{oh:02}:{om:02}")),
+        ("-0700", format!("{sign}{oh:02}{om:02}")),
+        ("-07", format!("{sign}{oh:02}")),
         ("2006", format!("{y:04}")),
         ("Jan", month[..3].into()),
         ("Mon", weekday[..3].into()),
-        ("MST", "UTC".into()),
-        ("06", format!("{:02}", y % 100)),
+        (
+            "MST",
+            if offset == 0 {
+                "UTC".into()
+            } else {
+                format!("{sign}{oh:02}{om:02}")
+            },
+        ),
+        ("__2", format!("{d:3}")),
+        ("_2", format!("{d:2}")),
+        ("002", format!("{yearday:03}")),
+        ("06", format!("{:02}", y.rem_euclid(100))),
         ("01", format!("{mo:02}")),
         ("02", format!("{d:02}")),
         ("15", format!("{hh:02}")),
         ("03", format!("{hour12:02}")),
         ("04", format!("{mi:02}")),
         ("05", format!("{ss:02}")),
-        ("PM", if hh < 12 { "AM".into() } else { "PM".into() }),
-        ("pm", if hh < 12 { "am".into() } else { "pm".into() }),
-        ("_2", format!("{d:2}")),
+        (
+            "PM",
+            if hh.rem_euclid(24) < 12 {
+                "AM".into()
+            } else {
+                "PM".into()
+            },
+        ),
+        (
+            "pm",
+            if hh.rem_euclid(24) < 12 {
+                "am".into()
+            } else {
+                "pm".into()
+            },
+        ),
+        ("1", mo.to_string()),
+        ("2", d.to_string()),
+        ("3", hour12.to_string()),
+        ("4", mi.to_string()),
+        ("5", ss.to_string()),
     ];
     let mut out = String::new();
     let mut rest = layout;
     while !rest.is_empty() {
+        // Fractional seconds: ".000" keeps trailing zeros,
+        // ".999" drops them (and the dot when zero).
+        if rest.starts_with(".000") || rest.starts_with(".999") {
+            let kind = rest.as_bytes()[1];
+            let count = rest[1..].chars().take_while(|c| *c as u8 == kind).count();
+            let digits = format!("{:09}", parts.nanos);
+            let frac: String = digits.chars().cycle().take(count).collect();
+            if kind == b'0' {
+                out.push('.');
+                out.push_str(&frac);
+            } else {
+                let frac = frac.trim_end_matches('0');
+                if !frac.is_empty() {
+                    out.push('.');
+                    out.push_str(frac);
+                }
+            }
+            rest = &rest[1 + count..];
+            continue;
+        }
         if let Some((token, value)) = tokens.iter().find(|(token, _)| rest.starts_with(token)) {
             out.push_str(value);
             rest = &rest[token.len()..];
@@ -146,13 +410,250 @@ pub(crate) fn format_go_date(layout: &str, date: &str) -> String {
     out
 }
 
+/// Convert a date string to a zone for dateInZone/htmlDateInZone.
+/// UTC/GMT (and Local, which is UTC in the render environment)
+/// convert exactly; named IANA zones have no tz database here, so
+/// the wall time is kept (documented gap).
+pub(crate) fn convert_date_zone(date: &str, zone: &str) -> String {
+    match zone.trim() {
+        "UTC" | "GMT" | "Z" | "Local" | "" => {
+            let parts = parse_date_value(date);
+            rfc3339_from_unix(date_unix(&parts), parts.nanos, 0)
+        }
+        _ => date.to_string(),
+    }
+}
+
+/// Parse `value` with a Go reference-time layout (sprig `toDate`),
+/// returning an RFC3339 string the rest of the engine carries.
+pub(crate) fn parse_layout_date(layout: &str, value: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (mut y, mut mo, mut d) = (0i64, 1i64, 1i64);
+    let (mut hh, mut mi, mut ss, mut nanos, mut offset) = (0i64, 0i64, 0i64, 0u32, 0i64);
+    let mut pm: Option<bool> = None;
+    let mut yearday: Option<i64> = None;
+    let mut rest = value.trim();
+    let mut layout = layout;
+    let take_digits = |rest: &mut &str, max: usize| -> Option<i64> {
+        let n = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .take(max)
+            .count();
+        if n == 0 {
+            return None;
+        }
+        let value: i64 = rest[..n].parse().ok()?;
+        *rest = &rest[n..];
+        Some(value)
+    };
+    while !layout.is_empty() {
+        if layout.starts_with(".000") || layout.starts_with(".999") {
+            let kind = layout.as_bytes()[1];
+            let count = layout[1..].chars().take_while(|c| *c as u8 == kind).count();
+            if let Some(frac) = rest.strip_prefix('.') {
+                let n = frac.chars().take_while(|c| c.is_ascii_digit()).count();
+                let mut digits: String = frac.chars().take(n.min(9)).collect();
+                while digits.len() < 9 {
+                    digits.push('0');
+                }
+                nanos = digits.parse().unwrap_or(0);
+                rest = &frac[n..];
+            }
+            layout = &layout[1 + count..];
+            continue;
+        }
+        let token = [
+            "January", "Monday", "Z07:00", "Z0700", "Z07", "-07:00", "-0700", "-07", "2006", "Jan",
+            "Mon", "MST", "__2", "_2", "002", "06", "01", "02", "15", "03", "04", "05", "PM", "pm",
+            "1", "2", "3", "4", "5",
+        ]
+        .into_iter()
+        .find(|t| layout.starts_with(t));
+        let Some(token) = token else {
+            let c = layout.chars().next().unwrap();
+            if c == ' ' {
+                rest = rest.trim_start_matches(' ');
+            } else {
+                let stripped = rest.strip_prefix(c)?;
+                rest = stripped;
+            }
+            layout = &layout[c.len_utf8()..];
+            continue;
+        };
+        layout = &layout[token.len()..];
+        match token {
+            "2006" => y = take_digits(&mut rest, 4)?,
+            "06" => {
+                let yy = take_digits(&mut rest, 2)?;
+                y = if yy >= 69 { 1900 + yy } else { 2000 + yy };
+            }
+            "January" | "Jan" => {
+                let lower = rest.to_lowercase();
+                let (i, name) = MONTHS.iter().enumerate().find(|(_, name)| {
+                    lower.starts_with(&name.to_lowercase())
+                        || lower.starts_with(&name[..3].to_lowercase())
+                })?;
+                mo = i as i64 + 1;
+                let len = if lower.starts_with(&name.to_lowercase()) {
+                    name.len()
+                } else {
+                    3
+                };
+                rest = &rest[len..];
+            }
+            "Monday" | "Mon" => {
+                let n = rest.chars().take_while(|c| c.is_alphabetic()).count();
+                rest = &rest[n..];
+            }
+            "01" | "1" => mo = take_digits(&mut rest, 2)?,
+            "02" | "2" => d = take_digits(&mut rest, 2)?,
+            "_2" | "__2" => {
+                rest = rest.trim_start_matches(' ');
+                d = take_digits(&mut rest, 2)?;
+            }
+            "002" => yearday = Some(take_digits(&mut rest, 3)?),
+            "15" => hh = take_digits(&mut rest, 2)?,
+            "03" | "3" => hh = take_digits(&mut rest, 2)?,
+            "04" | "4" => mi = take_digits(&mut rest, 2)?,
+            "05" | "5" => ss = take_digits(&mut rest, 2)?,
+            "PM" | "pm" => {
+                let word: String = rest.chars().take(2).collect::<String>().to_lowercase();
+                pm = Some(word == "pm");
+                rest = &rest[word.len().min(rest.len())..];
+            }
+            "MST" => {
+                let n = rest
+                    .chars()
+                    .take_while(|c| c.is_alphabetic() || *c == '+' || *c == '-')
+                    .count();
+                rest = &rest[n..];
+                offset = 0;
+            }
+            _ => {
+                // Zone offset tokens.
+                if token.starts_with('Z') && (rest.starts_with('Z') || rest.starts_with('z')) {
+                    rest = &rest[1..];
+                    offset = 0;
+                } else {
+                    let sign = match rest.chars().next() {
+                        Some('-') => -1i64,
+                        Some('+') => 1,
+                        _ => return None,
+                    };
+                    rest = &rest[1..];
+                    let oh = take_digits(&mut rest, 2)?;
+                    let om = if token.contains(':') {
+                        rest = rest.strip_prefix(':').unwrap_or(rest);
+                        take_digits(&mut rest, 2)?
+                    } else if token.len() > 3 {
+                        take_digits(&mut rest, 2)?
+                    } else {
+                        0
+                    };
+                    offset = sign * (oh * 60 + om);
+                }
+            }
+        }
+    }
+    if let Some(yd) = yearday {
+        let (yy, mm, dd) = crate::util::civil_from_days(days_from_civil(y, 1, 1) + yd - 1);
+        y = yy;
+        mo = mm as i64;
+        d = dd as i64;
+    }
+    if let Some(is_pm) = pm {
+        if is_pm && hh < 12 {
+            hh += 12;
+        } else if !is_pm && hh == 12 {
+            hh = 0;
+        }
+    }
+    let parts = DateParts {
+        y,
+        mo,
+        d,
+        hh,
+        mi,
+        ss,
+        nanos,
+        offset_min: offset,
+    };
+    Some(rfc3339_from_unix(date_unix(&parts), nanos, offset))
+}
+
+/// Go template number literal: decimal, 0x/0o/0b, legacy octal,
+/// underscores between digits, floats with exponent.
+pub(crate) fn parse_go_number(atom: &str) -> Option<Value> {
+    let (sign, body) = match atom.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, atom.strip_prefix('+').unwrap_or(atom)),
+    };
+    if body.is_empty() || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
+        return None;
+    }
+    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0o", 8),
+        ("0O", 8),
+        ("0b", 2),
+        ("0B", 2),
+    ] {
+        if let Some(digits) = cleaned.strip_prefix(prefix) {
+            return i64::from_str_radix(digits, radix)
+                .ok()
+                .map(|n| json!(sign.saturating_mul(n)));
+        }
+    }
+    if cleaned.len() > 1 && cleaned.starts_with('0') && cleaned.chars().all(|c| c.is_ascii_digit())
+    {
+        // Legacy octal: 017 == 15; 08 is not a valid literal.
+        return i64::from_str_radix(&cleaned, 8)
+            .ok()
+            .map(|n| json!(sign.saturating_mul(n)));
+    }
+    if let Ok(n) = cleaned.parse::<i64>() {
+        return Some(json!(sign.saturating_mul(n)));
+    }
+    // Floats need a digit and only float characters (so a bare
+    // word like "inf"/"nan" stays an unknown function).
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '.')
+        && cleaned
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && let Ok(f) = cleaned.parse::<f64>()
+        && f.is_finite()
+    {
+        return Some(json!(sign as f64 * f));
+    }
+    None
+}
+
 pub(crate) fn is_bare_literal(atom: &str) -> bool {
     matches!(atom, "true" | "false" | "nil" | "dict" | "list" | "tuple")
-        || atom.parse::<i64>().is_ok()
-        || atom.parse::<f64>().is_ok()
+        || parse_go_number(atom).is_some()
         || (atom.len() >= 2
             && ((atom.starts_with('"') && atom.ends_with('"'))
-                || (atom.starts_with('`') && atom.ends_with('`'))))
+                || (atom.starts_with('`') && atom.ends_with('`'))
+                || (atom.starts_with('\'') && atom.ends_with('\''))))
 }
 
 pub(crate) fn unescape_go_string(text: &str) -> String {
@@ -180,6 +681,30 @@ pub(crate) fn unescape_go_string(text: &str) -> String {
                     out.push(ch);
                 }
             }
+            Some('U') => {
+                let hex: String = chars.by_ref().take(8).collect();
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    out.push(byte as char);
+                }
+            }
+            Some(first @ '0'..='7') => {
+                // Octal byte escape: exactly three digits in Go.
+                let rest: String = chars.by_ref().take(2).collect();
+                let digits = format!("{first}{rest}");
+                match u8::from_str_radix(&digits, 8) {
+                    Ok(byte) if digits.len() == 3 => out.push(byte as char),
+                    _ => {
+                        out.push('\\');
+                        out.push_str(&digits);
+                    }
+                }
+            }
             Some(other) => {
                 out.push('\\');
                 out.push(other);
@@ -192,48 +717,99 @@ pub(crate) fn unescape_go_string(text: &str) -> String {
 
 pub(crate) fn glob_match_path(pattern: &str, path: &str) -> bool {
     // * matches within a segment, ** across segments, ? one char.
-    fn inner(pat: &[u8], text: &[u8]) -> bool {
-        if pat.is_empty() {
-            return text.is_empty();
-        }
-        if pat.starts_with(b"**") {
-            let rest = if pat.len() > 2 && pat[2] == b'/' {
-                &pat[3..]
-            } else {
-                &pat[2..]
-            };
-            return (0..=text.len()).any(|i| inner(rest, &text[i..]));
-        }
-        if pat[0] == b'*' {
-            return (0..=text.len())
-                .take_while(|&i| i == 0 || text[i - 1] != b'/')
-                .any(|i| inner(&pat[1..], &text[i..]));
-        }
-        if text.is_empty() {
-            return false;
-        }
-        if pat[0] == b'?' || pat[0] == text[0] {
-            return inner(&pat[1..], &text[1..]);
-        }
-        false
+    // Dynamic programming, not backtracking recursion: a pattern
+    // like "**/**/**/nomatch" against a long file name is
+    // exponential for the naive matcher (template-supplied
+    // pattern, chart-supplied paths).
+    if pattern.len() > 8192 || path.len() > 8192 {
+        return false;
     }
-    inner(pattern.as_bytes(), path.as_bytes())
+    #[derive(Clone, Copy)]
+    enum Token {
+        Literal(u8),
+        AnyByte,
+        Star,
+        StarStar,
+        // "**/" also matches the empty string (zero directories).
+        StarStarSlash,
+    }
+    let pat = pattern.as_bytes();
+    let text = path.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < pat.len() {
+        if pat[i..].starts_with(b"**/") {
+            tokens.push(Token::StarStarSlash);
+            i += 3;
+        } else if pat[i..].starts_with(b"**") {
+            tokens.push(Token::StarStar);
+            i += 2;
+        } else if pat[i] == b'*' {
+            tokens.push(Token::Star);
+            i += 1;
+        } else if pat[i] == b'?' {
+            tokens.push(Token::AnyByte);
+            i += 1;
+        } else {
+            tokens.push(Token::Literal(pat[i]));
+            i += 1;
+        }
+    }
+    // dp[j] = tokens processed so far match text[..j].
+    let mut dp = vec![false; text.len() + 1];
+    dp[0] = true;
+    for token in tokens {
+        let mut next = vec![false; text.len() + 1];
+        match token {
+            Token::Literal(byte) => {
+                for j in 0..text.len() {
+                    next[j + 1] = dp[j] && text[j] == byte;
+                }
+            }
+            Token::AnyByte => {
+                next[1..=text.len()].copy_from_slice(&dp[..text.len()]);
+            }
+            Token::Star => {
+                for j in 0..=text.len() {
+                    next[j] = dp[j] || (j > 0 && text[j - 1] != b'/' && next[j - 1]);
+                }
+            }
+            Token::StarStar => {
+                for j in 0..=text.len() {
+                    next[j] = dp[j] || (j > 0 && next[j - 1]);
+                }
+            }
+            Token::StarStarSlash => {
+                // Empty, or any run ending in '/': some dp[k] with
+                // k < j and text[j - 1] == '/'.
+                let mut any_dp_before = false;
+                for j in 0..=text.len() {
+                    next[j] = dp[j] || (j > 0 && text[j - 1] == b'/' && any_dp_before);
+                    any_dp_before = any_dp_before || dp[j];
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[text.len()]
 }
 
 pub(crate) fn split_pipeline(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_string = false;
     let mut in_raw = false;
+    let mut in_char = false;
     let mut depth = 0i32;
     let mut start = 0;
     let mut prev_backslash = false;
     for (i, c) in expr.char_indices() {
         match c {
-            '`' if !in_string => in_raw = !in_raw,
-            '"' if !in_raw && !prev_backslash => in_string = !in_string,
-            '(' if !in_string && !in_raw => depth += 1,
-            ')' if !in_string && !in_raw => depth -= 1,
-            '|' if !in_string && !in_raw && depth == 0 => {
+            '`' if !in_string && !in_char => in_raw = !in_raw,
+            '"' if !in_raw && !in_char && !prev_backslash => in_string = !in_string,
+            '\'' if !in_string && !in_raw && !prev_backslash => in_char = !in_char,
+            '(' if !in_string && !in_raw && !in_char => depth += 1,
+            ')' if !in_string && !in_raw && !in_char => depth -= 1,
+            '|' if !in_string && !in_raw && !in_char && depth == 0 => {
                 out.push(&expr[start..i]);
                 start = i + 1;
             }
@@ -251,16 +827,18 @@ pub(crate) fn split_args(expr: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_string = false;
     let mut in_raw = false;
+    let mut in_char = false;
     let mut depth = 0i32;
     let mut prev_backslash = false;
     let mut start: Option<usize> = None;
     for (i, c) in expr.char_indices() {
         match c {
-            '`' if !in_string => in_raw = !in_raw,
-            '"' if !in_raw && !prev_backslash => in_string = !in_string,
-            '(' if !in_string && !in_raw => depth += 1,
-            ')' if !in_string && !in_raw => depth -= 1,
-            ' ' | '\t' | '\n' | '\r' if !in_string && !in_raw && depth == 0 => {
+            '`' if !in_string && !in_char => in_raw = !in_raw,
+            '"' if !in_raw && !in_char && !prev_backslash => in_string = !in_string,
+            '\'' if !in_string && !in_raw && !prev_backslash => in_char = !in_char,
+            '(' if !in_string && !in_raw && !in_char => depth += 1,
+            ')' if !in_string && !in_raw && !in_char => depth -= 1,
+            ' ' | '\t' | '\n' | '\r' if !in_string && !in_raw && !in_char && depth == 0 => {
                 if let Some(s) = start.take() {
                     out.push(&expr[s..i]);
                 }
@@ -417,18 +995,301 @@ pub fn truthy(value: &Value) -> bool {
 }
 
 pub fn re2_to_rust(pat: &str) -> String {
-    // RE2 allows unescaped '-' after class escapes like [\w-\.]; Rust rejects.
-    pat.replace(r"\w-", r"\w\-")
-        .replace(r"\d-", r"\d\-")
-        .replace(r"\s-", r"\s\-")
+    // Translate RE2 syntax Rust's regex rejects:
+    // - \Q...\E literal quoting
+    // - '-' next to a class escape inside [...] ([\w-\.], [a-\d])
+    let mut out = String::with_capacity(pat.len());
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == 'Q' {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '\\' && chars.get(i + 1) == Some(&'E')) {
+                if "\\.+*?()|[]{}^$#&-~".contains(chars[i]) {
+                    out.push('\\');
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            out.push(chars[i]);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        match chars[i] {
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '-' if in_class => {
+                let prev_is_class_escape =
+                    i >= 2 && chars[i - 2] == '\\' && "wWdDsS".contains(chars[i - 1]);
+                let next_is_class_escape = chars.get(i + 1) == Some(&'\\')
+                    && chars.get(i + 2).is_some_and(|c| "wWdDsS".contains(*c));
+                if prev_is_class_escape || next_is_class_escape {
+                    out.push('\\');
+                }
+            }
+            _ => {}
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 pub fn value_to_string(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => match n.as_f64() {
+            // Integral floats print without ".0" (Go %v / cast).
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
+                format!("{}", f as i64)
+            }
+            _ => n.to_string(),
+        },
         other => other.to_string(),
+    }
+}
+
+/// Go `%v` formatting: map[k:v] with sorted keys, [a b] slices,
+/// <nil>, and %g floats.
+pub(crate) fn go_value_string(value: &Value) -> String {
+    match value {
+        Value::Null => "<nil>".into(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() => go_g_format(f, None, false),
+            _ => n.to_string(),
+        },
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(go_value_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Value::Object(map) => format!(
+            "map[{}]",
+            map.iter()
+                .map(|(k, v)| format!("{k}:{}", go_value_string(v)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    }
+}
+
+pub(crate) fn go_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "<nil>",
+        Value::Bool(_) => "bool",
+        Value::String(_) => "string",
+        Value::Array(_) => "[]interface {}",
+        Value::Object(_) => "map[string]interface {}",
+        Value::Number(n) if n.is_f64() => "float64",
+        Value::Number(_) => "int64",
+    }
+}
+
+/// Go fmt.Sprint/Sprintln spacing: Sprint adds spaces between
+/// operands when neither adjacent operand is a string.
+pub(crate) fn go_sprint(args: &[Value], println: bool) -> String {
+    let mut out = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 && (println || (!args[i - 1].is_string() && !arg.is_string())) {
+            out.push(' ');
+        }
+        out.push_str(&go_value_string(arg));
+    }
+    if println {
+        out.push('\n');
+    }
+    out
+}
+
+/// Go %g: significant-digit precision, exponent form when the
+/// decimal exponent is < -4 or >= precision (default precision
+/// behaves like 6 for the exponent threshold, keeping the
+/// shortest digits).
+pub(crate) fn go_g_format(value: f64, precision: Option<usize>, upper: bool) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 {
+            "+Inf".into()
+        } else {
+            "-Inf".into()
+        };
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let abs = value.abs();
+    // Shortest scientific form gives the significant digits.
+    let sci = format!("{:e}", abs); // e.g. 1.2345e6, 5e-5
+    let (mantissa, exp_text) = sci.split_once('e').unwrap();
+    let exp: i32 = exp_text.parse().unwrap_or(0);
+    let shortest_digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+    let shortest_digits = shortest_digits.trim_end_matches('0');
+    let (digits, threshold) = match precision {
+        Some(p) => {
+            let p = p.max(1);
+            // Round to p significant digits via scientific format.
+            let rounded = format!("{:.*e}", p - 1, abs);
+            let (m, e) = rounded.split_once('e').unwrap();
+            let exp: i32 = e.parse().unwrap_or(0);
+            let digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
+            return go_g_assemble(sign, &digits, exp, p as i32, upper, true);
+        }
+        None => (shortest_digits.to_string(), 6),
+    };
+    go_g_assemble(sign, &digits, exp, threshold, upper, false)
+}
+
+fn go_g_assemble(
+    sign: &str,
+    digits: &str,
+    exp: i32,
+    threshold: i32,
+    upper: bool,
+    explicit_precision: bool,
+) -> String {
+    let digits = if explicit_precision {
+        digits.trim_end_matches('0')
+    } else {
+        digits
+    };
+    let digits = if digits.is_empty() { "0" } else { digits };
+    if exp < -4 || exp >= threshold {
+        let mantissa = if digits.len() > 1 {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        } else {
+            digits.to_string()
+        };
+        format!(
+            "{sign}{mantissa}{}{}{:02}",
+            if upper { "E" } else { "e" },
+            if exp < 0 { "-" } else { "+" },
+            exp.abs()
+        )
+    } else if exp >= 0 {
+        let int_len = (exp + 1) as usize;
+        if digits.len() <= int_len {
+            format!("{sign}{digits}{}", "0".repeat(int_len - digits.len()))
+        } else {
+            format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
+        }
+    } else {
+        format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+    }
+}
+
+/// Go cases.Title / sprig untitle: change the first letter of
+/// each word (after a non-letter), preserving separators and the
+/// rest of each word ("hello-world" -> "Hello-World").
+pub(crate) fn title_case(text: &str, upper: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_is_letter = false;
+    for c in text.chars() {
+        if c.is_alphabetic() && !prev_is_letter {
+            if upper {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        } else {
+            out.push(c);
+        }
+        prev_is_letter = c.is_alphanumeric();
+    }
+    out
+}
+
+/// Go strings.Split/SplitN: an empty separator splits after each
+/// UTF-8 character with no empty ends; n == 0 yields no parts.
+pub(crate) fn split_go(sep: &str, text: &str, n: i64) -> Vec<Value> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let parts: Vec<String> = if sep.is_empty() {
+        let chars: Vec<char> = text.chars().collect();
+        if n > 0 && (n as usize) < chars.len() {
+            let mut parts: Vec<String> = chars[..n as usize - 1]
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
+            parts.push(chars[n as usize - 1..].iter().collect());
+            parts
+        } else {
+            chars.iter().map(|c| c.to_string()).collect()
+        }
+    } else if n > 0 {
+        text.splitn(n as usize, sep).map(str::to_string).collect()
+    } else {
+        text.split(sep).map(str::to_string).collect()
+    };
+    parts.into_iter().map(Value::String).collect()
+}
+
+/// Minimal TOML encoding for sprig `toToml` (dicts of scalars,
+/// arrays, and nested tables).
+pub(crate) fn to_toml(value: &Value) -> String {
+    fn scalar(value: &Value) -> String {
+        match value {
+            Value::String(s) => format!("{:?}", s),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Array(items) => format!(
+                "[{}]",
+                items.iter().map(scalar).collect::<Vec<_>>().join(", ")
+            ),
+            Value::Object(map) => format!(
+                "{{{}}}",
+                map.iter()
+                    .map(|(k, v)| format!("{k} = {}", scalar(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Value::Null => "\"\"".into(),
+        }
+    }
+    fn table(map: &serde_json::Map<String, Value>, prefix: &str, out: &mut String) {
+        for (key, value) in map {
+            if !value.is_object() {
+                out.push_str(&format!("{key} = {}\n", scalar(value)));
+            }
+        }
+        for (key, value) in map {
+            if let Value::Object(inner) = value {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                out.push_str(&format!("[{path}]\n"));
+                table(inner, &path, out);
+            }
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            let mut out = String::new();
+            table(map, "", &mut out);
+            out.trim_end().to_string()
+        }
+        other => scalar(other),
     }
 }
 
@@ -443,7 +1304,16 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
     let mut out = String::new();
     let mut idx = 0usize;
     let mut i = 0usize;
+    // Highest argument index consumed (for %!(EXTRA ...) ).
+    let mut max_used: Option<usize> = None;
+    let mut reordered = false;
     while i < chars.len() {
+        // Per-verb width is capped, but a format string with many
+        // wide verbs (values-supplied) still amplifies without a
+        // total cap.
+        if out.len() > MAX_TEMPLATE_STRING {
+            break;
+        }
         if chars[i] != '%' {
             out.push(chars[i]);
             i += 1;
@@ -451,10 +1321,10 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
         }
         i += 1;
         if i >= chars.len() {
-            out.push('%');
+            out.push_str("%!(NOVERB)");
             break;
         }
-        // Explicit argument index: %[2]s
+        // Explicit argument index: %[2]s (1-based in Go).
         let mut explicit = None;
         if chars[i] == '[' {
             let mut j = i + 1;
@@ -464,7 +1334,8 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
                 j += 1;
             }
             if j < chars.len() && chars[j] == ']' && !n.is_empty() {
-                explicit = n.parse::<usize>().ok().map(|v| v.saturating_sub(1));
+                explicit = n.parse::<usize>().ok();
+                reordered = true;
                 i = j + 1;
             }
         }
@@ -473,150 +1344,349 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
             flags.push(chars[i]);
             i += 1;
         }
-        let mut width = String::new();
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            width.push(chars[i]);
+        // Width: digits or '*' (consumes an int argument; a
+        // negative star width means left-justify).
+        let mut width: usize;
+        if i < chars.len() && chars[i] == '*' {
             i += 1;
-        }
-        let mut precision = None;
-        if i < chars.len() && chars[i] == '.' {
-            i += 1;
+            let w = args.get(idx).map(to_i64_cast).unwrap_or(0);
+            max_used = Some(max_used.map_or(idx, |m: usize| m.max(idx)));
+            idx = idx.saturating_add(1);
+            if w < 0 {
+                if !flags.contains('-') {
+                    flags.push('-');
+                }
+                width = w.unsigned_abs() as usize;
+            } else {
+                width = w as usize;
+            }
+        } else {
             let mut digits = String::new();
             while i < chars.len() && chars[i].is_ascii_digit() {
                 digits.push(chars[i]);
                 i += 1;
             }
-            // Cap width/precision: an uncapped %99999999s allocates
-            // ~100 MB (and huge float precision panics in core fmt).
-            // Float precision also panics in core fmt well below
-            // PRINTF_MAX, so cap it tighter.
-            precision = Some(digits.parse::<usize>().unwrap_or(0).min(10_000));
+            width = digits.parse().unwrap_or(0);
+        }
+        width = width.min(PRINTF_MAX);
+        let mut precision = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            if i < chars.len() && chars[i] == '*' {
+                i += 1;
+                let prec = args.get(idx).map(to_i64_cast).unwrap_or(0);
+                max_used = Some(max_used.map_or(idx, |m: usize| m.max(idx)));
+                idx = idx.saturating_add(1);
+                // Negative star precision is treated as omitted.
+                precision = if prec < 0 {
+                    None
+                } else {
+                    Some((prec as usize).min(10_000))
+                };
+            } else {
+                let mut digits = String::new();
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    digits.push(chars[i]);
+                    i += 1;
+                }
+                // Cap precision: huge float precision panics in
+                // core fmt well below PRINTF_MAX.
+                precision = Some(digits.parse::<usize>().unwrap_or(0).min(10_000));
+            }
         }
         if i >= chars.len() {
-            out.push('%');
+            out.push_str("%!(NOVERB)");
             break;
         }
         let verb = chars[i];
         i += 1;
         if verb == '%' {
-            out.push('%');
+            // %% takes no argument, but width/flags still apply.
+            out.push_str(&pad_formatted("%".into(), &flags, width, verb, precision));
             continue;
         }
-        let arg = explicit
-            .and_then(|n| args.get(n))
-            .or_else(|| args.get(idx))
-            .cloned()
-            .unwrap_or(Value::Null);
-        match explicit {
-            Some(n) => idx = n.saturating_add(1),
-            None => idx = idx.saturating_add(1),
-        }
-        let width: usize = width.parse().unwrap_or(0).min(PRINTF_MAX);
-        let rendered = format_verb(verb, &arg, &flags, precision);
-        out.push_str(&pad_formatted(rendered, &flags, width, verb));
+        let arg_index = match explicit {
+            Some(n) => {
+                if n == 0 || n > args.len() {
+                    out.push_str(&format!("%!{verb}(BADINDEX)"));
+                    idx = n;
+                    continue;
+                }
+                idx = n; // next implicit arg follows the indexed one
+                n - 1
+            }
+            None => {
+                let current = idx;
+                idx = idx.saturating_add(1);
+                current
+            }
+        };
+        max_used = Some(max_used.map_or(arg_index, |m: usize| m.max(arg_index)));
+        let Some(arg) = args.get(arg_index) else {
+            out.push_str(&format!("%!{verb}(MISSING)"));
+            continue;
+        };
+        let rendered = format_verb(verb, arg, &flags, precision);
+        out.push_str(&pad_formatted(rendered, &flags, width, verb, precision));
+    }
+    // Go appends unused arguments: %!(EXTRA type=value, ...).
+    let first_extra = max_used.map(|m| m.saturating_add(1)).unwrap_or(0);
+    if !reordered && first_extra < args.len() && out.len() <= MAX_TEMPLATE_STRING {
+        let extras: Vec<String> = args[first_extra..]
+            .iter()
+            .map(|arg| match arg {
+                Value::Null => "<nil>".to_string(),
+                other => format!("{}={}", go_type_name(other), go_value_string(other)),
+            })
+            .collect();
+        out.push_str(&format!("%!(EXTRA {})", extras.join(", ")));
     }
     out
 }
 
+fn sign_prefix(negative: bool, flags: &str) -> &'static str {
+    if negative {
+        "-"
+    } else if flags.contains('+') {
+        "+"
+    } else if flags.contains(' ') {
+        " "
+    } else {
+        ""
+    }
+}
+
 fn format_verb(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -> String {
     match verb {
-        's' | 'v' => {
+        'v' => {
+            let text = if flags.contains('#') {
+                go_sharp_v(arg)
+            } else {
+                go_value_string(arg)
+            };
+            match precision {
+                Some(p) if arg.is_string() => text.chars().take(p).collect(),
+                _ => text,
+            }
+        }
+        's' => {
             let text = value_to_string(arg);
             match precision {
                 Some(p) => text.chars().take(p).collect(),
                 None => text,
             }
         }
-        'q' => {
-            let text = value_to_string(arg);
-            let escaped = text
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\t', "\\t")
-                .replace('\r', "\\r");
-            format!("\"{escaped}\"")
-        }
-        'd' | 'i' => {
+        'q' => match arg {
+            // %q on an integer is a single-quoted character.
+            Value::Number(n) if !n.is_f64() => {
+                let c = char::from_u32(to_i64_cast(arg) as u32).unwrap_or('\u{fffd}');
+                format!("'{}'", escape_go_char(c, '\''))
+            }
+            _ => {
+                let text = value_to_string(arg);
+                let text = match precision {
+                    Some(p) => text.chars().take(p).collect::<String>(),
+                    None => text,
+                };
+                format!(
+                    "\"{}\"",
+                    text.chars()
+                        .map(|c| escape_go_char(c, '"'))
+                        .collect::<String>()
+                )
+            }
+        },
+        'd' | 'i' | 'b' | 'o' | 'O' | 'x' | 'X' => {
+            // %x/%X on a string hex-encodes its bytes.
+            if matches!(verb, 'x' | 'X') && arg.is_string() {
+                let text = value_to_string(arg);
+                let bytes = match precision {
+                    Some(p) => &text.as_bytes()[..p.min(text.len())],
+                    None => text.as_bytes(),
+                };
+                let hex: String = bytes
+                    .iter()
+                    .map(|b| {
+                        if flags.contains(' ') {
+                            format!("{b:02x} ")
+                        } else if verb == 'X' {
+                            format!("{b:02X}")
+                        } else {
+                            format!("{b:02x}")
+                        }
+                    })
+                    .collect();
+                return hex.trim_end().to_string();
+            }
             let n = to_i64_cast(arg);
-            let sign = if n < 0 {
-                "-"
-            } else if flags.contains('+') {
-                "+"
-            } else if flags.contains(' ') {
-                " "
+            let digits = match verb {
+                'b' => format!("{:b}", n.unsigned_abs()),
+                'o' | 'O' => format!("{:o}", n.unsigned_abs()),
+                'x' => format!("{:x}", n.unsigned_abs()),
+                'X' => format!("{:X}", n.unsigned_abs()),
+                _ => n.unsigned_abs().to_string(),
+            };
+            // Precision is a minimum digit count; %.0d of 0 is "".
+            let digits = match precision {
+                Some(0) if n == 0 => String::new(),
+                Some(p) if digits.len() < p => {
+                    format!("{}{digits}", "0".repeat(p - digits.len()))
+                }
+                _ => digits,
+            };
+            let prefix = if flags.contains('#') && n != 0 {
+                match verb {
+                    'b' => "0b",
+                    // %#o adds a leading 0, %#O adds 0o.
+                    'o' => "0",
+                    'O' => "0o",
+                    'x' => "0x",
+                    'X' => "0X",
+                    _ => "",
+                }
             } else {
                 ""
             };
-            let digits = n.unsigned_abs().to_string();
-            let digits = match precision {
-                Some(p) if digits.len() < p => format!("{}{digits}", "0".repeat(p - digits.len())),
-                _ => digits,
-            };
-            format!("{sign}{digits}")
+            format!("{}{prefix}{digits}", sign_prefix(n < 0, flags))
         }
-        'x' | 'X' | 'o' => {
-            let n = to_i64_cast(arg);
-            let (prefix, digits) = if verb == 'o' {
-                (
-                    if flags.contains('#') { "0o" } else { "" },
-                    format!("{:o}", n.unsigned_abs()),
-                )
-            } else if verb == 'x' {
-                (
-                    if flags.contains('#') { "0x" } else { "" },
-                    format!("{:x}", n.unsigned_abs()),
-                )
-            } else {
-                (
-                    if flags.contains('#') { "0X" } else { "" },
-                    format!("{:X}", n.unsigned_abs()),
-                )
-            };
-            let sign = if n < 0 { "-" } else { "" };
-            format!("{sign}{prefix}{digits}")
-        }
-        'f' | 'F' => format!("{:.*}", precision.unwrap_or(6), to_f64_cast(arg)),
-        'e' => format!("{:.*e}", precision.unwrap_or(6), to_f64_cast(arg)),
-        'E' => format!("{:.*E}", precision.unwrap_or(6), to_f64_cast(arg)),
-        'g' | 'G' => {
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
             let value = to_f64_cast(arg);
-            let text = match precision {
-                Some(p) => format!("{:.*}", p, value),
-                None => value.to_string(),
-            };
-            let text = if text.contains('.') {
-                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            let body = if value.is_nan() {
+                "NaN".to_string()
+            } else if value.is_infinite() {
+                if value > 0.0 {
+                    "+Inf".into()
+                } else {
+                    "-Inf".into()
+                }
             } else {
-                text
+                match verb {
+                    'f' | 'F' => {
+                        let text = format!("{:.*}", precision.unwrap_or(6), value.abs());
+                        format!("{}{text}", sign_prefix(value < 0.0, flags))
+                    }
+                    'e' | 'E' => {
+                        let text = format!("{:.*e}", precision.unwrap_or(6), value.abs());
+                        let (mantissa, exp) = text.split_once('e').unwrap();
+                        let exp: i32 = exp.parse().unwrap_or(0);
+                        format!(
+                            "{}{mantissa}{}{}{:02}",
+                            sign_prefix(value < 0.0, flags),
+                            if verb == 'E' { "E" } else { "e" },
+                            if exp < 0 { "-" } else { "+" },
+                            exp.abs()
+                        )
+                    }
+                    _ => {
+                        let text = go_g_format(value.abs(), precision, verb == 'G');
+                        format!("{}{text}", sign_prefix(value < 0.0, flags))
+                    }
+                }
             };
-            if verb == 'G' {
-                text.to_uppercase()
-            } else {
-                text
-            }
+            // %#g keeps trailing zeros / a decimal point; the
+            // common cases are covered by precision formatting.
+            body
         }
         't' => truthy(arg).to_string(),
         'c' => char::from_u32(to_i64_cast(arg) as u32)
-            .map(|c| c.to_string())
-            .unwrap_or_default(),
-        _ => value_to_string(arg),
+            .unwrap_or('\u{fffd}')
+            .to_string(),
+        'U' => {
+            let n = to_i64_cast(arg);
+            if flags.contains('#') {
+                let c = char::from_u32(n as u32).unwrap_or('\u{fffd}');
+                format!("U+{n:04X} '{}'", escape_go_char(c, '\''))
+            } else {
+                format!("U+{n:04X}")
+            }
+        }
+        _ => format!("%!{verb}({}={})", go_type_name(arg), go_value_string(arg)),
     }
 }
 
-fn pad_formatted(rendered: String, flags: &str, width: usize, verb: char) -> String {
+fn escape_go_char(c: char, quote: char) -> String {
+    match c {
+        '\\' => "\\\\".into(),
+        '\n' => "\\n".into(),
+        '\t' => "\\t".into(),
+        '\r' => "\\r".into(),
+        '\u{7}' => "\\a".into(),
+        '\u{8}' => "\\b".into(),
+        '\u{c}' => "\\f".into(),
+        '\u{b}' => "\\v".into(),
+        c if c == quote => format!("\\{c}"),
+        c if c.is_control() => format!("\\x{:02x}", c as u32),
+        c => c.to_string(),
+    }
+}
+
+/// %#v: Go-syntax representation.
+fn go_sharp_v(arg: &Value) -> String {
+    match arg {
+        Value::String(s) => format!(
+            "\"{}\"",
+            s.chars()
+                .map(|c| escape_go_char(c, '"'))
+                .collect::<String>()
+        ),
+        Value::Array(items) => format!(
+            "[]interface {{}}{{{}}}",
+            items.iter().map(go_sharp_v).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(map) => format!(
+            "map[string]interface {{}}{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!(
+                    "\"{}\":{}",
+                    k.chars()
+                        .map(|c| escape_go_char(c, '"'))
+                        .collect::<String>(),
+                    go_sharp_v(v)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => go_value_string(other),
+    }
+}
+
+fn pad_formatted(
+    rendered: String,
+    flags: &str,
+    width: usize,
+    verb: char,
+    precision: Option<usize>,
+) -> String {
     let len = rendered.chars().count();
     if len >= width {
         return rendered;
     }
     let pad = width - len;
+    // Zero padding is ignored for integers with a precision and
+    // for Inf/NaN, exactly as in Go.
+    let zero_pad = flags.contains('0')
+        && !flags.contains('-')
+        && "difFeEgGxXoOb".contains(verb)
+        && !(precision.is_some() && "dibxXoO".contains(verb))
+        && !rendered.contains("Inf")
+        && !rendered.contains("NaN");
     if flags.contains('-') {
         format!("{rendered}{}", " ".repeat(pad))
-    } else if flags.contains('0') && "difFeEgGxXo".contains(verb) {
-        // Zero-pad after any sign/prefix.
-        let split = rendered
-            .find(|c: char| c.is_ascii_alphanumeric())
-            .unwrap_or(rendered.len());
+    } else if zero_pad {
+        // Zeros go after the sign and any 0x/0o/0b prefix:
+        // %#08x of 255 is 0x0000ff, not 00000xff.
+        let bytes = rendered.as_bytes();
+        let mut split = 0;
+        if split < bytes.len() && matches!(bytes[split], b'-' | b'+' | b' ') {
+            split += 1;
+        }
+        if rendered[split..].starts_with("0x")
+            || rendered[split..].starts_with("0X")
+            || rendered[split..].starts_with("0o")
+            || rendered[split..].starts_with("0b")
+        {
+            split += 2;
+        }
         format!(
             "{}{}{}",
             &rendered[..split],
@@ -626,6 +1696,18 @@ fn pad_formatted(rendered: String, flags: &str, width: usize, verb: char) -> Str
     } else {
         format!("{}{rendered}", " ".repeat(pad))
     }
+}
+
+/// Random bytes for rand*/uuidv4. Charts use these for generated
+/// passwords, so failing to read the OS RNG must error rather
+/// than silently return predictable zero bytes.
+pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    Ok(bytes)
 }
 
 pub fn b64_encode(data: &[u8]) -> String {
@@ -702,6 +1784,25 @@ mod tests {
         // Fuzz regressions: huge width/precision and explicit index
         // must not panic or allocate unboundedly.
         assert!(printf("%99999999s", &[json!("a")]).len() <= PRINTF_MAX);
+        // Many wide verbs in one format string are total-capped.
+        assert!(
+            printf(&"%100000s".repeat(300), &[json!("a")]).len()
+                <= MAX_TEMPLATE_STRING + PRINTF_MAX
+        );
+        // Glob matching is not exponential in ** segments.
+        assert!(!glob_match_path(
+            "**/**/**/**/**/**/**/**/nomatch",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt"
+        ));
+        assert!(glob_match_path("**/*.yaml", "templates/cm.yaml"));
+        assert!(glob_match_path("**/*.yaml", "cm.yaml"));
+        assert!(glob_match_path("templates/*.yaml", "templates/cm.yaml"));
+        assert!(!glob_match_path(
+            "templates/*.yaml",
+            "templates/sub/cm.yaml"
+        ));
+        assert!(glob_match_path("a/**/b", "a/b"));
+        assert!(glob_match_path("a/**/b", "a/x/y/b"));
         assert!(printf("%.99999999f", &[json!(1.5)]).len() <= PRINTF_MAX + 2);
         assert!(printf("%.99999999d", &[json!(1)]).len() <= PRINTF_MAX);
         let _ = printf("%[18446744073709551615]s %s", &[json!("a"), json!("b")]);

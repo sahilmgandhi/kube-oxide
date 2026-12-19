@@ -248,64 +248,83 @@ pub fn strategic_merge(base: &mut Value, patch: &Value) {
     }
 }
 
-/// JSON6902 ops: add/replace/remove on JSON pointers.
+/// JSON6902 ops: add/replace/remove on JSON pointers. Invalid
+/// ops are skipped whole, never partially applied to the wrong
+/// element: a non-numeric array segment used to fall back to
+/// index 0, `remove /arr/-` used to append, and `replace` on a
+/// missing key used to insert.
 pub fn apply_json6902(doc: &mut Value, ops: &Value) {
     let Some(ops) = ops.as_array() else { return };
     for op in ops {
         let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or("");
         let path = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        let value = op.get("value").cloned().unwrap_or(Value::Null);
         if !matches!(kind, "add" | "replace" | "remove") {
             continue;
         }
-        let segments_owned: Vec<String> = path
+        if kind != "remove" && op.get("value").is_none() {
+            continue;
+        }
+        let value = op.get("value").cloned().unwrap_or(Value::Null);
+        // RFC 6901: "" is the whole document (unsupported here),
+        // otherwise the pointer must start with '/'. Empty
+        // segments are real keys, not separators to drop.
+        if !path.starts_with('/') {
+            continue;
+        }
+        let segments_owned: Vec<String> = path[1..]
             .split('/')
-            .filter(|s| !s.is_empty())
             .map(|s| s.replace("~1", "/").replace("~0", "~"))
             .collect();
         let segments: Vec<&str> = segments_owned.iter().map(|s| s.as_str()).collect();
-        if segments.is_empty() {
-            continue;
-        }
-        if segments
-            .iter()
-            .any(|s| s.parse::<usize>().map(|i| i > 10_000).unwrap_or(false))
+        if segments.len() > 128
+            || segments
+                .iter()
+                .any(|s| s.parse::<usize>().map(|i| i > 10_000).unwrap_or(false))
         {
             continue;
         }
         let (last, parents) = segments.split_last().unwrap();
-        let mut current: &mut Value = doc;
-        for segment in parents {
-            current = match current {
-                Value::Object(map) => map.entry(segment.to_string()).or_insert_with(|| json!({})),
-                Value::Array(arr) => {
-                    let idx: usize = segment.parse().unwrap_or(0);
-                    if idx >= arr.len() {
-                        arr.resize(idx + 1, Value::Null);
-                    }
-                    &mut arr[idx]
-                }
-                _ => break,
+        fn descend<'a>(current: &'a mut Value, parents: &[&str]) -> Option<&'a mut Value> {
+            let Some((segment, rest)) = parents.split_first() else {
+                return Some(current);
             };
+            let next = match current {
+                Value::Object(map) => map.get_mut(*segment)?,
+                Value::Array(arr) => {
+                    let idx: usize = segment.parse().ok()?;
+                    arr.get_mut(idx)?
+                }
+                _ => return None,
+            };
+            descend(next, rest)
         }
+        let Some(current) = descend(doc, parents) else {
+            continue;
+        };
         match current {
-            Value::Object(map) => {
-                if kind == "remove" {
+            Value::Object(map) => match kind {
+                "remove" => {
                     map.remove(*last);
-                } else {
+                }
+                // replace requires the key to exist; add may create.
+                "replace" if !map.contains_key(*last) => {}
+                _ => {
                     map.insert(last.to_string(), value);
                 }
-            }
+            },
             Value::Array(arr) => {
                 if *last == "-" {
-                    arr.push(value);
+                    if kind == "add" {
+                        arr.push(value);
+                    }
                 } else if let Ok(idx) = last.parse::<usize>() {
-                    if kind == "remove" && idx < arr.len() {
-                        arr.remove(idx);
-                    } else if kind == "add" && idx <= arr.len() {
-                        arr.insert(idx, value);
-                    } else if idx < arr.len() {
-                        arr[idx] = value;
+                    match kind {
+                        "remove" if idx < arr.len() => {
+                            arr.remove(idx);
+                        }
+                        "add" if idx <= arr.len() => arr.insert(idx, value),
+                        "replace" if idx < arr.len() => arr[idx] = value,
+                        _ => {}
                     }
                 }
             }
@@ -332,6 +351,15 @@ pub(crate) async fn cmd_kustomize(opts: &GlobalOpts) -> Result<()> {
 /// Minimal go-template: {{.field.path}}, {{range .items}}...{{end}},
 /// {{printf "%s-%d" .metadata.name .spec.replicas}}, {{"\n"}}
 pub fn go_template(template: &str, value: &Value) -> String {
+    go_template_depth(template, value, 0)
+}
+
+fn go_template_depth(template: &str, value: &Value, depth: usize) -> String {
+    // Nested ranges recurse; cap depth so a malformed template
+    // cannot overflow the stack.
+    if depth > 32 {
+        return String::new();
+    }
     fn lookup(path: &str, value: &Value) -> String {
         let path = path.trim().trim_start_matches('.');
         if path.is_empty() {
@@ -352,6 +380,10 @@ pub fn go_template(template: &str, value: &Value) -> String {
     while let Some(start) = rest.find("{{") {
         out.push_str(&rest[..start]);
         let Some(end) = rest[start..].find("}}") else {
+            // Unclosed action: emit the remainder verbatim once
+            // (previously the prefix was duplicated).
+            out.push_str(&rest[start..]);
+            rest = "";
             break;
         };
         let expr = rest[start + 2..start + end].trim();
@@ -370,19 +402,35 @@ pub fn go_template(template: &str, value: &Value) -> String {
                     current.as_array().cloned().unwrap_or_default()
                 };
                 for item in &items {
-                    out.push_str(&go_template(body, item));
+                    out.push_str(&go_template_depth(body, item, depth + 1));
                 }
                 rest = &rest[end_pos + "{{end}}".len()..];
             }
         } else if let Some(printf) = expr.strip_prefix("printf ") {
-            // printf "%s %d" .a .b
-            let mut parts = printf.splitn(2, ' ');
-            let format = parts.next().unwrap_or("").trim_matches('"');
-            let args: Vec<String> = parts
-                .next()
-                .unwrap_or("")
+            // printf "%s %d" .a .b — the format is a quoted
+            // string that may itself contain spaces.
+            let printf = printf.trim_start();
+            let (format, args_str) = if let Some(quoted) = printf.strip_prefix('"') {
+                match quoted.find('"') {
+                    Some(end) => (&quoted[..end], &quoted[end + 1..]),
+                    None => (quoted, ""),
+                }
+            } else {
+                match printf.split_once(' ') {
+                    Some((f, rest)) => (f, rest),
+                    None => (printf, ""),
+                }
+            };
+            let args: Vec<String> = args_str
                 .split_whitespace()
-                .map(|a| lookup(a, value))
+                .map(|a| {
+                    // Quoted literal args render as themselves.
+                    if a.len() >= 2 && a.starts_with('"') && a.ends_with('"') {
+                        a[1..a.len() - 1].to_string()
+                    } else {
+                        lookup(a, value)
+                    }
+                })
                 .collect();
             let mut rendered = String::new();
             let mut arg_iter = args.iter();
@@ -474,8 +522,17 @@ pub fn go_template(template: &str, value: &Value) -> String {
     out
 }
 
+pub(crate) fn parse_port(value: &str, flag: &str) -> Result<i64> {
+    let port: i64 = value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("error: invalid {flag} value \"{value}\""))?;
+    if !(1..=65535).contains(&port) {
+        bail!("error: {flag} must be between 1 and 65535");
+    }
+    Ok(port)
+}
+
 pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result<()> {
-    let client = connect(opts).await?;
     // create svc clusterip|nodeport|loadbalancer|externalname NAME
     let (svc_subtype, name_idx) = if matches!(kind, "service" | "svc")
         && matches!(
@@ -487,21 +544,71 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         (String::new(), 1)
     };
     let name = opts.rest.get(name_idx).cloned().unwrap_or_default();
+    if name.is_empty() {
+        bail!("error: You must specify a name.");
+    }
     let super::typed::TypedCommand::Create(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let image = args.image.clone().unwrap_or_else(|| "nginx".into());
-    let replicas: i64 = args
-        .replicas
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let port_flag: Option<i64> = args.port.as_deref().and_then(|v| v.parse().ok());
+    // Invalid generator flags error instead of silently defaulting
+    // (a typo'd --port must not expose port 80, a missing --image
+    // must not deploy nginx).
+    let image = match &args.image {
+        Some(image) if !image.is_empty() => image.clone(),
+        _ if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
+            && args.from.is_none() =>
+        {
+            bail!("error: --image is required")
+        }
+        _ => String::new(),
+    };
+    let replicas: i64 = match &args.replicas {
+        Some(v) => {
+            let n: i64 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("error: invalid --replicas value \"{v}\""))?;
+            if n < 0 {
+                bail!("error: --replicas must be >= 0");
+            }
+            n
+        }
+        None => 1,
+    };
+    let port_flag: Option<i64> = match &args.port {
+        Some(v) => Some(parse_port(v, "--port")?),
+        None => None,
+    };
     let port: i64 = port_flag.unwrap_or(80);
-    let schedule = args
-        .schedule
-        .clone()
-        .unwrap_or_else(|| "*/1 * * * *".into());
+    let schedule = match &args.schedule {
+        Some(schedule) if !schedule.is_empty() => schedule.clone(),
+        _ if matches!(kind, "cronjob" | "cj") => bail!("error: --schedule is required"),
+        _ => String::new(),
+    };
+    if svc_subtype == "externalname"
+        && args
+            .external_name
+            .as_deref()
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+    {
+        bail!("error: --external-name is required");
+    }
+    let node_port: Option<i64> = match &args.node_port {
+        Some(v) => Some(parse_port(v, "--node-port")?),
+        None => None,
+    };
+    let mut tcp_ports: Vec<(i64, i64)> = Vec::new();
+    for tcp in &args.tcp {
+        let (p, target) = match tcp.split_once(':') {
+            Some((p, target)) => (parse_port(p, "--tcp")?, parse_port(target, "--tcp")?),
+            None => {
+                let p = parse_port(tcp, "--tcp")?;
+                (p, p)
+            }
+        };
+        tcp_ports.push((p, target));
+    }
+    let client = connect(opts).await?;
     let mut container = json!({"name": name, "image": image});
     if let Some(port) = port_flag
         && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
@@ -577,27 +684,13 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         ),
         _ => {
             let mut ports: Vec<Value> = Vec::new();
-            for tcp in &args.tcp {
-                let (p, target) = match tcp.split_once(':') {
-                    Some((p, target)) => (
-                        p.parse::<i64>().unwrap_or(80),
-                        target.parse::<i64>().unwrap_or(80),
-                    ),
-                    None => {
-                        let p = tcp.parse::<i64>().unwrap_or(80);
-                        (p, p)
-                    }
-                };
+            for (p, target) in &tcp_ports {
                 ports.push(json!({"port": p, "targetPort": target, "protocol": "TCP"}));
             }
             if ports.is_empty() && svc_subtype != "externalname" {
                 ports.push(json!({"port": port, "targetPort": port}));
             }
-            if let Some(node_port) = args
-                .node_port
-                .as_deref()
-                .and_then(|v| v.parse::<i64>().ok())
-            {
+            if let Some(node_port) = node_port {
                 if let Some(first) = ports.first_mut() {
                     first["nodePort"] = json!(node_port);
                 } else {
@@ -669,5 +762,66 @@ mod tests {
         strategic_merge(&mut base, &serde_json::json!({"b":{"d":3}}));
         assert_eq!(base["b"]["c"], 2);
         assert_eq!(base["b"]["d"], 3);
+    }
+
+    #[test]
+    fn json6902_invalid_ops_do_not_mutate_wrong_element() {
+        let mut doc = serde_json::json!({"spec":{"containers":[
+            {"name":"a","image":"x:1"},{"name":"b","image":"y:1"}]}});
+        // Non-numeric array segment: not index 0.
+        apply_json6902(
+            &mut doc,
+            &serde_json::json!([{"op":"replace","path":"/spec/containers/name/image","value":"evil"}]),
+        );
+        assert_eq!(doc["spec"]["containers"][0]["image"], "x:1");
+        // remove /- must not append.
+        apply_json6902(
+            &mut doc,
+            &serde_json::json!([{"op":"remove","path":"/spec/containers/-"}]),
+        );
+        assert_eq!(doc["spec"]["containers"].as_array().unwrap().len(), 2);
+        // replace on a missing key must not insert; add may.
+        apply_json6902(
+            &mut doc,
+            &serde_json::json!([{"op":"replace","path":"/spec/replicas","value":3}]),
+        );
+        assert!(doc["spec"].get("replicas").is_none());
+        apply_json6902(
+            &mut doc,
+            &serde_json::json!([{"op":"add","path":"/spec/replicas","value":3}]),
+        );
+        assert_eq!(doc["spec"]["replicas"], 3);
+        // Missing parent / no leading slash / missing value: no-op.
+        apply_json6902(
+            &mut doc,
+            &serde_json::json!([
+                {"op":"add","path":"/metadata/labels/app","value":"web"},
+                {"op":"add","path":"spec/replicas","value":9},
+                {"op":"add","path":"/spec/paused"}
+            ]),
+        );
+        assert!(doc.get("metadata").is_none());
+        assert_eq!(doc["spec"]["replicas"], 3);
+        assert!(doc["spec"].get("paused").is_none());
+    }
+
+    #[test]
+    fn go_template_unclosed_and_printf_spaces() {
+        let doc = serde_json::json!({"metadata":{"name":"web"},"spec":{"replicas":3}});
+        assert_eq!(
+            go_template("hi {{.metadata.name", &doc),
+            "hi {{.metadata.name"
+        );
+        assert_eq!(
+            go_template(
+                "{{printf \"%s has %d replicas\" .metadata.name .spec.replicas}}",
+                &doc
+            ),
+            "web has 3 replicas"
+        );
+        assert!(parse_port("80", "--port").is_ok());
+        assert!(parse_port("0", "--port").is_err());
+        assert!(parse_port("70000", "--port").is_err());
+        assert!(parse_port("http", "--port").is_err());
     }
 }

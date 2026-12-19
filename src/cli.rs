@@ -1,9 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CLI surface, mirroring k9s flags (cmd/root.go) so muscle memory and
 //! scripts carry over. Flags kube-oxide parses but doesn't act on yet are
-//! marked as such in PARITY.md rather than rejected.
+//! accepted rather than rejected.
 
 use clap::{Parser, Subcommand};
+
+fn parse_refresh(text: &str) -> Result<f64, String> {
+    let value: f64 = text
+        .parse()
+        .map_err(|_| format!("invalid refresh rate: {text:?}"))?;
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(format!("invalid refresh rate: {text:?}"))
+    }
+}
+
+fn parse_non_empty(text: &str) -> Result<String, String> {
+    if text.trim().is_empty() {
+        Err("value must not be empty".to_string())
+    } else {
+        Ok(text.to_string())
+    }
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -14,11 +33,11 @@ use clap::{Parser, Subcommand};
 )]
 pub struct Cli {
     /// Specify the default refresh rate as a float (sec)
-    #[arg(short = 'r', long = "refresh", value_name = "SECONDS")]
+    #[arg(short = 'r', long = "refresh", value_name = "SECONDS", value_parser = parse_refresh)]
     pub refresh: Option<f64>,
 
     /// Specify a log level (error, warn, info, debug)
-    #[arg(short = 'l', long = "logLevel", value_name = "LEVEL")]
+    #[arg(short = 'l', long = "logLevel", value_name = "LEVEL", value_parser = ["error", "warn", "info", "debug"])]
     pub log_level: Option<String>,
 
     /// Specify the log file
@@ -50,7 +69,7 @@ pub struct Cli {
     pub all_namespaces: bool,
 
     /// Overrides the default resource to load when the application launches
-    #[arg(short = 'c', long = "command", value_name = "RESOURCE")]
+    #[arg(short = 'c', long = "command", value_name = "RESOURCE", value_parser = parse_non_empty)]
     pub command: Option<String>,
 
     /// Sets readOnly mode by overriding readOnly configuration setting
@@ -74,19 +93,19 @@ pub struct Cli {
     pub request_timeout: Option<String>,
 
     /// The name of the kubeconfig context to use
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_non_empty)]
     pub context: Option<String>,
 
     /// The name of the kubeconfig cluster to use
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_non_empty)]
     pub cluster: Option<String>,
 
     /// The name of the kubeconfig user to use
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_parser = parse_non_empty)]
     pub user: Option<String>,
 
     /// If present, the namespace scope for this CLI request
-    #[arg(short = 'n', long, global = true)]
+    #[arg(short = 'n', long, global = true, value_parser = parse_non_empty)]
     pub namespace: Option<String>,
 
     /// Username to impersonate for the operation
@@ -167,21 +186,21 @@ pub enum Sub {
         #[arg(long)]
         raw: bool,
         /// Output format: json (default), yaml, table
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Get one object as JSON/YAML
     Get {
         resource: String,
         name: String,
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Describe one object (text + events + object)
     Describe {
         resource: String,
         name: String,
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Pod logs as structured lines
@@ -195,29 +214,29 @@ pub enum Sub {
         previous: bool,
         #[arg(long = "since-seconds")]
         since_seconds: Option<u64>,
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Cluster events
     Events {
         #[arg(long)]
         warnings_only: bool,
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Cluster health summary
     Pulse {
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Popeye-style findings
     Sanitize {
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Catalog of known resources and aliases
     Resources {
-        #[arg(short = 'o', long = "output", default_value = "json")]
+        #[arg(short = 'o', long = "output", default_value = "json", value_parser = ["json", "yaml", "table"])]
         output: String,
     },
     /// Scale a workload (needs --write)
@@ -244,5 +263,15 @@ mod tests {
         assert!(c.all_namespaces);
         assert_eq!(c.namespace.as_deref(), Some("prod"));
         assert!(Cli::try_parse_from(["k9s-oxide", "--bogus"]).is_err());
+        // Invalid values are rejected at parse time, before any
+        // cluster connection or mutation.
+        assert!(Cli::try_parse_from(["k9s-oxide", "-r", "inf"]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "-r", "NaN"]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "-r", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "--logLevel", "trace"]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "-n", ""]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "list", "pods", "-o", "xml"]).is_err());
+        assert!(Cli::try_parse_from(["k9s-oxide", "list", "pods", "-o", "yaml"]).is_ok());
+        assert!(Cli::try_parse_from(["k9s-oxide", "--readonly", "--write", "mcp"]).is_err());
     }
 }

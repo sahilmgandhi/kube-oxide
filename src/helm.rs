@@ -85,7 +85,14 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
         let tmp_guard = crate::fsutil::private_temp_dir("helm-chart")?;
         let tmp = tmp_guard.path().to_path_buf();
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
-        let mut tar = tar::Archive::new(gz);
+        // Cap the decompressed stream itself: PAX/GNU-longname
+        // headers are read into memory by the tar parser, so the
+        // per-entry accounting below is not the only bound needed.
+        let mut tar = tar::Archive::new(std::io::Read::take(
+            gz,
+            512 * 1024 * 1024 + 16 * 1024 * 1024,
+        ));
+        tar.set_mask(0o022);
         // Cap decompressed size / entry count: a crafted chart
         // must not gzip-bomb the temp dir (krew uses the same cap).
         let mut extracted: u64 = 0;
@@ -104,7 +111,9 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
             if !kind.is_file() && !kind.is_dir() {
                 bail!("error: non-regular entry in chart archive");
             }
-            extracted = extracted.saturating_add(entry.header().size().unwrap_or(0));
+            // Effective size, not raw header field: a PAX `size=`
+            // override replaces it (same bypass fixed in krew).
+            extracted = extracted.saturating_add(entry.size());
             if extracted > 512 * 1024 * 1024 {
                 bail!("error: chart archive too large");
             }
@@ -128,34 +137,155 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
     }
 }
 
+/// Per-file and whole-chart caps for chart contents. A chart
+/// directory is untrusted input (cloned, extracted, shared): one
+/// huge or special file must not exhaust memory or block forever
+/// (FIFO) when the chart is merely loaded or linted.
+const MAX_CHART_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CHART_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHART_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read a regular file with a size cap. With `follow_symlink`
+/// false the open itself refuses symlinks (O_NOFOLLOW where
+/// available), so a symlinked Chart.yaml/values.yaml/README/
+/// template inside an untrusted chart cannot pull in files from
+/// outside the chart; non-regular files (FIFO/device/socket)
+/// are refused instead of blocking on read.
+fn read_regular_file(path: &Path, max_bytes: u64, follow_symlink: bool) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !follow_symlink
+        && std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    if !follow_symlink {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_chart_text(path: &Path) -> Option<String> {
+    String::from_utf8(read_regular_file(path, MAX_CHART_FILE_BYTES, false)?).ok()
+}
+
 pub fn load_chart(path: &Path) -> Result<Chart> {
     if path.extension().map(|e| e == "tgz").unwrap_or(false)
         || path.to_string_lossy().ends_with(".tar.gz")
     {
-        return load_chart_bytes(&std::fs::read(path)?);
+        // The archive path itself is user-chosen (symlink ok),
+        // but its size is not: cap before reading it whole.
+        let bytes = read_regular_file(path, MAX_CHART_ARCHIVE_BYTES, true).ok_or_else(|| {
+            anyhow::anyhow!(
+                "error: loading chart {}: unreadable or too large",
+                path.display()
+            )
+        })?;
+        return load_chart_bytes(&bytes);
     }
     let chart_yaml = path.join("Chart.yaml");
-    let text = std::fs::read_to_string(&chart_yaml)
-        .map_err(|e| anyhow::anyhow!("error: loading chart {}: {e}", path.display()))?;
-    let meta = crate::types::ChartMeta::from_yaml(&text)?;
-    let values = match std::fs::read_to_string(path.join("values.yaml")) {
-        Ok(text) => crate::yaml::from_str(&text).unwrap_or(json!({})),
-        Err(_) => json!({}),
+    let text = read_chart_text(&chart_yaml).ok_or_else(|| {
+        anyhow::anyhow!(
+            "error: loading chart {}: Chart.yaml missing, unreadable, a symlink, or too large",
+            path.display()
+        )
+    })?;
+    // Parser errors embed source snippets; never echo them (the
+    // file may sit next to secrets, and errors end up in logs).
+    let meta = crate::types::ChartMeta::from_yaml(&text).map_err(|_| {
+        anyhow::anyhow!(
+            "error: loading chart {}: invalid Chart.yaml",
+            path.display()
+        )
+    })?;
+    // The chart name becomes a path component (output-dir,
+    // subchart prefixes) and a `# Source:` comment line in stored
+    // release manifests: separators/control characters in it are
+    // traversal / manifest injection, not a chart name.
+    let name = meta.name();
+    if name == "."
+        || name == ".."
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\')
+        || meta.version().chars().any(|c| c.is_control())
+    {
+        bail!(
+            "error: loading chart {}: invalid chart name or version",
+            path.display()
+        );
+    }
+    let values_path = path.join("values.yaml");
+    let values = if std::fs::symlink_metadata(&values_path).is_ok() {
+        let text = read_chart_text(&values_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "error: loading chart {}: values.yaml unreadable, a symlink, or too large",
+                path.display()
+            )
+        })?;
+        let parsed: Value = crate::yaml::from_str(&text).map_err(|_| {
+            anyhow::anyhow!(
+                "error: loading chart {}: invalid values.yaml",
+                path.display()
+            )
+        })?;
+        match parsed {
+            Value::Null => json!({}),
+            Value::Object(_) => parsed,
+            _ => bail!(
+                "error: loading chart {}: values.yaml must be a map",
+                path.display()
+            ),
+        }
+    } else {
+        json!({})
     };
+    let mut total_bytes = 0usize;
     let mut templates = Vec::new();
-    collect_files(&path.join("templates"), path, &mut templates);
+    collect_files(
+        &path.join("templates"),
+        path,
+        &mut templates,
+        &mut total_bytes,
+    );
     templates.sort();
     let mut crds = Vec::new();
     let mut crd_files = Vec::new();
-    collect_files(&path.join("crds"), path, &mut crd_files);
+    collect_files(&path.join("crds"), path, &mut crd_files, &mut total_bytes);
     for (_, content) in crd_files {
         crds.push(content);
     }
+    if total_bytes > MAX_CHART_TOTAL_BYTES {
+        // Templates/CRDs over the cap must fail loudly, not
+        // silently render a chart with resources missing.
+        bail!(
+            "error: loading chart {}: templates/crds too large",
+            path.display()
+        );
+    }
     let mut files = Vec::new();
-    collect_chart_files(path, &mut files);
-    let readme = std::fs::read_to_string(path.join("README.md")).unwrap_or_default();
-    let values_schema = std::fs::read_to_string(path.join("values.schema.json"))
-        .ok()
+    collect_chart_files(path, &mut files, &mut total_bytes);
+    let readme = read_chart_text(&path.join("README.md")).unwrap_or_default();
+    let values_schema = read_chart_text(&path.join("values.schema.json"))
         .and_then(|s| serde_json::from_str(&s).ok());
     Ok(Chart {
         chart_yaml: text,
@@ -178,6 +308,14 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
 /// packaged `.tgz`/`.tar.gz` archives (what `helm dependency
 /// update` / `helm package` produce). Symlinks are not followed.
 pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
+    // A symlinked charts/ would pull subcharts from outside the
+    // chart, exactly like a symlinked subchart entry.
+    if std::fs::symlink_metadata(charts_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(charts_dir) else {
         return Vec::new();
     };
@@ -187,8 +325,9 @@ pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             (p.is_dir() && p.join("Chart.yaml").exists())
-                || p.extension().map(|e| e == "tgz").unwrap_or(false)
-                || p.to_string_lossy().ends_with(".tar.gz")
+                || ((p.extension().map(|e| e == "tgz").unwrap_or(false)
+                    || p.to_string_lossy().ends_with(".tar.gz"))
+                    && p.is_file())
         })
         .collect();
     paths.sort();
@@ -197,7 +336,7 @@ pub(crate) fn subchart_paths(charts_dir: &Path) -> Vec<PathBuf> {
 
 /// .Files contents: everything except templates/ and charts/
 /// (those are loaded separately; re-reading them doubled chart IO).
-fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>) {
+fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>, total: &mut usize) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -207,23 +346,60 @@ fn collect_chart_files(root: &Path, out: &mut Vec<(String, String)>) {
             continue;
         }
         let path = entry.path();
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
             continue;
         }
-        if path.is_dir() {
-            collect_files_depth(&path, root, out, 1);
-        } else if let Ok(content) = std::fs::read_to_string(&path) {
-            out.push((name.to_string_lossy().to_string(), content));
+        if file_type.is_dir() {
+            collect_files_depth(&path, root, out, 1, total);
+        } else if file_type.is_file()
+            && let Some(content) = read_chart_text(&path)
+            && push_capped(out, total, name.to_string_lossy().to_string(), content)
+        {
+            // counted in push_capped
         }
     }
 }
 
-fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
-    collect_files_depth(dir, root, out, 0);
+/// Append one collected file if the whole-chart byte budget
+/// allows it. Returns false when the budget is exhausted.
+fn push_capped(
+    out: &mut Vec<(String, String)>,
+    total: &mut usize,
+    rel: String,
+    content: String,
+) -> bool {
+    if out.len() >= 10_000 || total.saturating_add(content.len()) > MAX_CHART_TOTAL_BYTES {
+        *total = MAX_CHART_TOTAL_BYTES + 1;
+        return false;
+    }
+    *total += content.len();
+    out.push((rel, content));
+    true
 }
 
-fn collect_files_depth(dir: &Path, root: &Path, out: &mut Vec<(String, String)>, depth: usize) {
-    if depth > 16 || out.len() > 10000 {
+fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>, total: &mut usize) {
+    // templates/ or crds/ as a symlink would read (and render /
+    // apply) files from outside the chart.
+    if std::fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return;
+    }
+    collect_files_depth(dir, root, out, 0, total);
+}
+
+fn collect_files_depth(
+    dir: &Path,
+    root: &Path,
+    out: &mut Vec<(String, String)>,
+    depth: usize,
+    total: &mut usize,
+) {
+    if depth > 16 || out.len() >= 10_000 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -235,19 +411,34 @@ fn collect_files_depth(dir: &Path, root: &Path, out: &mut Vec<(String, String)>,
         if name == ".git" {
             continue;
         }
-        // never follow symlinks out of the chart
-        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+        // never follow symlinks out of the chart, and never read
+        // special files (a FIFO template would block the load)
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
             continue;
         }
-        if path.is_dir() {
-            collect_files_depth(&path, root, out, depth + 1);
-        } else if let Ok(content) = std::fs::read_to_string(&path) {
+        if file_type.is_dir() {
+            collect_files_depth(&path, root, out, depth + 1, total);
+        } else if file_type.is_file() {
+            if entry
+                .metadata()
+                .map(|m| m.len() > MAX_CHART_FILE_BYTES)
+                .unwrap_or(false)
+            {
+                *total = MAX_CHART_TOTAL_BYTES + 1;
+                continue;
+            }
+            let Some(content) = read_chart_text(&path) else {
+                continue;
+            };
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .to_string();
-            out.push((rel, content));
+            push_capped(out, total, rel, content);
         }
     }
 }
@@ -343,7 +534,16 @@ pub fn set_value_parsed(values: &mut Value, path: &str, parsed: Value) {
             segs.push(Seg::Key(part.to_string()));
         }
     }
-    if segs.is_empty() {
+    // `--set a[50000000]=x` would expand an array to the index,
+    // and a path with 100k dots builds a Value nested deep
+    // enough to overflow clone/drop recursion. Refuse both
+    // (the caller has no error channel; the set is dropped).
+    if segs.is_empty()
+        || segs.len() > 256
+        || segs
+            .iter()
+            .any(|seg| matches!(seg, Seg::Idx(i) if *i > 100_000))
+    {
         return;
     }
     fn ensure(cur: &mut Value, seg: &Seg) {
@@ -1309,5 +1509,317 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
         assert!(all.contains("name: sub-helper"), "{all}");
         assert!(all.contains("name: sub-svc-packaged"), "{all}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn render_bombs_are_bounded() {
+        // Per-operation caps compose: pipelined repeat multiplies.
+        assert!(
+            render(r#"{{ "x" | repeat 100 | repeat 100 | repeat 100 | repeat 100 }}"#).is_err()
+        );
+        // Nested ranges with an empty body visit no output nodes.
+        assert!(
+            render(r#"{{ range until 3000 }}{{ range until 3000 }}{{ end }}{{ end }}"#).is_err()
+        );
+        // Branching includes double work per level (depth is fine).
+        let mut defines: Vec<(String, String)> = vec![("a0".into(), "x".into())];
+        for i in 1..=12 {
+            defines.push((
+                format!("a{i}"),
+                format!(
+                    r#"{{{{ include "a{}" . }}}}{{{{ include "a{}" . }}}}"#,
+                    i - 1,
+                    i - 1
+                ),
+            ));
+        }
+        let refs: Vec<(&str, &str)> = defines
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
+        assert!(render_with_defines(r#"{{ include "a12" . }}"#, &refs).is_err());
+        // Self-referential dict growth is depth-capped.
+        assert!(
+            render(
+                r#"{{- $d := dict }}{{- range until 300 }}{{- $_ := set $d "self" $d }}{{- end }}done"#
+            )
+            .is_err()
+        );
+        // Else-if chains are nesting-capped, not stack overflow.
+        let chain = format!(
+            "{{{{ if false }}}}a{}b{{{{ end }}}}",
+            "{{ else if false }}".repeat(2000)
+        );
+        assert!(render(&chain).is_err());
+        // Ordinary templates still render.
+        assert_eq!(render(r#"{{ "ab" | repeat 3 }}"#).unwrap(), "ababab");
+        assert_eq!(
+            render(r#"{{ range until 3 }}{{ . }}{{ end }}"#).unwrap(),
+            "012"
+        );
+    }
+
+    #[test]
+    fn set_value_parsed_caps_index_and_depth() {
+        let mut values = json!({});
+        set_value_parsed(&mut values, "a[100001]", json!("x"));
+        assert_eq!(values, json!({}));
+        set_value_parsed(&mut values, "a[2]", json!("x"));
+        assert_eq!(values["a"][2], "x");
+        let deep = format!("{}x", "a.".repeat(300));
+        let mut values = json!({});
+        set_value_parsed(&mut values, &deep, json!(1));
+        assert_eq!(values, json!({}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_chart_refuses_symlink_escapes_and_bad_names() {
+        let root = std::env::temp_dir().join(format!(
+            "kube-oxide-sec-{}-{}",
+            std::process::id(),
+            crate::fsutil::random_suffix()
+        ));
+        let chart = root.join("chart");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(chart.join("templates")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET-OUTSIDE\n").unwrap();
+        std::fs::write(
+            chart.join("Chart.yaml"),
+            "apiVersion: v2\nname: probe\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            chart.join("templates/cm.yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n",
+        )
+        .unwrap();
+        // Symlinked README / values.yaml must not pull outside files in.
+        std::os::unix::fs::symlink(outside.join("secret.txt"), chart.join("README.md")).unwrap();
+        let loaded = load_chart(&chart).unwrap();
+        assert!(!loaded.readme.contains("SECRET"), "{:?}", loaded.readme);
+        std::os::unix::fs::symlink(outside.join("secret.txt"), chart.join("values.yaml")).unwrap();
+        assert!(load_chart(&chart).is_err());
+        std::fs::remove_file(chart.join("values.yaml")).unwrap();
+        // Symlinked templates/ dir must not render outside files.
+        std::fs::remove_dir_all(chart.join("templates")).unwrap();
+        std::fs::write(
+            outside.join("evil.yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: evil\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, chart.join("templates")).unwrap();
+        let loaded = load_chart(&chart).unwrap();
+        assert!(loaded.templates.is_empty(), "{:?}", loaded.templates);
+        // Oversized template file fails the load, not read whole
+        // and not silently dropped.
+        std::fs::remove_file(chart.join("templates")).unwrap();
+        std::fs::create_dir_all(chart.join("templates")).unwrap();
+        let big = std::fs::File::create(chart.join("templates/big.yaml")).unwrap();
+        big.set_len(33 * 1024 * 1024).unwrap();
+        drop(big);
+        assert!(load_chart(&chart).is_err());
+        std::fs::remove_file(chart.join("templates/big.yaml")).unwrap();
+        // Chart name with a newline (manifest injection) is refused.
+        std::fs::write(
+            chart.join("Chart.yaml"),
+            "apiVersion: v2\nname: \"a\\n---\\nkind: Secret\"\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        assert!(load_chart(&chart).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adversarial_go_sprig_semantics() {
+        // printf: %#o/%#08x prefixes, %.0d, %x on strings, %q on
+        // ints, %e/%g exponent forms, star width, %v composites,
+        // and Go's MISSING/EXTRA/BADINDEX markers.
+        assert_eq!(
+            render(r#"{{ printf "%#08x|%#o|%.0d|%x|%q|%e|%.3g|%*d" 255 8 0 "ab" 65 1234567.0 12345.0 5 42 }}"#)
+                .unwrap(),
+            "0x0000ff|010||6162|'A'|1.234567e+06|1.23e+04|   42"
+        );
+        assert_eq!(
+            render(r#"{{ printf "%v|%v|%v" (dict "b" 2 "a" 1) (list 1 "x") 1000000.0 }}"#).unwrap(),
+            "map[a:1 b:2]|[1 x]|1e+06"
+        );
+        assert_eq!(render(r#"{{ printf "%s" }}"#).unwrap(), "%!s(MISSING)");
+        assert_eq!(
+            render(r#"{{ printf "hi" 1 }}"#).unwrap(),
+            "hi%!(EXTRA int64=1)"
+        );
+        assert_eq!(
+            render(r#"{{ printf "%[0]s" "a" }}"#).unwrap(),
+            "%!s(BADINDEX)"
+        );
+        assert_eq!(
+            render(r#"{{ printf "%U|%b" 65 5 }}"#).unwrap(),
+            "U+0041|101"
+        );
+        // Date layouts: single-digit fields, fractional seconds,
+        // zone offsets; toDate parses a layout, dateModify and
+        // dateInZone actually move/convert the instant.
+        assert_eq!(
+            render(r#"{{ date "2006-1-2 3:4:5 PM" "2026-03-04T15:06:07Z" }}"#).unwrap(),
+            "2026-3-4 3:6:7 PM"
+        );
+        assert_eq!(
+            render(r#"{{ date "2006-01-02T15:04:05.000Z07:00" "2026-03-04T15:06:07.123+05:30" }}"#)
+                .unwrap(),
+            "2026-03-04T15:06:07.123+05:30"
+        );
+        assert_eq!(
+            render(r#"{{ toDate "02 Jan 2006" "04 Mar 2026" | date "2006-01-02" }}"#).unwrap(),
+            "2026-03-04"
+        );
+        assert_eq!(
+            render(
+                r#"{{ dateModify "24h" (toDate "2006-01-02" "2026-01-02") | date "2006-01-02" }}"#
+            )
+            .unwrap(),
+            "2026-01-03"
+        );
+        assert_eq!(
+            render(r#"{{ dateInZone "2006-01-02 15:04" "2026-01-02T03:04:05+05:30" "UTC" }}"#)
+                .unwrap(),
+            "2026-01-01 21:34"
+        );
+        assert_eq!(render(r#"{{ durationSec "2h45m" }}"#).unwrap(), "9900");
+        assert_eq!(render(r#"{{ duration 90 }}"#).unwrap(), "1m30s");
+        assert_eq!(
+            render(r#"{{ unixEpoch (toDate "2006-01-02" "1970-01-02") }}"#).unwrap(),
+            "86400"
+        );
+        // Regex: RE2 class escapes and \Q..\E in every function,
+        // must* errors, regexSplit n=0.
+        assert_eq!(
+            render(r#"{{ regexReplaceAll "[\w-\.]+" "a-b.c!" "X" }}"#).unwrap(),
+            "X!"
+        );
+        assert_eq!(
+            render(r#"{{ regexMatch "\\Qa+b\\E" "a+b" }}"#).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            render(r#"{{ regexSplit "," "a,b" 0 | len }}"#).unwrap(),
+            "0"
+        );
+        assert!(render(r#"{{ mustRegexMatch "[" "x" }}"#).is_err());
+        assert!(render(r#"{{ mustRegexReplaceAll "[" "x" "y" }}"#).is_err());
+        // Semver: prerelease precedence, metadata, spaced
+        // operators, partial hyphen ranges, semver fields.
+        assert_eq!(
+            render(r#"{{ semverCompare ">=1.2.3" "1.2.3-alpha" }}"#).unwrap(),
+            "false"
+        );
+        assert_eq!(
+            render(r#"{{ semverCompare ">= 1.2" "1.5.0" }}"#).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            render(r#"{{ semverCompare "1.2 - 2.3" "2.3.9" }}"#).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            render(r#"{{ (semver "1.2.3-alpha+build").Patch }}/{{ (semver "1.2.3-alpha+build").Prerelease }}/{{ (semver "1.2.3-alpha+build").Metadata }}"#)
+                .unwrap(),
+            "3/alpha/build"
+        );
+        // Piped dict/list forms and multi-dict keys.
+        assert_eq!(
+            render(r#"{{ dict "a" 1 "b" 2 | dig "a" "def" }}"#).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            render(r#"{{ dict "a" 1 "b" 2 | omit "a" | toJson }}"#).unwrap(),
+            r#"{"b":2}"#
+        );
+        assert_eq!(
+            render(r#"{{ dict "a" 1 "b" 2 | pick "a" | toJson }}"#).unwrap(),
+            r#"{"a":1}"#
+        );
+        assert_eq!(
+            render(r#"{{ list 1 2 3 | without 1 | toJson }}"#).unwrap(),
+            "[2,3]"
+        );
+        assert_eq!(
+            render(r#"{{ keys (dict "a" 1) (dict "b" 2) | sortAlpha | join "," }}"#).unwrap(),
+            "a,b"
+        );
+        assert_eq!(
+            render(r#"{{ list 1 2 3 | slice 1 | toJson }}"#).unwrap(),
+            "[2,3]"
+        );
+        // index/split/quote/cat/print/title Go semantics.
+        assert!(render(r#"{{ index (list "a" "b") -1 }}"#).is_err());
+        assert!(render(r#"{{ index (list "a") 5 }}"#).is_err());
+        assert_eq!(
+            render(r#"{{ splitList "" "abc" | join "|" }}"#).unwrap(),
+            "a|b|c"
+        );
+        assert_eq!(render(r#"{{ quote "a" "b" }}"#).unwrap(), r#""a" "b""#);
+        assert_eq!(render(r#"{{ cat "a" "" " b " }}"#).unwrap(), "a b");
+        assert_eq!(render(r#"{{ print 1 2 }}"#).unwrap(), "1 2");
+        assert_eq!(
+            render(r#"{{ title "hello-world  foo" }}"#).unwrap(),
+            "Hello-World  Foo"
+        );
+        assert!(render(r#"{{ dict "a" }}"#).is_err());
+        // Trim markers need whitespace: {{-3}} is -3.
+        assert_eq!(render("{{-3}}").unwrap(), "-3");
+        assert_eq!(render("a  {{- 3}}").unwrap(), "a3");
+        // Literals: hex/octal/binary/underscores, char literals,
+        // \x and octal string escapes.
+        assert_eq!(
+            render(r#"{{ 0x10 }} {{ 0o17 }} {{ 0b101 }} {{ 1_000 }} {{ 'a' }}"#).unwrap(),
+            "16 15 5 1000 97"
+        );
+        assert_eq!(render(r#"{{ "\x41\101" }}"#).unwrap(), "AA");
+        // Numeric kind/type and float printing.
+        assert_eq!(
+            render(r#"{{ floor 1.9 }} {{ float64 3 }} {{ kindOf 1 }} {{ kindIs "float64" 1 }}"#)
+                .unwrap(),
+            "1 3 int64 false"
+        );
+        assert_eq!(
+            render(r#"{{ addf 1.5 2 }} {{ max 1 5 3 }} {{ min 1 5 3 }}"#).unwrap(),
+            "3.5 5 1"
+        );
+        assert_eq!(render(r#"{{ until -3 | toJson }}"#).unwrap(), "[0,-1,-2]");
+        assert_eq!(render(r#"{{ seq -3 }}"#).unwrap(), "1 0 -1 -2 -3");
+        assert_eq!(
+            render(r#"{{ base "/" }} {{ dir "/" }} {{ base "" }}"#).unwrap(),
+            "/ / ."
+        );
+        assert_eq!(render(r#"{{ urlquery "a b&c" }}"#).unwrap(), "a+b%26c");
+        assert_eq!(
+            render(r#"{{ abbrevboth 3 9 "123456789012" }}"#).unwrap(),
+            "123...012"
+        );
+        // Defines register at parse time (branch not taken, or
+        // after the include in a tpl), and block pipelines keep
+        // all their arguments.
+        assert_eq!(
+            render(r#"{{ if false }}{{ define "late" }}L{{ end }}{{ end }}{{ include "late" . }}"#)
+                .unwrap(),
+            "L"
+        );
+        assert_eq!(
+            render(r#"{{ tpl "{{ include \"x\" . }}{{ define \"x\" }}X{{ end }}" . }}"#).unwrap(),
+            "X"
+        );
+        assert_eq!(
+            render(r#"{{ block "blk" dict "a" 1 }}{{ .a }}{{ end }}"#).unwrap(),
+            "1"
+        );
+        assert!(render(r#"{{- $d := dict }}{{ $d.x = 1 }}"#).is_err());
+        assert_eq!(
+            render(
+                r#"{{ hasPrefix "ab" "abc" }} {{ hasSuffix "bc" "abc" }} {{ trimall "$" "$$a$$" }}"#
+            )
+            .unwrap(),
+            "true true a"
+        );
     }
 }

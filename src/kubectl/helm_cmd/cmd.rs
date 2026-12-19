@@ -90,7 +90,6 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_template(
     opts: &GlobalOpts,
     sub: &str,
@@ -196,8 +195,10 @@ pub(crate) async fn helm_cmd_template(
                 if doc.is_empty() {
                     continue;
                 }
-                if let Err(e) = crate::yaml::from_str::<Value>(doc) {
-                    errors.push(format!("[ERROR] {path}: {e}"));
+                if crate::yaml::from_str::<Value>(doc).is_err() {
+                    // Parser errors embed source snippets; the
+                    // rendered doc may contain secret values.
+                    errors.push(format!("[ERROR] {}: invalid YAML", clean_control(path)));
                 }
             }
         }
@@ -236,17 +237,17 @@ pub(crate) async fn helm_cmd_template(
         }
         if let Some(dir) = &output_dir {
             // chart.name and template paths come from the chart
-            // (untrusted): confine writes to the output dir.
-            let chart_dir = crate::fsutil::join_contained(std::path::Path::new(dir), &chart.name)?;
-            let out_path = crate::fsutil::join_contained(&chart_dir, &path)?;
-            if let Some(parent) = out_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&out_path, &rendered).await?;
+            // (untrusted): confine writes to the output dir,
+            // refusing pre-planted symlinks below it.
+            let out_path = crate::fsutil::write_contained(
+                std::path::Path::new(dir),
+                &format!("{}/{path}", chart.name),
+                rendered.as_bytes(),
+            )?;
             println!("wrote {}", out_path.display());
             continue;
         }
-        println!("---\n# Source: {}/{path}", chart.name);
+        println!("---\n{}", source_comment(&chart.name, &path));
         print!("{rendered}");
         if !rendered.ends_with('\n') {
             println!();
@@ -255,7 +256,6 @@ pub(crate) async fn helm_cmd_template(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_install(
     opts: &GlobalOpts,
     sub: &str,
@@ -342,7 +342,7 @@ pub(crate) async fn helm_cmd_install(
                     ..Default::default()
                 });
             } else {
-                manifest_parts.push(format!("---\n# Source: {}/{path}\n{doc}", chart.name));
+                manifest_parts.push(format!("---\n{}\n{doc}", source_comment(&chart.name, path)));
             }
         }
     }
@@ -500,8 +500,8 @@ pub(crate) async fn helm_cmd_install(
                 }
                 .into(),
             ),
-            first_deployed: Some(chrono_now()),
-            last_deployed: Some(chrono_now()),
+            first_deployed: Some(crate::util::now_rfc3339()),
+            last_deployed: Some(crate::util::now_rfc3339()),
             ..Default::default()
         }),
         chart: Some(crate::types::HelmReleaseChart {
@@ -523,7 +523,7 @@ pub(crate) async fn helm_cmd_install(
     };
     helm_store_release(&client, &release).await?;
     println!("NAME: {release_name}");
-    println!("LAST DEPLOYED: {}", chrono_now());
+    println!("LAST DEPLOYED: {}", crate::util::now_rfc3339());
     println!("NAMESPACE: {namespace}");
     println!("STATUS: deployed");
     println!("REVISION: {revision}");

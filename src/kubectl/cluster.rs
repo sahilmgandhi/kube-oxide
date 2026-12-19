@@ -67,7 +67,14 @@ pub(crate) fn drain_pod_action(
             "Pods with local storage (use --delete-emptydir-data to override)".into(),
         );
     }
-    if owner_kind.is_empty() && !force {
+    // Only the controller kinds kubectl drain knows will recreate
+    // the pod count as managed; a pod owned by anything else
+    // (custom operator, Node, ...) needs --force like a bare pod.
+    if !matches!(
+        owner_kind,
+        "ReplicationController" | "ReplicaSet" | "Job" | "StatefulSet"
+    ) && !force
+    {
         return DrainAction::Blocked(
             "Pods not managed by ReplicationController, ReplicaSet, Job, DaemonSet or StatefulSet (use --force to override)"
                 .into(),
@@ -121,7 +128,11 @@ pub(crate) fn parse_taint_arg(arg: &str) -> Result<TaintOp> {
             None => (stripped, None),
         };
         let key = kv.split('=').next().unwrap_or("");
-        if key.is_empty() || effect.as_deref() == Some("") {
+        if key.is_empty()
+            || effect
+                .as_deref()
+                .is_some_and(|e| !matches!(e, "NoSchedule" | "NoExecute" | "PreferNoSchedule"))
+        {
             bail!("error: invalid taint spec: {arg}");
         }
         return Ok(TaintOp::Remove {
@@ -133,7 +144,7 @@ pub(crate) fn parse_taint_arg(arg: &str) -> Result<TaintOp> {
         bail!("error: invalid taint spec: {arg}");
     };
     let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
-    if key.is_empty() || effect.is_empty() {
+    if key.is_empty() || !matches!(effect, "NoSchedule" | "NoExecute" | "PreferNoSchedule") {
         bail!("error: invalid taint spec: {arg}");
     }
     Ok(TaintOp::Add {
@@ -199,7 +210,7 @@ pub(crate) fn csr_condition(approve: bool, now: &str) -> Value {
 }
 
 pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
-    if positionals(&opts.rest).is_empty() {
+    if positionals(&opts.rest).is_empty() || positionals(&opts.rest).iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a node name.");
     }
     let client = connect(opts).await?;
@@ -233,7 +244,7 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
     // is 0 = no timeout; a hidden 120s cap would fail slow but
     // healthy drains (PDB waits, long termination grace). One
     // deadline is shared by every pod/node, not reset per pod.
-    if positionals(&opts.rest).is_empty() {
+    if positionals(&opts.rest).is_empty() || positionals(&opts.rest).iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a node name.");
     }
     if opts.selector.is_some() || opts.field_selector.is_some() {
@@ -292,11 +303,19 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             ),
         )
         .await?;
-        println!("node/{node} {}", dry_verb(opts, "cordoned"));
+        println!(
+            "node/{} {}",
+            crate::ui::clean_text(&node),
+            dry_verb(opts, "cordoned")
+        );
         let mut evicted: Vec<(String, String)> = Vec::new();
         for (ns, name) in &to_evict {
             if is_client_dry(opts) {
-                println!("evicting pod {ns}/{name} (dry run)");
+                println!(
+                    "evicting pod {}/{} (dry run)",
+                    crate::ui::clean_text(ns),
+                    crate::ui::clean_text(name)
+                );
                 continue;
             }
             if is_server_dry(opts) {
@@ -322,7 +341,11 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                     ),
                 )
                 .await?;
-                println!("evicting pod {ns}/{name} (dry run)");
+                println!(
+                    "evicting pod {}/{} (dry run)",
+                    crate::ui::clean_text(ns),
+                    crate::ui::clean_text(name)
+                );
                 continue;
             }
             // PDB refusals (429) are retried until the budget
@@ -358,14 +381,20 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                             None => std::time::Duration::from_secs(5),
                         };
                         println!(
-                            "evicting pod {ns}/{name} blocked by PodDisruptionBudget, retrying"
+                            "evicting pod {}/{} blocked by PodDisruptionBudget, retrying",
+                            crate::ui::clean_text(ns),
+                            crate::ui::clean_text(name)
                         );
                         tokio::time::sleep(sleep).await;
                     }
                     Err(e) => return Err(e),
                 }
             }
-            println!("evicting pod {ns}/{name}");
+            println!(
+                "evicting pod {}/{}",
+                crate::ui::clean_text(ns),
+                crate::ui::clean_text(name)
+            );
             evicted.push((ns.clone(), name.clone()));
         }
         // Wait for evicted pods to actually terminate, still under
@@ -409,9 +438,13 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             }
-            println!("pod/{name} evicted");
+            println!("pod/{} evicted", crate::ui::clean_text(name));
         }
-        println!("node/{node} {}", dry_verb(opts, "drained"));
+        println!(
+            "node/{} {}",
+            crate::ui::clean_text(&node),
+            dry_verb(opts, "drained")
+        );
     }
     Ok(())
 }
@@ -420,8 +453,6 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Taint(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
-    let def = resolve_def(&client, "nodes").await?;
     let mut positional = positionals(&opts.rest);
     if positional.first().map(|s| s.as_str()) == Some("nodes")
         || positional.first().map(|s| s.as_str()) == Some("node")
@@ -431,6 +462,21 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
     let (nodes, taints): (Vec<String>, Vec<String>) = positional
         .into_iter()
         .partition(|a| !a.contains('=') && !a.contains(':') && !a.ends_with('-'));
+    // Validate everything before mutating any node: previously an
+    // invalid taint spec errored only after earlier nodes in the
+    // list had already been tainted, and `taint node1` with no
+    // taint (or no node) silently succeeded.
+    if nodes.is_empty() || nodes.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a node name.");
+    }
+    if taints.is_empty() {
+        bail!("error: at least one taint update is required");
+    }
+    for taint in &taints {
+        parse_taint_arg(taint)?;
+    }
+    let client = connect(opts).await?;
+    let def = resolve_def(&client, "nodes").await?;
     for node in &nodes {
         let mut obj = client.get(&def.gvr, None, node).await?;
         let mut current: Vec<Value> = obj
@@ -447,15 +493,18 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_certificate(opts: &GlobalOpts) -> Result<()> {
-    let client = connect(opts).await?;
     let super::typed::TypedCommand::Certificate(cert) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if cert.args().is_empty() || cert.args().iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a certificate signing request name.");
+    }
+    let client = connect(opts).await?;
     let sub = cert.subcommand();
     let def = resolve_def(&client, "certificatesigningrequests").await?;
     for name in cert.args() {
         let mut csr = client.get(&def.gvr, None, name).await?;
-        let condition = csr_condition(sub == "approve", &chrono_now());
+        let condition = csr_condition(sub == "approve", &crate::util::now_rfc3339());
         csr["status"]["conditions"] = json!([condition]);
         let verb = if sub == "approve" {
             "approved"
@@ -560,6 +609,24 @@ mod tests {
             drain_pod_action(&pod(Some("ReplicaSet"), "Running"), false, false, false),
             DrainAction::Evict
         );
+        // Owned by a kind drain does not know recreates pods:
+        // blocked without --force, like a bare pod.
+        for kind in ["Widget", "Node", "Deployment", "CronJob"] {
+            assert!(
+                matches!(
+                    drain_pod_action(&pod(Some(kind), "Running"), false, false, false),
+                    DrainAction::Blocked(_)
+                ),
+                "{kind}"
+            );
+            assert_eq!(
+                drain_pod_action(&pod(Some(kind), "Running"), false, false, true),
+                DrainAction::Evict
+            );
+        }
+        assert!(parse_taint_arg("k=v:Banana").is_err());
+        assert!(parse_taint_arg("k:Banana-").is_err());
+        assert!(parse_taint_arg("k=v:PreferNoSchedule").is_ok());
     }
 
     #[test]

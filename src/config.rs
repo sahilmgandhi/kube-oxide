@@ -74,23 +74,105 @@ impl Default for AppConfig {
     }
 }
 
-fn xdg_dir(env: &str, fallback: &str) -> PathBuf {
-    if let Ok(dir) = std::env::var(env)
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+/// XDG base dir, absolute paths only (per the XDG spec a relative
+/// value is invalid and must be ignored). A relative base would
+/// resolve config/plugins/skins against the current directory, so
+/// launching from an untrusted checkout could load its
+/// `.config/k9s/plugins.yaml` when HOME/XDG are unset or relative.
+fn xdg_dir(env: &str, fallback: &str) -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var(env) {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return Some(path);
+        }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(fallback)
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    home.is_absolute().then(|| home.join(fallback))
 }
 
 fn macos_dirs() -> Vec<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if !home.is_absolute() {
         return Vec::new();
     }
-    let base = PathBuf::from(home).join("Library/Application Support");
+    let base = home.join("Library/Application Support");
     vec![base.join("kube-oxide"), base.join("k9s")]
+}
+
+/// Join an env/config-controlled relative path (cluster/context
+/// names, which legitimately contain `/` and `:` in EKS/GKE
+/// names) under `base`, refusing absolute paths and `..`
+/// traversal out of the config tree.
+fn safe_join(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    crate::fsutil::join_contained(base, rel).ok()
+}
+
+/// The per-cluster config dir for `K9S_CLUSTER`, traversal-safe.
+fn cluster_context_dir(cluster: &str) -> Option<PathBuf> {
+    let dir = all_dirs()
+        .into_iter()
+        .find(|d| safe_join(&d.join("clusters"), cluster).is_some_and(|p| p.exists()))
+        .or_else(|| data_dirs().into_iter().next())?;
+    safe_join(&dir.join("clusters"), cluster)
+}
+
+/// Every file `load()` may read, for hot-reload mtime watching:
+/// top-level files plus per-cluster/per-context overrides (a
+/// readOnly flip there is a lockdown action and must reload).
+pub fn config_watch_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in all_dirs() {
+        for file in [
+            "config.yaml",
+            "plugins.yaml",
+            "hotkeys.yaml",
+            "views.yaml",
+            "keybindings.yaml",
+            "fastforwards.yaml",
+            "aliases.yaml",
+        ] {
+            files.push(dir.join(file));
+        }
+    }
+    if let (Ok(cluster), Ok(context)) = (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
+        && let Some(cluster_dir) = cluster_context_dir(&cluster)
+    {
+        for file in ["config.yaml", "views.yaml", "aliases.yaml"] {
+            files.push(cluster_dir.join(file));
+        }
+        if let Some(ctx_dir) = safe_join(&cluster_dir, &context) {
+            for file in [
+                "config.yaml",
+                "aliases.yaml",
+                "plugins.yaml",
+                "views.yaml",
+                "keybindings.yaml",
+            ] {
+                files.push(ctx_dir.join(file));
+            }
+        }
+    }
+    files
+}
+
+/// Read a config file with a size cap: a huge or alias-expanded
+/// config/plugins/skin file must not OOM the TUI at startup or
+/// on hot-reload. Oversized files read as absent.
+fn read_config_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+    // Regular files only: a FIFO/device in the config dir would
+    // block startup/hot-reload on open/read.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= MAX_CONFIG_BYTES).then_some(text)
 }
 
 fn dedup(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -108,16 +190,19 @@ pub fn config_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from(dir));
     }
-    let base = xdg_dir("XDG_CONFIG_HOME", ".config");
-    dirs.push(base.join("kube-oxide"));
-    dirs.push(base.join("k9s"));
+    if let Some(base) = xdg_dir("XDG_CONFIG_HOME", ".config") {
+        dirs.push(base.join("kube-oxide"));
+        dirs.push(base.join("k9s"));
+    }
     dirs.extend(macos_dirs());
     dedup(dirs)
 }
 
 pub fn data_dirs() -> Vec<PathBuf> {
-    let base = xdg_dir("XDG_DATA_HOME", ".local/share");
-    let mut dirs = vec![base.join("kube-oxide"), base.join("k9s")];
+    let mut dirs = match xdg_dir("XDG_DATA_HOME", ".local/share") {
+        Some(base) => vec![base.join("kube-oxide"), base.join("k9s")],
+        None => Vec::new(),
+    };
     dirs.extend(macos_dirs());
     dedup(dirs)
 }
@@ -139,39 +224,39 @@ impl AppConfig {
     pub fn load() -> Self {
         let mut cfg = AppConfig::default();
         if let Some(path) = first_existing(&config_dirs(), "config.yaml") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(text) = read_config_file(&path) {
                 cfg.apply_yaml(&text);
             }
             cfg.config_path = Some(path);
         }
         if let Some(path) = first_existing(&all_dirs(), "aliases.yaml") {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(text) = read_config_file(&path) {
                 cfg.aliases = parse_aliases(&text);
             }
             cfg.aliases_path = Some(path);
         }
         if let Some(path) = first_existing(&all_dirs(), "plugins.yaml")
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_config_file(&path)
         {
             cfg.plugins = parse_plugins(&text);
         }
         if let Some(path) = first_existing(&all_dirs(), "hotkeys.yaml")
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_config_file(&path)
         {
             cfg.hotkeys = parse_hotkeys(&text);
         }
         if let Some(path) = first_existing(&all_dirs(), "views.yaml")
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_config_file(&path)
         {
             cfg.views = parse_views(&text);
         }
         if let Some(path) = first_existing(&all_dirs(), "fastforwards.yaml")
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_config_file(&path)
         {
             cfg.fast_forwards = parse_fast_forwards(&text);
         }
         if let Some(path) = first_existing(&all_dirs(), "keybindings.yaml")
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_config_file(&path)
         {
             cfg.keybindings = parse_keybindings(&text);
         }
@@ -179,39 +264,37 @@ impl AppConfig {
         // overrides global when K9S_CONTEXT/K9S_CLUSTER identify it.
         if let (Ok(cluster), Ok(context)) =
             (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
-            && let Some(dir) = all_dirs()
-                .into_iter()
-                .find(|d| d.join("clusters").join(&cluster).exists())
-                .or_else(|| data_dirs().into_iter().next())
+            && let Some(cluster_dir) = cluster_context_dir(&cluster)
         {
             // Cluster-level files (context-agnostic, k9s #4392)
             // load first; per-context files override them.
-            let cluster_dir = dir.join("clusters").join(&cluster);
-            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("config.yaml")) {
+            if let Some(text) = read_config_file(&cluster_dir.join("config.yaml")) {
                 cfg.apply_yaml(&text);
             }
-            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("views.yaml")) {
+            if let Some(text) = read_config_file(&cluster_dir.join("views.yaml")) {
                 cfg.views = parse_views(&text);
             }
-            if let Ok(text) = std::fs::read_to_string(cluster_dir.join("aliases.yaml")) {
+            if let Some(text) = read_config_file(&cluster_dir.join("aliases.yaml")) {
                 cfg.aliases = parse_aliases(&text);
             }
-            let path = cluster_dir.join(&context).join("config.yaml");
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                cfg.apply_yaml(&text);
-            }
-            let ctx_dir = cluster_dir.join(&context);
-            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("aliases.yaml")) {
-                cfg.aliases = parse_aliases(&text);
-            }
-            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("plugins.yaml")) {
-                cfg.plugins = parse_plugins(&text);
-            }
-            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("views.yaml")) {
-                cfg.views = parse_views(&text);
-            }
-            if let Ok(text) = std::fs::read_to_string(ctx_dir.join("keybindings.yaml")) {
-                cfg.keybindings = parse_keybindings(&text);
+            // Traversal in K9S_CONTEXT skips per-context files
+            // (cluster-level files above still applied).
+            if let Some(ctx_dir) = safe_join(&cluster_dir, &context) {
+                if let Some(text) = read_config_file(&ctx_dir.join("config.yaml")) {
+                    cfg.apply_yaml(&text);
+                }
+                if let Some(text) = read_config_file(&ctx_dir.join("aliases.yaml")) {
+                    cfg.aliases = parse_aliases(&text);
+                }
+                if let Some(text) = read_config_file(&ctx_dir.join("plugins.yaml")) {
+                    cfg.plugins = parse_plugins(&text);
+                }
+                if let Some(text) = read_config_file(&ctx_dir.join("views.yaml")) {
+                    cfg.views = parse_views(&text);
+                }
+                if let Some(text) = read_config_file(&ctx_dir.join("keybindings.yaml")) {
+                    cfg.keybindings = parse_keybindings(&text);
+                }
             }
         }
         if let Some(skin) = cfg.skin.clone() {
@@ -234,7 +317,12 @@ impl AppConfig {
             cfg.skin = Some(skin.clone());
             cfg.palette = load_skin(&skin);
         }
-        if std::env::var("K9S_READ_ONLY").is_ok_and(|v| v == "true" || v == "1") {
+        if std::env::var("K9S_READ_ONLY").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        }) {
             cfg.read_only = true;
         }
         cfg
@@ -242,9 +330,25 @@ impl AppConfig {
 
     /// Apply a k9s `config.yaml`. Tolerant: unknown keys are ignored, so a
     /// full k9s config loads even where kube-oxide doesn't implement a knob
-    /// yet (those are tracked in PARITY.md).
+    /// yet.
     pub fn apply_yaml(&mut self, text: &str) {
         let Ok(file) = crate::yaml::from_str_strict::<crate::types::K9sConfigFile>(text) else {
+            // Fail closed on readOnly: a syntax error elsewhere in
+            // the file must not silently drop a lockdown setting.
+            if text.lines().any(|line| {
+                let line = line.trim();
+                line.strip_prefix("readOnly:").is_some_and(|v| {
+                    matches!(
+                        v.trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+            }) {
+                self.read_only = true;
+            }
             return;
         };
         let k9s = file.into_config();
@@ -310,9 +414,15 @@ pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|(k, v)| {
             let v = v?;
-            // `quit: Q` is action -> key; invert to pressed -> canonical.
-            if let Some(canonical) = canonical_key_for_action(&k) {
-                Some((normalize_key_name(&v), canonical.to_string()))
+            if k.trim().is_empty() || v.trim().is_empty() {
+                return None;
+            }
+            // Action entries (`quit: Q`) belong in
+            // keybindings.yaml; in aliases they would pollute
+            // resource resolution (e.g. `quit: dp` shadowing the
+            // deployments alias).
+            if canonical_key_for_action(&k).is_some() {
+                None
             } else {
                 Some((k, v))
             }
@@ -462,6 +572,90 @@ k9s:
         let mut cfg = AppConfig::default();
         cfg.apply_yaml("::not yaml::[");
         assert_eq!(cfg.default_view, "pods");
+    }
+
+    #[test]
+    fn bool_spellings_do_not_disable_readonly_or_confirm() {
+        // Strict-boolean YAML leaves yes/"true" as strings; they
+        // must not read as absent (readOnly off, plugin confirm off).
+        for yaml in [
+            "k9s:\n  readOnly: yes\n",
+            "k9s:\n  readOnly: \"true\"\n",
+            "k9s:\n  readOnly: on\n",
+            "k9s:\n  readOnly: 1\n",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_yaml(yaml);
+            assert!(cfg.read_only, "{yaml}");
+        }
+        let plugins = parse_plugins(
+            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    confirm: \"true\"\n    background: yes\n",
+        );
+        assert!(plugins[0].confirm && plugins[0].background);
+        // Bare-string scopes must stay scoped, not widen to all.
+        let plugins = parse_plugins(
+            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    scopes: pods\n",
+        );
+        assert_eq!(plugins[0].scopes, vec!["pods"]);
+    }
+
+    #[test]
+    fn malformed_config_still_honors_readonly() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  readOnly: true\n  ui: [unclosed\n");
+        assert!(cfg.read_only);
+        // And a malformed file without readOnly leaves it off.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  ui: [unclosed\n");
+        assert!(!cfg.read_only);
+    }
+
+    #[test]
+    fn empty_shortcuts_and_bad_ports_dropped() {
+        // Empty plugin shortcut matched every non-char key.
+        assert!(parse_plugins("plugins:\n  x:\n    command: dive\n").is_empty());
+        assert!(parse_plugins("plugins:\n  x:\n    shortCut: Shift-X\n").is_empty());
+        assert!(
+            parse_hotkeys("hotKeys:\n  x:\n    command: pods\n").is_empty() || {
+                // Legacy key-as-shortcut form: key "x" is a real binding.
+                parse_hotkeys("hotKeys:\n  x:\n    command: pods\n")[0].key == "x"
+            }
+        );
+        assert!(parse_keybindings("quit: \"\"\n").is_empty());
+        assert!(parse_aliases("aliases:\n  \"\": pods\n").is_empty());
+        assert!(
+            parse_aliases("aliases:\n  quit: dp\n  dp: deployments\n")
+                .contains(&("dp".to_string(), "deployments".to_string()))
+        );
+        // Port truncation: 70000 must not become 4464.
+        assert!(parse_fast_forwards("- {pod: web, local: 70000, remote: 80}\n").is_empty());
+        assert!(parse_fast_forwards("- {pod: web, local: 0, remote: 80}\n").is_empty());
+        assert_eq!(
+            parse_fast_forwards("- {pod: web, local: 8080, remote: 80}\n")[0].local,
+            8080
+        );
+    }
+
+    #[test]
+    fn cluster_context_traversal_refused() {
+        let base = std::path::Path::new("/cfg/clusters");
+        assert!(safe_join(base, "../../etc").is_none());
+        assert!(safe_join(base, "/etc").is_none());
+        assert!(safe_join(base, "..").is_none());
+        // EKS-style names with slashes/colons still work.
+        assert_eq!(
+            safe_join(base, "arn:aws:eks:us-east-1:123:cluster/prod").unwrap(),
+            base.join("arn:aws:eks:us-east-1:123:cluster/prod")
+        );
+        // Oversized config files read as absent.
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-cfg-test").unwrap();
+        let path = dir.path().join("config.yaml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(5 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(read_config_file(&path).is_none());
+        std::fs::write(&path, "k9s: {}\n").unwrap();
+        assert!(read_config_file(&path).is_some());
     }
 }
 
@@ -755,7 +949,7 @@ pub fn load_skin(name: &str) -> Palette {
     }
     for dir in all_dirs() {
         let path = dir.join("skins").join(format!("{name}.yaml"));
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(text) = read_config_file(&path) {
             return parse_skin(&text);
         }
     }
@@ -782,6 +976,7 @@ pub fn parse_plugins(text: &str) -> Vec<Plugin> {
     let mut out: Vec<Plugin> = file
         .into_entries()
         .into_iter()
+        .filter(|(_, spec)| !spec.short_cut.trim().is_empty() && !spec.command.trim().is_empty())
         .map(|(name, spec)| Plugin {
             name,
             shortcut: spec.short_cut,
@@ -812,6 +1007,10 @@ pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
     let mut out: Vec<Hotkey> = file
         .into_entries()
         .into_iter()
+        .filter(|(key, spec)| {
+            !spec.short_cut.as_deref().unwrap_or(key).trim().is_empty()
+                && !spec.command.trim().is_empty()
+        })
         .map(|(key, spec)| {
             // k9s hotkeys.yaml: map key is a name, binding is shortCut
             // (e.g. view-secrets: {shortCut: Shift-Y, ...}); legacy
@@ -867,7 +1066,11 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
                 .jumps
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(k, jump)| jump.target().map(|target| (k, target.to_string())))
+                .filter_map(|(k, jump)| {
+                    let target = jump.target()?;
+                    (!k.trim().is_empty() && !target.trim().is_empty())
+                        .then(|| (k, target.to_string()))
+                })
                 .collect();
             CustomView {
                 key,
@@ -899,8 +1102,8 @@ pub fn parse_fast_forwards(text: &str) -> Vec<FastForward> {
             Some(FastForward {
                 namespace: item.namespace.unwrap_or_else(|| "default".to_string()),
                 target: item.pod.or(item.service).or(item.target)?,
-                local: item.local? as u16,
-                remote: item.remote? as u16,
+                local: u16::try_from(item.local?).ok().filter(|p| *p > 0)?,
+                remote: u16::try_from(item.remote?).ok().filter(|p| *p > 0)?,
             })
         })
         .collect()
@@ -919,7 +1122,9 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
                 let Some(key) = spec.key() else {
                     continue;
                 };
-                if let Some(canonical) = canonical_key_for_action(&action) {
+                if !key.trim().is_empty()
+                    && let Some(canonical) = canonical_key_for_action(&action)
+                {
                     out.push((normalize_key_name(key), canonical.to_string()));
                 }
             }
@@ -937,6 +1142,9 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
             // Flat form values are bare key strings; a map-form
             // value here was ignored by the old walker (as_str).
             let v = spec.bare?;
+            if k.trim().is_empty() || v.trim().is_empty() {
+                return None;
+            }
             // `quit: Q` is action -> key; invert to pressed -> canonical.
             if let Some(canonical) = canonical_key_for_action(&k) {
                 Some((normalize_key_name(&v), canonical.to_string()))
@@ -950,10 +1158,13 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
 }
 
 fn normalize_key_name(key: &str) -> String {
-    if let Some(rest) = key.strip_prefix("ctrl-") {
+    let lower = key.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("ctrl-") {
         format!("Ctrl-{}", rest.to_uppercase())
-    } else if let Some(rest) = key.strip_prefix("shift-") {
+    } else if let Some(rest) = lower.strip_prefix("shift-") {
         format!("Shift-{}", rest.to_uppercase())
+    } else if let Some(rest) = lower.strip_prefix("alt-") {
+        format!("Alt-{}", rest.to_uppercase())
     } else {
         key.to_string()
     }

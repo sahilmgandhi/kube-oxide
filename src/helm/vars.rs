@@ -5,6 +5,140 @@ use super::*;
 
 pub(crate) type ScopeStack = Vec<BTreeMap<String, Option<Value>>>;
 
+// ---- Render resource budget ----
+//
+// Per-operation caps (repeat <= 1000, indent <= 200, until <=
+// 10000, include depth <= 50) compose multiplicatively: a chart
+// can pipeline repeat into repeat, nest ranges, or branch includes
+// (a includes b twice, b includes c twice, ...) into gigabytes of
+// output / minutes of CPU from a tiny template. A single budget
+// charged for node visits, iterations, include/tpl frames,
+// expensive functions, and produced bytes bounds the whole render
+// regardless of how the operations compose.
+pub(crate) const MAX_RENDER_STEPS: u64 = 5_000_000;
+/// Whole-chart budget (all template files + subcharts) when
+/// rendering through `render_chart_opts`.
+pub(crate) const MAX_CHART_STEPS: u64 = 50_000_000;
+pub(crate) const MAX_TEMPLATE_STRING: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TEMPLATE_OUTPUT: usize = 32 * 1024 * 1024;
+const MAX_VALUE_NODES: usize = 4_000_000;
+const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VALUE_DEPTH: usize = 256;
+
+thread_local! {
+    static RENDER_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_RENDER_STEPS) };
+    static CHART_BUDGET_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reset the budget for a top-level template render. Inside a
+/// chart render the shared chart budget is left alone.
+pub(crate) fn budget_reset_render() {
+    if !CHART_BUDGET_ACTIVE.with(|a| a.get()) {
+        RENDER_BUDGET.with(|b| b.set(MAX_RENDER_STEPS));
+    }
+}
+
+/// Enter a whole-chart render: the outermost call installs the
+/// chart budget; subchart recursion shares it. Returns true when
+/// this call installed it (and must call `budget_end_chart`).
+pub(crate) fn budget_begin_chart() -> bool {
+    CHART_BUDGET_ACTIVE.with(|active| {
+        if active.get() {
+            false
+        } else {
+            active.set(true);
+            RENDER_BUDGET.with(|b| b.set(MAX_CHART_STEPS));
+            true
+        }
+    })
+}
+
+pub(crate) fn budget_end_chart() {
+    CHART_BUDGET_ACTIVE.with(|a| a.set(false));
+}
+
+/// RAII chart budget: ends the chart budget on drop, including
+/// error paths, when this guard installed it.
+pub(crate) struct ChartBudgetGuard(bool);
+
+impl Drop for ChartBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            budget_end_chart();
+        }
+    }
+}
+
+pub(crate) fn chart_budget_guard() -> ChartBudgetGuard {
+    ChartBudgetGuard(budget_begin_chart())
+}
+
+pub(crate) fn budget_charge(steps: u64) -> Result<()> {
+    RENDER_BUDGET.with(|budget| {
+        let remaining = budget.get();
+        if steps > remaining {
+            budget.set(0);
+            bail!("error: template render budget exceeded");
+        }
+        budget.set(remaining - steps);
+        Ok(())
+    })
+}
+
+/// Reject a constructed template value that is too large or too
+/// deep. Iterative with early exit: a self-referential dict built
+/// by repeated `set $d "self" $d` in a range would otherwise grow
+/// until clone/drop recursion overflows the stack, and doubling
+/// dicts/lists would allocate exponentially. Values that merely
+/// pass through from `.Values` are not checked here (their size
+/// is bounded where they were parsed).
+pub(crate) fn check_value_size(value: &Value) -> Result<()> {
+    match value {
+        Value::String(s) => {
+            if s.len() > MAX_TEMPLATE_STRING {
+                bail!("error: template string too large");
+            }
+            return budget_charge((s.len() / 64) as u64);
+        }
+        Value::Array(_) | Value::Object(_) => {}
+        _ => return Ok(()),
+    }
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_VALUE_DEPTH {
+            bail!("error: template value nested too deep");
+        }
+        nodes += 1;
+        if nodes > MAX_VALUE_NODES {
+            bail!("error: template value too large");
+        }
+        match cur {
+            Value::String(s) => {
+                bytes = bytes.saturating_add(s.len());
+                if bytes > MAX_VALUE_BYTES {
+                    bail!("error: template value too large");
+                }
+            }
+            Value::Array(items) => {
+                stack.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    bytes = bytes.saturating_add(key.len());
+                    if bytes > MAX_VALUE_BYTES {
+                        bail!("error: template value too large");
+                    }
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    budget_charge(((nodes + bytes) / 64) as u64)
+}
+
 thread_local! {
     pub(crate) static FLOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; // 1=break 2=continue
     /// Block scopes (if/with/range bodies): variable name ->
@@ -39,7 +173,7 @@ pub(crate) fn restore_var(name: &str, value: Option<Value>) {
 pub(crate) fn declared_var(expr: &str) -> Option<String> {
     let (var, _) = expr.split_once(":=")?;
     let var = var.trim();
-    if var.starts_with('$') && !var.contains(char::is_whitespace) && !var.contains(',') {
+    if valid_var_name(var) {
         Some(var.to_string())
     } else {
         None
@@ -144,13 +278,15 @@ pub(crate) fn matching_paren(expr: &str) -> Option<usize> {
     let mut depth = 0i32;
     let mut in_string = false;
     let mut in_raw = false;
+    let mut in_char = false;
     let mut prev_backslash = false;
     for (i, c) in expr.char_indices() {
         match c {
-            '`' if !in_string => in_raw = !in_raw,
-            '"' if !in_raw && !prev_backslash => in_string = !in_string,
-            '(' if !in_string && !in_raw => depth += 1,
-            ')' if !in_string && !in_raw => {
+            '`' if !in_string && !in_char => in_raw = !in_raw,
+            '"' if !in_raw && !in_char && !prev_backslash => in_string = !in_string,
+            '\'' if !in_string && !in_raw && !prev_backslash => in_char = !in_char,
+            '(' if !in_string && !in_raw && !in_char => depth += 1,
+            ')' if !in_string && !in_raw && !in_char => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
@@ -463,6 +599,11 @@ pub(crate) fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
             write_into(entry, &segs[1..], value);
         }
         Seg::Index(i) => {
+            // An alias path can carry a template-supplied index
+            // (`index $l 100000000`); never expand an array to it.
+            if *i > 100_000 {
+                return;
+            }
             if !cur.is_array() {
                 *cur = json!([]);
             }

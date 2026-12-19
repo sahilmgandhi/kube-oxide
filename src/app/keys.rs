@@ -17,14 +17,37 @@ impl App {
             return Action::None;
         }
         // Keybinding overrides: pressed key -> canonical key.
+        // Not inside text inputs, where a remapped letter must
+        // still be typeable, and never for an empty binding
+        // (which would match every non-char key: arrows, Enter).
         let pressed = key_name(key);
-        let key = match self
-            .keybindings
-            .iter()
-            .find(|(from, _)| from.eq_ignore_ascii_case(&pressed))
-        {
-            Some((_, to)) => parse_key_name(to).unwrap_or(key),
-            None => key,
+        let in_input = matches!(
+            self.mode,
+            Mode::Command { .. }
+                | Mode::Filter { .. }
+                | Mode::Scale { .. }
+                | Mode::PortForward { .. }
+                | Mode::Prompt { .. }
+                | Mode::Text {
+                    searching: true,
+                    ..
+                }
+                | Mode::Logs {
+                    searching: true,
+                    ..
+                }
+        );
+        let key = if in_input || pressed.is_empty() {
+            key
+        } else {
+            match self
+                .keybindings
+                .iter()
+                .find(|(from, _)| !from.is_empty() && from.eq_ignore_ascii_case(&pressed))
+            {
+                Some((_, to)) => parse_key_name(to).unwrap_or(key),
+                None => key,
+            }
         };
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
@@ -64,19 +87,42 @@ impl App {
                 _ => {}
             }
         }
+        // Ctrl/Alt/Super+letter is not the plain letter: it must
+        // not confirm dialogs, insert into inputs, or trigger
+        // text/log actions. (Explicit ctrl combos above and in
+        // table mode are handled separately.)
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            )
+            && !matches!(self.mode, Mode::Table)
+        {
+            return Action::None;
+        }
         match &self.mode {
             Mode::Command { .. } => return self.on_key_command(key),
             Mode::Filter { .. } => return self.on_key_filter(key),
             Mode::Text { .. } => return self.on_key_text(key),
             Mode::Logs { .. } => return self.on_key_logs(key),
             Mode::Picker { .. } => return self.on_key_picker(key),
-            Mode::ConfirmDelete => return self.on_key_confirm(key),
+            Mode::ConfirmDelete { .. } => return self.on_key_confirm(key),
             Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
             Mode::ConfirmPlugin { .. } => return self.on_key_confirm_plugin(key),
-            Mode::ConfirmNodeShell { .. } => {
+            Mode::ConfirmNodeShell { node, .. } => {
+                let node = node.clone();
                 self.mode = Mode::Table;
                 return match key.code {
-                    KeyCode::Char('y') | KeyCode::Enter => Action::NodeShell,
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        if self.selected_obj().map(obj_name) == Some(node.as_str()) {
+                            Action::NodeShell
+                        } else {
+                            self.status = "cancelled: selection changed".into();
+                            Action::None
+                        }
+                    }
                     _ => {
                         self.status = "cancelled".into();
                         Action::None
@@ -144,6 +190,16 @@ impl App {
     }
 
     pub(crate) fn on_key_table1(&mut self, key: KeyEvent, _ctrl: bool) -> Option<Action> {
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            )
+        {
+            return None;
+        }
         match key.code {
             KeyCode::Char(':') => {
                 self.mode = Mode::Command {
@@ -303,6 +359,7 @@ impl App {
                         resource.as_str(),
                         "deployments" | "statefulsets" | "replicasets"
                     ) {
+                        let scale_target = format!("workload:{resource}/{namespace}/{name}");
                         self.synthetic_context = Some(serde_json::json!({
                             "workload": {"resource": resource, "namespace": namespace, "name": name}
                         }));
@@ -317,6 +374,7 @@ impl App {
                         self.mode = Mode::Scale {
                             input: String::new(),
                             current,
+                            target: Some(scale_target),
                         };
                     } else {
                         self.status = "scale works on deployments/statefulsets/replicasets".into();
@@ -338,6 +396,7 @@ impl App {
                         self.mode = Mode::Scale {
                             input: String::new(),
                             current,
+                            target: self.target_key(),
                         };
                     }
                 } else if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
@@ -359,6 +418,7 @@ impl App {
                             label: format!(
                                 "Start PRIVILEGED node shell pod on {node}? (host network/PID, host / mounted)"
                             ),
+                            node,
                         };
                     }
                 } else {
@@ -373,6 +433,16 @@ impl App {
     }
 
     pub(crate) fn on_key_table2(&mut self, key: KeyEvent, _ctrl: bool) -> Option<Action> {
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            )
+        {
+            return None;
+        }
         match key.code {
             KeyCode::Char('b') => {
                 if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
@@ -380,6 +450,7 @@ impl App {
                     let port = obj
                         .pointer("/spec/ports/0/port")
                         .and_then(Value::as_u64)
+                        .filter(|p| (1..=65535).contains(p))
                         .unwrap_or(80);
                     self.mode = Mode::Prompt {
                         label: "Benchmark URL".into(),
@@ -389,6 +460,7 @@ impl App {
                             obj_namespace(&obj)
                         ),
                         kind: PromptKind::Benchmark,
+                        target: None,
                     };
                 } else {
                     self.status = "benchmark (b) works on services".into();
@@ -405,6 +477,7 @@ impl App {
                         self.mode = Mode::PortForward {
                             input: String::new(),
                             hint: format!("{port}:{port}"),
+                            target: self.target_key(),
                         };
                     }
                 } else {
@@ -489,6 +562,7 @@ impl App {
                         label: "Label key=value".into(),
                         input: String::new(),
                         kind: PromptKind::Label,
+                        target: self.target_key(),
                     };
                 }
             }
@@ -500,6 +574,7 @@ impl App {
                         label: "Annotate key=value".into(),
                         input: String::new(),
                         kind: PromptKind::Annotate,
+                        target: self.target_key(),
                     };
                 }
             }
@@ -516,6 +591,7 @@ impl App {
                         label: "Set image container=image".into(),
                         input: String::new(),
                         kind: PromptKind::SetImage,
+                        target: self.target_key(),
                     };
                 } else {
                     self.status = "set image works on deployments/statefulsets/daemonsets".into();

@@ -114,9 +114,14 @@ tarballs, Homebrew, and Docker also create the symlinks.
 
 /// Run the resolved tool, returning the process exit code.
 pub async fn run() -> i32 {
-    let mut argv = std::env::args();
-    let argv0 = argv.next().unwrap_or_default();
-    let args: Vec<String> = argv.collect();
+    // args_os + lossy: env::args() panics on a non-UTF8 argument
+    // (e.g. a filename in a legacy encoding passed to kubectl).
+    let mut argv = std::env::args_os();
+    let argv0 = argv
+        .next()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let args: Vec<String> = argv.map(|a| a.to_string_lossy().into_owned()).collect();
     match resolve(&argv0, args) {
         Dispatch::Usage => {
             print!("{}", usage());
@@ -129,7 +134,7 @@ pub async fn run() -> i32 {
         Dispatch::Tool(Tool::K9s, name, args) => match crate::tui::run(name, args).await {
             Ok(()) => 0,
             Err(e) => {
-                if let Some(code) = crate::exit_code_of(&e) {
+                if let Some(code) = crate::util::exit_code_of(&e) {
                     return code;
                 }
                 eprintln!("Error: {}", crate::ui::clean_lines(&format!("{e:#}")));

@@ -20,6 +20,13 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         cfg.read_only
     };
     let is_mcp = matches!(cli.subcommand, Some(Sub::Mcp));
+    // Single-object commands default to the kubeconfig context
+    // namespace (like kubectl), not always "default".
+    let context_ns = client
+        .as_ref()
+        .map(|c| c.default_namespace.clone())
+        .filter(|ns| !ns.is_empty())
+        .unwrap_or_else(|| "default".to_string());
     let agent = crate::agent::Agent {
         client,
         demo: cli.demo,
@@ -35,7 +42,12 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
     } else {
         cli.namespace.as_deref()
     };
-    let default_ns = cli.namespace.as_deref().unwrap_or("default");
+    let default_ns = cli.namespace.as_deref().unwrap_or(&context_ns);
+    let object_ns = if cli.all_namespaces {
+        None
+    } else {
+        Some(default_ns)
+    };
     let (value, output) = match &cli.subcommand {
         Some(Sub::List {
             resource,
@@ -50,12 +62,15 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
             resource,
             name,
             output,
-        }) => (agent.get(resource, ns, name).await, output.clone()),
+        }) => (agent.get(resource, object_ns, name).await, output.clone()),
         Some(Sub::Describe {
             resource,
             name,
             output,
-        }) => (agent.describe(resource, ns, name).await, output.clone()),
+        }) => (
+            agent.describe(resource, object_ns, name).await,
+            output.clone(),
+        ),
         Some(Sub::Logs {
             pod,
             container,
@@ -96,7 +111,7 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
             "json".into(),
         ),
         Some(Sub::Delete { resource, name }) => {
-            (agent.delete(resource, ns, name).await, "json".into())
+            (agent.delete(resource, object_ns, name).await, "json".into())
         }
         Some(Sub::Mcp) => return crate::agent::run_mcp(agent).await,
         _ => unreachable!("handled above"),
@@ -107,7 +122,10 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
+            eprintln!(
+                "{}",
+                serde_json::json!({"error": crate::ui::clean_lines(&format!("{e:#}"))})
+            );
             Err(crate::util::ExitError(1).into())
         }
     }
@@ -156,7 +174,13 @@ pub(crate) fn print_table(value: &serde_json::Value) {
         let line = |row: &[String]| {
             row.iter()
                 .enumerate()
-                .map(|(i, c)| format!("{c:<width$}", width = widths.get(i).copied().unwrap_or(0)))
+                .map(|(i, c)| {
+                    format!(
+                        "{:<width$}",
+                        crate::ui::clean_text(c),
+                        width = widths.get(i).copied().unwrap_or(0)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("  ")
                 .trim_end()
@@ -339,7 +363,7 @@ pub(crate) async fn print_info(cli: &Cli) {
         "Config:  {}",
         cfg.config_path
             .as_ref()
-            .map(|p| p.display().to_string())
+            .map(|p| crate::ui::clean_text(&p.display().to_string()))
             .unwrap_or_else(|| {
                 "none found (checked K9S_CONFIG_DIR, kube-oxide/ then k9s/ XDG and macOS dirs)"
                     .into()
@@ -349,14 +373,12 @@ pub(crate) async fn print_info(cli: &Cli) {
         "Aliases: {}",
         cfg.aliases_path
             .as_ref()
-            .map(|p| p.display().to_string())
+            .map(|p| crate::ui::clean_text(&p.display().to_string()))
             .unwrap_or_else(|| "none found".into())
     );
     println!(
         "Log:     {}",
-        cli.log_file
-            .clone()
-            .unwrap_or_else(|| "stderr (default)".into())
+        crate::ui::clean_text(cli.log_file.as_deref().unwrap_or("stderr (default)"))
     );
     let cli_for_contexts = cli.clone();
     let contexts = tokio::task::spawn_blocking(move || list_contexts(&cli_for_contexts))

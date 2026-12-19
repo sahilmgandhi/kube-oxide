@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared describe core (#88): one implementation of the common
 //! describe header/sections, kubectl-style kv/label/annotation/
-//! container/condition formatting, and event rendering. The TUI
-//! (`app::describe_lines`/`describe_sections` wrappers), the agent
-//! surface, and `kubectl describe` (`kubectl::describe`) all call
+//! container/condition formatting, and event rendering. The TUI,
+//! the agent surface, and `kubectl describe` all call
 //! into here; per-kind kubectl layouts stay in kubectl/describe.rs
 //! and compose these helpers.
 
@@ -11,14 +10,21 @@ use serde_json::Value;
 
 use crate::resource::{ResourceDef, event_count, event_message, obj_age, obj_name, obj_namespace};
 
-/// A kubectl-describe-flavored summary. Full describe parity (events,
-/// per-kind sections) is tracked in PARITY.md.
+/// Cluster-controlled text in describe output: strip terminal
+/// escapes/bidi at the source so every consumer (TUI, agent
+/// table, kubectl describe) is safe even if it forgets to clean.
+fn clean(text: &str) -> String {
+    crate::ui::clean_text(text)
+}
+
+/// A kubectl-describe-flavored summary with events and per-kind
+/// sections.
 pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
     let mut lines = Vec::new();
-    lines.push(format!("Name:         {}", obj_name(obj)));
+    lines.push(format!("Name:         {}", clean(obj_name(obj))));
     let ns = obj_namespace(obj);
     if !ns.is_empty() {
-        lines.push(format!("Namespace:    {ns}"));
+        lines.push(format!("Namespace:    {}", clean(ns)));
     }
     lines.push(format!(
         "Kind:         {} ({})",
@@ -29,7 +35,7 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
         .pointer("/metadata/creationTimestamp")
         .and_then(Value::as_str)
     {
-        lines.push(format!("Created:      {created}"));
+        lines.push(format!("Created:      {}", clean(created)));
     }
     if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
         if labels.is_empty() {
@@ -41,7 +47,11 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
                 } else {
                     "              "
                 };
-                lines.push(format!("{prefix}{k}={}", v.as_str().unwrap_or("")));
+                lines.push(format!(
+                    "{prefix}{}={}",
+                    clean(k),
+                    clean(v.as_str().unwrap_or(""))
+                ));
             }
         }
     }
@@ -52,8 +62,8 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
         for owner in owners {
             lines.push(format!(
                 "Controlled By: {}/{}",
-                owner.get("kind").and_then(Value::as_str).unwrap_or(""),
-                owner.get("name").and_then(Value::as_str).unwrap_or("")
+                clean(owner.get("kind").and_then(Value::as_str).unwrap_or("")),
+                clean(owner.get("name").and_then(Value::as_str).unwrap_or(""))
             ));
         }
     }
@@ -63,7 +73,7 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
     if let Some(status) = obj.get("status") {
         let yaml = crate::yaml::to_string(status).unwrap_or_default();
         for line in yaml.lines() {
-            lines.push(format!("  {line}"));
+            lines.push(format!("  {}", clean(line)));
         }
     } else {
         lines.push("  <none>".into());
@@ -73,7 +83,7 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
     if let Some(spec) = obj.get("spec") {
         let yaml = crate::yaml::to_string(spec).unwrap_or_default();
         for line in yaml.lines() {
-            lines.push(format!("  {line}"));
+            lines.push(format!("  {}", clean(line)));
         }
     } else {
         lines.push("  <none>".into());
@@ -87,7 +97,7 @@ pub(crate) fn yaml_section(lines: &mut Vec<String>, title: &str, value: Option<&
         lines.push(format!("{title}:"));
         let yaml = crate::yaml::to_string(value).unwrap_or_default();
         for line in yaml.lines() {
-            lines.push(format!("  {line}"));
+            lines.push(format!("  {}", clean(line)));
         }
     }
 }
@@ -106,17 +116,17 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
             yaml_section(&mut lines, "Conditions", obj.pointer("/status/conditions"));
             yaml_section(&mut lines, "Volumes", obj.pointer("/spec/volumes"));
             if let Some(node) = obj.pointer("/spec/nodeName").and_then(Value::as_str) {
-                lines.push(format!("Node:         {node}"));
+                lines.push(format!("Node:         {}", clean(node)));
             }
             if let Some(ip) = obj.pointer("/status/podIP").and_then(Value::as_str) {
-                lines.push(format!("IP:           {ip}"));
+                lines.push(format!("IP:           {}", clean(ip)));
             }
         }
         "services" => {
             yaml_section(&mut lines, "Ports", obj.pointer("/spec/ports"));
             yaml_section(&mut lines, "Selector", obj.pointer("/spec/selector"));
             if let Some(ip) = obj.pointer("/spec/clusterIP").and_then(Value::as_str) {
-                lines.push(format!("ClusterIP:    {ip}"));
+                lines.push(format!("ClusterIP:    {}", clean(ip)));
             }
         }
         "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
@@ -167,7 +177,7 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
         }
         "cronjobs" => {
             if let Some(schedule) = obj.pointer("/spec/schedule").and_then(Value::as_str) {
-                lines.push(format!("Schedule:     {schedule}"));
+                lines.push(format!("Schedule:     {}", clean(schedule)));
             }
             yaml_section(&mut lines, "Active Jobs", obj.pointer("/status/active"));
         }
@@ -176,7 +186,7 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
                 lines.push(String::new());
                 lines.push("Data keys:".into());
                 for key in data.keys() {
-                    lines.push(format!("  {key}"));
+                    lines.push(format!("  {}", clean(key)));
                 }
             }
         }
@@ -204,7 +214,14 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
 pub(crate) fn kv_lines(pairs: &[(String, String)], width: usize) -> Vec<String> {
     pairs
         .iter()
-        .map(|(k, v)| format!("{:<width$}{v}", format!("{k}:"), width = width))
+        .map(|(k, v)| {
+            format!(
+                "{:<width$}{}",
+                format!("{}:", clean(k)),
+                crate::ui::clean_lines(v),
+                width = width
+            )
+        })
         .collect()
 }
 
@@ -212,7 +229,7 @@ pub(crate) fn labels_kv(obj: &Value, ptr: &str) -> String {
     match obj.pointer(ptr).and_then(|v| v.as_object()) {
         Some(map) if !map.is_empty() => map
             .iter()
-            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+            .map(|(k, v)| format!("{}={}", clean(k), clean(v.as_str().unwrap_or(""))))
             .collect::<Vec<_>>()
             .join(","),
         _ => "<none>".into(),
@@ -228,7 +245,13 @@ pub(crate) fn annotations_kv(obj: &Value) -> String {
             let rendered: Vec<String> = map
                 .iter()
                 .filter(|(k, _)| *k != "kubectl.kubernetes.io/last-applied-configuration")
-                .map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or("")))
+                .map(|(k, v)| {
+                    format!(
+                        "{}: {}",
+                        clean(k),
+                        crate::ui::clean_lines(v.as_str().unwrap_or(""))
+                    )
+                })
                 .collect();
             if rendered.is_empty() {
                 "<none>".into()
@@ -401,7 +424,12 @@ pub(crate) fn event_lines(events: &[Value]) -> Vec<String> {
         let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         let message = event_message(event).unwrap_or("");
         let count = event_count(event).unwrap_or(1);
-        lines.push(format!("  {kind} {reason} x{count}: {message}"));
+        lines.push(format!(
+            "  {} {} x{count}: {}",
+            clean(kind),
+            clean(reason),
+            clean(message)
+        ));
     }
     lines
 }
@@ -420,14 +448,16 @@ pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> 
     for event in events {
         lines.push(format!(
             "  {}\t{}\t{}\t{}\t{}",
-            event.get("type").and_then(|v| v.as_str()).unwrap_or(""),
-            event.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+            clean(event.get("type").and_then(|v| v.as_str()).unwrap_or("")),
+            clean(event.get("reason").and_then(|v| v.as_str()).unwrap_or("")),
             obj_age(event, now_unix),
-            event
-                .pointer("/source/component")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            crate::ui::clean_text(event.get("message").and_then(|v| v.as_str()).unwrap_or("")),
+            clean(
+                event
+                    .pointer("/source/component")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ),
+            clean(event.get("message").and_then(|v| v.as_str()).unwrap_or("")),
         ));
     }
     lines
@@ -505,5 +535,32 @@ mod tests {
         assert!(table[3].ends_with("\tkubelet\trestarting"));
         assert!(event_lines(&[]).is_empty());
         assert!(event_table_lines(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn describe_output_strips_terminal_injection() {
+        let evil = "\x1b]52;c;AAAA\x07\u{202e}evil";
+        let events = vec![json!({
+            "type": evil, "reason": evil, "message": evil,
+            "count": 1, "source": {"component": evil},
+            "metadata": {"creationTimestamp": "2026-01-01T00:00:00Z"}
+        })];
+        for line in event_lines(&events)
+            .into_iter()
+            .chain(event_table_lines(&events, 1_767_225_600))
+        {
+            assert!(
+                !line.contains('\x1b') && !line.contains('\u{202e}'),
+                "{line:?}"
+            );
+        }
+        let (def, mut obj) = pod();
+        obj["metadata"]["labels"] = json!({evil: evil});
+        obj["metadata"]["annotations"] = json!({"a": evil});
+        let text = describe_lines(&def, &obj).join("\n") + &annotations_kv(&obj);
+        assert!(
+            !text.contains('\x1b') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
     }
 }

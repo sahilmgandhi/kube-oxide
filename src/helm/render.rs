@@ -3,6 +3,39 @@
 
 use super::*;
 
+/// Register every define in a node tree, including defines
+/// nested in if/with/range bodies: Go registers defines at parse
+/// time, so a define in a branch that does not execute (or after
+/// its first include) still exists.
+pub(crate) fn valid_var_name(var: &str) -> bool {
+    var.len() > 1
+        && var.starts_with('$')
+        && var[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn collect_defines(nodes: &[Node], defines: &mut BTreeMap<String, Rc<Vec<Node>>>) {
+    for node in nodes {
+        match node {
+            Node::Define { name, body } => {
+                defines.insert(name.clone(), Rc::new(body.clone()));
+            }
+            Node::If { then, els, .. }
+            | Node::Range {
+                body: then, els, ..
+            }
+            | Node::With {
+                body: then, els, ..
+            } => {
+                collect_defines(then, defines);
+                collect_defines(els, defines);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Renderer {
     #[cfg(test)]
     pub fn new(chart: &Chart) -> Self {
@@ -41,11 +74,7 @@ impl Renderer {
         paths.sort_by_key(|path| std::cmp::Reverse(path.matches('/').count()));
         for path in paths {
             let nodes = &parsed_files[path];
-            for node in nodes.iter() {
-                if let Node::Define { name, body } = node {
-                    defines.insert(name.clone(), Rc::new(body.clone()));
-                }
-            }
+            collect_defines(nodes, &mut defines);
         }
         Self {
             defines: std::cell::RefCell::new(defines),
@@ -61,10 +90,16 @@ impl Renderer {
         files: &mut BTreeMap<String, String>,
         depth: usize,
     ) {
-        if depth > 10 {
+        // Branching subcharts (many siblings, each with their own
+        // charts/) must not multiply template loading without
+        // bound; depth alone does not cap the total.
+        if depth > 10 || files.len() > 20_000 {
             return;
         }
         for (path, content) in &chart.templates {
+            if files.len() > 20_000 {
+                return;
+            }
             files.insert(format!("{}/{}", chart.name, path), content.clone());
             // Bare paths belong to the outermost chart that has them:
             // a subchart's templates/deployment.yaml (or _helpers.tpl)
@@ -118,12 +153,17 @@ impl Renderer {
                     Some(term) => vec![Node::Action(format!("fail \"unexpected {term}\""))],
                     None => parsed,
                 });
-                self.ast_cache
-                    .borrow_mut()
-                    .insert(template.to_string(), Rc::clone(&nodes));
+                let mut cache = self.ast_cache.borrow_mut();
+                // tpl strings can be values-generated per
+                // iteration; do not cache without bound.
+                if cache.len() > 1024 {
+                    cache.clear();
+                }
+                cache.insert(template.to_string(), Rc::clone(&nodes));
                 nodes
             }
         };
+        collect_defines(&nodes, &mut self.defines.borrow_mut());
         self.render_nodes_top(&nodes, ctx, ctx_abs)
     }
 
@@ -145,6 +185,9 @@ impl Renderer {
             bail!("error: template tpl depth exceeded");
         }
         let top = depth == 1;
+        if top {
+            budget_reset_render();
+        }
         // break/continue state is per-template: a break inside
         // tpl must not truncate the caller or the next file.
         let saved_flow = FLOW.with(|f| f.replace(0));
@@ -196,6 +239,12 @@ impl Renderer {
             SAVED_FRAMES.with(|f| {
                 f.borrow_mut().pop();
             });
+            // begin_frame pushed the caller's scopes; the top
+            // level must pop them too or the stack grows by one
+            // entry per rendered file, forever.
+            SAVED_SCOPES.with(|saved| {
+                saved.borrow_mut().pop();
+            });
         } else {
             remove_alias_paths(|p| p == "$");
             end_frame(saved, mark);
@@ -218,8 +267,15 @@ impl Renderer {
             if FLOW.with(|f| f.get()) != 0 {
                 return Ok(());
             }
+            budget_charge(1)?;
+            if out.len() > MAX_TEMPLATE_OUTPUT {
+                bail!("error: template output too large");
+            }
             match node {
-                Node::Text(text) => out.push_str(text),
+                Node::Text(text) => {
+                    budget_charge((text.len() / 64) as u64)?;
+                    out.push_str(text);
+                }
                 Node::Define { name, body } => {
                     self.defines
                         .borrow_mut()
@@ -240,6 +296,9 @@ impl Renderer {
                     if let Some((var, expr)) = action.split_once(":=") {
                         let var = var.trim();
                         if var.starts_with('$') {
+                            if !valid_var_name(var) {
+                                bail!("error: invalid variable name {var:?}");
+                            }
                             let value = self.eval(expr.trim(), ctx, root)?;
                             assign_var(var, expr.trim(), value, true);
                             continue;
@@ -248,18 +307,19 @@ impl Renderer {
                     // reassignment: $d = expr (Go templates; not ==)
                     if let Some((var, expr)) = action.split_once('=') {
                         let var = var.trim();
-                        if var.starts_with('$')
-                            && !var.contains('.')
-                            && !var.contains(char::is_whitespace)
-                            && !expr.starts_with('=')
-                        {
+                        if var.starts_with('$') && var.contains('.') && !expr.starts_with('=') {
+                            bail!("error: cannot assign to field {var:?}");
+                        }
+                        if valid_var_name(var) && !expr.starts_with('=') {
                             let value = self.eval(expr.trim(), ctx, root)?;
                             assign_var(var, expr.trim(), value, false);
                             continue;
                         }
                     }
                     let value = self.eval(action, ctx, root)?;
-                    out.push_str(&value_to_string(&value));
+                    let rendered = value_to_string(&value);
+                    budget_charge((rendered.len() / 64) as u64)?;
+                    out.push_str(&rendered);
                 }
                 Node::If { cond, then, els } => {
                     let shadowed = declared_var(cond).map(|v| {
@@ -298,6 +358,20 @@ impl Renderer {
                     } else {
                         (None, None)
                     };
+                    // Charge for building + walking the item list
+                    // before collecting it: an empty-body nested
+                    // range visits no nodes, so node charges alone
+                    // would not bound it.
+                    let item_count = match &value {
+                        Value::Number(n) => n.as_i64().unwrap_or(0).clamp(0, 100000) as u64,
+                        Value::Array(items) => items.len() as u64,
+                        Value::Object(map) => map.len() as u64,
+                        _ => 0,
+                    };
+                    if let Err(e) = budget_charge(item_count) {
+                        cleanup_synthetic(&synthetic);
+                        return Err(e);
+                    }
                     let items: Vec<(Value, Value, Option<String>)> = match &value {
                         Value::Number(n) => (0..n.as_i64().unwrap_or(0).clamp(0, 100000))
                             .map(|i| (json!(i), json!(i), None))
@@ -333,6 +407,12 @@ impl Renderer {
                     }
                     for (key, item, item_abs) in &items {
                         if result.is_err() {
+                            break;
+                        }
+                        // Per-iteration scope/alias work is real
+                        // even with an empty body.
+                        if let Err(e) = budget_charge(50) {
+                            result = Err(e);
                             break;
                         }
                         // fresh copy: an earlier iteration may have
@@ -516,6 +596,14 @@ impl Renderer {
             DEPTH.with(|d| d.set(d.get() - 1));
             bail!("error: template include depth exceeded");
         }
+        // Depth caps recursion, not branching: a define that
+        // includes the next define twice doubles work per level.
+        // Frame setup also clones the variable map, so charge
+        // well above one node per include.
+        if let Err(e) = budget_charge(1_000) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+            return Err(e);
+        }
         let mut out = String::new();
         let saved_flow = FLOW.with(|f| f.replace(0));
         let (saved, mark) = begin_frame();
@@ -547,15 +635,21 @@ impl Renderer {
         if atom.len() >= 2 && atom.starts_with('`') && atom.ends_with('`') {
             return Ok(Value::String(atom[1..atom.len() - 1].to_string()));
         }
+        if atom.len() >= 3 && atom.starts_with('\'') && atom.ends_with('\'') {
+            // Go character literal: a rune (integer code point).
+            let inner = unescape_go_string(&atom[1..atom.len() - 1]);
+            let mut chars = inner.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) => Ok(json!(c as u32)),
+                _ => bail!("error: invalid character literal {atom:?}"),
+            };
+        }
         if atom.starts_with('.') || atom.starts_with('$') {
             check_defined_var(atom)?;
             return Ok(lookup(atom, ctx, root));
         }
-        if let Ok(n) = atom.parse::<i64>() {
-            return Ok(json!(n));
-        }
-        if let Ok(f) = atom.parse::<f64>() {
-            return Ok(json!(f));
+        if let Some(number) = parse_go_number(atom) {
+            return Ok(number);
         }
         match atom {
             "true" => Ok(Value::Bool(true)),

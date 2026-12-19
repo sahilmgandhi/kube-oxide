@@ -6,11 +6,15 @@ use super::*;
 impl App {
     /// Drag selection in text/logs: phase 0=down,1=drag,2=up(copy).
     pub fn mouse_select(&mut self, line: usize, phase: u8) -> Action {
-        let lines = match &self.mode {
-            Mode::Text { lines, .. } => lines.clone(),
-            Mode::Logs { lines, .. } => lines.clone(),
+        let line_count = match &self.mode {
+            Mode::Text { lines, .. } => lines.len(),
+            Mode::Logs { lines, .. } => lines.len(),
             _ => return Action::None,
         };
+        if line_count == 0 {
+            return Action::None;
+        }
+        let line = line.min(line_count - 1);
         match phase {
             0 => {
                 self.sel_start = Some(line);
@@ -28,6 +32,11 @@ impl App {
                 self.sel_start = None;
                 self.sel_end = None;
                 let (lo, hi) = (start.min(end), start.max(end));
+                let lines = match &self.mode {
+                    Mode::Text { lines, .. } => lines,
+                    Mode::Logs { lines, .. } => lines,
+                    _ => return Action::None,
+                };
                 let text = lines
                     .iter()
                     .skip(lo)
@@ -93,7 +102,19 @@ impl App {
             ..
         } = &mut self.mode
         {
-            lines.extend(new_lines);
+            // Cap individual line length: one huge log line must
+            // not balloon memory/rendering.
+            lines.extend(new_lines.into_iter().map(|mut l| {
+                const MAX_LOG_LINE: usize = 64 * 1024;
+                if l.len() > MAX_LOG_LINE {
+                    let mut end = MAX_LOG_LINE;
+                    while !l.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    l.truncate(end);
+                }
+                l
+            }));
             // Cap memory like k9s' log buffer.
             const MAX_LOG_LINES: usize = 10_000;
             if lines.len() > MAX_LOG_LINES {
@@ -160,12 +181,17 @@ impl App {
             return 8080;
         };
         // Service port, else first container port, else 8080.
-        if let Some(port) = obj.pointer("/spec/ports/0/port").and_then(Value::as_u64) {
+        if let Some(port) = obj
+            .pointer("/spec/ports/0/port")
+            .and_then(Value::as_u64)
+            .filter(|p| (1..=65535).contains(p))
+        {
             return port as u16;
         }
         if let Some(port) = obj
             .pointer("/spec/containers/0/ports/0/containerPort")
             .and_then(Value::as_u64)
+            .filter(|p| (1..=65535).contains(p))
         {
             return port as u16;
         }
@@ -173,7 +199,12 @@ impl App {
     }
 
     pub(crate) fn on_key_port_forward(&mut self, key: KeyEvent) -> Action {
-        let Mode::PortForward { input, hint } = &mut self.mode else {
+        let Mode::PortForward {
+            input,
+            hint,
+            target,
+        } = &mut self.mode
+        else {
             return Action::None;
         };
         match key.code {
@@ -184,7 +215,14 @@ impl App {
                 } else {
                     input.clone()
                 };
+                let target = target.clone();
                 self.mode = Mode::Table;
+                if let Some(target) = target
+                    && self.target_key().as_deref() != Some(target.as_str())
+                {
+                    self.status = "cancelled: selection changed".into();
+                    return Action::None;
+                }
                 let parsed = match input.split_once(':') {
                     Some((local, remote)) => {
                         match (local.trim().parse::<u16>(), remote.trim().parse::<u16>()) {

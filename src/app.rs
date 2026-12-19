@@ -84,34 +84,53 @@ pub enum Mode {
         items: Vec<String>,
         selected: usize,
         purpose: PickerPurpose,
+        /// Identity (`object_key`) of the object the picker was
+        /// opened for; verified on Enter so a watch update that
+        /// moves the selection cannot redirect shell/logs to a
+        /// different object than the one picked from.
+        target: Option<String>,
     },
-    ConfirmDelete,
+    ConfirmDelete {
+        /// Identity of the object shown in the dialog; a watch
+        /// delete that clamps selection to the next row must not
+        /// turn the confirmation into deleting that row instead.
+        target: String,
+    },
     ConfirmAction {
         label: String,
         mutation: Mutation,
+        target: String,
     },
     ConfirmNodeShell {
         label: String,
+        node: String,
     },
     ConfirmPlugin {
         label: String,
         idx: usize,
+        target: String,
+        /// Plugin identity pinned at confirm time: a config
+        /// hot-reload must not swap in a different command.
+        plugin: (String, String, Vec<String>),
     },
     Scale {
         input: String,
         /// Current replicas, shown as a hint (not prefilled, so
         /// typing replaces rather than appends).
         current: String,
+        target: Option<String>,
     },
     PortForward {
         input: String,
         /// Default local:remote, used when input is empty.
         hint: String,
+        target: Option<String>,
     },
     Prompt {
         label: String,
         input: String,
         kind: PromptKind,
+        target: Option<String>,
     },
 }
 
@@ -254,6 +273,7 @@ pub struct App {
     pub headless: bool,
     pub logoless: bool,
     pub crumbsless: bool,
+    pub mouse: bool,
     pub loading: bool,
     pub keybindings: Vec<(String, String)>,
     pub splash: bool,
@@ -313,6 +333,7 @@ mod tests {
         app.mode = Mode::Scale {
             input: String::new(),
             current: "3".into(),
+            target: None,
         };
         app.on_key(key(KeyCode::Char('0')));
         let action = app.on_key(key(KeyCode::Enter));
@@ -321,6 +342,7 @@ mod tests {
         app.mode = Mode::PortForward {
             input: String::new(),
             hint: "8080:80".into(),
+            target: None,
         };
         let action = app.on_key(key(KeyCode::Enter));
         assert!(matches!(
@@ -333,6 +355,7 @@ mod tests {
         app.mode = Mode::PortForward {
             input: "0:80".into(),
             hint: "8080:80".into(),
+            target: None,
         };
         let action = app.on_key(key(KeyCode::Enter));
         assert!(matches!(action, Action::None));
@@ -581,7 +604,7 @@ mod tests {
         let issues = sanitize(&app.def, std::slice::from_ref(&pod));
         assert!(issues.iter().any(|i| i[3].contains("limits")));
         assert!(issues.iter().any(|i| i[3].contains("unpinned")));
-        let lines = describe_lines(&app.def, &pod);
+        let lines = crate::describe::describe_lines(&app.def, &pod);
         assert!(lines.iter().any(|l| l.starts_with("Containers:")));
         assert_eq!(parse_key_name("Shift-L").unwrap().code, KeyCode::Char('L'));
     }
@@ -599,6 +622,136 @@ mod tests {
         assert_eq!(app.on_key(key(KeyCode::Enter)), Action::HelmValues);
     }
 
+    fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn empty_shortcut_and_keybinding_do_not_match_arrow_keys() {
+        let mut app = app_with_pods();
+        app.plugins = vec![crate::config::Plugin {
+            name: "x".into(),
+            shortcut: String::new(),
+            description: String::new(),
+            scopes: vec![],
+            command: "true".into(),
+            args: vec![],
+            background: false,
+            confirm: false,
+        }];
+        app.hotkeys = vec![crate::config::Hotkey {
+            key: String::new(),
+            description: String::new(),
+            command: "quit".into(),
+        }];
+        app.keybindings = vec![(String::new(), "Ctrl-D".into())];
+        assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);
+        assert!(matches!(app.mode, Mode::Table));
+        assert_eq!(app.on_key(key(KeyCode::Enter)).clone(), Action::Load);
+    }
+
+    #[test]
+    fn ctrl_alt_letters_do_not_trigger_plain_actions() {
+        let mut app = app_with_pods();
+        // Ctrl-y must not confirm a delete dialog.
+        app.on_key(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, Mode::ConfirmDelete { .. }));
+        assert_eq!(
+            app.on_key(key_mod(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            Action::None
+        );
+        // Alt-d is not describe; ctrl-t does not trigger cronjobs.
+        assert_eq!(
+            app.on_key(key_mod(KeyCode::Char('d'), KeyModifiers::ALT)),
+            Action::None
+        );
+        assert_eq!(
+            app.on_key(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            Action::None
+        );
+        // Ctrl-letter does not insert into command input.
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char(':')));
+        app.on_key(key_mod(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(&app.mode, Mode::Command { input } if input.is_empty()));
+    }
+
+    #[test]
+    fn confirm_delete_pinned_to_shown_object() {
+        let mut app = app_with_pods();
+        app.on_key(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(app.mode, Mode::ConfirmDelete { .. }));
+        // Watch deletes the shown pod; selection clamps to b-pod.
+        let deleted = json!({"type": "DELETED", "object": {
+            "metadata": {"name": "a-pod", "namespace": "default"}}});
+        assert!(app.apply_watch_event(&deleted));
+        assert_eq!(obj_name(app.selected_obj().unwrap()), "b-pod");
+        // Confirming now must not delete b-pod.
+        assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::None);
+        assert!(app.status.contains("selection changed"), "{}", app.status);
+    }
+
+    #[test]
+    fn special_view_rows_and_stale_context_not_actionable() {
+        let mut app = app_with_pods();
+        app.synthetic_context = Some(json!({
+            "metadata": {"name": "stale", "namespace": "default"}}));
+        // Navigating to a resource drops the stale context.
+        let action = app.goto_command("deployments");
+        assert_eq!(action, Action::Load);
+        assert!(app.synthetic_context.is_none());
+        // Entering a special view drops underlying rows: ctrl-d in
+        // :pulse cannot delete a pod from the previous view.
+        app.set_rows(vec![
+            json!({"metadata": {"name": "a-pod", "namespace": "default"}}),
+        ]);
+        app.goto_special(SpecialView::Pulses);
+        assert!(app.rows.is_empty());
+        assert_eq!(
+            app.on_key(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Action::None
+        );
+        assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn keybinding_remap_not_applied_in_text_input() {
+        let mut app = app_with_pods();
+        app.keybindings = vec![("q".into(), "Ctrl-C".into())];
+        app.on_key(key(KeyCode::Char(':')));
+        // Typing q in command mode inserts it instead of quitting.
+        assert_eq!(app.on_key(key(KeyCode::Char('q'))), Action::None);
+        assert!(matches!(&app.mode, Mode::Command { input } if input == "q"));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.on_key(key(KeyCode::Char('q'))), Action::Quit);
+    }
+
+    #[test]
+    fn parse_key_name_strict_and_case_insensitive() {
+        assert!(parse_key_name("Ctrl-Delete").is_none());
+        assert!(parse_key_name("ctrl-x").is_some());
+        assert!(parse_key_name("CTRL-X").is_some());
+        assert!(parse_key_name("shift-l").is_some());
+        assert_eq!(
+            key_name(key_mod(KeyCode::Char('x'), KeyModifiers::ALT)),
+            "Alt-X"
+        );
+    }
+
+    #[test]
+    fn suffixed_job_names_fit_dns_label() {
+        let name = "a".repeat(63);
+        let out = suffixed_name(&name, "-manual-1700000000");
+        assert!(out.len() <= 63, "{out}");
+        assert!(out.ends_with("-manual-1700000000"));
+        assert_eq!(suffixed_name("web", "-rerun-1"), "web-rerun-1");
+    }
+
     #[test]
     fn readonly_blocks_delete() {
         let mut app = app_with_pods();
@@ -606,5 +759,41 @@ mod tests {
         let action = app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert_eq!(action, Action::None);
         assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn readonly_yaml_redacts_secret_values() {
+        // `y` (and `m` managedFields) must not bypass the
+        // read-only secret-decode gate via base64 data.
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "secrets")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.readonly = true;
+        app.set_rows(vec![json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "api-token", "namespace": "default",
+                         "annotations": {"x": "hunter2"},
+                         "managedFields": [{"manager": "kubectl"}]},
+            "data": {"token": "aHVudGVyMg=="},
+            "stringData": {"pw": "hunter2"}
+        })]);
+        app.on_key(key(KeyCode::Char('y')));
+        let Mode::Text { lines, .. } = &app.mode else {
+            panic!("expected text mode");
+        };
+        let text = lines.join("\n");
+        assert!(!text.contains("aHVudGVyMg=="), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("<redacted"), "{text}");
+        // `m` shows managedFields but stays redacted.
+        app.on_key(key(KeyCode::Char('m')));
+        let Mode::Text { lines, .. } = &app.mode else {
+            panic!("expected text mode");
+        };
+        let text = lines.join("\n");
+        assert!(text.contains("managedFields"), "{text}");
+        assert!(!text.contains("aHVudGVyMg=="), "{text}");
     }
 }

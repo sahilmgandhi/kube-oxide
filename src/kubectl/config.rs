@@ -20,7 +20,7 @@ pub(crate) fn config_entry_exists(config: &Value, section: &str, name: &str) -> 
 
 pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
-    let paths = kubeconfig_paths(opts);
+    let paths = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref());
     let path = paths.first().cloned().unwrap_or_default();
     // Merge all KUBECONFIG files like kubectl (first definition wins).
     let mut config = json!({});
@@ -143,10 +143,12 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             }
             println!(
                 "{}",
-                config
-                    .get("current-context")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
+                crate::ui::clean_text(
+                    config
+                        .get("current-context")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                )
             );
         }
         "get-contexts" => config_cmd_get_contexts(opts, &mut config, &save_path, &path)?,
@@ -160,7 +162,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             }
             config["current-context"] = Value::String(name.clone());
             save_config(&config)?;
-            println!("Switched to context \"{name}\".");
+            println!("Switched to context \"{}\".", crate::ui::clean_text(&name));
         }
         "set-context" => config_cmd_set_context(opts, &mut config, &save_path, &path)?,
         "delete-context" => {
@@ -175,7 +177,11 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
             }
             save_config(&config)?;
-            println!("Deleted context {name} from {save_path}");
+            println!(
+                "Deleted context {} from {}",
+                crate::ui::clean_text(&name),
+                crate::ui::clean_text(&save_path)
+            );
         }
         "rename-context" => {
             let (old, new) = (
@@ -211,7 +217,11 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 first["current-context"] = Value::String(new.clone());
                 save_kubeconfig(&path, &first)?;
             }
-            println!("Context \"{old}\" renamed to \"{new}\".");
+            println!(
+                "Context \"{}\" renamed to \"{}\".",
+                crate::ui::clean_text(&old),
+                crate::ui::clean_text(&new)
+            );
         }
         "set-cluster" => config_cmd_set_cluster(opts, &mut config, &save_path, &path)?,
         "set-credentials" => config_cmd_set_credentials(opts, &mut config, &save_path, &path)?,
@@ -252,7 +262,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             } else {
                 bail!("error: unknown property \"{key}\"");
             }
-            println!("Property \"{key}\" unset.");
+            println!("Property \"{}\" unset.", crate::ui::clean_text(&key));
         }
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
@@ -332,29 +342,6 @@ pub(crate) fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn kubeconfig_paths(opts: &GlobalOpts) -> Vec<String> {
-    if let Some(path) = &opts.kubeconfig {
-        return path
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-    }
-    if let Ok(env) = std::env::var("KUBECONFIG")
-        && !env.is_empty()
-    {
-        return env
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
-    }
-    vec![format!(
-        "{}/.kube/config",
-        std::env::var("HOME").unwrap_or_default()
-    )]
-}
-
 pub(crate) fn load_kubeconfig(path: &str) -> Result<Value> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -401,10 +388,12 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
     // Serialize first so a failure never leaves a credential
     // temp file behind; clean the temp up on any later failure.
     let text = crate::yaml::to_string(config)?;
+    // Unpredictable suffix: a guessable temp name lets a local
+    // attacker pre-plant it (create_new then fails the save).
     let tmp = format!(
         "{path}.tmp-{}-{}",
         std::process::id(),
-        now_unix() % 1_000_000
+        crate::fsutil::random_suffix()
     );
     let write_tmp = || -> Result<()> {
         use std::io::Write;
@@ -435,7 +424,7 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
 /// Previous context/namespace, stored next to the first kubeconfig
 /// (kubectx uses ~/.kube/kubectx the same way).
 pub(crate) fn previous_file(opts: &GlobalOpts, kind: &str) -> String {
-    let first = kubeconfig_paths(opts)
+    let first = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
         .into_iter()
         .next()
         .unwrap_or_default();
@@ -443,7 +432,13 @@ pub(crate) fn previous_file(opts: &GlobalOpts, kind: &str) -> String {
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    format!("{dir}/.kube-oxide-previous-{kind}")
+    if dir.is_empty() {
+        // Kubeconfig in the cwd: previous file lives there too,
+        // not at the filesystem root.
+        format!(".kube-oxide-previous-{kind}")
+    } else {
+        format!("{dir}/.kube-oxide-previous-{kind}")
+    }
 }
 
 pub(crate) fn read_previous(opts: &GlobalOpts, kind: &str) -> Option<String> {
@@ -466,7 +461,7 @@ pub(crate) fn write_previous(opts: &GlobalOpts, kind: &str, value: &str) {
 pub(crate) fn merged_contexts(opts: &GlobalOpts) -> Result<(Vec<Value>, Option<String>)> {
     let mut contexts: Vec<Value> = Vec::new();
     let mut current: Option<String> = None;
-    for path in kubeconfig_paths(opts) {
+    for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
         let config = load_kubeconfig(&path)?;
         if current.is_none() {
             current = config
@@ -496,12 +491,32 @@ mod tests {
     #[test]
     fn kubeconfig_paths_default() {
         let o = GlobalOpts::default();
-        assert!(!kubeconfig_paths(&o).is_empty());
+        assert!(!crate::util::kubeconfig_paths(o.kubeconfig.as_deref()).is_empty());
         let o = GlobalOpts {
             kubeconfig: Some("/tmp/a:/tmp/b".into()),
             ..Default::default()
         };
-        assert_eq!(kubeconfig_paths(&o), ["/tmp/a", "/tmp/b"]);
+        assert_eq!(
+            crate::util::kubeconfig_paths(o.kubeconfig.as_deref()),
+            ["/tmp/a", "/tmp/b"]
+        );
+    }
+
+    #[test]
+    fn previous_file_relative_kubeconfig() {
+        let o = GlobalOpts {
+            kubeconfig: Some("config".into()),
+            ..Default::default()
+        };
+        assert_eq!(previous_file(&o, "context"), ".kube-oxide-previous-context");
+        let o = GlobalOpts {
+            kubeconfig: Some("/home/u/.kube/config".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            previous_file(&o, "context"),
+            "/home/u/.kube/.kube-oxide-previous-context"
+        );
     }
 
     #[tokio::test]

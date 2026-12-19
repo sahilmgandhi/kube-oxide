@@ -168,7 +168,7 @@ pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&
         };
         if app.special == Some(SpecialView::HelmHistory)
             && let Some(ctx) = &app.synthetic_context
-            && obj_name(ctx) != name
+            && (obj_name(ctx) != name || obj_namespace(ctx) != obj_namespace(secret))
         {
             continue;
         }
@@ -214,7 +214,7 @@ pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&
 /// Helm release secret: base64(gzip(base64(json))).
 pub(crate) fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
     use std::io::Read;
-    let gz = crate::app::base64_decode(encoded)?;
+    let gz = crate::util::base64_decode(encoded)?;
     let decoder = flate2::read::GzDecoder::new(&gz[..]);
     // Cap decompression: a crafted helm secret must not gzip-bomb us.
     let mut inner = String::new();
@@ -222,7 +222,7 @@ pub(crate) fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
         .take(16 * 1024 * 1024)
         .read_to_string(&mut inner)
         .ok()?;
-    let json_bytes = crate::app::base64_decode(inner.trim())?;
+    let json_bytes = crate::util::base64_decode(inner.trim())?;
     serde_json::from_slice(&json_bytes).ok()
 }
 
@@ -261,12 +261,15 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
                 .pointer("/metadata/ownerReferences")
                 .and_then(|v| v.as_array())
                 .map(|owners| {
-                    owners
-                        .iter()
-                        .any(|o| o.get("name").and_then(|v| v.as_str()) == Some(&name))
+                    owners.iter().any(|o| {
+                        o.get("name").and_then(|v| v.as_str()) == Some(&name)
+                            && o.get("kind")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|k| k == kind)
+                    })
                 })
                 .unwrap_or(false);
-            let labeled = obj_name(&item).starts_with(&name);
+            let labeled = !name.is_empty() && obj_name(&item).starts_with(&name);
             if owned || labeled {
                 lines.push(format!(
                     "  └─ {child_kind} {}/{}",
@@ -429,9 +432,9 @@ pub(crate) async fn load_special_metrics(app: &mut App, runtime: &mut Runtime, n
             if row[idx] == "n/a" {
                 None
             } else if by_cpu {
-                Some(crate::client::parse_cpu_millis(&row[idx]))
+                Some(crate::util::parse_cpu_millis(&row[idx]))
             } else {
-                Some(crate::client::parse_memory_bytes(&row[idx]))
+                Some(crate::util::parse_memory_bytes(&row[idx]))
             }
         };
         match (value(a), value(b)) {
@@ -523,7 +526,10 @@ pub(crate) async fn load_special_sanitizers(
         ("apps", "v1", "statefulsets"),
         ("", "v1", "namespaces"),
     ] {
-        let objects = list_or_demo(runtime, group, version, resource, ns).await;
+        // Namespaces are cluster-scoped: listing them inside a
+        // namespace scope always errors/empties.
+        let scope = if resource == "namespaces" { None } else { ns };
+        let objects = list_or_demo(runtime, group, version, resource, scope).await;
         let def = crate::resource::registry()
             .into_iter()
             .find(|d| d.gvr.resource == resource)

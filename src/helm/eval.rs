@@ -16,6 +16,31 @@ impl Renderer {
             return Ok(piped.unwrap_or(Value::Null));
         }
         let head = parts[0];
+        budget_charge(1)?;
+        // Certificate/key generation is orders of magnitude more
+        // expensive than a node visit; a range over genCA must
+        // not turn into unbounded CPU (RSA keygen especially).
+        if matches!(
+            head,
+            "genCA"
+                | "genCAWithKey"
+                | "genSelfSignedCert"
+                | "genSelfSignedCertWithKey"
+                | "genSignedCert"
+                | "genSignedCertWithKey"
+                | "genPrivateKey"
+        ) {
+            // RSA-4096 key generation takes seconds; allow at
+            // most a handful per chart render.
+            if head == "genPrivateKey" && parts.get(1).map(|p| p.contains("rsa")).unwrap_or(false) {
+                budget_charge(5_000_000)?;
+            } else {
+                budget_charge(100_000)?;
+            }
+        }
+        if head == "tpl" {
+            budget_charge(1_000)?;
+        }
         // include/template hot path: `include "name" .` must not
         // deep-clone the whole root context as an evaluated arg
         // (ingress-nginx does this ~200 times per render).
@@ -31,9 +56,11 @@ impl Renderer {
                     &owned
                 }
             };
-            return Ok(Value::String(
-                self.render_include(&name, inner_ctx, ctx_expr, root)?,
-            ));
+            let rendered = self.render_include(&name, inner_ctx, ctx_expr, root)?;
+            if rendered.len() > MAX_TEMPLATE_STRING {
+                bail!("error: template string too large");
+            }
+            return Ok(Value::String(rendered));
         }
         let args: Vec<Value> = parts[1..]
             .iter()
@@ -66,6 +93,10 @@ impl Renderer {
                 | "slice"
                 | "mustSlice"
                 | "dig"
+                | "quote"
+                | "omit"
+                | "pick"
+                | "keys"
                 | "squote"
                 | "dateInZone"
                 | "htmlDateInZone"
@@ -86,6 +117,86 @@ impl Renderer {
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
+        // A regex pattern is compiled (and cached) per distinct
+        // string; cap its size so a values-supplied pattern cannot
+        // force unbounded compile work. Source text is charged.
+        if head.starts_with("regex") || head.starts_with("mustRegex") {
+            if value_to_string(&arg(0)).len() > 8192 {
+                bail!("error: regex pattern too large");
+            }
+            budget_charge((value_to_string(&last).len() / 64) as u64)?;
+        }
+        // Transforming an already-huge string allocates a second
+        // copy before the result size check can reject it.
+        if matches!(
+            head,
+            "upper"
+                | "lower"
+                | "title"
+                | "untitle"
+                | "snakecase"
+                | "camelcase"
+                | "kebabcase"
+                | "swapcase"
+                | "nospace"
+                | "quote"
+                | "squote"
+                | "b64enc"
+                | "b32enc"
+                | "sha1sum"
+                | "sha256sum"
+                | "sha512sum"
+                | "md5sum"
+                | "adler32sum"
+                | "wrap"
+                | "wrapWith"
+                | "shuffle"
+                | "split"
+                | "splitn"
+                | "splitList"
+        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
+        // Serializing / concatenating a huge value allocates the
+        // full output before the result check can reject it.
+        if matches!(
+            head,
+            "toYaml"
+                | "mustToYaml"
+                | "toJson"
+                | "mustToJson"
+                | "toPrettyJson"
+                | "mustToPrettyJson"
+                | "toRawJson"
+                | "mustToRawJson"
+                | "toToml"
+        ) {
+            check_value_size(&last)?;
+        }
+        if matches!(
+            head,
+            "fromYaml"
+                | "mustFromYaml"
+                | "fromYamlArray"
+                | "mustFromYamlArray"
+                | "fromJson"
+                | "mustFromJson"
+                | "fromJsonArray"
+                | "mustFromJsonArray"
+        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
+        if matches!(head, "print" | "println" | "cat" | "squote")
+            && eff_args
+                .iter()
+                .map(|a| a.as_str().map(|s| s.len()).unwrap_or(0))
+                .sum::<usize>()
+                > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
         let call = CallArgs {
             head,
             parts: &parts,
@@ -128,6 +239,34 @@ impl Renderer {
                 _ => bail!("error: function \"{head}\" not defined"),
             },
         };
+        // Bound constructed values (dict/list doubling, deep
+        // self-referential dicts, oversized strings). Pass-through
+        // accessors and plain lookups return sub-values of an
+        // already-bounded source; wrapping one in a new dict/list
+        // (or transforming it) is checked then.
+        if let Ok(value) = &result {
+            let passthrough = head.starts_with('.') && !head.starts_with(".Files.")
+                || head.starts_with('$')
+                || matches!(
+                    head,
+                    "get"
+                        | "index"
+                        | "first"
+                        | "mustFirst"
+                        | "last"
+                        | "mustLast"
+                        | "dig"
+                        | "ternary"
+                        | "coalesce"
+                        | "and"
+                        | "or"
+                        | "default"
+                        | "required"
+                );
+            if !passthrough {
+                check_value_size(value)?;
+            }
+        }
         // sprig set/unset/merge mutate the destination dict in Go.
         // Write the result back to the destination path ($d, $d.sub,
         // ., .Values, $.Values, get/index destinations) and every
@@ -166,7 +305,6 @@ impl Renderer {
         result
     }
 
-    #[allow(unused_variables)]
     pub(crate) fn eval_call_fns1(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
@@ -176,37 +314,22 @@ impl Renderer {
             last,
             piped,
             ctx,
-            root,
+            ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
-            "quote" => Ok(Value::String(format!(
-                "\"{}\"",
-                value_to_string(&last)
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n")
-            ))),
-            "upper" => Ok(Value::String(value_to_string(&last).to_uppercase())),
-            "lower" => Ok(Value::String(value_to_string(&last).to_lowercase())),
-            "trim" => Ok(Value::String(value_to_string(&last).trim().to_string())),
-            "title" => Ok(Value::String(
-                value_to_string(&last)
-                    .split_whitespace()
-                    .map(|word| {
-                        let mut chars = word.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                first.to_uppercase().collect::<String>()
-                                    + &chars.as_str().to_lowercase()
-                            }
-                            None => String::new(),
-                        }
-                    })
+            "quote" => Ok(Value::String(
+                eff_args
+                    .iter()
+                    .map(|a| printf("%q", std::slice::from_ref(a)))
                     .collect::<Vec<_>>()
                     .join(" "),
             )),
+            "upper" => Ok(Value::String(value_to_string(&last).to_uppercase())),
+            "lower" => Ok(Value::String(value_to_string(&last).to_lowercase())),
+            "trim" => Ok(Value::String(value_to_string(&last).trim().to_string())),
+            "title" => Ok(Value::String(title_case(&value_to_string(&last), true))),
             "trunc" => {
                 let n = arg(0).as_i64().unwrap_or(0).clamp(-10000, 10000);
                 let s = value_to_string(&last);
@@ -233,13 +356,35 @@ impl Renderer {
                     .unwrap_or(&value_to_string(&last))
                     .to_string(),
             )),
-            "replace" => Ok(Value::String(
-                value_to_string(&last)
-                    .replace(&value_to_string(&arg(0)), &value_to_string(&arg(1))),
-            )),
+            "replace" => {
+                let source = value_to_string(&last);
+                let old = value_to_string(&arg(0));
+                let new = value_to_string(&arg(1));
+                // Estimate before allocating: replacing a frequent
+                // needle with a long string amplifies compositionally.
+                let matches = if old.is_empty() {
+                    source.len() + 1
+                } else {
+                    source.matches(&old).count()
+                };
+                let estimated = source
+                    .len()
+                    .saturating_add(matches.saturating_mul(new.len()));
+                if estimated > MAX_TEMPLATE_STRING {
+                    bail!("error: template string too large");
+                }
+                Ok(Value::String(source.replace(&old, &new)))
+            }
             "contains" => Ok(Value::Bool(
                 value_to_string(&last).contains(&value_to_string(&arg(0))),
             )),
+            "hasPrefix" => Ok(Value::Bool(
+                value_to_string(&last).starts_with(&value_to_string(&arg(0))),
+            )),
+            "hasSuffix" => Ok(Value::Bool(
+                value_to_string(&last).ends_with(&value_to_string(&arg(0))),
+            )),
+            "hello" => Ok(Value::String("Hello!".into())),
             "default" => Ok(if truthy(&last) { last } else { arg(0) }),
             "required" => {
                 if truthy(&last) {
@@ -263,38 +408,77 @@ impl Renderer {
                     .to_string(),
             )),
             "toJson" | "mustToJson" => Ok(Value::String(last.to_string())),
-            "nindent" => {
+            "nindent" | "indent" => {
                 let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
+                let source = value_to_string(&last);
+                // Pad is added per line; indenting an indented
+                // string repeatedly amplifies past the per-call cap.
+                let lines = source.matches('\n').count() + 1;
+                if source.len().saturating_add(lines.saturating_mul(n)) > MAX_TEMPLATE_STRING {
+                    bail!("error: template string too large");
+                }
                 let pad = " ".repeat(n);
-                Ok(Value::String(format!(
-                    "\n{pad}{}",
-                    value_to_string(&last).replace('\n', &format!("\n{pad}"))
-                )))
-            }
-            "indent" => {
-                let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
-                let pad = " ".repeat(n);
-                Ok(Value::String(format!(
-                    "{pad}{}",
-                    value_to_string(&last).replace('\n', &format!("\n{pad}"))
-                )))
+                let indented = source.replace('\n', &format!("\n{pad}"));
+                Ok(Value::String(if head == "nindent" {
+                    format!("\n{pad}{indented}")
+                } else {
+                    format!("{pad}{indented}")
+                }))
             }
             "b64enc" => Ok(Value::String(b64_encode(value_to_string(&last).as_bytes()))),
             "index" => {
-                let mut cur = arg(0);
-                for key in &args[1..] {
+                // Go builtin: index collection key...; a numeric
+                // index out of range is an error, not element 0
+                // (a negative index used to read as u64 0).
+                let mut cur = if piped.is_some() && args.len() == 1 {
+                    // `list | index 0` is not Go form; the piped
+                    // value is the last key. Keep arg0 as collection.
+                    arg(0)
+                } else {
+                    arg(0)
+                };
+                let keys: Vec<Value> = args[1..]
+                    .iter()
+                    .cloned()
+                    .chain(piped.iter().cloned())
+                    .collect();
+                for key in &keys {
                     cur = match key {
-                        Value::Number(n) => cur
-                            .get(n.as_u64().unwrap_or(0) as usize)
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                        Value::String(s) => cur.get(s).cloned().unwrap_or(Value::Null),
-                        _ => Value::Null,
+                        Value::Number(_) => {
+                            let idx = to_i64_cast(key);
+                            match &cur {
+                                Value::Array(items) => {
+                                    if idx < 0 || idx as usize >= items.len() {
+                                        bail!("error: index out of range: {idx}");
+                                    }
+                                    items[idx as usize].clone()
+                                }
+                                Value::String(text) => {
+                                    let bytes = text.as_bytes();
+                                    if idx < 0 || idx as usize >= bytes.len() {
+                                        bail!("error: index out of range: {idx}");
+                                    }
+                                    json!(bytes[idx as usize])
+                                }
+                                Value::Object(_) => {
+                                    cur.get(idx.to_string()).cloned().unwrap_or(Value::Null)
+                                }
+                                _ => bail!("error: index of non-indexable value"),
+                            }
+                        }
+                        Value::String(k) => match &cur {
+                            Value::Object(_) => cur.get(k).cloned().unwrap_or(Value::Null),
+                            _ => bail!("error: index of non-indexable value"),
+                        },
+                        _ => bail!("error: index key must be a string or integer"),
                     };
                 }
                 Ok(cur)
             }
             "dict" => {
+                if args.len() % 2 != 0 {
+                    bail!("error: dict requires an even number of arguments");
+                }
                 let mut map = serde_json::Map::new();
                 let mut iter = args.iter();
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
@@ -350,7 +534,10 @@ impl Renderer {
                 "slice" => last.is_array(),
                 "string" => last.is_string(),
                 "bool" => last.is_boolean(),
-                "int" | "int64" | "float64" => last.is_number(),
+                "int" | "int64" => {
+                    matches!(&last, Value::Number(n) if !n.is_f64())
+                }
+                "float64" => matches!(&last, Value::Number(n) if n.is_f64()),
                 _ => false,
             })),
             "kindOf" => Ok(Value::String(
@@ -359,7 +546,8 @@ impl Renderer {
                     Value::Array(_) => "slice",
                     Value::String(_) => "string",
                     Value::Bool(_) => "bool",
-                    Value::Number(_) => "float64",
+                    Value::Number(n) if n.is_f64() => "float64",
+                    Value::Number(_) => "int64",
                     Value::Null => "invalid",
                 }
                 .into(),
@@ -373,9 +561,11 @@ impl Renderer {
                 Ok(Value::Bool(dict.get(value_to_string(&key)).is_some()))
             }
             "keys" => Ok(Value::Array(
-                last.as_object()
-                    .map(|o| o.keys().map(|k| Value::String(k.clone())).collect())
-                    .unwrap_or_default(),
+                eff_args
+                    .iter()
+                    .filter_map(|d| d.as_object())
+                    .flat_map(|o| o.keys().map(|k| Value::String(k.clone())))
+                    .collect(),
             )),
             "values" => Ok(Value::Array(
                 last.as_object()
@@ -436,11 +626,7 @@ impl Renderer {
                 } else {
                     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
                 };
-                let mut bytes = vec![0u8; n];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
-                    let _ = file.read_exact(&mut bytes);
-                }
+                let bytes = random_bytes(n)?;
                 Ok(Value::String(
                     bytes
                         .iter()
@@ -449,11 +635,9 @@ impl Renderer {
                 ))
             }
             "uuidv4" => {
-                let mut bytes = [0u8; 16];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
-                    let _ = file.read_exact(&mut bytes);
-                }
+                let mut bytes: [u8; 16] = random_bytes(16)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
                 bytes[6] = (bytes[6] & 0x0f) | 0x40;
                 bytes[8] = (bytes[8] & 0x3f) | 0x80;
                 Ok(Value::String(format!(
@@ -476,33 +660,26 @@ impl Renderer {
                     bytes[15]
                 )))
             }
-            "now" => Ok(Value::String(now_rfc3339())),
+            "now" => Ok(Value::String(crate::util::now_rfc3339())),
             "lookup" => Ok(json!({})), // offline template: Helm returns empty dict
-            "toToml" | "toPrettyJson" | "toRawJson" => Ok(Value::String(last.to_string())),
+            "toPrettyJson" => Ok(Value::String(
+                serde_json::to_string_pretty(&last).unwrap_or_default(),
+            )),
+            "toRawJson" => Ok(Value::String(last.to_string())),
+            "toToml" => Ok(Value::String(to_toml(&last))),
             "fromYaml" | "mustFromYaml" => {
                 Ok(crate::yaml::from_str(&value_to_string(&last)).unwrap_or(json!({})))
             }
             // Piped value is the last argument (#72):
             // `{{ .Values.foo | print | quote }}`.
-            "print" => Ok(Value::String(
-                eff_args
-                    .iter()
-                    .map(value_to_string)
-                    .collect::<Vec<_>>()
-                    .join(""),
-            )),
-            "println" => Ok(Value::String(format!(
-                "{}\n",
-                eff_args
-                    .iter()
-                    .map(value_to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ))),
+            "print" => Ok(Value::String(go_sprint(eff_args, false))),
+            "println" => Ok(Value::String(go_sprint(eff_args, true))),
             "cat" => Ok(Value::String(
                 eff_args
                     .iter()
-                    .map(value_to_string)
+                    .filter(|a| !a.is_null())
+                    .map(|a| value_to_string(a).trim().to_string())
+                    .filter(|a| !a.is_empty())
                     .collect::<Vec<_>>()
                     .join(" "),
             )),
@@ -511,17 +688,14 @@ impl Renderer {
         Ok(Some(result?))
     }
 
-    #[allow(unused_variables)]
     pub(crate) fn eval_call_fns2(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
-            parts,
             args,
             eff_args,
             last,
             piped,
-            ctx,
-            root,
+            ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
@@ -548,6 +722,31 @@ impl Renderer {
                     None => bail!("error: {head} overflow"),
                 }
             }
+            "addf" | "subf" | "mulf" | "divf" => {
+                let operands: Vec<f64> = args.iter().chain(piped.iter()).map(to_f64_cast).collect();
+                let result = match head {
+                    "addf" => operands.iter().sum(),
+                    "subf" => operands
+                        .split_first()
+                        .map(|(first, rest)| first - rest.iter().sum::<f64>())
+                        .unwrap_or(0.0),
+                    "mulf" => operands.iter().product(),
+                    _ => operands
+                        .split_first()
+                        .map(|(first, rest)| rest.iter().fold(*first, |acc, n| acc / n))
+                        .unwrap_or(0.0),
+                };
+                Ok(json!(result))
+            }
+            "max" | "biggest" | "min" => {
+                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
+                let result = if head == "min" {
+                    operands.iter().min().copied()
+                } else {
+                    operands.iter().max().copied()
+                };
+                Ok(json!(result.unwrap_or(0)))
+            }
             "int" | "int64" => Ok(json!(to_i64_cast(&last))),
             "float64" => Ok(json!(to_f64_cast(&last))),
             "toString" => Ok(Value::String(value_to_string(&last))),
@@ -559,22 +758,27 @@ impl Renderer {
                 .find(|a| truthy(a))
                 .cloned()
                 .unwrap_or(Value::Null)),
-            "join" => Ok(Value::String(
-                last.as_array()
-                    .map(|a| {
-                        a.iter()
-                            .map(value_to_string)
-                            .collect::<Vec<_>>()
-                            .join(&value_to_string(&arg(0)))
-                    })
-                    .unwrap_or_default(),
-            )),
-            "splitList" => Ok(Value::Array(
-                value_to_string(&last)
-                    .split(&value_to_string(&arg(0)))
-                    .map(|s| Value::String(s.to_string()))
-                    .collect(),
-            )),
+            "join" => {
+                let separator = value_to_string(&arg(0));
+                let items: Vec<String> = last
+                    .as_array()
+                    .map(|a| a.iter().map(value_to_string).collect())
+                    .unwrap_or_default();
+                let estimated = items
+                    .iter()
+                    .map(|s| s.len())
+                    .sum::<usize>()
+                    .saturating_add(items.len().saturating_mul(separator.len()));
+                if estimated > MAX_TEMPLATE_STRING {
+                    bail!("error: template string too large");
+                }
+                Ok(Value::String(items.join(&separator)))
+            }
+            "splitList" => Ok(Value::Array(split_go(
+                &value_to_string(&arg(0)),
+                &value_to_string(&last),
+                -1,
+            ))),
             "has" | "mustHas" => Ok(Value::Bool(
                 last.as_array()
                     .map(|a| a.contains(&arg(0)))
@@ -589,8 +793,12 @@ impl Renderer {
                 .and_then(|a| a.last().cloned())
                 .unwrap_or(Value::Null)),
             "append" | "mustAppend" | "push" | "mustPush" => {
-                let (list, item) = if piped.is_some() {
+                // Both `append $list $item` (sprig order, item may
+                // be piped) and `$list | append $item`.
+                let (list, item) = if piped.is_some() && last.is_array() {
                     (last.clone(), arg(0))
+                } else if piped.is_some() {
+                    (arg(0), last.clone())
                 } else {
                     (arg(0), arg(1))
                 };
@@ -598,11 +806,15 @@ impl Renderer {
                 out.push(item);
                 Ok(Value::Array(out))
             }
-            "regexMatch" | "mustRegexMatch" => Ok(Value::Bool(
-                crate::util::cached_regex(&re2_to_rust(&value_to_string(&arg(0))))
-                    .map(|r| r.is_match(&value_to_string(&last)))
-                    .unwrap_or(false),
-            )),
+            "regexMatch" | "mustRegexMatch" => {
+                match crate::util::cached_regex(&re2_to_rust(&value_to_string(&arg(0)))) {
+                    Ok(r) => Ok(Value::Bool(r.is_match(&value_to_string(&last)))),
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: invalid regex: {e}")
+                    }
+                    Err(_) => Ok(Value::Bool(false)),
+                }
+            }
             "regexReplaceAll"
             | "mustRegexReplaceAll"
             | "regexReplaceAllLiteral"
@@ -610,8 +822,27 @@ impl Renderer {
                 let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
                 let repl = value_to_string(&eff_args.get(2).cloned().unwrap_or(Value::Null));
+                let regex = match crate::util::cached_regex(&re2_to_rust(&pattern)) {
+                    Ok(r) => Some(r),
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: invalid regex: {e}")
+                    }
+                    Err(_) => None,
+                };
+                // Estimate before allocating: many matches times a
+                // long replacement amplifies like `replace`.
+                if let Some(r) = &regex {
+                    let matches = r.find_iter(&source).count();
+                    let estimated = source
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(matches.saturating_mul(repl.len()));
+                    if estimated > MAX_TEMPLATE_STRING {
+                        bail!("error: template string too large");
+                    }
+                }
                 Ok(Value::String(
-                    crate::util::cached_regex(&pattern)
+                    regex
                         .map(|r| {
                             if head.contains("Literal") {
                                 r.replace_all(&source, regex::NoExpand(repl.as_str()))
@@ -624,24 +855,36 @@ impl Renderer {
                 ))
             }
             "regexQuoteMeta" => Ok(Value::String(regex::escape(&value_to_string(&last)))),
-            "omit" => {
-                let mut out = arg(0);
-                if let Some(obj) = out.as_object_mut() {
-                    for key in &args[1..] {
-                        obj.remove(&value_to_string(key));
+            "omit" | "pick" => {
+                // `omit $dict "a"` and `$dict | omit "a"` (and the
+                // sprig pipeline form where a key is piped in).
+                let (dict, keys): (Value, Vec<Value>) = if piped.is_some() && last.is_object() {
+                    (last.clone(), args.to_vec())
+                } else if piped.is_some() {
+                    let mut keys = args[1..].to_vec();
+                    keys.push(last.clone());
+                    (arg(0), keys)
+                } else {
+                    (arg(0), args[1..].to_vec())
+                };
+                if head == "omit" {
+                    let mut out = dict;
+                    if let Some(obj) = out.as_object_mut() {
+                        for key in &keys {
+                            obj.remove(&value_to_string(key));
+                        }
                     }
-                }
-                Ok(out)
-            }
-            "pick" => {
-                let mut map = serde_json::Map::new();
-                for key in &args[1..] {
-                    let key = value_to_string(key);
-                    if let Some(value) = arg(0).get(&key) {
-                        map.insert(key, value.clone());
+                    Ok(out)
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for key in &keys {
+                        let key = value_to_string(key);
+                        if let Some(value) = dict.get(&key) {
+                            map.insert(key, value.clone());
+                        }
                     }
+                    Ok(Value::Object(map))
                 }
-                Ok(Value::Object(map))
             }
             "pluck" => {
                 let key = value_to_string(&arg(0));
@@ -653,25 +896,43 @@ impl Renderer {
                 ))
             }
             "dig" => {
-                let mut cur = last.clone();
-                let key_count = args.len().saturating_sub(2);
-                for key in &args[..key_count] {
-                    cur = cur
-                        .get(value_to_string(key))
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                // dig key... default dict; the dict is the last
+                // argument, so `$dict | dig "a" "default"` works
+                // (eff_args carries the piped dict last).
+                if eff_args.len() < 3 {
+                    bail!("error: dig requires at least a key, a default, and a dict");
                 }
-                Ok(if cur.is_null() {
-                    args.get(key_count).cloned().unwrap_or(Value::Null)
-                } else {
-                    cur
-                })
+                let (keys, rest) = eff_args.split_at(eff_args.len() - 2);
+                let (default, dict) = (&rest[0], &rest[1]);
+                let mut cur = dict.clone();
+                let mut found = true;
+                for key in keys {
+                    match cur.get(value_to_string(key)) {
+                        Some(value) if !value.is_null() => cur = value.clone(),
+                        _ => {
+                            found = false;
+                            break;
+                        }
+                    }
+                }
+                Ok(if found { cur } else { default.clone() })
             }
             "b64dec" => Ok(Value::String(
                 String::from_utf8_lossy(&b64_decode(&value_to_string(&last))).to_string(),
             )),
             "sha1sum" => Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes()))),
-            "urlquery" => Ok(Value::String(value_to_string(&last))),
+            "urlquery" => Ok(Value::String(
+                value_to_string(&last)
+                    .bytes()
+                    .map(|b| match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                            (b as char).to_string()
+                        }
+                        b' ' => "+".to_string(),
+                        _ => format!("%{b:02X}"),
+                    })
+                    .collect(),
+            )),
             "nospace" => Ok(Value::String(
                 value_to_string(&last).replace(char::is_whitespace, ""),
             )),
@@ -690,73 +951,97 @@ impl Renderer {
                     s
                 }))
             }
+            "abbrevboth" => {
+                // abbrevboth left right string: "123...890".
+                let left = to_i64_cast(&arg(0)).max(0) as usize;
+                let right = to_i64_cast(&arg(1)).max(0) as usize;
+                let text = value_to_string(&last);
+                let chars: Vec<char> = text.chars().collect();
+                Ok(Value::String(
+                    if chars.len() <= right || right <= left + 3 {
+                        text
+                    } else {
+                        let tail = right - left - 3;
+                        format!(
+                            "{}...{}",
+                            chars[..left].iter().collect::<String>(),
+                            chars[chars.len() - tail..].iter().collect::<String>()
+                        )
+                    },
+                ))
+            }
             "split" | "splitn" => {
                 let sep = value_to_string(&arg(0));
                 let text = value_to_string(&last);
-                let parts: Vec<&str> = if head == "splitn" {
-                    let n = arg(1).as_u64().unwrap_or(0) as usize;
-                    if n == 0 {
-                        Vec::new()
-                    } else {
-                        text.splitn(n, &sep).collect()
-                    }
+                let n = if head == "splitn" {
+                    to_i64_cast(&arg(1))
                 } else {
-                    text.split(&sep).collect()
+                    -1
                 };
+                let parts = split_go(&sep, &text, n);
                 let mut map = serde_json::Map::new();
                 for (i, part) in parts.iter().enumerate() {
-                    map.insert(format!("_{i}"), Value::String(part.to_string()));
+                    map.insert(format!("_{i}"), part.clone());
                 }
                 Ok(Value::Object(map))
             }
             "regexSplit" | "mustRegexSplit" => {
                 let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
-                let n = eff_args.get(2).and_then(|v| v.as_i64()).unwrap_or(-1);
-                Ok(Value::Array(
-                    crate::util::cached_regex(&pattern)
-                        .map(|r| {
-                            let parts: Vec<&str> = if n > 0 {
-                                r.splitn(&source, n as usize).collect()
-                            } else {
-                                r.split(&source).collect()
-                            };
-                            parts
-                                .into_iter()
-                                .map(|s| Value::String(s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                ))
+                let n = eff_args.get(2).map(to_i64_cast).unwrap_or(-1);
+                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
+                    Ok(r) => Ok(Value::Array(if n == 0 {
+                        Vec::new()
+                    } else if n > 0 {
+                        r.splitn(&source, n as usize)
+                            .map(|s| Value::String(s.to_string()))
+                            .collect()
+                    } else {
+                        r.split(&source)
+                            .map(|s| Value::String(s.to_string()))
+                            .collect()
+                    })),
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: invalid regex: {e}")
+                    }
+                    Err(_) => Ok(Value::Array(Vec::new())),
+                }
             }
             "regexFind" | "mustRegexFind" => {
                 let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
-                Ok(Value::String(
-                    crate::util::cached_regex(&pattern)
-                        .ok()
-                        .and_then(|r| r.find(&source).map(|m| m.as_str().to_string()))
-                        .unwrap_or_default(),
-                ))
+                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
+                    Ok(r) => Ok(Value::String(
+                        r.find(&source)
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default(),
+                    )),
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: invalid regex: {e}")
+                    }
+                    Err(_) => Ok(Value::String(String::new())),
+                }
             }
             "regexFindAll" | "mustRegexFindAll" => {
                 let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
-                let n = eff_args.get(2).and_then(|v| v.as_i64()).unwrap_or(-1);
-                Ok(Value::Array(
-                    crate::util::cached_regex(&pattern)
-                        .map(|r| {
-                            let mut found: Vec<Value> = r
-                                .find_iter(&source)
-                                .map(|m| Value::String(m.as_str().to_string()))
-                                .collect();
-                            if n >= 0 {
-                                found.truncate(n as usize);
-                            }
-                            found
-                        })
-                        .unwrap_or_default(),
-                ))
+                let n = eff_args.get(2).map(to_i64_cast).unwrap_or(-1);
+                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
+                    Ok(r) => {
+                        let mut found: Vec<Value> = r
+                            .find_iter(&source)
+                            .map(|m| Value::String(m.as_str().to_string()))
+                            .collect();
+                        if n >= 0 {
+                            found.truncate(n as usize);
+                        }
+                        Ok(Value::Array(found))
+                    }
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: invalid regex: {e}")
+                    }
+                    Err(_) => Ok(Value::Array(Vec::new())),
+                }
             }
             "snakecase" => Ok(Value::String(words_of(&value_to_string(&last)).join("_"))),
             "camelcase" => Ok(Value::String(
@@ -787,20 +1072,31 @@ impl Renderer {
                     })
                     .collect(),
             )),
-            "untitle" => Ok(Value::String(value_to_string(&last).to_lowercase())),
-            "repeat" => Ok(Value::String(
-                value_to_string(&last).repeat(arg(0).as_u64().unwrap_or(0).min(1000) as usize),
-            )),
+            "untitle" => Ok(Value::String(title_case(&value_to_string(&last), false))),
+            "repeat" => {
+                let source = value_to_string(&last);
+                let count_i = to_i64_cast(&arg(0));
+                if count_i < 0 {
+                    bail!("error: repeat count must not be negative");
+                }
+                let count = count_i.min(1000) as usize;
+                // Check before allocating: pipelined repeats
+                // multiply (1000 x 1000 x 1000 from one byte).
+                if source.len().saturating_mul(count) > MAX_TEMPLATE_STRING {
+                    bail!("error: template string too large");
+                }
+                Ok(Value::String(source.repeat(count)))
+            }
             "substr" => {
-                let start = arg(0).as_u64().unwrap_or(0) as usize;
-                let end = arg(1).as_u64().unwrap_or(0) as usize;
-                let s = value_to_string(&last);
-                Ok(Value::String(
-                    s.chars()
-                        .skip(start)
-                        .take(end.saturating_sub(start))
-                        .collect(),
-                ))
+                let chars: Vec<char> = value_to_string(&last).chars().collect();
+                let start = to_i64_cast(&arg(0)).clamp(0, chars.len() as i64) as usize;
+                let end_raw = to_i64_cast(&arg(1));
+                let end = if end_raw < 0 {
+                    chars.len()
+                } else {
+                    (end_raw as usize).min(chars.len())
+                };
+                Ok(Value::String(chars[start..end.max(start)].iter().collect()))
             }
             "concat" => {
                 let mut out = Vec::new();

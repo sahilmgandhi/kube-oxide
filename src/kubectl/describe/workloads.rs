@@ -3,8 +3,7 @@
 
 use super::*;
 
-#[allow(unused_variables)]
-pub(crate) fn describe_deployments(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_deployments(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)
@@ -82,9 +81,7 @@ pub(crate) fn describe_deployments(def: &ResourceDef, obj: &Value) -> Vec<String
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_services(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_services(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -148,8 +145,7 @@ pub(crate) fn describe_services(def: &ResourceDef, obj: &Value) -> Vec<String> {
     kv_lines(&pairs, 24)
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_pods(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_pods(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)
@@ -187,9 +183,7 @@ pub(crate) fn describe_pods(def: &ResourceDef, obj: &Value) -> Vec<String> {
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_nodes(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_nodes(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -312,8 +306,7 @@ pub(crate) fn describe_nodes(def: &ResourceDef, obj: &Value) -> Vec<String> {
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_controllers(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_controllers(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)
@@ -358,15 +351,8 @@ pub(crate) fn describe_controllers(def: &ResourceDef, obj: &Value) -> Vec<String
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_jobs(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_jobs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -391,9 +377,7 @@ pub(crate) fn describe_jobs(def: &ResourceDef, obj: &Value) -> Vec<String> {
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_cronjobs(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_cronjobs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -422,9 +406,7 @@ pub(crate) fn describe_cronjobs(def: &ResourceDef, obj: &Value) -> Vec<String> {
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_ingresses(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_ingresses(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())

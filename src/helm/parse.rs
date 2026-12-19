@@ -35,10 +35,22 @@ pub(crate) fn find_action_end(text: &str) -> Option<usize> {
     let mut i = 0;
     let mut in_string = false;
     let mut in_raw = false;
+    let mut in_char = false;
     while i + 1 < bytes.len() {
         match bytes[i] {
-            b'`' if !in_string => in_raw = !in_raw,
-            b'"' if !in_raw => {
+            b'`' if !in_string && !in_char => in_raw = !in_raw,
+            b'\'' if !in_string && !in_raw => {
+                let mut backslashes = 0;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    in_char = !in_char;
+                }
+            }
+            b'"' if !in_raw && !in_char => {
                 let mut backslashes = 0;
                 let mut j = i;
                 while j > 0 && bytes[j - 1] == b'\\' {
@@ -49,7 +61,7 @@ pub(crate) fn find_action_end(text: &str) -> Option<usize> {
                     in_string = !in_string;
                 }
             }
-            b'}' if !in_string && !in_raw && bytes[i + 1] == b'}' => return Some(i),
+            b'}' if !in_string && !in_raw && !in_char && bytes[i + 1] == b'}' => return Some(i),
             _ => {}
         }
         i += 1;
@@ -66,8 +78,12 @@ pub(crate) fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
             out.push((false, rest[..start].to_string(), false, false));
         }
         let after = &rest[start + 2..];
-        let trim_left = after.starts_with('-');
-        let after = after.strip_prefix('-').unwrap_or(after);
+        // A trim marker is "- " (dash + whitespace): {{-3}} is
+        // the number -3, not a trimmed 3.
+        let trim_left = after.len() > 1
+            && after.starts_with('-')
+            && after[1..].starts_with([' ', '\t', '\r', '\n']);
+        let after = if trim_left { &after[1..] } else { after };
         // Comment action: {{/* ... */}}, {{- /* ... {{- if }} ... */ -}}.
         // The body may contain whole actions (bitnami helpers document
         // usage inside comments), so it ends at the first `*/`
@@ -97,7 +113,10 @@ pub(crate) fn tokenize(template: &str) -> Vec<(bool, String, bool, bool)> {
             return out;
         };
         let mut action = &after[..end];
-        let trim_right = action.ends_with('-');
+        // Likewise " -}}" needs whitespace before the dash.
+        let trim_right = action.len() > 1
+            && action.ends_with('-')
+            && action[..action.len() - 1].ends_with([' ', '\t', '\r', '\n']);
         if trim_right {
             action = &action[..action.len() - 1];
         }
@@ -140,6 +159,13 @@ fn parse_else_depth(
     terminator: Option<String>,
     depth: usize,
 ) -> Vec<Node> {
+    // An else-if chain recurses here once per branch (and again
+    // in the renderer); cap it like block nesting.
+    if depth > 100 {
+        return vec![Node::Action(
+            "fail \"template nesting too deep\"".to_string(),
+        )];
+    }
     let Some(term) = terminator.as_deref() else {
         return Vec::new();
     };
@@ -244,7 +270,14 @@ fn parse_nodes_depth(
                 .first()
                 .map(|part| part.trim_matches('"').to_string())
                 .unwrap_or_default();
-            let pipeline = parts.get(1).copied().unwrap_or(".");
+            // The pipeline is everything after the name, not
+            // just its first atom: {{block "x" dict "a" 1}}.
+            let pipeline_owned = if parts.len() > 1 {
+                parts[1..].join(" ")
+            } else {
+                ".".to_string()
+            };
+            let pipeline = pipeline_owned.as_str();
             *pos += 1;
             let (body, terminator) = parse_nodes_depth(tokens, pos, depth + 1);
             if terminator.is_none() {
@@ -257,7 +290,7 @@ fn parse_nodes_depth(
                 name: name.clone(),
                 body,
             });
-            nodes.push(Node::Action(format!("include \"{name}\" {pipeline}")));
+            nodes.push(Node::Action(format!("include \"{name}\" ({pipeline})")));
         } else if let Some(rest) = keyword_split(content, "template") {
             // Normalize {{template"name" .}} for split_args.
             nodes.push(Node::Action(format!("template {rest}")));

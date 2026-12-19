@@ -128,15 +128,58 @@ pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
 }
 
 pub(crate) fn parse_set_value(raw: &str) -> Value {
+    parse_set_value_depth(raw, 0)
+}
+
+fn parse_set_value_depth(raw: &str, depth: usize) -> Value {
+    // `--set a={{{{{...}}}}}` recurses once per brace level;
+    // cap the nesting instead of overflowing the stack.
+    if depth > 128 {
+        return Value::String(raw.into());
+    }
     if raw.starts_with('{') && raw.ends_with('}') && raw.len() >= 2 {
         return Value::Array(
             split_set_pairs(&raw[1..raw.len() - 1])
                 .iter()
-                .map(|item| parse_set_value(item))
+                .map(|item| parse_set_value_depth(item, depth + 1))
                 .collect(),
         );
     }
     crate::yaml::from_str(raw).unwrap_or(Value::String(raw.into()))
+}
+
+/// Read a user-named values file with a size cap. The path is
+/// user-chosen (symlinks and /dev/stdin are legitimate), but an
+/// unbounded read of a huge file is not.
+fn read_user_text_capped(file: &str) -> Result<String> {
+    use std::io::Read;
+    const MAX: u64 = 64 * 1024 * 1024;
+    let handle =
+        std::fs::File::open(file).map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+    let mut bytes = Vec::new();
+    handle
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+    if bytes.len() as u64 > MAX {
+        bail!("Error: {file}: file too large");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Error: {file}: not valid UTF-8"))
+}
+
+/// Parse a user values file. Parser errors embed source
+/// snippets — values files routinely hold secrets, and errors
+/// land in terminal scrollback and CI logs — so the error is
+/// generic. A non-map document is rejected rather than silently
+/// replacing the whole values tree.
+pub(crate) fn parse_values_overlay(file: &str, text: &str) -> Result<Value> {
+    let overlay: Value = crate::yaml::from_str(text)
+        .map_err(|_| anyhow::anyhow!("Error: parsing {file}: invalid YAML"))?;
+    match overlay {
+        Value::Null => Ok(json!({})),
+        Value::Object(_) => Ok(overlay),
+        _ => bail!("Error: parsing {file}: values must be a map"),
+    }
 }
 
 pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
@@ -155,12 +198,9 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
         chart.values.clone()
     };
     for file in files {
-        let text = std::fs::read_to_string(&file)
-            .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
-        let overlay: Value = crate::yaml::from_str(&text)?;
-        if !overlay.is_null() {
-            values = crate::helm::merge_values(&values, &overlay);
-        }
+        let text = read_user_text_capped(&file)?;
+        let overlay = parse_values_overlay(&file, &text)?;
+        values = crate::helm::merge_values(&values, &overlay);
     }
     for pair in &chart.set {
         for item in split_set_pairs(pair) {
@@ -180,7 +220,7 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
         for item in split_set_pairs(pair) {
             if let Some((key, value)) = item.split_once('=') {
                 let parsed: Value = serde_json::from_str(value)
-                    .map_err(|e| anyhow::anyhow!("Error: --set-json {key}: {e}"))?;
+                    .map_err(|_| anyhow::anyhow!("Error: --set-json: invalid JSON value"))?;
                 crate::helm::set_value_parsed(&mut values, key, parsed);
             }
         }
@@ -188,8 +228,7 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
     for pair in &chart.set_file {
         for item in split_set_pairs(pair) {
             if let Some((key, file)) = item.split_once('=') {
-                let content = std::fs::read_to_string(file)
-                    .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+                let content = read_user_text_capped(file)?;
                 crate::helm::set_value_parsed(&mut values, key, Value::String(content));
             }
         }
@@ -243,4 +282,38 @@ pub(crate) fn helm_values_with_base(
         }
     }
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_overlay_errors_do_not_leak_secrets() {
+        let err = parse_values_overlay("values.yaml", "password: hunter2secret\nbad: [unclosed\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("hunter2secret"), "{err}");
+        assert!(parse_values_overlay("values.yaml", "- justalist\n").is_err());
+        assert_eq!(
+            parse_values_overlay("values.yaml", "a: 1\n").unwrap(),
+            json!({"a": 1})
+        );
+        assert_eq!(parse_values_overlay("values.yaml", "").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn parse_set_value_depth_is_capped() {
+        let raw = format!("{}x{}", "{".repeat(500), "}".repeat(500));
+        let value = parse_set_value(&raw);
+        // Iterative depth count: must stay shallow.
+        let mut depth = 0;
+        let mut cur = &value;
+        while let Some(first) = cur.as_array().and_then(|a| a.first()) {
+            depth += 1;
+            cur = first;
+        }
+        assert!(depth <= 130, "{depth}");
+        assert_eq!(parse_set_value("{a,b}"), json!(["a", "b"]));
+    }
 }

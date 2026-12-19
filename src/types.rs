@@ -81,7 +81,25 @@ fn de_opt_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Value::deserialize(d)?.as_bool())
+    // Coerce YAML-1.1 / quoted spellings: config parsing uses
+    // strict booleans (so `shortCut: y` stays a string), which
+    // leaves `readOnly: yes` / `confirm: "true"` as strings.
+    // Reading those as absent silently disabled read-only mode
+    // and plugin confirmation. Unknown values stay absent.
+    Ok(match Value::deserialize(d)? {
+        Value::Bool(b) => Some(b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => match n.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 fn de_bool_default<'de, D>(d: D) -> Result<bool, D::Error>
@@ -95,14 +113,22 @@ fn de_opt_f64<'de, D>(d: D) -> Result<Option<f64>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Value::deserialize(d)?.as_f64())
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 fn de_opt_u64<'de, D>(d: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Value::deserialize(d)?.as_u64())
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 fn de_string_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>
@@ -125,6 +151,10 @@ where
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect(),
         ),
+        // A bare string is a one-element list. Reading it as
+        // absent widened plugin `scopes: pods` to all scopes
+        // (empty list means unrestricted) and dropped args.
+        Value::String(s) if !s.is_empty() => Some(vec![s]),
         _ => None,
     })
 }

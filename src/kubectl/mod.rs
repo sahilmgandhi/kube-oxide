@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! kubectl port: `kubectl-oxide` binary and `ko kubectl`.
 //!
-//! Parity tracked in KUBECTL_PARITY.md; differential-tested against
-//! real kubectl on the envtest cluster. Shares the resource registry
+//! Differential-tested against real kubectl on the envtest cluster. Shares the resource registry
 //! and dynamic client with the TUI.
 
 pub(crate) use anyhow::{Result, bail};
@@ -45,12 +44,13 @@ pub(crate) use tools::*;
 pub(crate) use write::*;
 
 // Crate-internal API preserved from the monolithic module (#90).
+pub(crate) use crate::util::{base64_encode, sha256_hex};
 pub(crate) use describe::{describe_kubectl, three_way_patch};
 pub(crate) use get::parse_type_names;
 pub(crate) use helpers::{jsonpath, selector_matches};
 pub(crate) use kustomize::go_template;
 pub(crate) use opts::{GlobalOpts, parse_args_for};
-pub(crate) use write::{base64_encode, chrono_now, flag_value, positionals};
+pub(crate) use write::{flag_value, positionals};
 
 #[cfg(unix)]
 unsafe fn libc_signal_pipe() {
@@ -93,7 +93,6 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
                 "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
             );
             println!("Run `{prog} help <command>` for command usage.");
-            println!("Parity and gaps: KUBECTL_PARITY.md");
             return true;
         }
         [cmd] => match cmd.as_str() {
@@ -347,62 +346,7 @@ pub async fn run(args: Vec<String>) -> i32 {
                 2
             };
         }
-        const KNOWN: &[&str] = &[
-            "get",
-            "describe",
-            "create",
-            "apply",
-            "delete",
-            "edit",
-            "patch",
-            "replace",
-            "scale",
-            "rollout",
-            "set",
-            "expose",
-            "run",
-            "autoscale",
-            "wait",
-            "diff",
-            "label",
-            "annotate",
-            "logs",
-            "exec",
-            "attach",
-            "port-forward",
-            "cp",
-            "stern",
-            "tree",
-            "capacity",
-            "ctx",
-            "ns",
-            "popeye",
-            "conform",
-            "validate",
-            "kubecm",
-            "debug",
-            "proxy",
-            "top",
-            "events",
-            "explain",
-            "api-resources",
-            "api-versions",
-            "cluster-info",
-            "version",
-            "auth",
-            "cordon",
-            "uncordon",
-            "drain",
-            "taint",
-            "certificate",
-            "config",
-            "completion",
-            "kustomize",
-            "helm",
-            "krew",
-            "plugin",
-        ];
-        if help_flag && (args[0].starts_with('-') || KNOWN.contains(&args[0].as_str())) {
+        if help_flag && (args[0].starts_with('-') || KNOWN_COMMANDS.contains(&args[0].as_str())) {
             let mut topic: Vec<String> = Vec::new();
             for arg in &args {
                 if arg.starts_with('-') {
@@ -647,9 +591,7 @@ pub async fn run(args: Vec<String>) -> i32 {
                     }
                 }
                 let _ = result;
-                Err(anyhow::anyhow!(
-                    "error: unknown command \"{other}\" (see KUBECTL_PARITY.md for what's implemented)"
-                ))
+                Err(anyhow::anyhow!("error: unknown command \"{other}\""))
             }
         }
     };

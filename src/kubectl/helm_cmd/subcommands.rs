@@ -3,10 +3,9 @@
 
 use super::*;
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_uninstall(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
@@ -83,11 +82,10 @@ pub(crate) async fn helm_cmd_uninstall(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_list(
     opts: &GlobalOpts,
-    sub: &str,
-    args: &[String],
+    _sub: &str,
+    _args: &[String],
     namespace: &str,
 ) -> Result<()> {
     let namespace = namespace.to_string();
@@ -163,10 +161,9 @@ pub(crate) async fn helm_cmd_list(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_history(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
@@ -208,10 +205,9 @@ pub(crate) async fn helm_cmd_history(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_status(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
@@ -233,10 +229,9 @@ pub(crate) async fn helm_cmd_status(
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_get(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
@@ -267,7 +262,10 @@ pub(crate) async fn helm_cmd_get(
         "notes" => print!("{}", release.notes.as_deref().unwrap_or("")),
         "hooks" => {
             for hook in release.hooks() {
-                println!("---\n# Source: {}", hook.path.as_deref().unwrap_or(""));
+                println!(
+                    "---\n# Source: {}",
+                    clean_control(hook.path.as_deref().unwrap_or(""))
+                );
                 print!("{}", hook.manifest.as_deref().unwrap_or(""));
             }
         }
@@ -292,17 +290,84 @@ pub(crate) async fn helm_cmd_get(
     Ok(())
 }
 
-#[allow(unused_variables)]
+/// Append a chart directory to a tar archive without following
+/// symlinks. `tar::Builder::append_dir_all` follows symlinks by
+/// default: a chart containing `linked.txt -> ~/.ssh/id_rsa` (or
+/// a symlinked directory, or a symlink cycle) would package the
+/// target's contents (or loop until the disk fills), and `.git/`
+/// would be included wholesale. Skip symlinks, special files,
+/// and `.git` at any depth; cap entry count and total size; and
+/// never include the archive being written when the destination
+/// is inside the chart.
+pub(crate) fn append_chart_dir<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    chart_name: &str,
+    src: &std::path::Path,
+    exclude: Option<&std::path::Path>,
+) -> Result<()> {
+    let exclude = exclude.and_then(|p| std::fs::canonicalize(p).ok());
+    let mut entries = 0usize;
+    let mut total = 0u64;
+    // (directory to walk, archive-relative prefix)
+    let mut stack: Vec<(std::path::PathBuf, String)> =
+        vec![(src.to_path_buf(), chart_name.to_string())];
+    tar.append_dir(chart_name, src)?;
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut children: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            entries += 1;
+            if entries > 100_000 {
+                bail!("error: chart has too many files to package");
+            }
+            let path = entry.path();
+            let archive_path = format!("{prefix}/{}", name.to_string_lossy());
+            if file_type.is_dir() {
+                tar.append_dir(&archive_path, &path)?;
+                stack.push((path, archive_path));
+            } else if file_type.is_file() {
+                if let Some(exclude) = &exclude
+                    && std::fs::canonicalize(&path).ok().as_ref() == Some(exclude)
+                {
+                    continue;
+                }
+                let mut file = std::fs::File::open(&path)?;
+                total = total.saturating_add(file.metadata().map(|m| m.len()).unwrap_or(0));
+                if total > 512 * 1024 * 1024 {
+                    bail!("error: chart too large to package");
+                }
+                tar.append_file(&archive_path, &mut file)?;
+            }
+            // Special files (FIFO/device/socket) are skipped:
+            // opening one could block or read unboundedly.
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn helm_cmd_package(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
-    namespace: &str,
+    _namespace: &str,
 ) -> Result<()> {
-    let namespace = namespace.to_string();
     let chart_path = args.first().cloned().unwrap_or_default();
     let chart = helm_load_chart_ref(&chart_path, opts).await?;
-    if !valid_name(&chart.name) || chart.version.contains('/') || chart.version.contains("..") {
+    if !valid_name(&chart.name)
+        || chart.version.is_empty()
+        || chart.version.contains(['/', '\\'])
+        || chart.version.contains("..")
+    {
         bail!("error: invalid chart name or version");
     }
     let filename = format!("{}-{}.tgz", chart.name, chart.version);
@@ -313,58 +378,70 @@ pub(crate) async fn helm_cmd_package(
         }
         None => filename,
     };
-    let file = std::fs::File::create(&out)?;
+    let file = crate::fsutil::create_file_no_follow(std::path::Path::new(&out))?;
     let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
-    tar.append_dir_all(&chart.name, &chart_path)?;
+    append_chart_dir(
+        &mut tar,
+        &chart.name,
+        std::path::Path::new(&chart_path),
+        Some(std::path::Path::new(&out)),
+    )?;
     tar.finish()?;
     println!("Successfully packaged chart and saved it to: {out}");
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_create(
-    opts: &GlobalOpts,
-    sub: &str,
+    _opts: &GlobalOpts,
+    _sub: &str,
     args: &[String],
-    namespace: &str,
+    _namespace: &str,
 ) -> Result<()> {
-    let namespace = namespace.to_string();
     let name = args.first().cloned().unwrap_or_default();
     if !valid_name(&name) {
         bail!("error: helm create NAME");
     }
-    let dir = std::path::Path::new(&name);
-    std::fs::create_dir_all(dir.join("templates/tests"))?;
-    std::fs::create_dir_all(dir.join("charts"))?;
-    std::fs::write(
-        dir.join("Chart.yaml"),
+    // A pre-planted symlink at ./<name> (or a symlinked file
+    // inside an existing directory) must not redirect these
+    // writes outside the new chart directory.
+    let base = std::path::Path::new(".");
+    crate::fsutil::ensure_contained_dir(base, &format!("{name}/templates/tests"))?;
+    crate::fsutil::ensure_contained_dir(base, &format!("{name}/charts"))?;
+    crate::fsutil::write_contained(
+        base,
+        &format!("{name}/Chart.yaml"),
         format!(
             "apiVersion: v2\nname: {name}\ndescription: A Helm chart for Kubernetes\ntype: application\nversion: 0.1.0\nappVersion: \"1.16.0\"\n"
-        ),
+        )
+        .as_bytes(),
     )?;
-    std::fs::write(dir.join("values.yaml"), "replicaCount: 1\n")?;
-    std::fs::write(
-        dir.join("templates/configmap.yaml"),
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-config\ndata:\n  replicaCount: {{ .Values.replicaCount | quote }}\n",
+    crate::fsutil::write_contained(base, &format!("{name}/values.yaml"), b"replicaCount: 1\n")?;
+    crate::fsutil::write_contained(
+        base,
+        &format!("{name}/templates/configmap.yaml"),
+        b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-config\ndata:\n  replicaCount: {{ .Values.replicaCount | quote }}\n",
     )?;
-    std::fs::write(
-        dir.join("templates/NOTES.txt"),
-        "Thank you for installing {{ .Chart.Name }}.\n",
+    crate::fsutil::write_contained(
+        base,
+        &format!("{name}/templates/NOTES.txt"),
+        b"Thank you for installing {{ .Chart.Name }}.\n",
     )?;
-    std::fs::write(dir.join(".helmignore"), ".DS_Store\n.git/\n*.swp\n")?;
+    crate::fsutil::write_contained(
+        base,
+        &format!("{name}/.helmignore"),
+        b".DS_Store\n.git/\n*.swp\n",
+    )?;
     println!("Creating {name}");
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_pull(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
-    namespace: &str,
+    _namespace: &str,
 ) -> Result<()> {
-    let namespace = namespace.to_string();
     let chart_ref = args.first().cloned().unwrap_or_default();
     let chart = helm_load_chart_ref(&chart_ref, opts).await?;
     let dest = opts
@@ -383,42 +460,55 @@ pub(crate) async fn helm_cmd_pull(
     }
     std::fs::create_dir_all(&dest)?;
     if opts.typed.helm().untar() {
-        let out = crate::fsutil::join_contained(std::path::Path::new(&dest), &chart.name)?;
-        std::fs::create_dir_all(out.join("templates"))?;
-        std::fs::write(out.join("Chart.yaml"), &chart.chart_yaml)?;
-        std::fs::write(
-            out.join("values.yaml"),
-            crate::yaml::to_string(&chart.values).unwrap_or_default(),
+        // Template paths and the chart name are chart-controlled,
+        // and the destination may contain pre-planted symlinks:
+        // write contained, refusing symlinked components.
+        let dest_path = std::path::Path::new(&dest);
+        crate::fsutil::ensure_contained_dir(dest_path, &format!("{}/templates", chart.name))?;
+        crate::fsutil::write_contained(
+            dest_path,
+            &format!("{}/Chart.yaml", chart.name),
+            chart.chart_yaml.as_bytes(),
+        )?;
+        crate::fsutil::write_contained(
+            dest_path,
+            &format!("{}/values.yaml", chart.name),
+            crate::yaml::to_string(&chart.values)
+                .unwrap_or_default()
+                .as_bytes(),
         )?;
         for (path, content) in &chart.templates {
-            let target = crate::fsutil::join_contained(&out, path)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(target, content)?;
+            crate::fsutil::write_contained(
+                dest_path,
+                &format!("{}/{path}", chart.name),
+                content.as_bytes(),
+            )?;
         }
         println!("Untarred chart to {dest}");
     } else {
         let filename = format!("{}-{}.tgz", chart.name, chart.version);
         let out = format!("{}/{filename}", dest.trim_end_matches('/'));
-        let file = std::fs::File::create(&out)?;
+        let file = crate::fsutil::create_file_no_follow(std::path::Path::new(&out))?;
         let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut tar = tar::Builder::new(gz);
-        tar.append_dir_all(&chart.name, &chart.dir)?;
+        append_chart_dir(
+            &mut tar,
+            &chart.name,
+            &chart.dir,
+            Some(std::path::Path::new(&out)),
+        )?;
         tar.finish()?;
         println!("Downloaded chart to {out}");
     }
     Ok(())
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_dependency(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
-    namespace: &str,
+    _namespace: &str,
 ) -> Result<()> {
-    let namespace = namespace.to_string();
     let action = args.first().map(|s| s.as_str()).unwrap_or("list");
     let chart_path = args.get(1).cloned().unwrap_or_else(|| ".".into());
     let chart = helm_load_chart_ref(&chart_path, opts).await?;
@@ -429,7 +519,12 @@ pub(crate) async fn helm_cmd_dependency(
                 .iter()
                 .map(|dep| {
                     let name = dep.name.as_deref().unwrap_or("");
-                    let present = chart.dir.join("charts").join(name).exists();
+                    // Dependency names come from Chart.yaml; a
+                    // name like ../../etc must not turn this into
+                    // an existence check outside charts/.
+                    let present = crate::fsutil::join_contained(&chart.dir.join("charts"), name)
+                        .map(|p| p.exists())
+                        .unwrap_or(false);
                     vec![
                         name.into(),
                         dep.version.clone().unwrap_or_default(),
@@ -458,7 +553,10 @@ pub(crate) async fn helm_cmd_dependency(
             let mut missing = Vec::new();
             for dep in &deps {
                 let name = dep.name.as_deref().unwrap_or("");
-                if !chart.dir.join("charts").join(name).exists() {
+                let present = crate::fsutil::join_contained(&chart.dir.join("charts"), name)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+                if !present {
                     missing.push(name.to_string());
                 }
             }
@@ -476,10 +574,9 @@ pub(crate) async fn helm_cmd_dependency(
     }
 }
 
-#[allow(unused_variables)]
 pub(crate) async fn helm_cmd_test(
     opts: &GlobalOpts,
-    sub: &str,
+    _sub: &str,
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
@@ -515,4 +612,48 @@ pub(crate) async fn helm_cmd_test(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn append_chart_dir_skips_symlinks_and_git() {
+        let root = crate::fsutil::private_temp_dir("kube-oxide-pkg").unwrap();
+        let chart = root.path().join("chart");
+        std::fs::create_dir_all(chart.join("templates")).unwrap();
+        std::fs::create_dir_all(chart.join(".git")).unwrap();
+        std::fs::write(chart.join("Chart.yaml"), "name: chart\n").unwrap();
+        std::fs::write(chart.join("templates/cm.yaml"), "kind: ConfigMap\n").unwrap();
+        std::fs::write(chart.join(".git/config"), "GITSECRET\n").unwrap();
+        let outside = root.path().join("secret.txt");
+        std::fs::write(&outside, "SECRET-OUTSIDE\n").unwrap();
+        std::os::unix::fs::symlink(&outside, chart.join("linked.txt")).unwrap();
+        std::os::unix::fs::symlink(root.path(), chart.join("loop")).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut tar = tar::Builder::new(&mut bytes);
+            append_chart_dir(&mut tar, "chart", &chart, None).unwrap();
+            tar.finish().unwrap();
+        }
+        let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+        let mut names = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            names.push(entry.path().unwrap().to_string_lossy().to_string());
+            let mut content = String::new();
+            use std::io::Read;
+            entry.read_to_string(&mut content).unwrap();
+            assert!(!content.contains("SECRET"), "{names:?}");
+        }
+        assert!(names.iter().any(|n| n == "chart/Chart.yaml"), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.contains(".git") && !n.contains("linked")),
+            "{names:?}"
+        );
+    }
 }

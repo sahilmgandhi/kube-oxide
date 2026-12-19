@@ -4,17 +4,14 @@
 use super::*;
 
 impl Renderer {
-    #[allow(unused_variables)]
     pub(crate) fn eval_call_fns3(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
-            parts,
             args,
             eff_args,
             last,
             piped,
-            ctx,
-            root,
+            ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
@@ -27,17 +24,29 @@ impl Renderer {
                 items.sort();
                 Ok(Value::Array(items.into_iter().map(Value::String).collect()))
             }
-            "without" | "mustWithout" => Ok(Value::Array(
-                arg(0)
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter(|v| !args[1..].contains(v))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            )),
+            "without" | "mustWithout" => {
+                // `without $list 1 2`, `$list | without 1`, and
+                // the sprig pipeline form `1 | without $list`.
+                let (list, omit): (Value, Vec<Value>) = if piped.is_some() && last.is_array() {
+                    (last.clone(), args.to_vec())
+                } else if piped.is_some() {
+                    let mut omit = args[1..].to_vec();
+                    omit.push(last.clone());
+                    (arg(0), omit)
+                } else {
+                    (arg(0), args[1..].to_vec())
+                };
+                Ok(Value::Array(
+                    list.as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter(|v| !omit.iter().any(|o| values_equal(v, o)))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                ))
+            }
             "rest" | "mustRest" => Ok(Value::Array(
                 last.as_array()
                     .map(|a| a.iter().skip(1).cloned().collect())
@@ -53,12 +62,25 @@ impl Renderer {
                     .map(|a| a.iter().rev().cloned().collect())
                     .unwrap_or_default(),
             )),
-            "mustToPrettyJson" | "mustToRawJson" => Ok(Value::String(last.to_string())),
-            "fromJson" | "mustFromJson" => {
-                Ok(serde_json::from_str(&value_to_string(&last)).unwrap_or(json!({})))
-            }
+            "mustToPrettyJson" => Ok(Value::String(
+                serde_json::to_string_pretty(&last).unwrap_or_default(),
+            )),
+            "mustToRawJson" => Ok(Value::String(last.to_string())),
+            "fromJson" | "mustFromJson" => match serde_json::from_str(&value_to_string(&last)) {
+                Ok(value) => Ok(value),
+                Err(e) if head.starts_with("must") => {
+                    bail!("error: mustFromJson: {e}")
+                }
+                Err(_) => Ok(json!({})),
+            },
             "fromYamlArray" | "mustFromYamlArray" => {
-                Ok(crate::yaml::from_str(&value_to_string(&last)).unwrap_or(json!([])))
+                match crate::yaml::from_str(&value_to_string(&last)) {
+                    Ok(value) => Ok(value),
+                    Err(e) if head.starts_with("must") => {
+                        bail!("error: mustFromYamlArray: {e}")
+                    }
+                    Err(_) => Ok(json!([])),
+                }
             }
             "typeIs" | "typeIsLike" => Ok(Value::Bool({
                 let want = value_to_string(&arg(0));
@@ -91,8 +113,10 @@ impl Renderer {
                 .into(),
             )),
             "prepend" | "mustPrepend" => {
-                let (list, item) = if piped.is_some() {
+                let (list, item) = if piped.is_some() && last.is_array() {
                     (last.clone(), arg(0))
+                } else if piped.is_some() {
+                    (arg(0), last.clone())
                 } else {
                     (arg(0), arg(1))
                 };
@@ -101,13 +125,28 @@ impl Renderer {
                 Ok(Value::Array(out))
             }
             "slice" | "mustSlice" => {
-                let list = eff_args.first().cloned().unwrap_or(Value::Null);
+                // `slice $list 1 3` and `$list | slice 1 3`.
+                let (list, indices): (Value, Vec<Value>) =
+                    if eff_args.first().is_some_and(Value::is_array) {
+                        (eff_args[0].clone(), eff_args[1..].to_vec())
+                    } else if eff_args.last().is_some_and(Value::is_array) {
+                        (
+                            eff_args[eff_args.len() - 1].clone(),
+                            eff_args[..eff_args.len() - 1].to_vec(),
+                        )
+                    } else {
+                        (Value::Null, Vec::new())
+                    };
                 let items = list.as_array().cloned().unwrap_or_default();
-                let start = eff_args.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let end = eff_args
-                    .get(2)
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize)
+                let start = indices
+                    .first()
+                    .map(to_i64_cast)
+                    .unwrap_or(0)
+                    .clamp(0, items.len() as i64) as usize;
+                let end = indices
+                    .get(1)
+                    .map(to_i64_cast)
+                    .map(|e| e.clamp(0, items.len() as i64) as usize)
                     .unwrap_or(items.len());
                 Ok(Value::Array(
                     items
@@ -178,13 +217,25 @@ impl Renderer {
             }
             "wrapWith" => {
                 let width = (arg(0).as_u64().unwrap_or(80) as usize).max(1);
-                let wrapped = value_to_string(&last)
+                let source = value_to_string(&last);
+                let separator = value_to_string(&arg(1));
+                // Separator is inserted per chunk: a long
+                // separator with width 1 amplifies hugely.
+                let chunks = source.len().div_ceil(width);
+                if source
+                    .len()
+                    .saturating_add(chunks.saturating_mul(separator.len()))
+                    > MAX_TEMPLATE_STRING
+                {
+                    bail!("error: template string too large");
+                }
+                let wrapped = source
                     .chars()
                     .collect::<Vec<_>>()
                     .chunks(width)
                     .map(|c| c.iter().collect::<String>())
                     .collect::<Vec<_>>()
-                    .join(&value_to_string(&arg(1)));
+                    .join(&separator);
                 Ok(Value::String(wrapped))
             }
             "shuffle" => {
@@ -213,7 +264,7 @@ impl Renderer {
             "floor" => Ok(json!(last.as_f64().unwrap_or(0.0).floor())),
             "ceil" => Ok(json!(last.as_f64().unwrap_or(0.0).ceil())),
             "round" => {
-                let places = arg(0).as_i64().unwrap_or(0);
+                let places = to_i64_cast(&arg(0)).clamp(-100, 100);
                 let factor = 10f64.powi(places as i32);
                 Ok(json!(
                     (last.as_f64().unwrap_or(0.0) * factor).round() / factor
@@ -247,49 +298,56 @@ impl Renderer {
             }
             "randAscii" => {
                 let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
-                let mut bytes = vec![0u8; n];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
-                    let _ = file.read_exact(&mut bytes);
-                }
+                let bytes = random_bytes(n)?;
                 Ok(Value::String(
                     bytes.iter().map(|b| (b'!' + b % 94) as char).collect(),
                 ))
             }
             "randBytes" => {
                 let n = arg(0).as_u64().unwrap_or(0).min(1024) as usize;
-                let mut bytes = vec![0u8; n];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
-                    let _ = file.read_exact(&mut bytes);
-                }
+                let bytes = random_bytes(n)?;
                 Ok(Value::String(b64_encode(&bytes)))
             }
             "semver" => {
-                let (major, minor, patch) = parse_semver(&value_to_string(&last));
+                let text = value_to_string(&last);
+                let (major, minor, patch, prerelease, metadata) = parse_semver_parts(&text);
                 Ok(json!({
                     "Major": major, "Minor": minor, "Patch": patch,
-                    "Prerelease": "", "Metadata": "",
-                    "Original": value_to_string(&last),
+                    "Prerelease": prerelease, "Metadata": metadata,
+                    "Original": text,
                 }))
             }
-            "base" | "osBase" => Ok(Value::String(
-                value_to_string(&last)
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-            )),
-            "dir" | "osDir" => {
+            "base" | "osBase" => Ok(Value::String({
+                // Go path.Base: "/" -> "/", "" -> ".".
                 let path = value_to_string(&last);
-                Ok(Value::String(
-                    match path.trim_end_matches('/').rsplit_once('/') {
-                        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() {
+                    if path.is_empty() {
+                        ".".into()
+                    } else {
+                        "/".into()
+                    }
+                } else {
+                    trimmed.rsplit('/').next().unwrap_or("").to_string()
+                }
+            })),
+            "dir" | "osDir" => {
+                // Go path.Dir: "/" -> "/", "a" -> ".", "/a" -> "/".
+                let path = value_to_string(&last);
+                let trimmed = path.trim_end_matches('/');
+                Ok(Value::String(if trimmed.is_empty() {
+                    if path.starts_with('/') {
+                        "/".into()
+                    } else {
+                        ".".into()
+                    }
+                } else {
+                    match trimmed.rsplit_once('/') {
+                        Some((dir, _)) if !dir.is_empty() => dir.trim_end_matches('/').to_string(),
                         Some(_) => "/".into(),
                         None => ".".into(),
-                    },
-                ))
+                    }
+                }))
             }
             "ext" | "osExt" => {
                 let path = value_to_string(&last);
@@ -330,7 +388,6 @@ impl Renderer {
         Ok(Some(result?))
     }
 
-    #[allow(unused_variables)]
     pub(crate) fn eval_call_fns4(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
@@ -348,15 +405,37 @@ impl Renderer {
             "isAbs" | "osIsAbs" => Ok(Value::Bool(value_to_string(&last).starts_with('/'))),
             "urlParse" => {
                 let url = value_to_string(&last);
+                let (url, fragment) = match url.split_once('#') {
+                    Some((u, f)) => (u.to_string(), f.to_string()),
+                    None => (url, String::new()),
+                };
                 let (scheme, rest) = url.split_once("://").unwrap_or(("", url.as_str()));
-                let (host, path) = match rest.find('/') {
+                let (authority, path) = match rest.find('/') {
                     Some(i) => (&rest[..i], &rest[i..]),
                     None => (rest, ""),
                 };
+                let (userinfo, hostport) = match authority.rsplit_once('@') {
+                    Some((user, host)) => (user.to_string(), host),
+                    None => (String::new(), authority),
+                };
+                let (hostname, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+                    match stripped.split_once("]:") {
+                        Some((h, p)) => (h.to_string(), p.to_string()),
+                        None => (stripped.trim_end_matches(']').to_string(), String::new()),
+                    }
+                } else {
+                    match hostport.rsplit_once(':') {
+                        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => {
+                            (h.to_string(), p.to_string())
+                        }
+                        _ => (hostport.to_string(), String::new()),
+                    }
+                };
                 let (path, query) = path.split_once('?').unwrap_or((path, ""));
                 Ok(json!({
-                    "scheme": scheme, "host": host, "hostname": host.split(':').next().unwrap_or(""),
-                    "path": path, "query": query, "opaque": "", "fragment": "",
+                    "scheme": scheme, "host": hostport, "hostname": hostname,
+                    "path": path, "query": query, "opaque": "",
+                    "fragment": fragment, "userinfo": userinfo, "port": port,
                 }))
             }
             "urlJoin" => {
@@ -372,6 +451,10 @@ impl Renderer {
                     url.push('?');
                     url.push_str(&get("query"));
                 }
+                if !get("fragment").is_empty() {
+                    url.push('#');
+                    url.push_str(&get("fragment"));
+                }
                 Ok(Value::String(url))
             }
             "htpasswd" => bail!("error: htpasswd not supported"),
@@ -380,30 +463,104 @@ impl Renderer {
                 &value_to_string(&arg(0)),
                 &value_to_string(&last),
             ))),
-            "dateInZone" => Ok(Value::String(format_go_date(
-                &value_to_string(&arg(0)),
-                &value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone())),
-            ))),
+            "dateInZone" => {
+                // dateInZone fmt date zone; the zone may be piped.
+                let fmt = value_to_string(&arg(0));
+                let date = value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
+                let zone = value_to_string(&eff_args.get(2).cloned().unwrap_or(Value::Null));
+                Ok(Value::String(format_go_date(
+                    &fmt,
+                    &convert_date_zone(&date, &zone),
+                )))
+            }
             "htmlDate" => Ok(Value::String(format_go_date(
                 "2006-01-02",
                 &value_to_string(&last),
             ))),
-            "htmlDateInZone" => Ok(Value::String(format_go_date(
-                "2006-01-02",
-                &value_to_string(&eff_args.first().cloned().unwrap_or(last.clone())),
-            ))),
+            "htmlDateInZone" => {
+                // htmlDateInZone date zone; the zone may be piped.
+                let date = value_to_string(&eff_args.first().cloned().unwrap_or(last.clone()));
+                let zone = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
+                Ok(Value::String(format_go_date(
+                    "2006-01-02",
+                    &convert_date_zone(&date, &zone),
+                )))
+            }
             "dateModify" | "mustDateModify" => {
-                // Returns the (unmodified) date; offset arithmetic is a
-                // documented gap, but the value stays a real date.
-                Ok(eff_args.get(1).cloned().unwrap_or(last.clone()))
+                // dateModify "-1.5h" date; the date may be piped.
+                let offset = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
+                let date = value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
+                match parse_go_duration_ns(&offset) {
+                    Some(ns) => {
+                        let parts = parse_date_value(&date);
+                        let total_ns =
+                            date_unix(&parts) as i128 * 1_000_000_000 + parts.nanos as i128 + ns;
+                        let unix = total_ns.div_euclid(1_000_000_000) as i64;
+                        let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
+                        Ok(Value::String(rfc3339_from_unix(
+                            unix,
+                            nanos,
+                            parts.offset_min,
+                        )))
+                    }
+                    None if head.starts_with("must") => {
+                        bail!("error: mustDateModify: invalid duration {offset:?}")
+                    }
+                    None => Ok(Value::String(date)),
+                }
             }
-            "toDate" | "mustToDate" => Ok(Value::String(value_to_string(&last))),
-            "duration" | "durationSec" => {
-                let secs = value_to_string(&last).parse::<i64>().unwrap_or(0);
-                Ok(Value::String(format_duration(secs)))
+            "toDate" | "mustToDate" => {
+                let layout = value_to_string(&arg(0));
+                match parse_layout_date(&layout, &value_to_string(&last)) {
+                    Some(date) => Ok(Value::String(date)),
+                    None if head.starts_with("must") => {
+                        bail!("error: mustToDate: cannot parse with layout {layout:?}")
+                    }
+                    None => Ok(Value::String(value_to_string(&last))),
+                }
             }
-            "durationRound" => Ok(Value::String(value_to_string(&last))),
-            "ago" | "unixEpoch" => Ok(json!(0)),
+            "duration" => {
+                // Seconds (int or numeric string) to a Go duration.
+                let secs = match &last {
+                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                    _ => value_to_string(&last).trim().parse().unwrap_or(0.0),
+                };
+                Ok(Value::String(format_go_duration_ns((secs * 1e9) as i128)))
+            }
+            "durationSec" => {
+                // A Go duration string to whole seconds.
+                let ns = parse_go_duration_ns(&value_to_string(&last)).unwrap_or(0);
+                Ok(json!((ns / 1_000_000_000) as i64))
+            }
+            "durationRound" => {
+                let ns = match &last {
+                    Value::Number(n) => n.as_i64().unwrap_or(0) as i128,
+                    _ => parse_go_duration_ns(&value_to_string(&last)).unwrap_or(0),
+                };
+                // Round to the most significant unit.
+                let unit: i128 = if ns.abs() >= 3_600_000_000_000 {
+                    3_600_000_000_000
+                } else if ns.abs() >= 60_000_000_000 {
+                    60_000_000_000
+                } else {
+                    1_000_000_000
+                };
+                let rounded = ((ns + unit / 2 * ns.signum()) / unit) * unit;
+                Ok(Value::String(format_go_duration_ns(rounded)))
+            }
+            "ago" => {
+                let parts = parse_date_value(&value_to_string(&last));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                Ok(Value::String(format_go_duration_ns(
+                    (now - date_unix(&parts)) as i128 * 1_000_000_000,
+                )))
+            }
+            "unixEpoch" => Ok(Value::String(
+                date_unix(&parse_date_value(&value_to_string(&last))).to_string(),
+            )),
             "genPrivateKey" => Ok(Value::String(gen_private_key(&value_to_string(&arg(0)))?)),
             "genCA" => gen_self_signed(
                 &value_to_string(&arg(0)),
@@ -466,11 +623,19 @@ impl Renderer {
             "derivePassword" => {
                 bail!("error: function not supported")
             }
-            "until" => Ok(Value::Array(
-                (0..arg(0).as_i64().unwrap_or(0).clamp(0, 10000))
-                    .map(|i| json!(i))
-                    .collect(),
-            )),
+            "until" => {
+                // Sprig until counts toward the bound: until -3
+                // is [0 -1 -2].
+                let count = to_i64_cast(&arg(0)).clamp(-10000, 10000);
+                let step = if count < 0 { -1 } else { 1 };
+                let mut out = Vec::new();
+                let mut i = 0i64;
+                while i != count {
+                    out.push(json!(i));
+                    i += step;
+                }
+                Ok(Value::Array(out))
+            }
             "untilStep" => {
                 let start = to_i64_cast(&arg(0));
                 let stop = to_i64_cast(&arg(1));
@@ -494,7 +659,7 @@ impl Renderer {
                 // seq start step end.
                 let nums: Vec<i64> = args.iter().map(to_i64_cast).collect();
                 let (start, step, stop) = match nums.as_slice() {
-                    [end] => (1, 1, *end),
+                    [end] => (1, if *end >= 1 { 1 } else { -1 }, *end),
                     [start, end] => (*start, if end >= start { 1 } else { -1 }, *end),
                     [start, step, end, ..] => (*start, *step, *end),
                     _ => (1, 1, 0),
@@ -513,7 +678,24 @@ impl Renderer {
                 }
                 Ok(Value::String(out.join(" ")))
             }
-            "trimAll" => Ok(Value::String(
+            "randInt" => {
+                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
+                let (min, max) = match operands.as_slice() {
+                    [min, max, ..] => (*min, *max),
+                    _ => (0, 0),
+                };
+                if max <= min {
+                    bail!("error: randInt requires max greater than min");
+                }
+                let mut bytes = [0u8; 8];
+                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+                    use std::io::Read;
+                    let _ = file.read_exact(&mut bytes);
+                }
+                let span = (max as i128 - min as i128) as u64;
+                Ok(json!(min + (u64::from_le_bytes(bytes) % span) as i64))
+            }
+            "trimAll" | "trimall" => Ok(Value::String(
                 value_to_string(&last)
                     .trim_matches(|c| value_to_string(&arg(0)).contains(c))
                     .to_string(),

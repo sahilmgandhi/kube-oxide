@@ -41,51 +41,205 @@ fn now_secs() -> i64 {
 /// Secret data/stringData values unless opted in: an agent with read
 /// access to the cluster should not silently exfiltrate credentials.
 fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
+    clean_inner(obj, show_secrets, force_secret, true);
+}
+
+/// Redact Secret values in place, keeping managedFields (TUI
+/// read-only YAML view: the operator may inspect structure, but
+/// `y`/`m`/copy must not bypass the secret-decode gate).
+pub(crate) fn redact_secrets(obj: &mut Value) {
+    clean_inner(obj, false, false, false);
+}
+
+fn redacted_placeholder(value: &Value) -> Value {
+    let len = value.as_str().map(|s| s.len()).unwrap_or(0);
+    json!(format!("<redacted {len} bytes>"))
+}
+
+/// True when a parsed JSON value contains a Secret manifest (or a
+/// bare `stringData` map, which only Secrets carry) anywhere inside.
+fn contains_secret_manifest(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(contains_secret_manifest),
+        Value::Object(map) => {
+            let kind_secret = map
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .is_some_and(|k| k.eq_ignore_ascii_case("secret"));
+            if (kind_secret && (map.contains_key("data") || map.contains_key("stringData")))
+                || map.contains_key("stringData")
+            {
+                return true;
+            }
+            map.values().any(contains_secret_manifest)
+        }
+        _ => false,
+    }
+}
+
+/// A string field embedding a whole Secret manifest (a ConfigMap
+/// holding manifests, an annotation copying one, a CR field with
+/// JSON/YAML text) must not slip past structured redaction.
+fn embeds_secret_manifest(text: &str) -> bool {
+    if !text.contains("Secret") && !text.contains("stringData") {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && contains_secret_manifest(&parsed)
+    {
+        return true;
+    }
+    // YAML manifest text: `kind: Secret` plus a data/stringData key.
+    let mut kind_secret = false;
+    let mut has_data = false;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches("- ").trim();
+        if let Some(rest) = line.strip_prefix("kind:") {
+            kind_secret = rest
+                .trim()
+                .trim_matches(['"', '\''])
+                .eq_ignore_ascii_case("secret");
+        }
+        if line.starts_with("data:") || line.starts_with("stringData:") {
+            has_data = true;
+        }
+    }
+    kind_secret && has_data
+}
+
+/// Known Secret `type:` values, for a nested Secret whose `kind`
+/// was dropped (list items / embedded manifests often omit it).
+fn secret_type(obj: &Value) -> bool {
+    matches!(
+        obj.get("type").and_then(|t| t.as_str()),
+        Some(
+            "Opaque"
+                | "kubernetes.io/service-account-token"
+                | "kubernetes.io/dockercfg"
+                | "kubernetes.io/dockerconfigjson"
+                | "kubernetes.io/basic-auth"
+                | "kubernetes.io/ssh-auth"
+                | "kubernetes.io/tls"
+                | "bootstrap.kubernetes.io/token"
+                | "helm.sh/release.v1"
+        )
+    ) && obj.get("data").is_some()
+}
+
+fn clean_inner(obj: &mut Value, show_secrets: bool, force_secret: bool, strip_managed: bool) {
     // Recurse: a Secret nested inside another object (List items,
     // a CR embedding a Secret manifest, ...) must not slip past
     // redaction just because the top-level kind differs.
     match obj {
         Value::Array(items) => {
             for item in items {
-                clean_with(item, show_secrets, false);
+                clean_inner(item, show_secrets, false, strip_managed);
             }
             return;
         }
         Value::Object(_) => {}
         _ => return,
     }
-    let is_secret = force_secret || obj.get("kind").and_then(|k| k.as_str()) == Some("Secret");
+    let is_secret = force_secret
+        || obj
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .is_some_and(|k| k.eq_ignore_ascii_case("secret"))
+        || secret_type(obj);
+    // `stringData` exists only on Secrets, so redact it even when
+    // the enclosing object lost its kind.
+    let redact_string_data = !show_secrets && (is_secret || obj.get("stringData").is_some());
     if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-        meta.remove("managedFields");
-        // last-applied embeds the full Secret manifest; strip it
-        // whenever we redact, regardless of how the caller flagged
-        // the object (#65).
-        if is_secret
-            && !show_secrets
+        if strip_managed {
+            meta.remove("managedFields");
+        }
+        if !show_secrets
             && let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut())
         {
+            // last-applied embeds the full manifest (for a Secret,
+            // stringData in plaintext; for a workload, plain env
+            // values) on ANY kind, not just Secrets (#65).
             ann.remove("kubectl.kubernetes.io/last-applied-configuration");
+            if is_secret {
+                // Annotations on a Secret routinely copy credential
+                // material (cert-manager, external-secrets, helm);
+                // keep the keys, redact every value.
+                for value in ann.values_mut() {
+                    *value = redacted_placeholder(value);
+                }
+            }
         }
     }
-    if is_secret && !show_secrets {
-        for field in ["data", "stringData"] {
-            if let Some(map) = obj.get_mut(field).and_then(|d| d.as_object_mut()) {
-                for value in map.values_mut() {
-                    let len = value.as_str().map(|s| s.len()).unwrap_or(0);
-                    *value = json!(format!("<redacted {len} bytes>"));
+    if !show_secrets {
+        let fields: &[&str] = if is_secret {
+            &["data", "stringData", "binaryData"]
+        } else if redact_string_data {
+            &["stringData"]
+        } else {
+            &[]
+        };
+        for field in fields {
+            if let Some(value) = obj.get_mut(*field) {
+                match value.as_object_mut() {
+                    Some(map) => {
+                        for entry in map.values_mut() {
+                            *entry = redacted_placeholder(entry);
+                        }
+                    }
+                    // Malformed/embedded shape (`data: "token"`):
+                    // replace the whole field, don't walk it.
+                    None => *value = redacted_placeholder(value),
                 }
             }
         }
     }
     if let Value::Object(map) = obj {
         for (key, value) in map.iter_mut() {
-            // data/stringData of a redacted Secret are already
-            // replaced; don't walk the placeholders.
-            if is_secret && !show_secrets && matches!(key.as_str(), "data" | "stringData") {
+            // Redacted fields are already replaced; don't walk
+            // the placeholders.
+            if !show_secrets
+                && ((is_secret && matches!(key.as_str(), "data" | "stringData" | "binaryData"))
+                    || (redact_string_data && key == "stringData"))
+            {
                 continue;
             }
-            clean_with(value, show_secrets, false);
+            if !show_secrets
+                && let Value::String(text) = value
+                && embeds_secret_manifest(text)
+            {
+                *value = json!("<redacted embedded Secret>");
+                continue;
+            }
+            clean_inner(value, show_secrets, false, strip_managed);
         }
+    }
+}
+
+/// Object/namespace/container names reaching URL paths and field
+/// selectors. An empty name turns `get`/`delete` on one object
+/// into a collection request (`.../secrets/`, `DELETE .../pods/`
+/// is delete-collection); commas/`=` would inject extra field
+/// selector terms. Real k8s names are DNS subdomain/label shaped.
+fn validate_name(what: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 253
+        || value == "."
+        || value == ".."
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(invalid_params(format!("invalid {what} {value:?}")));
+    }
+    Ok(())
+}
+
+fn validate_namespace(namespace: Option<&str>) -> Result<()> {
+    match namespace {
+        Some(ns) => validate_name("namespace", ns),
+        None => Ok(()),
     }
 }
 
@@ -157,6 +311,7 @@ impl Agent {
         filter: Option<&str>,
         raw: bool,
     ) -> Result<Value> {
+        validate_namespace(namespace)?;
         if let Some(filter) = filter {
             validate_filter(filter).map_err(anyhow::Error::msg)?;
         }
@@ -202,6 +357,8 @@ impl Agent {
     }
 
     pub async fn get(&self, resource: &str, namespace: Option<&str>, name: &str) -> Result<Value> {
+        validate_namespace(namespace)?;
+        validate_name("name", name)?;
         let def = self.resolve_def(resource)?;
         if self.demo {
             let items = self.list_objects(&def, namespace).await?;
@@ -269,6 +426,22 @@ impl Agent {
         previous: bool,
         since_seconds: Option<u64>,
     ) -> Result<Value> {
+        validate_name("namespace", namespace)?;
+        validate_name("pod", pod)?;
+        if let Some(container) = container {
+            validate_name("container", container)?;
+        }
+        // Bound the response an agent can pull into context/memory.
+        if tail > 100_000 {
+            return Err(invalid_params(format!(
+                "argument \"tail\" must be <= 100000, got {tail}"
+            )));
+        }
+        if since_seconds.is_some_and(|v| v > 31_536_000) {
+            return Err(invalid_params(
+                "argument \"since_seconds\" must be <= 31536000".into(),
+            ));
+        }
         let text = if self.demo {
             demo::demo_logs(pod)
         } else {
@@ -280,7 +453,21 @@ impl Agent {
                 .pod_logs(namespace, pod, container, tail, previous, since_seconds)
                 .await?
         };
-        let lines: Vec<&str> = text.lines().collect();
+        // Cap per-line length like the TUI log view.
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                if line.len() > 64 * 1024 {
+                    let mut end = 64 * 1024;
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    line[..end].to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
         Ok(json!({
             "namespace": namespace,
             "pod": pod,
@@ -291,6 +478,7 @@ impl Agent {
     }
 
     pub async fn events(&self, namespace: Option<&str>, warnings_only: bool) -> Result<Value> {
+        validate_namespace(namespace)?;
         let def = self.resolve_def("events")?;
         let mut items = self.list_objects(&def, namespace).await?;
         if warnings_only {
@@ -315,6 +503,7 @@ impl Agent {
     }
 
     pub async fn pulse(&self, namespace: Option<&str>) -> Result<Value> {
+        validate_namespace(namespace)?;
         let count = |resource: &str, ns: Option<&str>| {
             let resource = resource.to_string();
             let ns = ns.map(|s| s.to_string());
@@ -366,6 +555,7 @@ impl Agent {
 
     /// Popeye-style findings as structured data.
     pub async fn sanitize(&self, namespace: Option<&str>) -> Result<Value> {
+        validate_namespace(namespace)?;
         let pods_def = self.resolve_def("pods")?;
         let pods = self.list_objects(&pods_def, namespace).await?;
         let mut findings = Vec::new();
@@ -441,7 +631,25 @@ impl Agent {
         replicas: u64,
     ) -> Result<Value> {
         self.require_write()?;
+        validate_name("namespace", namespace)?;
+        validate_name("name", name)?;
+        if replicas > i32::MAX as u64 {
+            return Err(invalid_params(format!(
+                "argument \"replicas\" must fit in i32, got {replicas}"
+            )));
+        }
         let def = self.resolve_def(resource)?;
+        // Merge-patching spec.replicas into arbitrary kinds (a
+        // Secret, a CR) is not scaling; only real workloads.
+        if !matches!(
+            def.gvr.resource.as_str(),
+            "deployments" | "statefulsets" | "replicasets"
+        ) {
+            return Err(invalid_params(format!(
+                "scale works on deployments/statefulsets/replicasets, not {}",
+                def.gvr.resource
+            )));
+        }
         if self.demo {
             return Ok(json!({"scaled": name, "replicas": replicas, "demo": true}));
         }
@@ -458,7 +666,18 @@ impl Agent {
 
     pub async fn restart(&self, resource: &str, namespace: &str, name: &str) -> Result<Value> {
         self.require_write()?;
+        validate_name("namespace", namespace)?;
+        validate_name("name", name)?;
         let def = self.resolve_def(resource)?;
+        if !matches!(
+            def.gvr.resource.as_str(),
+            "deployments" | "statefulsets" | "daemonsets"
+        ) {
+            return Err(invalid_params(format!(
+                "restart works on deployments/statefulsets/daemonsets, not {}",
+                def.gvr.resource
+            )));
+        }
         if self.demo {
             return Ok(json!({"restarted": name, "demo": true}));
         }
@@ -484,7 +703,17 @@ impl Agent {
         name: &str,
     ) -> Result<Value> {
         self.require_write()?;
+        validate_namespace(namespace)?;
+        validate_name("name", name)?;
         let def = self.resolve_def(resource)?;
+        // A namespaced delete without a namespace would build a
+        // cluster-scoped/collection path; require it explicitly.
+        if def.namespaced && namespace.is_none() {
+            return Err(invalid_params(format!(
+                "namespace is required to delete a namespaced {}",
+                def.gvr.resource
+            )));
+        }
         if self.demo {
             return Ok(json!({"deleted": name, "demo": true}));
         }
@@ -519,8 +748,8 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
         json!({"name": "logs", "description": "Pod logs as an array of lines.",
                "inputSchema": {"type": "object", "required": ["namespace", "pod"], "properties": {
                    "namespace": {"type": "string"}, "pod": {"type": "string"},
-                   "container": {"type": "string"}, "tail": {"type": "integer", "default": 200},
-                   "previous": {"type": "boolean"}, "since_seconds": {"type": "integer"}}}}),
+                   "container": {"type": "string"}, "tail": {"type": "integer", "default": 200, "minimum": 0, "maximum": 100000},
+                   "previous": {"type": "boolean"}, "since_seconds": {"type": "integer", "minimum": 0, "maximum": 31536000}}}}),
         json!({"name": "events", "description": "Cluster events; warnings_only filters to Warning type.",
                "inputSchema": {"type": "object", "properties": {
                    "namespace": ns, "warnings_only": {"type": "boolean"}}}}),
@@ -533,14 +762,16 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
         tools.push(json!({"name": "scale", "description": "Scale a workload (merge patch spec.replicas).",
                "inputSchema": {"type": "object", "required": ["resource", "namespace", "name", "replicas"], "properties": {
                    "resource": {"type": "string"}, "namespace": {"type": "string"},
-                   "name": {"type": "string"}, "replicas": {"type": "integer"}}}}));
+                   "name": {"type": "string"}, "replicas": {"type": "integer", "minimum": 0, "maximum": 2147483647}}}}));
         tools.push(json!({"name": "restart", "description": "Rollout-restart a workload via restartedAt annotation.",
                "inputSchema": {"type": "object", "required": ["resource", "namespace", "name"], "properties": {
                    "resource": {"type": "string"}, "namespace": {"type": "string"}, "name": {"type": "string"}}}}));
         tools.push(
-            json!({"name": "delete", "description": "Delete one object.",
+            json!({"name": "delete", "description": "Delete one object. Namespace is required for namespaced resources.",
                "inputSchema": {"type": "object", "required": ["resource", "name"], "properties": {
-                   "resource": {"type": "string"}, "namespace": ns_one, "name": {"type": "string"}}}}),
+                   "resource": {"type": "string"},
+                   "namespace": {"type": "string", "description": "namespace of the object; required for namespaced resources, omit only for cluster-scoped"},
+                   "name": {"type": "string"}}}}),
         );
     }
     tools
@@ -567,6 +798,39 @@ impl Agent {
             return Err(invalid_params(format!(
                 "arguments must be an object, got {args}"
             )));
+        }
+        // Reject arguments the tool does not advertise instead of
+        // silently ignoring them (e.g. show_secrets smuggled onto
+        // describe/logs, or a typo'd namespace that would widen
+        // the scope to all namespaces).
+        let allowed: &[&str] = match name {
+            "resources" => &[],
+            "list" => &["resource", "namespace", "filter", "raw", "show_secrets"],
+            "get" => &["resource", "namespace", "name", "show_secrets"],
+            "describe" => &["resource", "namespace", "name"],
+            "logs" => &[
+                "namespace",
+                "pod",
+                "container",
+                "tail",
+                "previous",
+                "since_seconds",
+            ],
+            "events" => &["namespace", "warnings_only"],
+            "pulse" | "sanitize" => &["namespace"],
+            "scale" => &["resource", "namespace", "name", "replicas"],
+            "restart" => &["resource", "namespace", "name"],
+            "delete" => &["resource", "namespace", "name"],
+            other => return Err(invalid_params(format!("unknown tool {other:?}"))),
+        };
+        if let Some(map) = args.as_object() {
+            for key in map.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(invalid_params(format!(
+                        "unknown argument {key:?} for tool {name:?}"
+                    )));
+                }
+            }
         }
         // Wrong-typed optional arguments are invalid params, not
         // silently ignored (#52).
@@ -698,6 +962,28 @@ impl Agent {
 
 const MCP_MAX_LINE: usize = 1_000_000;
 
+#[derive(Debug, PartialEq, Eq)]
+enum LineError {
+    TooLarge,
+    InvalidUtf8,
+}
+
+/// MCP protocol versions this server actually speaks. An
+/// unsupported client version is answered with our latest, not
+/// echoed back as if supported.
+const MCP_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+fn negotiate_protocol(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(v) => MCP_PROTOCOL_VERSIONS
+            .iter()
+            .find(|supported| **supported == v)
+            .copied()
+            .unwrap_or("2025-06-18"),
+        None => "2025-06-18",
+    }
+}
+
 /// Read one newline-terminated line with bounded allocation (#52):
 /// at most `limit + 2` bytes are buffered; an oversized line is
 /// discarded in small chunks up to its newline so the next request
@@ -707,7 +993,7 @@ const MCP_MAX_LINE: usize = 1_000_000;
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     limit: usize,
-) -> std::io::Result<Option<std::result::Result<String, ()>>> {
+) -> std::io::Result<Option<std::result::Result<String, LineError>>> {
     use tokio::io::AsyncBufReadExt;
     let mut buf: Vec<u8> = Vec::new();
     let mut too_large = false;
@@ -717,7 +1003,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         if chunk.is_empty() {
             // EOF.
             if too_large || buf.len() > limit {
-                return Ok(Some(Err(())));
+                return Ok(Some(Err(LineError::TooLarge)));
             }
             if !saw_any {
                 return Ok(None);
@@ -742,20 +1028,22 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         reader.consume(take);
         if newline {
             if too_large {
-                return Ok(Some(Err(())));
+                return Ok(Some(Err(LineError::TooLarge)));
             }
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
             if buf.len() > limit {
-                return Ok(Some(Err(())));
+                return Ok(Some(Err(LineError::TooLarge)));
             }
             break;
         }
     }
-    String::from_utf8(buf)
-        .map(|s| Some(Ok(s)))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    // Invalid UTF-8 is a parse error for that line, not a fatal
+    // transport error: the next request must still be served.
+    Ok(Some(
+        String::from_utf8(buf).map_err(|_| LineError::InvalidUtf8),
+    ))
 }
 
 async fn write_mcp_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result<()> {
@@ -782,11 +1070,15 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
     while let Some(line) = read_bounded_line(&mut reader, MCP_MAX_LINE).await? {
         let line = match line {
             Ok(line) => line,
-            Err(()) => {
+            Err(e) => {
+                let (code, message) = match e {
+                    LineError::TooLarge => (-32600, "request too large"),
+                    LineError::InvalidUtf8 => (-32700, "parse error: invalid UTF-8"),
+                };
                 write_mcp_line(
                     &mut stdout,
                     &json!({"jsonrpc": "2.0", "id": null,
-                           "error": {"code": -32600, "message": "request too large"}})
+                           "error": {"code": code, "message": message}})
                     .to_string(),
                 )
                 .await?;
@@ -815,22 +1107,41 @@ pub async fn run_mcp(mut agent: Agent) -> Result<()> {
             continue;
         }
         let id = req.get("id").cloned();
+        let valid_id = id
+            .as_ref()
+            .is_none_or(|v| v.is_string() || v.is_number() || v.is_null());
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0")
+            || method.is_empty()
+            || !valid_id
+        {
+            write_mcp_line(&mut stdout, &json!({"jsonrpc": "2.0", "id": null,
+                       "error": {"code": -32600, "message": "invalid request: expected jsonrpc 2.0, a method, and a string/number/null id"}}).to_string()).await?;
+            continue;
+        }
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         // Notifications (no id) need no reply.
         let Some(id) = id else { continue };
+        if !params.is_object() {
+            write_mcp_line(
+                &mut stdout,
+                &json!({"jsonrpc": "2.0", "id": id,
+                       "error": {"code": -32602, "message": "invalid params: expected an object"}})
+                .to_string(),
+            )
+            .await?;
+            continue;
+        }
         if method == "initialize" {
-            structured_ok = params
-                .get("protocolVersion")
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| v >= "2025-06-18");
+            structured_ok =
+                negotiate_protocol(params.get("protocolVersion").and_then(|v| v.as_str()))
+                    >= "2025-06-18";
         }
         let result: std::result::Result<Value, (i64, String)> = match method {
             "initialize" => Ok(json!({
-                "protocolVersion": params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("2024-11-05"),
+                "protocolVersion": negotiate_protocol(
+                    params.get("protocolVersion").and_then(|v| v.as_str()),
+                ),
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "kube-oxide",
@@ -1029,6 +1340,98 @@ mod tests {
         assert_eq!(obj["items"][0]["data"]["token"], "c2VjcmV0");
     }
 
+    #[test]
+    fn redaction_annotation_and_embedded_bypasses() {
+        // Annotations on a Secret, last-applied on a non-Secret,
+        // stringData without kind, malformed data shape, a Secret
+        // manifest embedded as JSON/YAML text, and a kind-less
+        // helm release secret must all redact.
+        let mut obj = json!({
+            "kind": "ConfigMap",
+            "metadata": {"annotations": {
+                "kubectl.kubernetes.io/last-applied-configuration":
+                    "{\"kind\":\"Secret\",\"stringData\":{\"pw\":\"hunter2\"}}",
+                "example.com/manifest":
+                    "apiVersion: v1\nkind: Secret\nstringData:\n  pw: hunter2\n"
+            }},
+            "data": {
+                "manifest.json": "{\"kind\":\"Secret\",\"data\":{\"token\":\"c2VjcmV0\"}}",
+                "plain": "not a secret"
+            },
+            "spec": {
+                "embedded": {"stringData": {"pw": "hunter2"}},
+                "malformed": {"kind": "Secret", "data": "c2VjcmV0"},
+                "helm": {"type": "helm.sh/release.v1", "data": {"release": "c2VjcmV0"}}
+            }
+        });
+        clean_with(&mut obj, false, false);
+        let text = obj.to_string();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("c2VjcmV0"), "{text}");
+        assert!(text.contains("not a secret"), "{text}");
+
+        let mut secret = json!({
+            "kind": "Secret",
+            "metadata": {"annotations": {"cert-manager.io/private-key": "hunter2"}},
+            "data": {"token": "c2VjcmV0"}
+        });
+        clean_with(&mut secret, false, false);
+        assert!(!secret.to_string().contains("hunter2"), "{secret}");
+        // Opt-in still reveals everything.
+        let mut secret = json!({
+            "kind": "Secret",
+            "metadata": {"annotations": {"a": "hunter2"}},
+            "data": {"token": "c2VjcmV0"}
+        });
+        clean_with(&mut secret, true, false);
+        assert_eq!(secret["metadata"]["annotations"]["a"], "hunter2");
+    }
+
+    #[tokio::test]
+    async fn invalid_names_and_write_targets_rejected() {
+        // Empty name/namespace would build collection paths
+        // (DELETE .../pods/ is delete-collection); selector
+        // injection via commas must not reach the API either.
+        let mut agent = demo_agent();
+        agent.write = true;
+        for result in [
+            agent.delete("pods", Some("default"), "").await,
+            agent.delete("pods", Some(""), "web").await,
+            agent.delete("pods", None, "web").await,
+            agent.delete("pods", Some("default"), "a,b=c").await,
+            agent.scale("secrets", "default", "api-token", 2).await,
+            agent.scale("deploy", "default", "web", u64::MAX).await,
+            agent.restart("pods", "default", "web").await,
+            agent.get("secrets", Some("default"), "").await,
+            agent.logs("", "web", None, 10, false, None).await,
+            agent
+                .logs("default", "web", None, 100_001, false, None)
+                .await,
+        ] {
+            let e = result.unwrap_err();
+            assert!(e.downcast_ref::<InvalidParams>().is_some(), "{e:#}");
+        }
+        // Unknown MCP arguments are invalid params, not ignored.
+        for (name, args) in [
+            (
+                "describe",
+                json!({"resource": "secrets", "name": "x", "show_secrets": true}),
+            ),
+            ("list", json!({"resource": "pods", "namespce": "prod"})),
+            (
+                "logs",
+                json!({"namespace": "default", "pod": "web", "tail": 100001}),
+            ),
+        ] {
+            let e = agent.call_tool(name, &args).await.unwrap_err();
+            assert!(e.downcast_ref::<InvalidParams>().is_some(), "{name}: {e:#}");
+        }
+        // Legit write targets still work in demo.
+        assert!(agent.scale("deploy", "default", "web", 2).await.is_ok());
+        assert!(agent.delete("pods", Some("default"), "web").await.is_ok());
+        assert!(agent.delete("namespaces", None, "prod").await.is_ok());
+    }
+
     #[tokio::test]
     async fn readonly_demo_blocks_write_tools() {
         // #45: mcp --demo --readonly must not expose/execute writes.
@@ -1082,7 +1485,7 @@ mod tests {
         let mut reader = std::io::Cursor::new(input.into_bytes());
         assert_eq!(
             read_bounded_line(&mut reader, 100).await.unwrap(),
-            Some(Err(()))
+            Some(Err(LineError::TooLarge))
         );
         assert_eq!(
             read_bounded_line(&mut reader, 100).await.unwrap(),
@@ -1102,8 +1505,32 @@ mod tests {
         ));
         assert_eq!(
             read_bounded_line(&mut reader, 100).await.unwrap(),
-            Some(Err(()))
+            Some(Err(LineError::TooLarge))
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_invalid_utf8_without_dying() {
+        let mut input = vec![0xff, 0xfe, b'\n'];
+        input.extend_from_slice(b"{\"ok\":true}\n");
+        let mut reader = std::io::Cursor::new(input);
+        assert_eq!(
+            read_bounded_line(&mut reader, 100).await.unwrap(),
+            Some(Err(LineError::InvalidUtf8))
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 100).await.unwrap(),
+            Some(Ok("{\"ok\":true}".to_string()))
+        );
+    }
+
+    #[test]
+    fn protocol_negotiation_never_echoes_unsupported() {
+        assert_eq!(negotiate_protocol(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol(Some("9999-99-99")), "2025-06-18");
+        assert_eq!(negotiate_protocol(Some("2025-06-18junk")), "2025-06-18");
+        assert_eq!(negotiate_protocol(None), "2025-06-18");
     }
 
     #[tokio::test]

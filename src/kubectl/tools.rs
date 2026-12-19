@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// stern `--since 5m`: checked multiplication, so a huge value
+/// errors instead of overflow-panicking / wrapping to a small
+/// window.
+pub(crate) fn parse_stern_since(v: &str) -> Result<u64> {
+    let (num, mult) = match v.chars().last() {
+        Some('s') => (&v[..v.len() - 1], 1u64),
+        Some('m') => (&v[..v.len() - 1], 60),
+        Some('h') => (&v[..v.len() - 1], 3600),
+        Some('d') => (&v[..v.len() - 1], 86400),
+        _ => (v, 1),
+    };
+    num.parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| anyhow::anyhow!("error: invalid --since value: {v}"))
+}
+
 pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     // stern: tail logs from all pods matching a regex query/selector.
     // Follows by default like upstream; --no-follow to exit after tail.
@@ -50,20 +67,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             && !excludes.iter().any(|re| re.is_match(line))
     };
     let since: Option<u64> = match &args.since {
-        Some(v) => {
-            let (num, mult) = match v.chars().last() {
-                Some('s') => (&v[..v.len() - 1], 1),
-                Some('m') => (&v[..v.len() - 1], 60),
-                Some('h') => (&v[..v.len() - 1], 3600),
-                Some('d') => (&v[..v.len() - 1], 86400),
-                _ => (v.as_str(), 1),
-            };
-            Some(
-                num.parse::<u64>()
-                    .map(|n| n * mult)
-                    .map_err(|_| anyhow::anyhow!("error: invalid --since value: {v}"))?,
-            )
-        }
+        Some(v) => Some(parse_stern_since(v)?),
         None => None,
     };
     let timestamps = args.timestamps;
@@ -74,7 +78,14 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         Some(
             opts.namespace
                 .as_deref()
-                .unwrap_or(&client.default_namespace),
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if client.default_namespace.is_empty() {
+                        "default"
+                    } else {
+                        &client.default_namespace
+                    }
+                }),
         )
     };
     let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
@@ -163,15 +174,18 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
                                 continue;
                             }
                             println!(
-                                "{color}{} {container}{reset} {}",
+                                "{color}{} {}{reset} {}",
                                 crate::ui::clean_text(&name),
+                                crate::ui::clean_text(&container),
                                 crate::ui::clean_text(&line)
                             );
                         }
                     }
                     Err(e) => eprintln!(
-                        "warning: logs for {pod_ns}/{} {container}: {e}",
-                        crate::ui::clean_text(&name)
+                        "warning: logs for {}/{} {}: {e}",
+                        crate::ui::clean_text(&pod_ns),
+                        crate::ui::clean_text(&name),
+                        crate::ui::clean_text(&container)
                     ),
                 }
             }));
@@ -200,8 +214,10 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             Err(e) => {
                 failures += 1;
                 eprintln!(
-                    "warning: logs for {pod_ns}/{} {container}: {e}",
-                    crate::ui::clean_text(name)
+                    "warning: logs for {}/{} {}: {e}",
+                    crate::ui::clean_text(pod_ns),
+                    crate::ui::clean_text(name),
+                    crate::ui::clean_text(container)
                 );
                 continue;
             }
@@ -209,8 +225,9 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
         for line in text.lines() {
             if line_ok(line) {
                 println!(
-                    "{color}{} {container}{reset} {}",
+                    "{color}{} {}{reset} {}",
                     crate::ui::clean_text(name),
+                    crate::ui::clean_text(container),
                     crate::ui::clean_text(line)
                 );
             }
@@ -373,11 +390,11 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
             Some(Value::Number(n)) => n.to_string(),
             _ => "0".to_string(),
         };
-        let cpu_cap = crate::client::parse_cpu_millis(&quantity(
+        let cpu_cap = crate::util::parse_cpu_millis(&quantity(
             node.pointer("/status/allocatable/cpu")
                 .or_else(|| node.pointer("/status/capacity/cpu")),
         ));
-        let mem_cap = crate::client::parse_memory_bytes(&quantity(
+        let mem_cap = crate::util::parse_memory_bytes(&quantity(
             node.pointer("/status/allocatable/memory")
                 .or_else(|| node.pointer("/status/capacity/memory")),
         ));
@@ -420,19 +437,16 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
                 }
                 (app + sidecar).max(init + sidecar)
             };
-            cpu_req += sum("/resources/requests/cpu", crate::client::parse_cpu_millis)
-                + crate::client::parse_cpu_millis(&quantity(pod.pointer("/spec/overhead/cpu")));
-            cpu_lim += sum("/resources/limits/cpu", crate::client::parse_cpu_millis);
+            cpu_req += sum("/resources/requests/cpu", crate::util::parse_cpu_millis)
+                + crate::util::parse_cpu_millis(&quantity(pod.pointer("/spec/overhead/cpu")));
+            cpu_lim += sum("/resources/limits/cpu", crate::util::parse_cpu_millis);
             mem_req += sum(
                 "/resources/requests/memory",
-                crate::client::parse_memory_bytes,
-            ) + crate::client::parse_memory_bytes(&quantity(
+                crate::util::parse_memory_bytes,
+            ) + crate::util::parse_memory_bytes(&quantity(
                 pod.pointer("/spec/overhead/memory"),
             ));
-            mem_lim += sum(
-                "/resources/limits/memory",
-                crate::client::parse_memory_bytes,
-            );
+            mem_lim += sum("/resources/limits/memory", crate::util::parse_memory_bytes);
         }
         let pct = |used: f64, cap: f64| {
             if cap > 0.0 {
@@ -467,13 +481,13 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
                 Some((cpu, mem)) => {
                     row.push(format!(
                         "{:.0}m/{}",
-                        crate::client::parse_cpu_millis(cpu),
-                        pct(crate::client::parse_cpu_millis(cpu), cpu_cap)
+                        crate::util::parse_cpu_millis(cpu),
+                        pct(crate::util::parse_cpu_millis(cpu), cpu_cap)
                     ));
                     row.push(format!(
                         "{:.0}Mi/{}",
-                        crate::client::parse_memory_bytes(mem) / 1048576.0,
-                        pct(crate::client::parse_memory_bytes(mem), mem_cap)
+                        crate::util::parse_memory_bytes(mem) / 1048576.0,
+                        pct(crate::util::parse_memory_bytes(mem), mem_cap)
                     ));
                 }
                 None => {
@@ -607,7 +621,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
             .map(String::from);
         // Write namespace into the file that holds the current context.
         let set_namespace = |ns: Option<&str>| -> Result<()> {
-            for path in kubeconfig_paths(opts) {
+            for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
                 let mut config = load_kubeconfig(&path)?;
                 let mut found = false;
                 if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
@@ -677,7 +691,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
     if !delete.is_empty() {
         for name in &delete {
             let mut removed = false;
-            for path in kubeconfig_paths(opts) {
+            for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
                 let mut config = load_kubeconfig(&path)?;
                 let mut changed = false;
                 if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
@@ -704,7 +718,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         return Ok(());
     }
     if unset {
-        for path in kubeconfig_paths(opts) {
+        for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
             let mut config = load_kubeconfig(&path)?;
             if let Some(map) = config.as_object_mut()
                 && map.remove("current-context").is_some()
@@ -726,6 +740,9 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
     if let Some(arg) = positional.first() {
         // Rename: ctx new=old
         if let Some((new, old)) = arg.split_once('=') {
+            if new.is_empty() || old.is_empty() {
+                bail!("error: you must specify the old and new context names");
+            }
             if contexts
                 .iter()
                 .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(new))
@@ -733,7 +750,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 bail!("error: context \"{new}\" already exists");
             }
             let mut renamed = false;
-            for path in kubeconfig_paths(opts) {
+            for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
                 let mut config = load_kubeconfig(&path)?;
                 let mut changed = false;
                 if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
@@ -777,7 +794,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         }
         // current-context is written to the first kubeconfig file,
         // matching kubectl's merge behavior.
-        let first = kubeconfig_paths(opts)
+        let first = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
             .into_iter()
             .next()
             .unwrap_or_default();
@@ -1095,6 +1112,14 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stern_since_overflow_rejected() {
+        assert_eq!(parse_stern_since("5m").unwrap(), 300);
+        assert_eq!(parse_stern_since("90").unwrap(), 90);
+        assert!(parse_stern_since("18446744073709551615d").is_err());
+        assert!(parse_stern_since("banana").is_err());
+    }
+
     #[test]
     fn image_pinning() {
         assert!(image_is_pinned("nginx:1.28"));

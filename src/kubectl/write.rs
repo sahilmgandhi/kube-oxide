@@ -19,17 +19,27 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
                 fn collect(
                     dir: &std::path::Path,
                     recursive: bool,
+                    depth: usize,
                     out: &mut Vec<std::path::PathBuf>,
                 ) -> Result<()> {
+                    // A symlinked directory cycle must not recurse
+                    // until the stack overflows.
+                    if depth > 32 {
+                        bail!("error: manifest directory nesting too deep (symlink cycle?)");
+                    }
                     for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
                         let entry_path = entry.path();
                         if entry_path.is_dir() {
                             if recursive {
-                                collect(&entry_path, recursive, out)?;
+                                collect(&entry_path, recursive, depth + 1, out)?;
                             }
                         } else if entry_path
                             .extension()
-                            .map(|e| e == "yaml" || e == "yml" || e == "json")
+                            .map(|e| {
+                                e.eq_ignore_ascii_case("yaml")
+                                    || e.eq_ignore_ascii_case("yml")
+                                    || e.eq_ignore_ascii_case("json")
+                            })
                             .unwrap_or(false)
                         {
                             out.push(entry_path);
@@ -38,7 +48,7 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
                     Ok(())
                 }
                 let mut entries = Vec::new();
-                collect(path, recursive, &mut entries)?;
+                collect(path, recursive, 0, &mut entries)?;
                 entries.sort();
                 for entry in entries {
                     sources.push(std::fs::read_to_string(entry)?);
@@ -62,11 +72,40 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
                 bail!("error: manifest metadata is not an object");
             }
             if value.get("kind").and_then(|v| v.as_str()) == Some("List") {
-                if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
-                    docs.extend(items.iter().cloned());
+                match value.get("items").and_then(|v| v.as_array()) {
+                    Some(items) => docs.extend(items.iter().cloned()),
+                    None => bail!("error: manifest List has no items array"),
                 }
             } else {
                 docs.push(value);
+            }
+        }
+    }
+    // Validate every flattened document (List items included)
+    // before any caller mutates: a non-string metadata.namespace
+    // used to be ignored, silently retargeting the object to the
+    // flag/context namespace.
+    for doc in &docs {
+        if !doc.is_object() {
+            bail!("error: manifest document is not an object");
+        }
+        for field in ["kind", "apiVersion"] {
+            if let Some(v) = doc.get(field)
+                && !v.is_string()
+            {
+                bail!("error: manifest {field} is not a string");
+            }
+        }
+        if let Some(metadata) = doc.get("metadata") {
+            if !metadata.is_object() {
+                bail!("error: manifest metadata is not an object");
+            }
+            for field in ["name", "namespace", "generateName"] {
+                if let Some(v) = metadata.get(field)
+                    && !v.is_string()
+                {
+                    bail!("error: manifest metadata.{field} is not a string");
+                }
             }
         }
     }
@@ -151,8 +190,12 @@ pub(crate) fn check_manifest_namespace(
 }
 
 pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
+    // Kind/name can come from discovery or a malformed object:
+    // never let them inject terminal escapes into result lines.
+    let kind = crate::ui::clean_text(&def.kind.to_lowercase());
+    let name = crate::ui::clean_text(obj_name(obj));
     match opts.output.as_deref() {
-        Some("name") => println!("{}/{}", def.kind.to_lowercase(), obj_name(obj)),
+        Some("name") => println!("{kind}/{name}"),
         Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
         Some("yaml") => {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,7 +205,7 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
             }
             print!("{}", crate::yaml::to_string(obj).unwrap_or_default())
         }
-        _ => println!("{}/{} {verb}", def.kind.to_lowercase(), obj_name(obj)),
+        _ => println!("{kind}/{name} {verb}"),
     }
 }
 
@@ -295,16 +338,38 @@ pub(crate) async fn replace_maybe_dry(
     client.replace(&def.gvr, ns, name, obj).await
 }
 
+/// `create token --duration`: invalid/zero durations error
+/// instead of silently minting a default 1h token.
+pub(crate) fn parse_token_duration(duration: Option<&str>) -> Result<i64> {
+    match duration {
+        None => Ok(3600),
+        Some(v) => {
+            let secs = crate::client::parse_duration_secs(v)
+                .ok_or_else(|| anyhow::anyhow!("error: invalid --duration value \"{v}\""))?;
+            if secs < 1.0 {
+                bail!("error: --duration must be at least 1s");
+            }
+            Ok(secs as i64)
+        }
+    }
+}
+
 pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
     // create -f, plus generators: namespace/configmap/secret/serviceaccount
     let super::typed::TypedCommand::Create(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if args.kind.is_some() && !opts.filename.is_empty() {
+        bail!("error: -f/--filename cannot be specified with a create generator");
+    }
     if let Some(kind) = &args.kind {
         match kind.as_str() {
             "namespace" | "ns" => {
-                let client = connect(opts).await?;
                 let name = opts.rest.get(1).cloned().unwrap_or_default();
+                if name.is_empty() {
+                    bail!("error: You must specify a namespace name.");
+                }
+                let client = connect(opts).await?;
                 let obj = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name}});
                 let def = resolve_def(&client, "namespaces").await?;
                 let created = create_maybe_dry(opts, &client, &def, None, obj).await?;
@@ -327,21 +392,13 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                 return cmd_create_workload(opts, kind).await;
             }
             "token" => {
+                let sa = opts.rest.get(1).cloned().unwrap_or_default();
+                if sa.is_empty() {
+                    bail!("error: You must specify a service account name.");
+                }
+                let duration = parse_token_duration(args.duration.as_deref())?;
                 let client = connect(opts).await?;
-                let sa = opts
-                    .rest
-                    .get(1)
-                    .cloned()
-                    .unwrap_or_else(|| "default".into());
-                let ns = opts
-                    .namespace
-                    .as_deref()
-                    .unwrap_or(&client.default_namespace);
-                let duration = args
-                    .duration
-                    .as_deref()
-                    .and_then(crate::client::parse_duration_secs)
-                    .unwrap_or(3600.0) as i64;
+                let ns = effective_namespace(opts, &client);
                 let body = json!({
                     "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
                     "spec": {"expirationSeconds": duration}
@@ -365,11 +422,15 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                 );
                 return Ok(());
             }
-            _ => {}
+            other => bail!("error: unknown create type \"{other}\""),
         }
     }
+    let manifests = load_manifests(opts)?;
+    if manifests.is_empty() {
+        bail!("error: no objects passed to create");
+    }
     let client = connect(opts).await?;
-    for mut obj in load_manifests(opts)? {
+    for mut obj in manifests {
         let def = def_for_object(&client, &obj).await?;
         check_manifest_namespace(opts, &def, &obj)?;
         let ns = object_ns(opts, &client, &def, &obj);
@@ -395,7 +456,6 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
     let super::typed::TypedCommand::Create(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     // create secret generic|tls|docker-registry NAME ...
     let (subtype, name_idx) = if kind == "secret"
         && matches!(
@@ -407,12 +467,21 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
         (String::new(), 1)
     };
     let name = opts.rest.get(name_idx).cloned().unwrap_or_default();
+    if name.is_empty() {
+        bail!("error: You must specify a name.");
+    }
+    let client = connect(opts).await?;
     let mut data = serde_json::Map::new();
     for source in &args.sources {
         match source {
             super::typed::CreateSource::Literal(lit) => {
-                if let Some((k, v)) = lit.split_once('=') {
-                    data.insert(k.into(), Value::String(v.into()));
+                // A literal without '=' (or with an empty key) is
+                // an error, not silently dropped data.
+                match lit.split_once('=') {
+                    Some((k, v)) if !k.is_empty() => {
+                        data.insert(k.into(), Value::String(v.into()));
+                    }
+                    _ => bail!("error: invalid --from-literal value \"{lit}\" (key=value)"),
                 }
             }
             super::typed::CreateSource::File(file) => {
@@ -521,10 +590,6 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
         opts,
     );
     Ok(())
-}
-
-pub fn base64_encode(bytes: &[u8]) -> String {
-    crate::util::base64_encode(bytes)
 }
 
 pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
@@ -702,6 +767,26 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// Prune allowlist by group+resource: a CRD that happens to be
+/// named `deployments` in another group is not a Deployment and
+/// must not be pruned.
+pub(crate) fn prune_allowlisted(gvr: &Gvr) -> bool {
+    matches!(
+        (gvr.group.as_str(), gvr.resource.as_str()),
+        (
+            "",
+            "configmaps" | "services" | "persistentvolumeclaims" | "serviceaccounts"
+        ) | (
+            "apps",
+            "deployments" | "daemonsets" | "statefulsets" | "replicasets"
+        ) | ("batch", "jobs" | "cronjobs")
+            | ("networking.k8s.io", "ingresses" | "networkpolicies")
+            | ("rbac.authorization.k8s.io", "roles" | "rolebindings")
+            | ("autoscaling", "horizontalpodautoscalers")
+            | ("policy", "poddisruptionbudgets")
+    )
+}
+
 pub(crate) async fn prune_applied(
     client: &KubeClient,
     opts: &GlobalOpts,
@@ -732,26 +817,8 @@ pub(crate) async fn prune_applied(
             }
         }
     }
-    const PRUNE_ALLOWLIST: &[&str] = &[
-        "configmaps",
-        "services",
-        "deployments",
-        "daemonsets",
-        "statefulsets",
-        "replicasets",
-        "jobs",
-        "cronjobs",
-        "ingresses",
-        "persistentvolumeclaims",
-        "serviceaccounts",
-        "roles",
-        "rolebindings",
-        "horizontalpodautoscalers",
-        "poddisruptionbudgets",
-        "networkpolicies",
-    ];
     for (def, ns) in kinds {
-        if !PRUNE_ALLOWLIST.contains(&def.gvr.resource.as_str()) {
+        if !prune_allowlisted(&def.gvr) {
             eprintln!(
                 "warning: skipping prune for {} (not in allowlist)",
                 def.gvr.resource
@@ -776,9 +843,9 @@ pub(crate) async fn prune_applied(
                 };
                 if is_client_dry(opts) {
                     println!(
-                        "{}/{name} pruned (dry run)",
-                        def.kind.to_lowercase(),
-                        name = obj_name(&obj)
+                        "{}/{} pruned (dry run)",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(obj_name(&obj))
                     );
                 } else if is_server_dry(opts) {
                     client
@@ -796,12 +863,16 @@ pub(crate) async fn prune_applied(
                         .await?;
                     println!(
                         "{}/{} pruned (dry run)",
-                        def.kind.to_lowercase(),
-                        obj_name(&obj)
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(obj_name(&obj))
                     );
                 } else {
                     client.delete(&def.gvr, delete_ns, obj_name(&obj)).await?;
-                    println!("{}/{} pruned", def.kind.to_lowercase(), obj_name(&obj));
+                    println!(
+                        "{}/{} pruned",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(obj_name(&obj))
+                    );
                 }
             }
         }
@@ -813,12 +884,31 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Replace(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    let manifests = load_manifests(opts)?;
+    if manifests.is_empty() {
+        bail!("error: no objects passed to replace");
+    }
     let client = connect(opts).await?;
     let force = args.force;
-    for mut obj in load_manifests(opts)? {
-        let def = def_for_object(&client, &obj).await?;
-        check_manifest_namespace(opts, &def, &obj)?;
-        let ns = object_ns(opts, &client, &def, &obj);
+    // Preflight every manifest before replacing any (a nameless
+    // or unknown-kind document N must not leave 1..N replaced,
+    // and --force must never delete an unnamed object).
+    let mut prepared: Vec<(ResourceDef, Option<String>, Value)> = Vec::new();
+    for obj in &manifests {
+        let def = def_for_object(&client, obj).await?;
+        check_manifest_namespace(opts, &def, obj)?;
+        if obj_name(obj).is_empty() {
+            bail!(
+                "error: {} object has no metadata.name",
+                obj.get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("manifest")
+            );
+        }
+        let ns = object_ns(opts, &client, &def, obj);
+        prepared.push((def, ns, obj.clone()));
+    }
+    for (def, ns, mut obj) in prepared {
         if let Some(ns) = &ns {
             obj["metadata"]["namespace"] = Value::String(ns.clone());
         }
@@ -1005,7 +1095,11 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     }
     for (def, ns, name) in targets {
         if is_client_dry(opts) {
-            println!("{}/{name} deleted (dry run)", def.kind.to_lowercase());
+            println!(
+                "{}/{} deleted (dry run)",
+                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(&name)
+            );
             continue;
         }
         let result = {
@@ -1036,8 +1130,9 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
         };
         match result {
             Ok(()) => println!(
-                "{}/{name} {}",
-                def.kind.to_lowercase(),
+                "{}/{} {}",
+                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(&name),
                 dry_verb(opts, "deleted")
             ),
             Err(e) => {
@@ -1133,6 +1228,11 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "--certificate-authority",
         "--tls-server-name",
         "--proxy-url",
+        "--field-manager",
+        "--kustomize",
+        "-k",
+        "--cascade",
+        "--description",
         "-d",
     ];
     let mut out = Vec::new();
@@ -1189,11 +1289,16 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
         .patch_type
         .clone()
         .unwrap_or_else(|| "strategic".into());
+    // An unknown --type must not silently become strategic-merge.
     let content_type = match patch_type.as_str() {
         "merge" => "application/merge-patch+json",
         "json" => "application/json-patch+json",
-        _ => "application/strategic-merge-patch+json",
+        "strategic" => "application/strategic-merge-patch+json",
+        other => bail!("error: invalid --type value \"{other}\" (merge|json|strategic)"),
     };
+    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name to patch.");
+    }
     for name in names {
         if is_client_dry(opts) {
             if matches!(opts.output.as_deref(), Some("yaml" | "json")) {
@@ -1203,7 +1308,11 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
                 }
                 print_objects(opts, &def, &[obj], true)?;
             } else {
-                println!("{}/{name} patched (dry run)", def.kind.to_lowercase());
+                println!(
+                    "{}/{} patched (dry run)",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&name)
+                );
             }
             continue;
         }
@@ -1230,11 +1339,21 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let replicas: i64 = args
-        .replicas
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("error: --replicas is required"))?;
+    let replicas: i64 = match &args.replicas {
+        Some(v) => {
+            let n: i64 = v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("error: invalid --replicas value \"{v}\""))?;
+            if n < 0 {
+                bail!("error: --replicas must be >= 0");
+            }
+            n
+        }
+        None => bail!("error: --replicas is required"),
+    };
+    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name to scale.");
+    }
     for name in names {
         let patched = merge_patch_maybe_dry(
             opts,
@@ -1263,6 +1382,15 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     let (names, pairs): (Vec<String>, Vec<String>) = rest
         .into_iter()
         .partition(|a| !a.contains('=') && !a.ends_with('-'));
+    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name.");
+    }
+    if pairs.is_empty() {
+        bail!(
+            "error: at least one {} update is required",
+            if annotate { "annotation" } else { "label" }
+        );
+    }
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let field = if annotate { "annotations" } else { "labels" };
@@ -1451,7 +1579,11 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                     .await?;
                     match rollout_waiting_reason(&def.kind, &obj) {
                         None => {
-                            println!("{}/{name} successfully rolled out", def.kind.to_lowercase());
+                            println!(
+                                "{}/{} successfully rolled out",
+                                crate::ui::clean_text(&def.kind.to_lowercase()),
+                                crate::ui::clean_text(name)
+                            );
                             break;
                         }
                         Some(reason) => {
@@ -1519,7 +1651,7 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             "restart" => {
-                let now = chrono_now();
+                let now = crate::util::now_rfc3339();
                 let patched = merge_patch_maybe_dry(
                     opts,
                     &client,
@@ -1609,25 +1741,6 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn chrono_now() -> String {
-    // RFC3339 UTC from unix time without a chrono dependency.
-    let secs = now_unix();
-    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
@@ -1746,20 +1859,32 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let port: i64 = args
-        .port
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("error: --port is required"))?;
-    let target_port = args
-        .target_port
-        .as_deref()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(port);
+    let port: i64 = match &args.port {
+        Some(v) => crate::kubectl::kustomize::parse_port(v, "--port")?,
+        None => bail!("error: --port is required"),
+    };
+    // A named targetPort stays a string; an invalid numeric one
+    // errors instead of silently becoming --port.
+    let target_port: Value = match &args.target_port {
+        Some(v) if v.chars().all(|c| c.is_ascii_digit()) => {
+            json!(crate::kubectl::kustomize::parse_port(v, "--target-port")?)
+        }
+        Some(v) if !v.is_empty() => json!(v),
+        _ => json!(port),
+    };
     let svc_type = args
         .service_type
         .clone()
         .unwrap_or_else(|| "ClusterIP".into());
+    if !matches!(
+        svc_type.as_str(),
+        "ClusterIP" | "NodePort" | "LoadBalancer" | "ExternalName"
+    ) {
+        bail!("error: invalid --type value \"{svc_type}\"");
+    }
+    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name to expose.");
+    }
     for name in &names {
         let source = client.get(&def.gvr, ns.as_deref(), name).await?;
         let selector = source
@@ -1798,7 +1923,17 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
         .image
         .clone()
         .ok_or_else(|| anyhow::anyhow!("error: --image is required"))?;
+    if name.is_empty() || image.is_empty() {
+        bail!("error: You must specify a pod name and --image.");
+    }
     let restart = args.restart.clone().unwrap_or_else(|| "Always".into());
+    if !matches!(restart.as_str(), "Always" | "OnFailure" | "Never") {
+        bail!("error: invalid --restart value \"{restart}\" (Always|OnFailure|Never)");
+    }
+    let run_port: Option<i64> = match &args.port {
+        Some(v) => Some(crate::kubectl::kustomize::parse_port(v, "--port")?),
+        None => None,
+    };
     let command: Vec<String> = if !args.command_args.is_empty() {
         args.command_args.clone()
     } else {
@@ -1812,7 +1947,7 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
             container["args"] = json!(command);
         }
     }
-    if let Some(port) = args.port.as_deref().and_then(|v| v.parse::<i64>().ok()) {
+    if let Some(port) = run_port {
         container["ports"] = json!([{"containerPort": port}]);
     }
     let pod = json!({
@@ -1844,21 +1979,29 @@ pub(crate) async fn cmd_autoscale(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let min: i64 = args
-        .min
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1);
-    let max: i64 = args
-        .max
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("error: --max is required"))?;
-    let cpu: i64 = args
-        .cpu_percent
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(80);
+    let parse_nonneg = |value: &Option<String>, flag: &str, default: Option<i64>| -> Result<i64> {
+        match value {
+            Some(v) => {
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("error: invalid {flag} value \"{v}\""))?;
+                if n < 0 {
+                    bail!("error: {flag} must be >= 0");
+                }
+                Ok(n)
+            }
+            None => default.ok_or_else(|| anyhow::anyhow!("error: {flag} is required")),
+        }
+    };
+    let min = parse_nonneg(&args.min, "--min", Some(1))?;
+    let max = parse_nonneg(&args.max, "--max", None)?;
+    let cpu = parse_nonneg(&args.cpu_percent, "--cpu-percent", Some(80))?;
+    if max == 0 || min > max {
+        bail!("error: --max must be >= 1 and >= --min");
+    }
+    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name to autoscale.");
+    }
     for name in &names {
         let hpa = json!({
             "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
@@ -1935,7 +2078,11 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         }
         if all_met {
             for name in &names {
-                println!("{}/{name} condition met", def.kind.to_lowercase());
+                println!(
+                    "{}/{} condition met",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(name)
+                );
             }
             return Ok(());
         }
@@ -2018,18 +2165,18 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         for line in &live_lines {
             if !desired_lines.contains(line) {
                 if opts.color {
-                    println!("\x1b[31m-{line}\x1b[0m");
+                    println!("\x1b[31m-{}\x1b[0m", crate::ui::clean_text(line));
                 } else {
-                    println!("-{line}");
+                    println!("-{}", crate::ui::clean_text(line));
                 }
             }
         }
         for line in &desired_lines {
             if !live_lines.contains(line) {
                 if opts.color {
-                    println!("\x1b[32m+{line}\x1b[0m");
+                    println!("\x1b[32m+{}\x1b[0m", crate::ui::clean_text(line));
                 } else {
-                    println!("+{line}");
+                    println!("+{}", crate::ui::clean_text(line));
                 }
             }
         }
@@ -2165,6 +2312,36 @@ mod tests {
             groups(&["pod,svc"]),
             [("pod".into(), vec![]), ("svc".into(), vec![])]
         );
+        // Space-form value flags are not positionals (apply
+        // --field-manager mgr / -k dir used to bail as unexpected).
+        assert_eq!(
+            positionals(&[
+                "--field-manager".into(),
+                "mgr".into(),
+                "-k".into(),
+                "dir".into(),
+            ]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn token_duration_and_prune_allowlist() {
+        assert_eq!(parse_token_duration(None).unwrap(), 3600);
+        assert_eq!(parse_token_duration(Some("2h")).unwrap(), 7200);
+        assert!(parse_token_duration(Some("banana")).is_err());
+        assert!(parse_token_duration(Some("0")).is_err());
+        assert!(parse_token_duration(Some("-5m")).is_err());
+        assert!(prune_allowlisted(&Gvr::new("apps", "v1", "deployments")));
+        assert!(prune_allowlisted(&Gvr::new("", "v1", "configmaps")));
+        // Same plural, foreign group: not pruneable.
+        assert!(!prune_allowlisted(&Gvr::new(
+            "example.com",
+            "v1",
+            "deployments"
+        )));
+        assert!(!prune_allowlisted(&Gvr::new("", "v1", "secrets")));
+        assert!(!prune_allowlisted(&Gvr::new("", "v1", "namespaces")));
     }
 
     #[test]

@@ -49,6 +49,12 @@ pub(crate) fn cert_params(
     days: i64,
     is_ca: bool,
 ) -> Result<rcgen::CertificateParams> {
+    if cn.len() > 1024
+        || ips.as_array().map(|a| a.len()).unwrap_or(0) > 1000
+        || dns_names.as_array().map(|a| a.len()).unwrap_or(0) > 1000
+    {
+        bail!("error: certificate name list too large");
+    }
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     if !cn.is_empty() {
@@ -60,13 +66,13 @@ pub(crate) fn cert_params(
     for ip in string_list(ips) {
         let ip: std::net::IpAddr = ip
             .parse()
-            .map_err(|_| anyhow::anyhow!("error: invalid IP address {ip:?} in certificate"))?;
+            .map_err(|_| anyhow::anyhow!("error: invalid IP address in certificate"))?;
         sans.push(rcgen::SanType::IpAddress(ip));
     }
     let dns_names = string_list(dns_names);
     for name in &dns_names {
         sans.push(rcgen::SanType::DnsName(name.clone().try_into().map_err(
-            |_| anyhow::anyhow!("error: invalid DNS name {name:?} in certificate"),
+            |_| anyhow::anyhow!("error: invalid DNS name in certificate"),
         )?));
     }
     // Modern verifiers ignore CN; add it as a SAN for leaf certs so
@@ -190,12 +196,15 @@ pub(crate) fn gen_private_key(kind: &str) -> Result<String> {
             )
         }
         "dsa" => bail!("error: genPrivateKey \"dsa\" is not supported"),
-        other => bail!("error: genPrivateKey: unknown key type {other:?}"),
+        _ => bail!("error: genPrivateKey: unknown key type"),
     };
     Ok(key.serialize_pem())
 }
 
 pub(crate) fn key_pair_from_pem(pem: &str) -> Result<rcgen::KeyPair> {
+    if pem.len() > 1024 * 1024 {
+        bail!("error: private key PEM too large");
+    }
     let normalized = normalize_private_key_pem(pem)?;
     rcgen::KeyPair::from_pem(&normalized)
         .map_err(|e| anyhow::anyhow!("error: parsing private key PEM: {e}"))
@@ -236,7 +245,7 @@ pub(crate) fn normalize_private_key_pem(pem: &str) -> Result<String> {
             algorithm.extend_from_slice(curve_oid);
             algorithm
         }
-        other => bail!("error: unsupported private key PEM type {other:?}"),
+        _ => bail!("error: unsupported private key PEM type"),
     };
     let mut pkcs8 = der_tlv(0x02, &[0]); // version 0
     pkcs8.extend(der_tlv(0x30, &algorithm));
@@ -381,46 +390,133 @@ pub(crate) fn md5_hex(input: &[u8]) -> String {
 }
 
 pub(crate) fn parse_semver(text: &str) -> (u64, u64, u64) {
+    let (major, minor, patch, _, _) = parse_semver_parts(text);
+    (major, minor, patch)
+}
+
+/// Split a version into core + prerelease + metadata. Build
+/// metadata must not poison the patch number ("1.2.3+build" used
+/// to parse patch as 0 because "3+build" is not a number).
+pub(crate) fn parse_semver_parts(text: &str) -> (u64, u64, u64, String, String) {
     let text = text.trim().trim_start_matches('v');
-    let mut parts = text.split(['.', '-']);
-    (
-        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
-        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
-        parts.next().and_then(|p| p.parse().ok()).unwrap_or(0),
-    )
+    let (text, metadata) = match text.split_once('+') {
+        Some((core, meta)) => (core, meta.to_string()),
+        None => (text, String::new()),
+    };
+    let (core, prerelease) = match text.split_once('-') {
+        Some((core, pre)) => (core, pre.to_string()),
+        None => (text, String::new()),
+    };
+    let mut parts = core.split('.');
+    let mut next = || {
+        parts
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (next(), next(), next(), prerelease, metadata)
+}
+
+/// Semver precedence including prerelease: 1.2.3-alpha < 1.2.3,
+/// and prerelease identifiers compare numerically when numeric,
+/// a shorter identifier list is lower when it is a prefix.
+fn semver_cmp(
+    a: (u64, u64, u64),
+    a_pre: &str,
+    b: (u64, u64, u64),
+    b_pre: &str,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match a.cmp(&b) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    match (a_pre.is_empty(), b_pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let a_ids: Vec<&str> = a_pre.split('.').collect();
+            let b_ids: Vec<&str> = b_pre.split('.').collect();
+            for (x, y) in a_ids.iter().zip(&b_ids) {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                    // Numeric identifiers rank below alphanumeric.
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    _ => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a_ids.len().cmp(&b_ids.len())
+        }
+    }
 }
 
 /// Masterminds/semver constraint check (Helm's semverCompare):
 /// comma/space AND, `||` OR, `!=`, wildcards (`1.2.x`, `1.x`,
 /// `*`), partial versions (`1.2` := `>=1.2.0 <1.3.0`), tilde and
-/// caret (including the 0.x caret rules), hyphen ranges.
+/// caret (including the 0.x caret rules), hyphen ranges, and
+/// prerelease precedence.
 pub(crate) fn semver_satisfies(constraint: &str, version: &str) -> bool {
-    let actual = parse_semver(version);
+    let (major, minor, patch, prerelease, _) = parse_semver_parts(version);
+    let actual = (major, minor, patch);
     constraint
         .split("||")
-        .any(|alternative| semver_alternative(alternative.trim(), actual))
+        .any(|alternative| semver_alternative(alternative.trim(), actual, &prerelease))
 }
 
-fn semver_alternative(constraint: &str, actual: (u64, u64, u64)) -> bool {
+fn semver_alternative(constraint: &str, actual: (u64, u64, u64), actual_pre: &str) -> bool {
     if constraint.is_empty() || constraint == "*" {
         return true;
     }
     // Hyphen range: "1.2.3 - 2.3.4" (spaces around the hyphen).
+    // A partial high end is inclusive of its whole range:
+    // "1.2 - 2.3" means >=1.2.0 <2.4.0.
     if let Some((low, high)) = constraint.split_once(" - ") {
-        return actual >= parse_semver(low.trim()) && actual <= parse_semver(high.trim());
+        let (lmaj, lmin, lpat, lpre, _) = parse_semver_parts(low.trim());
+        let low_ok =
+            semver_cmp(actual, actual_pre, (lmaj, lmin, lpat), &lpre) != std::cmp::Ordering::Less;
+        let high = high.trim();
+        let specified = high
+            .trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .take_while(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+            .count();
+        let (hmaj, hmin, hpat, hpre, _) = parse_semver_parts(high);
+        let high_ok = if specified >= 3 {
+            semver_cmp(actual, actual_pre, (hmaj, hmin, hpat), &hpre) != std::cmp::Ordering::Greater
+        } else {
+            let ceiling = match specified {
+                0 | 1 => (hmaj.saturating_add(1), 0, 0),
+                _ => (hmaj, hmin.saturating_add(1), 0),
+            };
+            actual < ceiling
+        };
+        return low_ok && high_ok;
     }
     // Split AND terms on commas, then whitespace that precedes an
-    // operator or a version (">=1.2 <1.5").
+    // operator or a version (">=1.2 <1.5"). An operator separated
+    // from its version by a space (">= 1.2") is one term.
     let mut terms: Vec<String> = Vec::new();
     for part in constraint.split(',') {
         let mut current = String::new();
         for token in part.split_whitespace() {
+            let current_is_operator = matches!(
+                current.trim(),
+                ">=" | "<=" | "!=" | ">" | "<" | "=" | "^" | "~"
+            );
             let starts_term = token.starts_with(['>', '<', '=', '!', '^', '~'])
                 || token
                     .chars()
                     .next()
-                    .is_some_and(|c| c.is_ascii_digit() || c == 'v');
-            if starts_term && !current.is_empty() {
+                    .is_some_and(|c| c.is_ascii_digit() || c == 'v' || c == '*' || c == 'x');
+            if starts_term && !current.is_empty() && !current_is_operator {
                 terms.push(std::mem::take(&mut current));
             }
             if !current.is_empty() {
@@ -432,10 +528,13 @@ fn semver_alternative(constraint: &str, actual: (u64, u64, u64)) -> bool {
             terms.push(current);
         }
     }
-    terms.iter().all(|term| semver_term(term.trim(), actual))
+    terms
+        .iter()
+        .all(|term| semver_term(term.trim(), actual, actual_pre))
 }
 
-fn semver_term(term: &str, actual: (u64, u64, u64)) -> bool {
+fn semver_term(term: &str, actual: (u64, u64, u64), actual_pre: &str) -> bool {
+    use std::cmp::Ordering;
     let (op, target) = [">=", "<=", "!=", ">", "<", "=", "^", "~"]
         .into_iter()
         .find_map(|op| term.strip_prefix(op).map(|rest| (op, rest.trim())))
@@ -448,53 +547,68 @@ fn semver_term(term: &str, actual: (u64, u64, u64)) -> bool {
         .iter()
         .take_while(|part| part.chars().all(|c| c.is_ascii_digit()) && !part.is_empty())
         .count();
-    let want = parse_semver(target);
+    let (wmaj, wmin, wpat, wpre, _) = parse_semver_parts(target);
+    let want = (wmaj, wmin, wpat);
     // Range implied by a partial/wildcard target: [floor, ceiling).
     let ceiling = match specified {
         0 => return true, // "*" / "x"
-        1 => (want.0 + 1, 0, 0),
-        2 => (want.0, want.1 + 1, 0),
-        _ => (want.0, want.1, want.2 + 1),
+        1 => (want.0.saturating_add(1), 0, 0),
+        2 => (want.0, want.1.saturating_add(1), 0),
+        _ => (want.0, want.1, want.2.saturating_add(1)),
     };
+    let cmp = semver_cmp(actual, actual_pre, want, &wpre);
     match op {
-        ">=" => actual >= want,
+        ">=" => cmp != Ordering::Less,
         "<=" => {
             if specified >= 3 {
-                actual <= want
+                cmp != Ordering::Greater
             } else {
                 actual < ceiling
             }
         }
         ">" => {
             if specified >= 3 {
-                actual > want
+                cmp == Ordering::Greater
             } else {
                 actual >= ceiling
             }
         }
-        "<" => actual < want,
-        "!=" => !(actual >= want && actual < ceiling),
+        "<" => cmp == Ordering::Less,
+        "!=" => {
+            if specified >= 3 {
+                cmp != Ordering::Equal
+            } else {
+                !(actual >= want && actual < ceiling)
+            }
+        }
         "^" => {
             // Caret: leftmost non-zero component is fixed.
             let upper = if want.0 > 0 || specified == 1 {
-                (want.0 + 1, 0, 0)
+                (want.0.saturating_add(1), 0, 0)
             } else if want.1 > 0 || specified == 2 {
-                (0, want.1 + 1, 0)
+                (0, want.1.saturating_add(1), 0)
             } else {
-                (0, 0, want.2 + 1)
+                (0, 0, want.2.saturating_add(1))
             };
-            actual >= want && actual < upper
+            cmp != Ordering::Less && actual < upper
         }
         "~" => {
             let upper = if specified <= 1 {
-                (want.0 + 1, 0, 0)
+                (want.0.saturating_add(1), 0, 0)
             } else {
-                (want.0, want.1 + 1, 0)
+                (want.0, want.1.saturating_add(1), 0)
             };
-            actual >= want && actual < upper
+            cmp != Ordering::Less && actual < upper
         }
-        // Bare / "=": exact for full versions, range for partials.
-        _ => actual >= want && actual < ceiling,
+        // Bare / "=": exact (with prerelease) for full versions,
+        // range for partials.
+        _ => {
+            if specified >= 3 {
+                cmp == Ordering::Equal
+            } else {
+                actual >= want && actual < ceiling
+            }
+        }
     }
 }
 
@@ -547,35 +661,6 @@ pub(crate) fn sha1_hex(input: &[u8]) -> String {
         h[4] = h[4].wrapping_add(e);
     }
     h.iter().map(|x| format!("{x:08x}")).collect()
-}
-
-pub(crate) fn now_rfc3339() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86400);
-    let rem = secs.rem_euclid(86400);
-    let (y, m, d) = civil_from_days(days);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// --kube-version / --api-versions for `.Capabilities`, set once by
@@ -776,6 +861,9 @@ pub fn render_chart_opts(
     is_upgrade: bool,
     include_tests: bool,
 ) -> Result<Vec<(String, String)>> {
+    // One budget for the whole chart (all files + subcharts),
+    // not a fresh allowance per template file.
+    let _budget = chart_budget_guard();
     let ctx = json!({
         "Values": values,
         "Release": {
@@ -812,6 +900,7 @@ pub fn render_chart_opts(
     }
     let subchart_result = (|| -> Result<Vec<(String, String)>> {
         let mut sub_out = Vec::new();
+        let mut sub_bytes = 0usize;
         let charts_dir = chart.dir.join("charts");
         {
             for subdir in subchart_paths(&charts_dir) {
@@ -842,7 +931,11 @@ pub fn render_chart_opts(
                         include_tests,
                     )?;
                     for (path, content) in rendered {
+                        sub_bytes = sub_bytes.saturating_add(content.len());
                         sub_out.push((format!("charts/{}/{path}", subchart.name), content));
+                    }
+                    if sub_bytes > 64 * 1024 * 1024 {
+                        bail!("error: rendered chart output too large");
                     }
                 }
             }
@@ -851,6 +944,7 @@ pub fn render_chart_opts(
     })();
     SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
     out.extend(subchart_result?);
+    let mut out_bytes: usize = out.iter().map(|(_, c)| c.len()).sum();
     for (path, content) in &chart.templates {
         if path.ends_with("_helpers.tpl")
             || path.contains("/_")
@@ -864,6 +958,10 @@ pub fn render_chart_opts(
         };
         if rendered.trim().is_empty() {
             continue;
+        }
+        out_bytes = out_bytes.saturating_add(rendered.len());
+        if out_bytes > 64 * 1024 * 1024 {
+            bail!("error: rendered chart output too large");
         }
         out.push((path.clone(), fix_doc_separators(&rendered)));
     }
@@ -879,6 +977,9 @@ pub fn release_payload(release: &Value) -> String {
 }
 
 pub fn decode_release_payload(data: &str) -> Option<Value> {
+    if data.len() > 32 * 1024 * 1024 {
+        return None;
+    }
     let gz = b64_decode(data);
     let decoder = flate2::read::GzDecoder::new(&gz[..]);
     let mut inner = String::new();
@@ -902,6 +1003,10 @@ mod tests {
         assert_eq!(parse_semver("v1.2.3"), (1, 2, 3));
         assert!(semver_satisfies(">=1.2.0,<2.0.0", "1.5.0"));
         assert!(!semver_satisfies("^1.2.0", "2.0.0"));
+        // Absurd version components must not overflow-panic.
+        let _ = semver_satisfies("18446744073709551615.0.0", "1.0.0");
+        let _ = semver_satisfies("^18446744073709551615.0.0", "1.0.0");
+        let _ = semver_satisfies("~1.18446744073709551615.0", "1.0.0");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         let release = json!({"name": "web", "version": 3});

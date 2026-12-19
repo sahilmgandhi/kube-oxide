@@ -43,6 +43,7 @@ impl App {
             headless: false,
             logoless: false,
             crumbsless: false,
+            mouse: true,
             loading: false,
             keybindings: Vec::new(),
             splash: false,
@@ -146,11 +147,33 @@ impl App {
         if let Some(col) = self.sort_col {
             let now = now_unix();
             let all_ns = self.all_namespaces();
+            // `col` indexes the displayed (possibly custom-view)
+            // columns; map it to the full row / JSONPath expr
+            // instead of sorting by whatever full column shares
+            // the index.
+            let displayed = self.columns();
+            let col_name = displayed.get(col).cloned();
+            let full = columns_for(&self.def, all_ns);
+            let full_idx = col_name
+                .as_deref()
+                .and_then(|name| full.iter().position(|c| *c == name));
+            let expr = self.custom_view().and_then(|view| {
+                let name = col_name.as_deref()?;
+                let i = view.columns.iter().position(|c| c == name)?;
+                view.column_exprs.get(i).cloned().flatten()
+            });
+            let cell = |obj: &Value| -> String {
+                if let Some(expr) = &expr {
+                    return jsonpath_cell(obj, expr);
+                }
+                let row = row_for(&self.def, obj, all_ns, now);
+                full_idx
+                    .and_then(|i| row.get(i).cloned())
+                    .unwrap_or_default()
+            };
             idx.sort_by(|&a, &b| {
-                let ra = row_for(&self.def, &self.rows[a], all_ns, now);
-                let rb = row_for(&self.def, &self.rows[b], all_ns, now);
-                let va = ra.get(col).cloned().unwrap_or_default();
-                let vb = rb.get(col).cloned().unwrap_or_default();
+                let va = cell(&self.rows[a]);
+                let vb = cell(&self.rows[b]);
                 let ord = natural_cmp(&va, &vb);
                 if self.sort_reverse {
                     ord.reverse()
@@ -194,6 +217,20 @@ impl App {
             return Some(ctx.clone());
         }
         self.selected_obj().cloned()
+    }
+
+    /// Identity of the current action target, for pinning dialogs.
+    pub(crate) fn target_key(&self) -> Option<String> {
+        self.target_obj().as_ref().map(object_key)
+    }
+
+    pub(crate) fn marked_key(&self) -> String {
+        let mut keys: Vec<&String> = self.marked.iter().collect();
+        keys.sort();
+        keys.iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn selected_synthetic(&self) -> Option<Vec<String>> {
@@ -291,6 +328,10 @@ impl App {
                 self.def = def;
                 self.special = None;
                 self.synthetic = None;
+                // A stale synthetic context (containers pod, helm
+                // release, workload scale target) must not become
+                // the action target in the new view.
+                self.synthetic_context = None;
                 self.rows.clear();
                 self.selected = 0;
                 self.filter.clear();
@@ -307,9 +348,11 @@ impl App {
                 };
                 self.special = None;
                 self.synthetic = None;
+                self.synthetic_context = None;
                 self.rows.clear();
                 self.selected = 0;
                 self.filter.clear();
+                self.sort_col = None;
                 Action::Load
             }
             Resolved::Special(special) => self.goto_special(special),
@@ -318,6 +361,25 @@ impl App {
 
     pub fn goto_special(&mut self, special: SpecialView) -> Action {
         self.marked.clear();
+        if !matches!(special, SpecialView::Quit | SpecialView::Help) {
+            // Special views render synthetic rows; the previous
+            // resource's rows must not stay actionable underneath
+            // (ctrl-d/K/L in :pulse would hit a stale pod).
+            // Containers/xray/references keep their root object.
+            if matches!(
+                special,
+                SpecialView::Containers | SpecialView::Xrays | SpecialView::References
+            ) {
+                if self.synthetic_context.is_none() {
+                    self.synthetic_context = self.selected_obj().cloned();
+                }
+            } else {
+                self.synthetic_context = None;
+            }
+            self.rows.clear();
+            self.synthetic = None;
+            self.sort_col = None;
+        }
         match special {
             SpecialView::Quit => Action::Quit,
             SpecialView::Help => {

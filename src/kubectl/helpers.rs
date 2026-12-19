@@ -18,18 +18,59 @@ pub(crate) fn color_enabled() -> bool {
     COLOR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Pick the discovered definition for a dynamic GVR. A qualified
+/// `plural.group` name carries no version (resolve() guesses v1),
+/// so match resource+group at whatever version discovery serves
+/// first; an explicit `group/version/resource` must match exactly.
+/// Either way the discovered scope/kind win over the assumed
+/// namespaced/plural fallback.
+pub(crate) fn pick_discovered(
+    resource: &str,
+    dynamic: &Gvr,
+    discovered: &[(Gvr, bool, String)],
+) -> Option<ResourceDef> {
+    let qualified = resource.contains('.') && !resource.contains('/');
+    discovered
+        .iter()
+        .find(|(gvr, _, _)| {
+            if qualified {
+                gvr.resource == dynamic.resource && gvr.group == dynamic.group
+            } else {
+                gvr == dynamic
+            }
+        })
+        .map(|(gvr, namespaced, kind)| ResourceDef {
+            kind: if kind.is_empty() {
+                gvr.resource.clone()
+            } else {
+                kind.clone()
+            },
+            namespaced: *namespaced,
+            aliases: &[],
+            gvr: gvr.clone(),
+        })
+}
+
 pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
     if resource.is_empty() {
         bail!("error: You must specify the type of resource.");
     }
     match resolve(resource, &[]) {
         Some(Resolved::Resource(def)) => Ok(def),
-        Some(Resolved::Dynamic(gvr)) => Ok(ResourceDef {
-            kind: gvr.resource.clone(),
-            namespaced: true,
-            aliases: &[],
-            gvr,
-        }),
+        Some(Resolved::Dynamic(gvr)) => {
+            // Scope/version are not knowable from the name alone:
+            // a cluster-scoped CRD assumed namespaced would be
+            // addressed under the context namespace (404 at best).
+            let discovered = client.discover().await.unwrap_or_default();
+            Ok(
+                pick_discovered(resource, &gvr, &discovered).unwrap_or(ResourceDef {
+                    kind: gvr.resource.clone(),
+                    namespaced: true,
+                    aliases: &[],
+                    gvr,
+                }),
+            )
+        }
         _ => {
             // Discovery fallback for CRDs and full names.
             let discovered = client.discover().await.unwrap_or_default();
@@ -119,22 +160,47 @@ pub(crate) fn scope_ns<'a>(
     if !def.namespaced || opts.all_namespaces {
         None
     } else {
-        Some(opts.namespace.as_deref().unwrap_or_else(|| {
+        // An empty -n must never build `namespaces//...` paths.
+        Some(
+            opts.namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if client.default_namespace.is_empty() {
+                        "default"
+                    } else {
+                        &client.default_namespace
+                    }
+                }),
+        )
+    }
+}
+
+/// Effective namespace: explicit -n, else context namespace,
+/// else "default" — never empty.
+pub(crate) fn effective_namespace<'a>(opts: &'a GlobalOpts, client: &'a KubeClient) -> &'a str {
+    opts.namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
             if client.default_namespace.is_empty() {
                 "default"
             } else {
                 &client.default_namespace
             }
-        }))
-    }
+        })
 }
 
 /// Label selector match: k=v, k!=v, k, !k, k in (a,b), comma = AND.
+/// Malformed selectors match nothing: kubectl rejects them, and a
+/// delete/prune filter must never widen on a typo (e.g. an
+/// unbalanced `app in (web` previously matched `app=web`).
 pub fn selector_matches(selector: &str, labels: &Value) -> bool {
     let get = |k: &str| labels.get(k).and_then(|v| v.as_str());
-    // Split on commas not inside parentheses.
+    // Split on commas not inside parentheses; unbalanced parens
+    // are malformed.
     let mut parts = Vec::new();
-    let mut depth = 0;
+    let mut depth: i64 = 0;
     let mut cur = String::new();
     for c in selector.chars() {
         match c {
@@ -147,22 +213,49 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
             }
             _ => {}
         }
+        if depth < 0 {
+            return false;
+        }
         cur.push(c);
     }
-    if !cur.trim().is_empty() {
+    if depth != 0 {
+        return false;
+    }
+    if !cur.trim().is_empty() || selector.trim_end().ends_with(',') {
         parts.push(cur);
     }
-    // Validate keys: malformed selector parts match nothing
-    // (kubectl rejects them; matching everything would mass-delete).
-    let valid_key = |k: &str| {
-        !k.is_empty()
-            && k.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
-            && k.chars()
-                .next()
-                .map(|c| c.is_ascii_alphanumeric())
-                .unwrap_or(false)
+    // k8s label key: [dns-prefix/]name, name <= 63 chars, alnum
+    // at both ends, [-_.] inside. Label value: <= 63, same shape
+    // (empty value is allowed).
+    let valid_name = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 63
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && n.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
     };
+    let valid_key = |k: &str| match k.split_once('/') {
+        Some((prefix, name)) => {
+            !prefix.is_empty()
+                && prefix.len() <= 253
+                && !prefix.contains('/')
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c))
+                && prefix
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && prefix
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && valid_name(name)
+        }
+        None => valid_name(k),
+    };
+    let valid_value = |v: &str| v.is_empty() || valid_name(v);
     if parts.is_empty() {
         return selector.trim().is_empty();
     }
@@ -171,37 +264,35 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
         if part.is_empty() {
             return false;
         }
-        if let Some((k, rest)) = part.split_once(" in ") {
-            if !valid_key(k.trim()) {
-                return false;
+        for (op, negated) in [("notin", true), ("in", false)] {
+            // `k in (a,b)`, `k in(a,b)`, `k notin (a)`.
+            let marker = format!(" {op}");
+            if let Some((k, rest)) = part.split_once(&marker) {
+                let rest = rest.trim();
+                if !rest.starts_with('(') {
+                    continue;
+                }
+                let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+                    return false;
+                };
+                if !valid_key(k.trim()) {
+                    return false;
+                }
+                let vals: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                if vals.is_empty() || !vals.iter().all(|v| valid_value(v) && !v.is_empty()) {
+                    return false;
+                }
+                return match get(k.trim()) {
+                    Some(v) => vals.contains(&v) != negated,
+                    None => negated,
+                };
             }
-            let vals: Vec<&str> = rest
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .split(',')
-                .map(|s| s.trim())
-                .collect();
-            return get(k.trim()).map(|v| vals.contains(&v)).unwrap_or(false);
-        }
-        if let Some((k, rest)) = part.split_once(" notin ") {
-            if !valid_key(k.trim()) {
-                return false;
-            }
-            let vals: Vec<&str> = rest
-                .trim()
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .split(',')
-                .map(|s| s.trim())
-                .collect();
-            return get(k.trim()).map(|v| !vals.contains(&v)).unwrap_or(true);
         }
         if let Some((k, v)) = part.split_once("!=") {
-            return valid_key(k.trim()) && get(k.trim()) != Some(v.trim());
+            return valid_key(k.trim()) && valid_value(v.trim()) && get(k.trim()) != Some(v.trim());
         }
         if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
-            return valid_key(k.trim()) && get(k.trim()) == Some(v.trim());
+            return valid_key(k.trim()) && valid_value(v.trim()) && get(k.trim()) == Some(v.trim());
         }
         if let Some(k) = part.strip_prefix('!') {
             return valid_key(k.trim()) && get(k.trim()).is_none();
@@ -220,6 +311,11 @@ pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
         } else {
             return false; // malformed part matches nothing
         };
+        // `metadata.name!=` would otherwise match every object in
+        // a delete; an extra `=` is malformed too.
+        if v.trim().is_empty() || v.contains('=') {
+            return false;
+        }
         let actual = match k.trim() {
             "metadata.name" => obj_name(obj).to_string(),
             "metadata.namespace" => obj_namespace(obj).to_string(),
@@ -396,6 +492,11 @@ pub(crate) fn labels_string(obj: &Value) -> String {
 /// {.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration},
 /// {range .items[*]}{.metadata.name}{"\n"}{end}
 pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
+    // Filter/range nesting recurses; cap it so a malformed
+    // expression cannot overflow the stack.
+    if expr.matches("[?(").count() > 32 || expr.matches("{range").count() > 32 {
+        return Vec::new();
+    }
     fn eval_path(path: &str, value: &Value) -> Vec<Value> {
         // Split on unescaped dots outside brackets/quotes.
         let mut segments: Vec<String> = Vec::new();
@@ -488,15 +589,18 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                         };
                         for entry in entries {
                             let got = eval_path(fpath.trim_start_matches('.'), &entry);
+                            let equals = |g: &Value, w: &str| {
+                                g.as_str().map(|s| s == w).unwrap_or(false)
+                                    || g.to_string().as_str() == w
+                            };
                             let matched = match (op, &want) {
                                 ("", _) => !got.is_empty(),
-                                ("==", Some(w)) => got.iter().any(|g| {
-                                    g.as_str().map(|s| s == w).unwrap_or(false)
-                                        || g.to_string().as_str() == w.as_str()
-                                }),
-                                ("!=", Some(w)) => !got
-                                    .iter()
-                                    .any(|g| g.as_str().map(|s| s == w).unwrap_or(false)),
+                                ("==", Some(w)) => got.iter().any(|g| equals(g, w)),
+                                // Numeric values compare too, and a
+                                // missing field is not "not equal".
+                                ("!=", Some(w)) => {
+                                    !got.is_empty() && !got.iter().any(|g| equals(g, w))
+                                }
                                 _ => false,
                             };
                             if matched {
@@ -621,10 +725,12 @@ pub(crate) fn print_objects(
         }
         "name" => {
             for obj in objects {
+                // Kind, not plural-minus-s: ingresses -> ingress,
+                // not "ingresse".
                 println!(
                     "{}/{}",
-                    def.gvr.resource.trim_end_matches('s'),
-                    obj_name(obj)
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(obj_name(obj))
                 );
             }
         }
@@ -829,7 +935,7 @@ pub(crate) fn print_objects(
                         opts.namespace.as_deref().unwrap_or("default")
                     )
                 };
-                eprintln!("{ns_msg}");
+                eprintln!("{}", crate::ui::clean_text(&ns_msg));
                 return Ok(());
             }
             print_table(&cols, &rows, opts.no_headers);
@@ -908,6 +1014,72 @@ mod tests {
         let obj = serde_json::json!({"metadata":{"name":"x"}});
         assert!(field_matches("metadata.name=x", &obj));
         assert!(!field_matches("metadata.name=y", &obj));
+        // Malformed selectors match nothing (delete/prune safety).
+        for bad in [
+            "app in (web",
+            "app in web)",
+            "app in ()",
+            "app in (web,,api)",
+            "app=web,",
+            "app=web=extra",
+            "a/b/c=web",
+            "app-=web",
+            "app in (web))",
+        ] {
+            assert!(!selector_matches(bad, &labels), "{bad}");
+        }
+        assert!(selector_matches("app in (web,api)", &labels));
+        assert!(selector_matches("app in(web,api)", &labels));
+        assert!(selector_matches("app notin (api)", &labels));
+        assert!(!selector_matches("app notin (web)", &labels));
+        assert!(selector_matches(
+            "example.com/app=web",
+            &serde_json::json!({"example.com/app":"web"})
+        ));
+        assert!(!field_matches("metadata.name!=", &obj));
+        assert!(!field_matches("metadata.name=x=y", &obj));
+    }
+
+    #[test]
+    fn jsonpath_filter_not_equal_and_discovered_scope() {
+        let doc = serde_json::json!({"items":[
+            {"name":"a","port":80},
+            {"name":"b","port":443},
+            {"name":"c"}
+        ]});
+        assert_eq!(
+            jsonpath("{.items[?(@.port!=80)].name}", &doc),
+            ["b".to_string()]
+        );
+        assert_eq!(
+            jsonpath("{.items[?(@.port==80)].name}", &doc),
+            ["a".to_string()]
+        );
+        // Qualified plural.group resolves to the served version and
+        // cluster scope, not the assumed v1/namespaced.
+        let discovered = vec![(
+            Gvr::new("example.com", "v2", "widgets"),
+            false,
+            "Widget".to_string(),
+        )];
+        let def = pick_discovered(
+            "widgets.example.com",
+            &Gvr::new("example.com", "v1", "widgets"),
+            &discovered,
+        )
+        .unwrap();
+        assert_eq!(def.gvr.version, "v2");
+        assert!(!def.namespaced);
+        assert_eq!(def.kind, "Widget");
+        // Explicit GVR must match exactly.
+        assert!(
+            pick_discovered(
+                "example.com/v1/widgets",
+                &Gvr::new("example.com", "v1", "widgets"),
+                &discovered
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]

@@ -14,18 +14,27 @@ pub(crate) fn collect_glob(
 ) {
     let parts: Vec<&str> = pattern.split('/').collect();
     fn walk(dir: &std::path::Path, parts: &[&str], out: &mut Vec<std::path::PathBuf>) {
-        if parts.is_empty() {
+        // Bound the walk: a hostile pattern (`*/*/*/...`) over a
+        // branching archive must not explode matches or recursion.
+        if parts.is_empty() || parts.len() > 32 || out.len() >= 100_000 {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            if out.len() >= 100_000 {
+                return;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if glob_match(parts[0], &name) {
                 if parts.len() == 1 {
                     out.push(entry.path());
-                } else if entry.path().is_dir() {
+                } else if entry
+                    .file_type()
+                    .map(|t| t.is_dir() && !t.is_symlink())
+                    .unwrap_or(false)
+                {
                     walk(&entry.path(), &parts[1..], out);
                 }
             }
@@ -35,6 +44,11 @@ pub(crate) fn collect_glob(
 }
 
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    // DP table is pattern x text; cap both so a hostile manifest
+    // pattern cannot force a huge allocation.
+    if pattern.len() > 1024 || text.len() > 4096 {
+        return false;
+    }
     // `*` matches any run, `?` one char; multiple stars allowed
     // (e.g. `*_linux_*` in files: mappings). DP, so a hostile
     // pattern cannot backtrack exponentially.
@@ -65,11 +79,18 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn krew_root() -> std::path::PathBuf {
-    std::env::var("KREW_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".krew")
-        })
+    // Empty KREW_ROOT is ignored rather than making the root the
+    // cwd itself (uninstall would delete ./store/<name>).
+    if let Ok(root) = std::env::var("KREW_ROOT")
+        && !root.is_empty()
+    {
+        return std::path::PathBuf::from(root);
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return std::path::PathBuf::from(".krew");
+    }
+    std::path::PathBuf::from(home).join(".krew")
 }
 
 pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
@@ -99,6 +120,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             if args.is_empty() {
                 bail!("error: usage: krew uninstall <plugin>...");
             }
+            // Validate all before removing any.
             for name in &args {
                 if !valid_name(name) {
                     bail!("error: invalid plugin name");
@@ -106,6 +128,8 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 if !root.join(format!("receipts/{name}.yaml")).exists() {
                     bail!("error: plugin \"{name}\" is not installed");
                 }
+            }
+            for name in &args {
                 // A symlinked store must not turn uninstall into
                 // deleting the link target's contents.
                 let store = root.join(format!("store/{name}"));
@@ -247,21 +271,18 @@ pub(crate) fn krew_installed(root: &std::path::Path) -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir(root.join("receipts")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(stripped) = name.strip_suffix(".yaml") {
+            // Only well-formed plugin names: a stray receipt file
+            // must not become a name later joined into store/bin
+            // paths by upgrade/uninstall.
+            if let Some(stripped) = name.strip_suffix(".yaml")
+                && valid_name(stripped)
+            {
                 names.push(stripped.to_string());
             }
         }
     }
     names.sort();
     names
-}
-
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// Label-selector match over the {os, arch} labels krew exposes,
@@ -329,5 +350,7 @@ mod tests {
             "linux",
             "amd64"
         ));
+        assert!(glob_match("*_linux_*", "tool_linux_amd64"));
+        assert!(!glob_match(&"*".repeat(5000), "tool"));
     }
 }

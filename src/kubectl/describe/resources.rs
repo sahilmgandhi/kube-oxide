@@ -3,9 +3,7 @@
 
 use super::*;
 
-#[allow(unused_variables)]
-pub(crate) fn describe_pvcs(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_pvcs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -31,9 +29,7 @@ pub(crate) fn describe_pvcs(def: &ResourceDef, obj: &Value) -> Vec<String> {
     )
 }
 
-#[allow(unused_variables)]
 pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -83,9 +79,7 @@ pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_namespaces(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_namespaces(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -106,15 +100,7 @@ pub(crate) fn describe_namespaces(def: &ResourceDef, obj: &Value) -> Vec<String>
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_serviceaccounts(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+pub(crate) fn describe_serviceaccounts(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -139,15 +125,7 @@ pub(crate) fn describe_serviceaccounts(def: &ResourceDef, obj: &Value) -> Vec<St
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_roles(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+pub(crate) fn describe_roles(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -184,9 +162,7 @@ pub(crate) fn describe_roles(def: &ResourceDef, obj: &Value) -> Vec<String> {
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_rolebindings(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_rolebindings(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -226,8 +202,7 @@ pub(crate) fn describe_rolebindings(def: &ResourceDef, obj: &Value) -> Vec<Strin
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_hpas(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_hpas(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)
@@ -264,15 +239,7 @@ pub(crate) fn describe_hpas(def: &ResourceDef, obj: &Value) -> Vec<String> {
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_networkpolicies(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+pub(crate) fn describe_networkpolicies(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -298,9 +265,7 @@ pub(crate) fn describe_networkpolicies(def: &ResourceDef, obj: &Value) -> Vec<St
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_storageclasses(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_storageclasses(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -325,9 +290,7 @@ pub(crate) fn describe_storageclasses(def: &ResourceDef, obj: &Value) -> Vec<Str
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_pvs(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
+pub(crate) fn describe_pvs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let s = |ptr: &str| {
         obj.pointer(ptr)
             .and_then(|v| v.as_str())
@@ -377,15 +340,7 @@ pub(crate) fn describe_pvs(def: &ResourceDef, obj: &Value) -> Vec<String> {
     )
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_endpoints(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
-    let s = |ptr: &str| {
-        obj.pointer(ptr)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
+pub(crate) fn describe_endpoints(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
@@ -411,8 +366,7 @@ pub(crate) fn describe_endpoints(def: &ResourceDef, obj: &Value) -> Vec<String> 
     lines
 }
 
-#[allow(unused_variables)]
-pub(crate) fn describe_leases(def: &ResourceDef, obj: &Value) -> Vec<String> {
+pub(crate) fn describe_leases(_def: &ResourceDef, obj: &Value) -> Vec<String> {
     let i = |ptr: &str| obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0);
     let s = |ptr: &str| {
         obj.pointer(ptr)

@@ -105,23 +105,10 @@ pub struct ContextInfo {
     pub current: bool,
 }
 
-fn kubeconfig_paths(cli: &Cli) -> Vec<String> {
-    if let Some(path) = &cli.kubeconfig {
-        return vec![path.clone()];
-    }
-    if let Ok(env) = std::env::var("KUBECONFIG")
-        && !env.is_empty()
-    {
-        return env.split(':').map(|s| s.to_string()).collect();
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    vec![format!("{home}/.kube/config")]
-}
-
 /// List contexts from the kubeconfig file(s), for the contexts view.
 pub fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
     let mut out = Vec::new();
-    for path in kubeconfig_paths(cli) {
+    for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
         let Ok(kc) = Kubeconfig::read_from(&path) else {
             continue;
         };
@@ -146,6 +133,40 @@ pub fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
 /// ~1s+ per extra `aws eks get-token` run (issue #8).
 /// Trade-off: the token is not auto-refreshed on expiry in a
 /// long-running process; restart/reconnect after it expires.
+/// Run an exec credential plugin, returning stdout capped at
+/// 1 MiB (an ExecCredential is a token or a PEM pair; anything
+/// larger is a runaway/malicious plugin, not a credential).
+fn run_exec_plugin(cmd: &mut std::process::Command, command: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX_EXEC_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
+    let mut stdout = Vec::new();
+    let read_result = match child.stdout.take() {
+        Some(out) => out
+            .take(MAX_EXEC_CREDENTIAL_BYTES + 1)
+            .read_to_end(&mut stdout),
+        None => Ok(0),
+    };
+    if read_result.is_err() || stdout.len() as u64 > MAX_EXEC_CREDENTIAL_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow!(
+            "auth exec command '{command}' produced oversized or unreadable output"
+        ));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
+    if !status.success() {
+        return Err(anyhow!(
+            "auth exec command '{command}' failed with status {status}"
+        ));
+    }
+    Ok(stdout)
+}
+
 fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
     let Some(exec) = config.auth_info.exec.take() else {
         return Ok(());
@@ -174,36 +195,75 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
         }
     }
     if exec.provide_cluster_info {
+        // Never hand the plugin userinfo/query credentials that
+        // happened to be embedded in the cluster URL.
+        let server = config.cluster_url.to_string();
+        let server = server.split(['?', '#']).next().unwrap_or(&server);
         let info = serde_json::json!({
             "kind": "ExecCredential",
             "apiVersion": exec.api_version.clone().unwrap_or_else(|| "client.authentication.k8s.io/v1".into()),
-            "spec": {"cluster": {"server": config.cluster_url.to_string()}}
+            "spec": {"cluster": {"server": crate::util::strip_url_userinfo(server)}}
         });
         cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
     }
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
-    if !out.status.success() {
+    // interactiveMode: Never gets no stdin; IfAvailable/Always
+    // inherit it so login plugins can prompt. Stderr is inherited
+    // (prompts/diagnostics, like kubectl) instead of being
+    // captured and discarded; stdout is the credential channel
+    // and is size-capped so a runaway plugin cannot OOM us.
+    let interactive = !matches!(
+        exec.interactive_mode,
+        Some(kube::config::ExecInteractiveMode::Never)
+    );
+    cmd.stdin(if interactive {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    });
+    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stdout(std::process::Stdio::piped());
+    let stdout = run_exec_plugin(&mut cmd, &command)?;
+    let cred: Value = serde_json::from_slice(&stdout)
+        .map_err(|e| anyhow!("failed to parse exec credential output: {e}"))?;
+    if let Some(kind) = cred.get("kind").and_then(Value::as_str)
+        && kind != "ExecCredential"
+    {
         return Err(anyhow!(
-            "auth exec command '{command}' failed with status {}",
-            out.status
+            "exec-plugin response kind \"{kind}\" is not ExecCredential"
         ));
     }
-    let cred: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| anyhow!("failed to parse exec credential output: {e}"))?;
+    if let (Some(want), Some(got)) = (
+        exec.api_version.as_deref(),
+        cred.get("apiVersion").and_then(Value::as_str),
+    ) && want != got
+    {
+        return Err(anyhow!(
+            "exec-plugin response apiVersion \"{got}\" does not match requested \"{want}\""
+        ));
+    }
     let status = cred
         .get("status")
         .ok_or_else(|| anyhow!("exec-plugin response did not contain a status"))?;
     if let (Some(cert), Some(key)) = (
-        status.get("clientCertificateData").and_then(Value::as_str),
-        status.get("clientKeyData").and_then(Value::as_str),
+        status
+            .get("clientCertificateData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        status
+            .get("clientKeyData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
     ) {
         // kubeconfig *-data fields are base64 PEM; ExecCredential
         // returns raw PEM, so encode to match.
-        config.auth_info.client_certificate_data = Some(base64_encode(cert.as_bytes()));
-        config.auth_info.client_key_data = Some(base64_encode(key.as_bytes()).into());
-    } else if let Some(token) = status.get("token").and_then(Value::as_str) {
+        config.auth_info.client_certificate_data =
+            Some(crate::util::base64_encode(cert.as_bytes()));
+        config.auth_info.client_key_data = Some(crate::util::base64_encode(key.as_bytes()).into());
+    } else if let Some(token) = status
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         config.auth_info.token = Some(token.to_string().into());
     } else {
         return Err(anyhow!(
@@ -211,10 +271,6 @@ fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    crate::util::base64_encode(data)
 }
 
 /// Load one kubeconfig file, or a colon-separated list merged
@@ -255,8 +311,79 @@ fn load_kubeconfig_files(path: &str) -> Result<Kubeconfig, kube::config::Kubecon
     })
 }
 
+/// HTTP method for `raw_request`: unknown verbs are an error, not
+/// a silent GET (a typo'd DELETE must never become a read that
+/// reports success, and proxy must not downgrade writes).
+fn parse_raw_method(method: &str) -> Result<Method> {
+    Ok(match method {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        other => return Err(anyhow!("error: unsupported HTTP method \"{other}\"")),
+    })
+}
+
+/// API paths handed to kube-rs must stay path-absolute on the
+/// configured cluster: an absolute URI or `//host` path (e.g. via
+/// `kubectl proxy` or a future raw_request caller) must never turn
+/// the authenticated client into an SSRF oracle for another host.
+pub(crate) fn validate_api_path(path: &str) -> Result<()> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control() || c == ' ')
+    {
+        return Err(anyhow!("error: invalid API path"));
+    }
+    Ok(())
+}
+
+/// Path safe to echo in an error: query strings carry selectors
+/// and `continue` tokens, neither belongs in terminal output/logs.
+fn path_for_error(path: &str) -> String {
+    crate::ui::clean_text(path.split('?').next().unwrap_or(path))
+}
+
+/// Advance a list `continue` token, rejecting repeats: a server
+/// (or aggregated API) returning the same token forever would
+/// otherwise loop until OOM.
+fn advance_continue(
+    seen: &mut std::collections::HashSet<String>,
+    next: Option<String>,
+) -> Result<Option<String>> {
+    if let Some(token) = &next
+        && !seen.insert(token.clone())
+    {
+        return Err(anyhow!(
+            "error: server returned a repeated continue token; aborting list"
+        ));
+    }
+    Ok(next)
+}
+
 impl KubeClient {
     pub async fn connect(cli: &Cli) -> Result<Self> {
+        // Empty identity values must not fall back to the default
+        // context / unauthenticated identity (wrong-cluster hazard).
+        for (flag, value) in [
+            ("--kubeconfig", &cli.kubeconfig),
+            ("--context", &cli.context),
+            ("--cluster", &cli.cluster),
+            ("--user", &cli.user),
+            ("--namespace", &cli.namespace),
+            ("--as", &cli.impersonate),
+            ("--token", &cli.token),
+            ("--token-file", &cli.token_file),
+        ] {
+            if value.as_deref() == Some("") {
+                return Err(anyhow!("error: flag {flag} needs a value"));
+            }
+        }
+        if cli.impersonate_group.iter().any(|g| g.is_empty()) {
+            return Err(anyhow!("error: flag --as-group needs a value"));
+        }
         // #79: validate --request-timeout before anything else so an
         // invalid value errors instead of being silently ignored.
         let request_timeout = match &cli.request_timeout {
@@ -351,7 +478,7 @@ impl KubeClient {
         }
         resolve_exec_auth_once(&mut config)?;
         // Display/cache form only: never keep userinfo credentials.
-        let cluster_url = crate::util::strip_url_userinfo(&config.cluster_url.to_string());
+        let cluster_url = normalize_cluster_url(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config).context("building kubernetes client")?;
 
@@ -373,7 +500,27 @@ impl KubeClient {
 
     /// Build a client against an explicit URL (tests, mock apiserver).
     pub fn from_url(url: &str, namespace: &str) -> Result<Self> {
+        // Never echo the URL in errors: it may carry userinfo or a
+        // query-string token. Credentials belong in --token /
+        // kubeconfig, not in a --server URL that ends up in logs.
+        let authority = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        if authority.contains('@') || url.contains(['?', '#']) {
+            return Err(anyhow!(
+                "error: invalid cluster url (userinfo/query/fragment not allowed; expected http(s)://host[:port][/path])"
+            ));
+        }
         let uri: http::Uri = url.parse().context("parsing cluster url")?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+            return Err(anyhow!(
+                "error: invalid cluster url (expected http(s)://host[:port])"
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(anyhow!("error: namespace must not be empty"));
+        }
         let mut config = Config::new(uri);
         config.default_namespace = namespace.to_string();
         let client = Client::try_from(config)?;
@@ -393,14 +540,7 @@ impl KubeClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value> {
-        let method = match method {
-            "GET" => Method::GET,
-            "POST" => Method::POST,
-            "PUT" => Method::PUT,
-            "PATCH" => Method::PATCH,
-            "DELETE" => Method::DELETE,
-            _ => Method::GET,
-        };
+        let method = parse_raw_method(method)?;
         self.request_json(method, path, body).await
     }
 
@@ -411,6 +551,7 @@ impl KubeClient {
         content_type: &str,
         body: Vec<u8>,
     ) -> Result<Value> {
+        validate_api_path(path)?;
         let req = Request::builder()
             .method(Method::PATCH)
             .uri(path)
@@ -434,6 +575,7 @@ impl KubeClient {
         body: Option<Value>,
         accept: &str,
     ) -> Result<Value> {
+        validate_api_path(path)?;
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
@@ -450,11 +592,12 @@ impl KubeClient {
             .client
             .request(req)
             .await
-            .map_err(|e| anyhow!("{path}: {e}"))?;
+            .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))?;
         Ok(value)
     }
 
     async fn request_text_accept(&self, path: &str, accept: &str) -> Result<String> {
+        validate_api_path(path)?;
         let req = Request::builder()
             .method(Method::GET)
             .uri(path)
@@ -464,7 +607,7 @@ impl KubeClient {
         self.client
             .request_text(req)
             .await
-            .map_err(|e| anyhow!("{path}: {e}"))
+            .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))
     }
 
     fn list_path(
@@ -497,17 +640,20 @@ impl KubeClient {
     ) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
         loop {
             let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
             let doc = self.request_json(Method::GET, &path, None).await?;
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = doc
-                .pointer("/metadata/continue")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
+            cont = advance_continue(
+                &mut seen_cont,
+                doc.pointer("/metadata/continue")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            )?;
             if cont.is_none() {
                 break;
             }
@@ -529,6 +675,7 @@ impl KubeClient {
         let mut table: Option<TableData> = None;
         let mut objects: Option<Vec<Value>> = None;
         let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
         loop {
             let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
             let text = match self.request_text_accept(&path, TABLE_ACCEPT).await {
@@ -559,7 +706,7 @@ impl KubeClient {
                     ));
                 }
             }
-            cont = next;
+            cont = advance_continue(&mut seen_cont, next)?;
             if cont.is_none() {
                 break;
             }
@@ -606,6 +753,7 @@ impl KubeClient {
         let mut items = Vec::new();
         let mut rv = None;
         let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
         loop {
             let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
             if let Some(token) = &cont {
@@ -621,11 +769,13 @@ impl KubeClient {
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = doc
-                .pointer("/metadata/continue")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
+            cont = advance_continue(
+                &mut seen_cont,
+                doc.pointer("/metadata/continue")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            )?;
             if cont.is_none() {
                 break;
             }
@@ -675,6 +825,7 @@ impl KubeClient {
     async fn list_paginated(&self, base: &str, query: &str) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
         loop {
             let mut path = format!("{base}?{query}&limit=1000");
             if let Some(token) = &cont {
@@ -684,11 +835,13 @@ impl KubeClient {
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = doc
-                .pointer("/metadata/continue")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
+            cont = advance_continue(
+                &mut seen_cont,
+                doc.pointer("/metadata/continue")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+            )?;
             if cont.is_none() {
                 break;
             }
@@ -1038,12 +1191,12 @@ impl KubeClient {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                        format_cpu(parse_cpu_millis(
+                        format_cpu(crate::util::parse_cpu_millis(
                             c.pointer("/usage/cpu")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0"),
                         )),
-                        format_memory(parse_memory_bytes(
+                        format_memory(crate::util::parse_memory_bytes(
                             c.pointer("/usage/memory")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0"),
@@ -1086,12 +1239,12 @@ impl KubeClient {
                 let mut mem_b = 0.0;
                 if let Some(containers) = item.get("containers").and_then(Value::as_array) {
                     for c in containers {
-                        cpu_m += parse_cpu_millis(
+                        cpu_m += crate::util::parse_cpu_millis(
                             c.pointer("/usage/cpu")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0"),
                         );
-                        mem_b += parse_memory_bytes(
+                        mem_b += crate::util::parse_memory_bytes(
                             c.pointer("/usage/memory")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0"),
@@ -1101,12 +1254,12 @@ impl KubeClient {
                 (format_cpu(cpu_m), format_memory(mem_b))
             } else {
                 (
-                    format_cpu(parse_cpu_millis(
+                    format_cpu(crate::util::parse_cpu_millis(
                         item.pointer("/usage/cpu")
                             .and_then(Value::as_str)
                             .unwrap_or("0"),
                     )),
-                    format_memory(parse_memory_bytes(
+                    format_memory(crate::util::parse_memory_bytes(
                         item.pointer("/usage/memory")
                             .and_then(Value::as_str)
                             .unwrap_or("0"),
@@ -1548,14 +1701,16 @@ pub fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
         .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))?;
     let ctx = contexts.iter().find(|c| c.name == ctx_name)?;
     // cluster server from kubeconfig files (no exec)
+    // First definition wins, like the merged kubeconfig connect()
+    // uses; taking the last file's server would key the cache to a
+    // different cluster than the one actually contacted.
     let mut server = None;
-    for path in kubeconfig_paths(cli) {
-        for file in path.split(':').filter(|f| !f.is_empty()) {
-            if let Ok(kc) = Kubeconfig::read_from(file) {
-                for cl in &kc.clusters {
-                    if cl.name == ctx.cluster {
-                        server = cl.cluster.as_ref().and_then(|c| c.server.clone());
-                    }
+    'outer: for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
+        if let Ok(kc) = Kubeconfig::read_from(&path) {
+            for cl in &kc.clusters {
+                if cl.name == ctx.cluster {
+                    server = cl.cluster.as_ref().and_then(|c| c.server.clone());
+                    break 'outer;
                 }
             }
         }
@@ -1592,9 +1747,11 @@ fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::P
 /// kubeconfig `server:` usually has none (#81) — normalize so the
 /// warm-cache lookup and the writer agree on one identity.
 fn normalize_cluster_url(cluster_url: &str) -> String {
-    // Also strip userinfo: the cache file must never persist
-    // credentials embedded in a kubeconfig server URL.
-    crate::util::strip_url_userinfo(cluster_url.trim_end_matches('/'))
+    // Also strip userinfo/query/fragment: the cache file must
+    // never persist credentials embedded in a kubeconfig
+    // server URL (strip_url_userinfo keeps a pathless query).
+    let url = cluster_url.split(['?', '#']).next().unwrap_or(cluster_url);
+    crate::util::strip_url_userinfo(url.trim_end_matches('/'))
 }
 
 fn discovery_cache_filename(cluster_url: &str, context: &str) -> String {
@@ -1844,16 +2001,6 @@ mod table_discovery_tests {
     }
 }
 
-/// Parse a k8s CPU quantity ("250m", "1", "1500m", "0.5") to millicores.
-pub fn parse_cpu_millis(q: &str) -> f64 {
-    crate::util::parse_cpu_millis(q)
-}
-
-/// Parse a k8s memory quantity ("128Mi", "1Gi", "500M", "1024") to bytes.
-pub fn parse_memory_bytes(q: &str) -> f64 {
-    crate::util::parse_memory_bytes(q)
-}
-
 pub fn format_cpu(millis: f64) -> String {
     if millis >= 1000.0 {
         format!("{:.1}", millis / 1000.0)
@@ -1882,12 +2029,15 @@ mod quantity_tests {
 
     #[test]
     fn cpu_and_memory_quantities() {
-        assert_eq!(parse_cpu_millis("250m"), 250.0);
-        assert_eq!(parse_cpu_millis("2"), 2000.0);
-        assert_eq!(parse_cpu_millis("1500000n"), 1.5);
+        assert_eq!(crate::util::parse_cpu_millis("250m"), 250.0);
+        assert_eq!(crate::util::parse_cpu_millis("2"), 2000.0);
+        assert_eq!(crate::util::parse_cpu_millis("1500000n"), 1.5);
         assert_eq!(format_cpu(250.0), "250m");
         assert_eq!(format_cpu(1500.0), "1.5");
-        assert_eq!(parse_memory_bytes("128Mi"), 128.0 * 1024.0 * 1024.0);
+        assert_eq!(
+            crate::util::parse_memory_bytes("128Mi"),
+            128.0 * 1024.0 * 1024.0
+        );
         assert_eq!(format_memory(128.0 * 1024.0 * 1024.0), "128Mi");
         assert_eq!(format_memory(2.0 * 1024.0_f64.powi(3)), "2.0Gi");
     }
@@ -2037,7 +2187,7 @@ mod auth_tests {
         resolve_exec_auth_once(&mut config).unwrap();
         assert_eq!(
             config.auth_info.client_certificate_data.as_deref(),
-            Some(base64_encode(b"CERTPEM").as_str())
+            Some(crate::util::base64_encode(b"CERTPEM").as_str())
         );
         assert!(config.auth_info.client_key_data.is_some());
     }
@@ -2093,6 +2243,75 @@ mod auth_tests {
         let client = KubeClient::from_url("https://[::1]:6443", "default").unwrap();
         assert_eq!(client.cluster_url, "https://[::1]:6443");
         assert!(KubeClient::from_url("https://[::1", "default").is_err());
+        // Schemeless / hostless URLs and empty namespaces error
+        // instead of building a client that fails obscurely later.
+        assert!(KubeClient::from_url("example.com:6443", "default").is_err());
+        assert!(KubeClient::from_url("https://", "default").is_err());
+        assert!(KubeClient::from_url("", "default").is_err());
+        assert!(KubeClient::from_url("https://example.com", "").is_err());
+    }
+
+    #[test]
+    fn raw_method_and_continue_token_guards() {
+        assert_eq!(parse_raw_method("DELETE").unwrap(), Method::DELETE);
+        assert!(parse_raw_method("DELET").is_err());
+        assert!(parse_raw_method("").is_err());
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(
+            advance_continue(&mut seen, Some("a".into())).unwrap(),
+            Some("a".into())
+        );
+        assert!(advance_continue(&mut seen, Some("a".into())).is_err());
+        assert_eq!(advance_continue(&mut seen, None).unwrap(), None);
+    }
+
+    #[test]
+    fn exec_plugin_oversized_wrong_kind_and_empty_token_rejected() {
+        // Runaway plugin output is capped, not buffered unbounded.
+        let mut config = config_with_exec("head -c 2097152 /dev/zero | tr '\\0' x");
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+        let mut config = config_with_exec(
+            "printf '{\"kind\":\"NotExecCredential\",\"status\":{\"token\":\"t\"}}'",
+        );
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+        let mut config = config_with_exec(
+            "printf '{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"status\":{\"token\":\"t\"}}'",
+        );
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+        let mut config = config_with_exec("printf '{\"status\":{\"token\":\"\"}}'");
+        assert!(resolve_exec_auth_once(&mut config).is_err());
+    }
+
+    #[test]
+    fn cluster_url_credentials_and_api_path_guards() {
+        // Userinfo/query in --server: rejected, and the error must
+        // not echo the credential back.
+        for url in [
+            "https://user:pass@example.com:6443",
+            "https://example.com:6443?token=secret",
+            "https://example.com:6443#secret",
+        ] {
+            let err = match KubeClient::from_url(url, "default") {
+                Ok(_) => panic!("{url} must be rejected"),
+                Err(e) => e,
+            };
+            assert!(!err.to_string().contains("pass"), "{err}");
+            assert!(!err.to_string().contains("secret"), "{err}");
+        }
+        assert!(validate_api_path("/api/v1/pods?limit=1").is_ok());
+        for bad in [
+            "https://evil.example/api",
+            "//evil.example/api",
+            "/api\\v1",
+            "api/v1",
+            "/api/v1 pods",
+        ] {
+            assert!(validate_api_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            path_for_error("/api/v1/pods?continue=secret-token"),
+            "/api/v1/pods"
+        );
     }
 
     #[test]

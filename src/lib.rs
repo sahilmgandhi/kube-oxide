@@ -3,9 +3,9 @@
 //! smaller tools (stern, tree, capacity, ctx/ns, popeye, conform,
 //! kubecm) and a JSON CLI / MCP agent surface.
 //!
-//! Parity is tracked in PARITY.md (k9s) and KUBECTL_PARITY.md
-//! (kubectl/Helm/Krew/tools). The k9s reference point is k9s master
-//! @ abdf5a7 (2026-12-12); re-sync whenever upstream moves.
+//! Remaining known gaps are listed in the README. The k9s
+//! reference point is k9s master @ abdf5a7 (2026-12-12); re-sync
+//! whenever upstream moves.
 
 // Exactly one TLS crypto provider (#55). With both `ring` and
 // `fips` enabled (e.g. `cargo build --features fips` without
@@ -47,7 +47,3 @@ pub(crate) mod types;
 pub(crate) mod ui;
 pub(crate) mod util;
 pub(crate) mod yaml;
-
-pub(crate) fn exit_code_of(e: &anyhow::Error) -> Option<i32> {
-    util::exit_code_of(e)
-}
