@@ -655,7 +655,16 @@ impl Renderer {
                     rest = field[len..].trim_start();
                 }
                 if !fields.is_empty() {
-                    cur = traverse_fields(&cur, &fields, expr)?;
+                    // Go ChainNode: a parenthesized nil short-
+                    // circuits the whole chain to nil
+                    // (`(.Values.a.missing).b.c` is nil, cert-
+                    // manager #94), unlike unparenthesized
+                    // `.Values.a.missing.b` or `(dict).a.b`.
+                    cur = if cur.is_null() {
+                        Value::Null
+                    } else {
+                        traverse_fields(&cur, &fields, expr)?
+                    };
                 }
                 if rest.is_empty() {
                     return Ok(cur);

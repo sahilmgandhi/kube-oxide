@@ -341,7 +341,7 @@ pub(crate) async fn load_manifests_async(opts: &GlobalOpts) -> Result<Vec<Value>
                 &crate::http_client::Options {
                     max_bytes: MANIFEST_MAX_BYTES,
                     timeout: std::time::Duration::from_secs(30),
-                    allow_http: true,
+                    allow_http: file.to_ascii_lowercase().starts_with("http://"),
                     block_private_dns: false,
                 },
             )
@@ -3267,8 +3267,18 @@ mod tests {
         )
         .unwrap();
         let manifest = manifest.to_string_lossy().to_string();
+        // Isolate from the developer's real kubeconfig (#99):
+        // an empty temp kubeconfig, so no host exec plugin
+        // (e.g. aws SSO) runs during the test.
+        let empty_kubeconfig = dir.join("kubeconfig");
+        std::fs::write(&empty_kubeconfig, "").unwrap();
+        let empty_kubeconfig = empty_kubeconfig.to_string_lossy().to_string();
         let opts = |cmd: &str, args: &[&str]| {
-            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+            let mut opts =
+                parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                    .unwrap();
+            opts.kubeconfig = Some(empty_kubeconfig.clone());
+            opts
         };
         cmd_create(&opts(
             "create",

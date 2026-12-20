@@ -168,7 +168,22 @@ pub(crate) async fn get_follow(
                 return Ok(resp);
             };
             let next = resolve_redirect(&current, &location)?;
-            let next_parsed = parse_url(&next, opts.allow_http)?;
+            let current_parsed = parse_url(&current, true)?;
+            // Never follow an https -> http downgrade, even when
+            // the caller allowed plain http for the initial URL:
+            // the redirect target is server-chosen, and plaintext
+            // manifests/charts are unauthenticated (#92).
+            let next_parsed =
+                parse_url(&next, opts.allow_http && !current_parsed.https).map_err(|e| {
+                    if current_parsed.https && next.starts_with("http://") {
+                        anyhow::anyhow!(
+                            "Error: refusing https -> http redirect downgrade to {}",
+                            crate::util::redact_url(&next)
+                        )
+                    } else {
+                        e
+                    }
+                })?;
             // Internal targets are only ever the initial origin
             // itself (a plain-http local registry redirecting
             // within itself); a redirect to any other internal
@@ -198,7 +213,6 @@ pub(crate) async fn get_follow(
                     &next_parsed,
                     opts.block_private_dns,
                 );
-            let current_parsed = parse_url(&current, opts.allow_http)?;
             if (next_parsed.https, &next_parsed.host, next_parsed.port)
                 != (
                     current_parsed.https,
@@ -294,6 +308,21 @@ fn normalize_host(host: &str) -> Option<String> {
     if host.is_empty() || host.contains(['%', '\\', ' ', '\t', '\r', '\n', '\0']) {
         return None;
     }
+    // http::uri::Authority::host() keeps IPv6 brackets
+    // (`[fd00:ec2::254]`); strip a matched pair so IP
+    // classification, DNS, TLS SNI, and NO_PROXY see the bare
+    // address. Stray brackets are malformed, never a hostname.
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        // Bracketed form is only valid for an IPv6 literal
+        // (zone ids contain `%`, already refused above).
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        inner
+    } else if host.contains(['[', ']']) {
+        return None;
+    } else {
+        host
+    };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
 }
@@ -1144,6 +1173,27 @@ mod tests {
         assert!(parse_url("https://169.254.169.254/latest", true).is_err());
         assert!(parse_url("https://metadata.google.internal/", true).is_err());
         assert!(parse_url("https://[::1]:5000/x", true).is_ok());
+        // IPv6 literals arrive bracketed from Authority::host();
+        // classification must see through the brackets (#91).
+        assert_eq!(parse_url("https://[::1]:5000/x", true).unwrap().host, "::1");
+        assert_eq!(
+            parse_url("https://[::1]:5000/x", true)
+                .unwrap()
+                .authority_host(),
+            "[::1]"
+        );
+        for url in [
+            "http://[fd00:ec2::254]/latest",
+            "http://[::ffff:169.254.169.254]/latest",
+            "http://[fe80::1]/latest",
+        ] {
+            let err = parse_url(url, true).map(|_| ()).unwrap_err().to_string();
+            assert!(err.contains("metadata host"), "{url}: {err}");
+        }
+        assert!(host_is_internal("::1"));
+        assert!(host_is_internal("::ffff:127.0.0.1"));
+        assert!(no_proxy_list_matches("[::1]:443", "::1", 443));
+        assert!(no_proxy_list_matches("::1", "::1", 443));
         assert_eq!(
             parse_url("https://EXAMPLE.com./x", false).unwrap().host,
             "example.com"
@@ -1315,7 +1365,8 @@ mod tests {
             "https://[::ffff:10.0.0.1]/x",
         ] {
             let parsed = parse_url(url, false).unwrap();
-            assert!(vet_private_dns(&parsed).await.is_err(), "{url}");
+            let err = vet_private_dns(&parsed).await.unwrap_err().to_string();
+            assert!(err.contains("internal host"), "{url}: {err}");
         }
     }
 

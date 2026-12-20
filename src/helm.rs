@@ -105,6 +105,15 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
                 bail!("error: unsafe path in chart archive");
             }
             let kind = entry.header().entry_type();
+            // git archive tarballs start with a PAX global header
+            // (and per-file PAX headers); they carry metadata only
+            // and must be skipped, not rejected (#93).
+            if matches!(
+                kind,
+                tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+            ) {
+                continue;
+            }
             if !kind.is_file() && !kind.is_dir() {
                 bail!("error: non-regular entry in chart archive");
             }
@@ -1895,6 +1904,16 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
         assert!(render(r#"{{ $.Values.missing.deep }}"#).is_err());
         assert!(render(r#"{{- $d := dict }}{{- $d.missing.deep }}"#).is_err());
         assert!(render(r#"{{ (dict).missing.deep }}"#).is_err());
+        // Parenthesized nil ChainNode short-circuits (#94,
+        // cert-manager): (.Values.d.missing).deep is nil.
+        assert_eq!(
+            render(r#"{{ if (.Values.d.missing).deep }}yes{{ else }}no{{ end }}"#).unwrap(),
+            "no"
+        );
+        assert_eq!(
+            render(r#"{{ if (.Values.d.missing).deep.deeper }}yes{{ else }}no{{ end }}"#).unwrap(),
+            "no"
+        );
         assert_eq!(render(r#"{{ (dict).missing }}"#).unwrap(), "");
         // Field on a scalar errors; existing deep paths still work.
         assert!(render(r#"{{ .Values.d.a.deep }}"#).is_err());

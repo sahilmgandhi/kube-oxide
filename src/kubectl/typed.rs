@@ -1477,6 +1477,10 @@ typed_args!(HelmHelpArgs, "helm-oxide help", HelmCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmTestArgs, "helm-oxide test", HelmCommonArgs, |o| {
+    #[arg(long)]
+    timeout: Option<String> = v(o, &["--timeout"]),
+    #[arg(long)]
+    logs: bool = b(o, &["--logs"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 // registry|plugin|verify: parsed, then rejected as unsupported.
@@ -1766,8 +1770,12 @@ impl HelmCommand {
             Self::Upgrade(a) => a.timeout.as_deref(),
             Self::Uninstall(a) => a.timeout.as_deref(),
             Self::Rollback(a) => a.timeout.as_deref(),
+            Self::Test(a) => a.timeout.as_deref(),
             _ => None,
         }
+    }
+    pub fn test_logs(&self) -> bool {
+        matches!(self, Self::Test(a) if a.logs)
     }
     pub fn skip_tests(&self) -> bool {
         matches!(self, Self::Template(a) if a.skip_tests)

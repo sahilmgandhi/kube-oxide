@@ -238,9 +238,12 @@ fn clean_inner(obj: &mut Value, show_secrets: bool, force_secret: bool, strip_ma
             .and_then(|k| k.as_str())
             .is_some_and(|k| k.eq_ignore_ascii_case("secret"))
         || secret_type(obj)
-        // `immutable` exists only on Secrets; a nested Secret
-        // that lost kind and type still carries it.
-        || (obj.get("immutable").is_some() && obj.get("data").is_some());
+        // `immutable` is on Secrets AND ConfigMaps (v1.21+), so
+        // it only hints Secret when kind was lost entirely; an
+        // explicit kind: ConfigMap must never redact (#95).
+        || (obj.get("kind").is_none()
+            && obj.get("immutable").is_some()
+            && obj.get("data").is_some());
     // `stringData` exists only on Secrets, so redact it even when
     // the enclosing object lost its kind.
     let redact_string_data = !show_secrets && (is_secret || obj.get("stringData").is_some());
@@ -1922,6 +1925,26 @@ mod tests {
                 .unwrap()
                 .starts_with("<redacted")
         );
+    }
+
+    #[test]
+    fn immutable_configmap_not_redacted() {
+        // ConfigMaps carry immutable too (#95).
+        for immutable in [true, false] {
+            let mut obj = json!({
+                "kind": "ConfigMap", "immutable": immutable,
+                "metadata": {"name": "cm", "annotations": {"a": "plain"}},
+                "data": {"key": "value"}, "binaryData": {"bin": "AA=="}
+            });
+            clean_with(&mut obj, false, false);
+            assert_eq!(obj["data"]["key"], "value");
+            assert_eq!(obj["binaryData"]["bin"], "AA==");
+            assert_eq!(obj["metadata"]["annotations"]["a"], "plain");
+        }
+        // Kind-less immutable+data still hints Secret.
+        let mut obj = json!({"immutable": true, "data": {"token": "c2VjcmV0"}});
+        clean_with(&mut obj, false, false);
+        assert!(!obj.to_string().contains("c2VjcmV0"), "{obj}");
     }
 
     #[test]

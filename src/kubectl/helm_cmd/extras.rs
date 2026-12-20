@@ -154,6 +154,45 @@ pub(crate) fn registry_login_store(
     Ok(())
 }
 
+/// Canonical registry authority for logout matching: scheme
+/// and path dropped, host lowercased, and a default port
+/// (`:443` https/bare, `:80` http) removed, so
+/// `login https://reg.example:443` + `logout reg.example`
+/// removes the entry (#97).
+fn canonical_registry_authority(key: &str) -> String {
+    let (scheme, rest) = match key.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, key),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((inside, after)) => (
+                format!("[{}]", inside.to_ascii_lowercase()),
+                after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+            ),
+            None => (authority.to_ascii_lowercase(), None),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => (
+                host.trim_end_matches('.').to_ascii_lowercase(),
+                port.parse::<u16>().ok(),
+            ),
+            _ => (authority.trim_end_matches('.').to_ascii_lowercase(), None),
+        }
+    };
+    let default_port = match scheme.as_deref() {
+        Some("http") => 80,
+        _ => 443,
+    };
+    match port {
+        Some(port) if port != default_port => format!("{host}:{port}"),
+        _ => host,
+    }
+}
+
 /// Remove every entry for `host` (bare and scheme-keyed).
 /// Returns whether anything was removed.
 pub(crate) fn registry_logout_store(path: &Path, host: &str) -> Result<bool> {
@@ -161,16 +200,10 @@ pub(crate) fn registry_logout_store(path: &Path, host: &str) -> Result<bool> {
     let Some(auths) = config.get_mut("auths").and_then(Value::as_object_mut) else {
         return Ok(false);
     };
+    let target = canonical_registry_authority(host);
     let keys: Vec<String> = auths
         .keys()
-        .filter(|key| {
-            let authority = key
-                .split_once("://")
-                .map(|(_, rest)| rest)
-                .unwrap_or(key.as_str());
-            let authority = authority.split('/').next().unwrap_or(authority);
-            authority.eq_ignore_ascii_case(host)
-        })
+        .filter(|key| canonical_registry_authority(key) == target)
         .cloned()
         .collect();
     for key in &keys {
@@ -242,7 +275,9 @@ async fn registry_verify_login(
                     "Error: login to {host} failed: token realm is not trusted for this registry"
                 );
             }
-            let mut token_url = realm.clone();
+            // Fragment is client-side only; never append query
+            // parameters after it (#97).
+            let mut token_url = realm.split('#').next().unwrap_or("").to_string();
             let mut sep = if token_url.contains('?') { '&' } else { '?' };
             for field in ["service", "scope"] {
                 if let Some(value) = crate::helm::oci_challenge_field(&challenge, field) {
@@ -259,12 +294,24 @@ async fn registry_verify_login(
             // authority the user typed.
             let realm_authority = token_url
                 .split_once("://")
-                .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
                 .unwrap_or("");
+            let same_authority = realm_authority.eq_ignore_ascii_case(host);
+            if token_url.starts_with("http://") && !same_authority {
+                bail!(
+                    "Error: login to {host} failed: token realm is plaintext http on another host"
+                );
+            }
             let token_opts = crate::http_client::Options {
                 allow_http: plain_http && token_url.starts_with("http://"),
-                block_private_dns: !plain_http
-                    && !(explicit_internal && realm_authority.eq_ignore_ascii_case(host)),
+                // Plain-http opt-in covers only the authority
+                // the user typed; a realm on another host is
+                // server-chosen and stays private-DNS vetted.
+                block_private_dns: if plain_http {
+                    !same_authority
+                } else {
+                    !(explicit_internal && same_authority)
+                },
                 ..opts.clone()
             };
             let token_resp = crate::http_client::get_with_tls(
@@ -646,6 +693,75 @@ pub(crate) fn find_plugin(plugins_dir: &Path, name: &str) -> Option<(PluginMeta,
         .find(|(meta, _)| meta.name == name)
 }
 
+/// `HELM_BIN` value for plugins/hooks/env: a command that
+/// invokes THIS helm. Via a helm symlink name it is argv[0];
+/// via the multicall selector (`kube-oxide helm <plugin>`) it
+/// must include the selector, or `$HELM_BIN list` dispatches
+/// to k9s-oxide (#97). Shell-quoted when the path needs it,
+/// since plugins expand it unquoted.
+pub(crate) fn helm_bin_value(argv0: &str, args: &[String]) -> String {
+    let base = argv0
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(argv0)
+        .strip_suffix(".exe")
+        .unwrap_or(argv0.rsplit(['/', '\\']).next().unwrap_or(argv0));
+    if matches!(base, "helm-oxide" | "h-o" | "helm") {
+        return argv0.to_string();
+    }
+    if matches!(
+        args.first().map(|s| s.as_str()),
+        Some("helm" | "helm-oxide" | "h-o")
+    ) {
+        let quoted = if argv0
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+        {
+            argv0.to_string()
+        } else {
+            shell_quote(argv0)
+        };
+        return format!("{quoted} helm");
+    }
+    if argv0.is_empty() {
+        "helm".to_string()
+    } else {
+        argv0.to_string()
+    }
+}
+
+pub(crate) fn current_helm_bin() -> String {
+    let mut argv = std::env::args();
+    let argv0 = argv.next().unwrap_or_default();
+    let args: Vec<String> = argv.collect();
+    helm_bin_value(&argv0, &args)
+}
+
+/// Plugin/hook environment shared by dispatch and hooks.
+fn set_plugin_env(command: &mut std::process::Command, dir: &Path, meta: &PluginMeta) {
+    command
+        .env_remove("KUBE_OXIDE_TOKEN")
+        .env("HELM_PLUGIN_DIR", dir)
+        .env("HELM_PLUGIN_NAME", &meta.name)
+        .env("HELM_BIN", current_helm_bin())
+        .env("HELM_PLUGINS", helm_plugins_dir())
+        .env("HELM_CONFIG_HOME", helm_config_dir())
+        .env("HELM_DATA_HOME", helm_data_dir())
+        .env(
+            "HELM_CACHE_HOME",
+            helm_cache_dir()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(helm_cache_dir),
+        )
+        .env("HELM_REPOSITORY_CACHE", helm_cache_dir())
+        .env(
+            "HELM_REPOSITORY_CONFIG",
+            helm_config_dir().join("repositories.yaml"),
+        )
+        .env("HELM_REGISTRY_CONFIG", registry_config_path());
+}
+
 /// Run an installed plugin as `helm <plugin> [args...]`,
 /// returning its exit code. Upstream Helm executes the
 /// plugin.yaml `command` through the shell with the plugin
@@ -666,40 +782,16 @@ pub(crate) fn run_plugin(
     if command.is_empty() {
         bail!("Error: plugin {} has no command in plugin.yaml", meta.name);
     }
-    // HELM_BIN: how the user invoked us (argv[0]), so plugins
-    // calling back into helm reach this binary when it is on
-    // PATH under a helm name; falls back to `helm`.
-    let helm_bin = std::env::args()
-        .next()
-        .filter(|argv0| !argv0.is_empty())
-        .unwrap_or_else(|| "helm".to_string());
-    let mut child = std::process::Command::new("sh")
+    let mut process = std::process::Command::new("sh");
+    process
         .arg("-c")
         .arg(format!("{command} \"$@\""))
         .arg(&meta.name)
         .args(args)
         .current_dir(dir)
-        .env_remove("KUBE_OXIDE_TOKEN")
-        .env("HELM_PLUGIN_DIR", dir)
-        .env("HELM_PLUGIN_NAME", &meta.name)
-        .env("HELM_BIN", helm_bin)
-        .env("HELM_NAMESPACE", namespace)
-        .env("HELM_PLUGINS", helm_plugins_dir())
-        .env("HELM_CONFIG_HOME", helm_config_dir())
-        .env("HELM_DATA_HOME", helm_data_dir())
-        .env(
-            "HELM_CACHE_HOME",
-            helm_cache_dir()
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(helm_cache_dir),
-        )
-        .env("HELM_REPOSITORY_CACHE", helm_cache_dir())
-        .env(
-            "HELM_REPOSITORY_CONFIG",
-            helm_config_dir().join("repositories.yaml"),
-        )
-        .env("HELM_REGISTRY_CONFIG", registry_config_path())
+        .env("HELM_NAMESPACE", namespace);
+    set_plugin_env(&mut process, dir, meta);
+    let mut child = process
         .spawn()
         .map_err(|e| anyhow::anyhow!("Error: running plugin {}: {e}", meta.name))?;
     let status = child
@@ -806,6 +898,15 @@ pub(crate) fn extract_tarball_root(bytes: &[u8], staging: &Path, marker: &str) -
             bail!("Error: unsafe path in plugin archive");
         }
         let kind = entry.header().entry_type();
+        // git archive tarballs start with a PAX global header
+        // (and per-file PAX headers); they carry metadata only
+        // and must be skipped, not rejected (#93).
+        if matches!(
+            kind,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
         if !kind.is_file() && !kind.is_dir() {
             bail!("Error: non-regular entry in plugin archive");
         }
@@ -936,14 +1037,10 @@ fn is_zip_archive(bytes: &[u8]) -> bool {
 /// the install. Bounded by a timeout so a hung hook cannot hang
 /// the CLI forever.
 fn run_plugin_hook(dir: &Path, meta: &PluginMeta, hook: &str) -> Result<()> {
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(hook)
-        .current_dir(dir)
-        .env_remove("KUBE_OXIDE_TOKEN")
-        .env("HELM_PLUGIN_DIR", dir)
-        .env("HELM_PLUGIN_NAME", &meta.name)
-        .env("HELM_BIN", "helm")
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(hook).current_dir(dir);
+    set_plugin_env(&mut command, dir, meta);
+    let mut child = command
         .spawn()
         .map_err(|e| anyhow::anyhow!("Error: running plugin hook: {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
@@ -977,6 +1074,12 @@ pub(crate) fn install_plugin_from_dir(
         );
     }
     std::fs::create_dir_all(plugins_dir)?;
+    if find_plugin(plugins_dir, &meta.name).is_some() {
+        bail!(
+            "Error: plugin {} already exists; uninstall it first",
+            meta.name
+        );
+    }
     let dest = crate::fsutil::join_contained(plugins_dir, &meta.name)?;
     if std::fs::symlink_metadata(&dest).is_ok() {
         bail!(
@@ -1229,7 +1332,13 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                 if !valid_name(name) {
                     bail!("Error: invalid plugin name: {name}");
                 }
-                let dest = crate::fsutil::join_contained(&plugins_dir, name)?;
+                // Match plugin.yaml `name:`, not the directory
+                // name: a renamed plugin dir still uninstalls
+                // by its declared name (#97).
+                let dest = match find_plugin(&plugins_dir, name) {
+                    Some((_, dir)) => dir,
+                    None => crate::fsutil::join_contained(&plugins_dir, name)?,
+                };
                 let meta = std::fs::symlink_metadata(&dest)
                     .map_err(|_| anyhow::anyhow!("Error: plugin {name} not found"))?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1259,7 +1368,10 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                 if !valid_name(name) {
                     bail!("Error: invalid plugin name: {name}");
                 }
-                let dest = crate::fsutil::join_contained(&plugins_dir, name)?;
+                let dest = match find_plugin(&plugins_dir, name) {
+                    Some((_, dir)) => dir,
+                    None => crate::fsutil::join_contained(&plugins_dir, name)?,
+                };
                 if !dest.join("plugin.yaml").is_file() {
                     bail!("Error: plugin {name} not found");
                 }
@@ -1310,9 +1422,14 @@ pub(crate) fn parse_prov(text: &str) -> Result<ProvInfo> {
         bail!("Error: provenance file is not a PGP signed message");
     };
     let rest = &text[start..];
-    // Headers end at the first blank line.
-    let Some(body_start) = rest.find("\n\n").or_else(|| rest.find("\r\n\r\n")) else {
-        bail!("Error: malformed provenance file (no signed body)");
+    // Headers end at the first blank line (LF or CRLF, whichever
+    // comes first; a later LF blank line inside the body must
+    // not win over an earlier CRLF header terminator, #97).
+    let body_start = match (rest.find("\n\n"), rest.find("\r\n\r\n")) {
+        (Some(lf), Some(crlf)) => lf.min(crlf),
+        (Some(lf), None) => lf,
+        (None, Some(crlf)) => crlf,
+        (None, None) => bail!("Error: malformed provenance file (no signed body)"),
     };
     let body = &rest[body_start..];
     let Some(sig_start) = body.find("-----BEGIN PGP SIGNATURE-----") else {
@@ -1325,9 +1442,16 @@ pub(crate) fn parse_prov(text: &str) -> Result<ProvInfo> {
         .map(|line| line.strip_prefix("- ").unwrap_or(line))
         .collect::<Vec<_>>()
         .join("\n");
+    parse_prov_body(&body)
+}
+
+/// Parse the (GPG-verified) signed body of a provenance file:
+/// Chart.yaml, `...`, then the `files:` digest map.
+pub(crate) fn parse_prov_body(body: &str) -> Result<ProvInfo> {
+    let body = body.trim_start_matches(['\r', '\n']);
     let (chart_doc, files_doc) = match body.split_once("\n...\n") {
         Some((chart, files)) => (chart, files),
-        None => (body.as_str(), ""),
+        None => (body, ""),
     };
     let chart_meta: Value = crate::yaml::from_str(chart_doc).unwrap_or(json!({}));
     let files_value: Value = crate::yaml::from_str(files_doc).unwrap_or(json!({}));
@@ -1368,9 +1492,11 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 /// GPG-check the clear-signed provenance with the system `gpg`
-/// (there is no OpenPGP implementation in-tree). Returns
-/// (signer, fingerprint) on a good signature.
-fn gpg_verify_prov(prov_path: &Path, keyring: Option<&Path>) -> Result<(String, String)> {
+/// (there is no OpenPGP implementation in-tree) and return
+/// (signer, fingerprint, verified body). The body comes from
+/// gpg's own output (`--decrypt`), never from re-parsing the
+/// raw file, so what is checked is what was signed (#97).
+fn gpg_verify_prov(prov_path: &Path, keyring: Option<&Path>) -> Result<(String, String, String)> {
     let Some(gpg) = find_in_path("gpg") else {
         bail!(
             "Error: chart hash verified, but the GPG signature was not checked: \
@@ -1388,7 +1514,7 @@ fn gpg_verify_prov(prov_path: &Path, keyring: Option<&Path>) -> Result<(String, 
             .arg(keyring);
     }
     let output = command
-        .arg("--verify")
+        .args(["--output", "-", "--decrypt", "--"])
         .arg(prov_path)
         .output()
         .map_err(|e| anyhow::anyhow!("Error: running gpg: {e}"))?;
@@ -1425,7 +1551,9 @@ fn gpg_verify_prov(prov_path: &Path, keyring: Option<&Path>) -> Result<(String, 
                 .map(|s| s.to_string())
         })
         .unwrap_or_default();
-    Ok((signer, fingerprint))
+    let body = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("Error: GPG-verified provenance body is not UTF-8"))?;
+    Ok((signer, fingerprint, body))
 }
 
 /// Resolve the keyring for provenance checks: explicit
@@ -1500,8 +1628,11 @@ pub(crate) fn verify_prov_bytes(
         }
     }
     // Signature check via gpg; fetched provenance goes through
-    // a private temp file (gpg needs a path).
-    let (signer, fingerprint) = match prov_path {
+    // a private temp file (gpg needs a path). The digest/name
+    // checks above are only a pre-check on the raw text: the
+    // authoritative checks run on the GPG-verified body, so a
+    // raw file whose unsigned regions differ cannot pass.
+    let (signer, fingerprint, verified_body) = match prov_path {
         Some(path) => gpg_verify_prov(path, keyring)?,
         None => {
             let staging = crate::fsutil::private_temp_dir("helm-prov")?;
@@ -1510,6 +1641,40 @@ pub(crate) fn verify_prov_bytes(
             gpg_verify_prov(&path, keyring)?
         }
     };
+    let verified = parse_prov_body(&verified_body)?;
+    let verified_expected = verified
+        .files
+        .iter()
+        .find(|(name, _)| name == file_name)
+        .or_else(|| {
+            if verified.files.len() == 1 {
+                verified.files.first()
+            } else {
+                None
+            }
+        })
+        .map(|(_, digest)| digest.clone())
+        .ok_or_else(|| anyhow::anyhow!("Error: provenance file has no digest for {file_name}"))?;
+    if actual != verified_expected {
+        bail!(
+            "Error: chart hash verification failed for {file_name}: \
+             provenance sha256:{verified_expected}, actual sha256:{actual}"
+        );
+    }
+    if !verified.name.is_empty() {
+        let chart = crate::helm::load_chart_bytes(bytes)?;
+        if chart.name != verified.name
+            || (!verified.version.is_empty() && chart.version != verified.version)
+        {
+            bail!(
+                "Error: provenance describes {}-{}, archive is {}-{}",
+                verified.name,
+                verified.version,
+                chart.name,
+                chart.version
+            );
+        }
+    }
     Ok((signer, fingerprint, actual))
 }
 
@@ -1605,6 +1770,39 @@ mod tests {
         assert!(normalize_registry_host("reg.example.com/path").is_err());
         assert!(normalize_registry_host("user@reg.example.com").is_err());
         assert!(normalize_registry_host("ftp://reg.example.com").is_err());
+        // Default-port logout normalization (#97).
+        registry_login_store(&path, "https://reg.example:443", "alice", "x").unwrap();
+        assert!(registry_logout_store(&path, "reg.example").unwrap());
+        registry_login_store(&path, "http://reg.example:80", "alice", "x").unwrap();
+        assert!(registry_logout_store(&path, "reg.example").unwrap());
+        registry_login_store(&path, "https://reg.example:8443", "alice", "x").unwrap();
+        assert!(!registry_logout_store(&path, "reg.example").unwrap());
+        assert!(registry_logout_store(&path, "reg.example:8443").unwrap());
+    }
+
+    #[test]
+    fn helm_bin_multicall_and_renamed_plugin() {
+        assert_eq!(
+            helm_bin_value("/usr/local/bin/kube-oxide", &["helm".into(), "list".into()]),
+            "/usr/local/bin/kube-oxide helm"
+        );
+        assert_eq!(
+            helm_bin_value("/usr/local/bin/helm-oxide", &["list".into()]),
+            "/usr/local/bin/helm-oxide"
+        );
+        assert_eq!(helm_bin_value("h-o", &["list".into()]), "h-o");
+        // Renamed plugin dir resolves by plugin.yaml name.
+        let root = temp_root();
+        let dir = root.path().join("plugins/helm-renamed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "name: myplug\nversion: 1.0.0\ncommand: echo hi\n",
+        )
+        .unwrap();
+        let (meta, found) = find_plugin(&root.path().join("plugins"), "myplug").unwrap();
+        assert_eq!(meta.name, "myplug");
+        assert_eq!(found, dir);
     }
 
     #[test]
@@ -1699,6 +1897,43 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn plugin_tarball_pax_global_header_skipped() {
+        // GitHub /archive/ tarballs start with pax_global_header
+        // (XGlobalHeader); it must be skipped, not rejected (#93).
+        use std::io::Write;
+        let root = temp_root();
+        let mut tar_bytes = Vec::new();
+        let write_entry = |out: &mut Vec<u8>, path: &str, kind: tar::EntryType, data: &[u8]| {
+            let mut header = tar::Header::new_ustar();
+            header.set_path(path).unwrap();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(kind);
+            header.set_cksum();
+            out.write_all(header.as_bytes()).unwrap();
+            out.write_all(data).unwrap();
+            let pad = (512 - data.len() % 512) % 512;
+            out.write_all(&vec![0u8; pad]).unwrap();
+        };
+        write_entry(
+            &mut tar_bytes,
+            "pax_global_header",
+            tar::EntryType::XGlobalHeader,
+            b"52 comment=0123456789abcdef0123456789abcdef01234567\n",
+        );
+        write_entry(
+            &mut tar_bytes,
+            "ctx-1.0/plugin.yaml",
+            tar::EntryType::Regular,
+            b"name: ctx\nversion: 1.0.0\ncommand: echo hi\n",
+        );
+        tar_bytes.write_all(&[0u8; 1024]).unwrap();
+        let plugins = root.path().join("plugins");
+        let meta = install_plugin_from_tarball(&tar_bytes, &plugins, false).unwrap();
+        assert_eq!(meta.name, "ctx");
     }
 
     #[test]
@@ -1895,6 +2130,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("hash verification failed"), "{err}");
+        // CRLF header terminator wins over a later LF blank line.
+        let crlf = "-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nname: demo\nversion: 1.0.0\n\n...\nfiles:\n  demo-1.0.0.tgz: sha256:abc\n-----BEGIN PGP SIGNATURE-----\n\nfake\n";
+        assert_eq!(parse_prov(crlf).unwrap().name, "demo");
         assert!(parse_prov("not a prov").is_err());
         assert!(parse_prov("-----BEGIN PGP SIGNED MESSAGE-----\n\nname: x\n").is_err());
     }

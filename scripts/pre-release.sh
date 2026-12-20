@@ -21,6 +21,17 @@ if [ -n "$missing" ]; then
   exit 1
 fi
 
+echo "== script exec bits"
+# Snapshot pushes strip +x (#99): fail loudly if any script lost it.
+not_exec=""
+for f in scripts/*.sh scripts/*.py; do
+  [ -x "$f" ] || not_exec="$not_exec $f"
+done
+if [ -n "$not_exec" ]; then
+  echo "ERROR: scripts not executable:$not_exec" >&2
+  echo "Fix: git update-index --chmod=+x scripts/*.sh scripts/*.py" >&2
+  exit 1
+fi
 echo "== fmt"; cargo fmt --check
 echo "== clippy"; cargo clippy --locked --all-targets -- -D warnings
 echo "== test"; cargo test --locked

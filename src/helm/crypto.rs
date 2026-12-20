@@ -214,21 +214,50 @@ pub(crate) fn key_pair_from_pem(pem: &str) -> Result<rcgen::KeyPair> {
 /// (`EC PRIVATE KEY`) keys into PKCS#8, the only form rcgen's ring
 /// backend parses. PKCS#8 input passes through unchanged.
 pub(crate) fn normalize_private_key_pem(pem: &str) -> Result<String> {
+    // Select the private-key block only: `openssl ecparam
+    // -genkey` emits EC PARAMETERS + EC PRIVATE KEY, and
+    // concatenating every block's base64 corrupts the key (#97).
     let mut label = "";
     let mut body = String::new();
+    let mut current_label = "";
+    let mut current_body = String::new();
+    let finish_block = |label: &mut &str, body: &mut String, cur_label: &str, cur_body: &str| {
+        if label.is_empty()
+            && matches!(
+                cur_label,
+                "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY"
+            )
+            && !cur_body.is_empty()
+        {
+            *label = match cur_label {
+                "PRIVATE KEY" => "PRIVATE KEY",
+                "RSA PRIVATE KEY" => "RSA PRIVATE KEY",
+                "EC PRIVATE KEY" => "EC PRIVATE KEY",
+                _ => "DSA PRIVATE KEY",
+            };
+            *body = cur_body.to_string();
+        }
+    };
     for line in pem.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("-----BEGIN ") {
-            label = rest.trim_end_matches('-').trim();
+            finish_block(&mut label, &mut body, current_label, &current_body);
+            current_label = rest.trim_end_matches('-').trim();
+            current_body = String::new();
+        } else if line.starts_with("-----END ") {
+            finish_block(&mut label, &mut body, current_label, &current_body);
+            current_label = "";
+            current_body = String::new();
         } else if !line.starts_with("-----") && !line.contains(':') {
-            body.push_str(line);
+            current_body.push_str(line);
         }
     }
+    finish_block(&mut label, &mut body, current_label, &current_body);
     if label.is_empty() || body.is_empty() {
         bail!("error: no PEM private key found");
     }
     if label == "PRIVATE KEY" {
-        return Ok(pem.to_string());
+        return Ok(pem_encode("PRIVATE KEY", &b64_decode(&body)));
     }
     let der = b64_decode(&body);
     // AlgorithmIdentifier contents for the PKCS#8 wrapper.
@@ -778,6 +807,11 @@ pub(crate) fn htpasswd_entry(username: &str, password: &str, algorithm: &str) ->
     if username.contains(':') {
         return Ok(format!("invalid username: {username}"));
     }
+    // Sprig returns the bcrypt error string itself, not
+    // `username:<error>` (#97).
+    if matches!(algorithm, "" | "bcrypt") && password.len() > 72 {
+        return bcrypt_hash(password);
+    }
     let hash = match algorithm {
         "" | "bcrypt" => bcrypt_hash(password)?,
         "sha" => format!("{{SHA}}{}", b64_encode(&sha1_digest(password.as_bytes()))),
@@ -1186,6 +1220,22 @@ mod tests {
         assert_eq!(
             htpasswd_entry("a:b", "password", "").unwrap(),
             "invalid username: a:b"
+        );
+        // >72-byte htpasswd: error string, no username prefix.
+        let entry = htpasswd_entry("alice", &"x".repeat(73), "").unwrap();
+        assert!(
+            entry.starts_with("failed to encrypt string with bcrypt:"),
+            "{entry}"
+        );
+        // Multi-block PEM: EC PARAMETERS must not corrupt the key.
+        let key = gen_private_key("ecdsa").unwrap();
+        let combined = format!(
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n{key}"
+        );
+        assert!(key_pair_from_pem(&combined).is_ok());
+        assert_eq!(
+            normalize_private_key_pem(&combined).unwrap(),
+            normalize_private_key_pem(&key).unwrap()
         );
     }
 }

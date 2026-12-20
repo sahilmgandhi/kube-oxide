@@ -348,7 +348,7 @@ pub(crate) fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
             "_kubectl_oxide() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{commands}\" -- \"$cur\") )\n}}\ncomplete -F _kubectl_oxide kubectl-oxide ko-ctl"
         ),
         "zsh" => println!(
-            "#compdef kubectl-oxide ko-ctl\n_kubectl_oxide() {{\n  local -a commands\n  commands=({commands})\n  _describe 'command' commands\n}}\n_kubectl_oxide \"$@\""
+            "#compdef kubectl-oxide ko-ctl\n_kubectl_oxide() {{\n  local -a commands\n  commands=({commands})\n  _describe 'command' commands\n}}\ncompdef _kubectl_oxide kubectl-oxide ko-ctl"
         ),
         "fish" => {
             for cmd in KUBECTL_COMMANDS {

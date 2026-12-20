@@ -29,6 +29,17 @@ pub(crate) async fn cmd_get_filename(
     let client = connect(opts).await?;
     let targets = fetch_manifest_targets(&client, opts, &manifests).await?;
     if !opts.watch_only {
+        // Named manifest objects all missing + --ignore-not-found:
+        // upstream is silent for table output (#98).
+        let suppress_empty = targets.is_empty()
+            && opts.ignore_not_found
+            && matches!(opts.output.as_deref(), None | Some("wide" | "name"));
+        if suppress_empty {
+            if opts.watch {
+                watch_manifest_targets(&client, opts, &targets).await?;
+            }
+            return Ok(());
+        }
         let items: Vec<(ResourceDef, Value)> = targets
             .iter()
             .filter(|(_, _, _, obj)| !filter_objects(opts, vec![obj.clone()]).is_empty())

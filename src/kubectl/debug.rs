@@ -1083,7 +1083,16 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         // Extract to a temp dir, validating members, then move into place.
         let tmp_guard = crate::fsutil::private_temp_dir("kube-oxide-cp")?;
         let tmp = tmp_guard.path().to_path_buf();
-        extract_cp_tar(std::fs::File::open(&archive_path)?, &tmp, &base)?;
+        {
+            let archive_path = archive_path.clone();
+            let tmp = tmp.clone();
+            let base = base.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_cp_tar(std::fs::File::open(&archive_path)?, &tmp, &base)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("error: cp extract task: {e}"))??;
+        }
         drop(archive_guard);
         let extracted = tmp.join(&base);
         if !extracted.exists() {
@@ -1132,8 +1141,16 @@ pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
         // exit path (staging failure, invalid remote path,
         // exec failure, success).
         let archive_guard = crate::fsutil::private_temp_dir("kube-oxide-cp-upload")?;
-        let archive_path =
-            stage_cp_upload_tar(archive_guard.path(), &parent, &base, MAX_CP_UPLOAD_BYTES)?;
+        let archive_path = {
+            let dir = archive_guard.path().to_path_buf();
+            let parent = parent.clone();
+            let base = base.clone();
+            tokio::task::spawn_blocking(move || {
+                stage_cp_upload_tar(&dir, &parent, &base, MAX_CP_UPLOAD_BYTES)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("error: cp staging task: {e}"))??
+        };
         let (remote_dir, dest_name) = cp_upload_target(&remote_path, &base)?;
         let script = cp_upload_script(&remote_dir, &base, &dest_name);
         let command = vec!["sh".into(), "-c".into(), script];
@@ -1218,8 +1235,17 @@ pub(crate) fn extract_cp_tar(
     let mut total_bytes = 0u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        // PAX headers carry metadata only (git/GNU tar); the
+        // effective entry.size() honors a PAX size= override,
+        // the raw header field does not (#98).
+        if matches!(
+            entry.header().entry_type(),
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
         members += 1;
-        total_bytes = total_bytes.saturating_add(entry.header().size().unwrap_or(0));
+        total_bytes = total_bytes.saturating_add(entry.size());
         // Member/depth/total caps: a hostile pod's tarball must
         // not exhaust inodes, stack (copy_dir recursion), or disk
         // beyond the download cap.
@@ -1306,20 +1332,17 @@ pub(crate) fn place_cp_download(
 /// directory or name starting with `-` (shell quoting alone does
 /// not stop option parsing by the invoked program).
 pub(crate) fn cp_upload_script(remote_dir: &str, base: &str, dest_name: &str) -> String {
+    let dir = shell_quote(remote_dir);
+    if dest_name == base {
+        return format!("mkdir -p -- {dir} && tar xf - -C {dir}");
+    }
+    // Renaming upload: extract into a private temp dir first, so
+    // an existing remote file named `base` is not clobbered by
+    // the extract-then-mv (#98).
     format!(
-        "mkdir -p -- {dir} && tar xf - -C {dir}{rename}",
-        dir = shell_quote(remote_dir),
-        rename = if dest_name != base {
-            format!(
-                " && mv -- {}/{} {}/{}",
-                shell_quote(remote_dir),
-                shell_quote(base),
-                shell_quote(remote_dir),
-                shell_quote(dest_name)
-            )
-        } else {
-            String::new()
-        }
+        "mkdir -p -- {dir} && tmp=$(mktemp -d {dir}/.kube-oxide-cp.XXXXXX) && trap 'rm -rf -- \"$tmp\"' EXIT && tar xf - -C \"$tmp\" && mv -- \"$tmp\"/{base} {dir}/{dest}",
+        base = shell_quote(base),
+        dest = shell_quote(dest_name),
     )
 }
 
@@ -1885,7 +1908,8 @@ mod tests {
         let script = cp_upload_script("-weird", "base", "-dest");
         assert!(script.contains("mkdir -p -- '-weird'"), "{script}");
         assert!(
-            script.contains("mv -- '-weird'/'base' '-weird'/'-dest'"),
+            script.contains("mktemp -d '-weird'/.kube-oxide-cp.")
+                && script.contains("mv -- \"$tmp\"/'base' '-weird'/'-dest'"),
             "{script}"
         );
     }

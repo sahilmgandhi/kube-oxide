@@ -834,11 +834,19 @@ pub(crate) async fn krew_cmd_index(
                             .lines()
                             .find(|l| l.trim_start().starts_with("url ="))
                             .map(|l| {
-                                // Never print credentials
-                                // embedded in the clone URL.
-                                crate::util::strip_url_userinfo(
-                                    l.split_once('=').map(|(_, v)| v).unwrap_or("").trim(),
-                                )
+                                let url = l.split_once('=').map(|(_, v)| v).unwrap_or("").trim();
+                                // Never print credentials embedded
+                                // in the clone URL; a local path /
+                                // scp-like git remote is not a URL
+                                // and prints as-is, not `<url>` (#98).
+                                if url.contains("://") {
+                                    crate::util::strip_url_userinfo(url)
+                                } else if url.contains("::") || url.chars().any(|c| c.is_control())
+                                {
+                                    "<url>".to_string()
+                                } else {
+                                    crate::ui::clean_text(url)
+                                }
                             })
                     })
                     .unwrap_or_default();
@@ -1306,6 +1314,15 @@ fn krew_install_archive(
                     bail!("error: unsafe path in plugin archive");
                 }
                 let kind = entry.header().entry_type();
+                // git archive tarballs start with a PAX global header
+                // (and per-file PAX headers); they carry metadata only
+                // and must be skipped, not rejected (#93).
+                if matches!(
+                    kind,
+                    tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+                ) {
+                    continue;
+                }
                 if !kind.is_file() && !kind.is_dir() {
                     bail!("error: non-regular entry in plugin archive");
                 }

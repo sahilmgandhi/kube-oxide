@@ -75,6 +75,20 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             i += 1;
             continue;
         }
+        // `helm -s templates/a.yaml template ...` (#98): -s is
+        // --show-only when template is the subcommand ahead.
+        let helm_template_ahead = |skip: usize| {
+            command == "helm"
+                && opts.rest.is_empty()
+                && args
+                    .iter()
+                    .skip(skip)
+                    .find(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    == Some("template")
+        };
+        let helm_s_show_only = helm_template_ahead(i + 2);
+        let helm_s_attached_show_only = helm_template_ahead(i + 1);
         let (flag, inline_val) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") || (f.starts_with('-') && f.len() == 2) => {
                 (f.to_string(), Some(v.to_string()))
@@ -192,7 +206,8 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             "--as-group" => opts.impersonate_groups.push(take(&opts)?),
             "--token" => opts.token = Some(take(&opts)?),
             "-s" if command == "helm"
-                && opts.rest.first().map(|s| s.as_str()) == Some("template") =>
+                && (opts.rest.first().map(|s| s.as_str()) == Some("template")
+                    || helm_s_show_only) =>
             {
                 let v = take(&opts)?;
                 opts.rest.push("--show-only".into());
@@ -231,7 +246,8 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
             _ if flag.starts_with("-s")
                 && flag.len() > 2
                 && command == "helm"
-                && opts.rest.first().map(|s| s.as_str()) == Some("template") =>
+                && (opts.rest.first().map(|s| s.as_str()) == Some("template")
+                    || helm_s_attached_show_only) =>
             {
                 opts.rest.push("--show-only".into());
                 opts.rest.push(
@@ -285,6 +301,14 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
                         .to_string(),
                 )
             }
+            // Attached local -p value (`helm registry login
+            // -pwit`, `patch -p...`): not a global cluster (#98).
+            _ if flag.starts_with("-p")
+                && flag.len() > 2
+                && matches!(command, "helm" | "patch") =>
+            {
+                opts.rest.push(arg.clone());
+            }
             _ if flag.starts_with('-')
                 && !flag.starts_with("--")
                 && flag.len() > 2
@@ -334,6 +358,25 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
         || opts.filename.iter().any(|f| f.is_empty())
     {
         bail!("error: flag needs a value");
+    }
+    // `helm -s x template ...`: --show-only was pushed before
+    // the subcommand; move it after `template` so subcommand
+    // detection (flag spec / typed layer) sees template first.
+    if command == "helm" {
+        let mut leading = Vec::new();
+        while opts.rest.first().map(|s| s.as_str()) == Some("--show-only") && opts.rest.len() >= 2 {
+            leading.push(opts.rest.remove(0));
+            leading.push(opts.rest.remove(0));
+        }
+        if !leading.is_empty() {
+            if let Some(pos) = opts.rest.iter().position(|a| !a.starts_with('-')) {
+                for (offset, item) in leading.into_iter().enumerate() {
+                    opts.rest.insert(pos + 1 + offset, item);
+                }
+            } else {
+                opts.rest.splice(0..0, leading);
+            }
+        }
     }
     validate_flags(command, &opts)?;
     validate_args(command, &opts)?;
@@ -628,7 +671,8 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
                 "",
             ),
             "list" | "ls" => spec(&["--short"], &[], "q", ""),
-            "history" | "status" | "test" => NO_FLAGS,
+            "history" | "status" => NO_FLAGS,
+            "test" => spec(&["--logs"], &["--timeout"], "", ""),
             "get" => {
                 if !matches!(
                     sub2,
@@ -1266,7 +1310,11 @@ pub(crate) fn validate_args(command: &str, opts: &GlobalOpts) -> Result<()> {
                 let valid = match parts.as_slice() {
                     [remote] => valid_port_spec(remote),
                     [local, remote] => {
-                        (local.is_empty() || valid_port_spec(local)) && valid_port_spec(remote)
+                        // Local 0 = OS-assigned ephemeral port
+                        // (upstream allows `0:8080`, #98); remote
+                        // 0 is never valid.
+                        (local.is_empty() || *local == "0" || valid_port_spec(local))
+                            && valid_port_spec(remote)
                     }
                     _ => false,
                 };
@@ -2053,6 +2101,17 @@ pub(crate) async fn connect_optional_client_dry(opts: &GlobalOpts) -> Result<Opt
         || opts.server.is_some();
     match connect(opts).await {
         Ok(client) => Ok(Some(client)),
+        // An explicit but empty/context-less kubeconfig is an
+        // offline preview request, not a typo'd context: no
+        // host config (or its exec plugin) is consulted (#99).
+        Err(e)
+            if opts.kubeconfig.is_some()
+                && opts.context.is_none()
+                && e.to_string()
+                    .contains("failed to determine current context") =>
+        {
+            Ok(None)
+        }
         Err(e) if explicit_target => Err(e),
         Err(_) => Ok(None),
     }
@@ -2097,6 +2156,41 @@ mod tests {
         .unwrap();
         assert!(o.server.is_none());
         assert!(o.rest.contains(&"--show-only".to_string()));
+    }
+
+    #[test]
+    fn port_forward_zero_and_attached_p_and_helm_s() {
+        let parse = |cmd: &str, args: &[&str]| {
+            parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(parse("port-forward", &["pod/worker", "0:8080"]).is_ok());
+        assert!(parse("port-forward", &["pod/worker", "8080:0"]).is_err());
+        assert!(parse("port-forward", &["pod/worker", ":8080"]).is_ok());
+        // Attached -p value is not a global -A/-w/-i/-p/-t cluster.
+        let o = parse(
+            "helm",
+            &["registry", "login", "myreg.example", "-u", "alice", "-pwit"],
+        )
+        .unwrap();
+        assert!(o.rest.contains(&"-pwit".to_string()), "{:?}", o.rest);
+        assert!(!o.watch);
+        // helm -s before template is --show-only.
+        let o = parse(
+            "helm",
+            &["-s", "templates/a.yaml", "template", "rel", "./chart"],
+        )
+        .unwrap();
+        assert!(o.server.is_none());
+        assert!(o.rest.contains(&"--show-only".to_string()));
+        let o = parse(
+            "helm",
+            &["-stemplates/a.yaml", "template", "rel", "./chart"],
+        )
+        .unwrap();
+        assert!(o.server.is_none());
+        assert!(o.rest.contains(&"--show-only".to_string()));
+        // helm test flags parse.
+        assert!(parse("helm", &["test", "rel", "--timeout", "60s", "--logs"]).is_ok());
     }
 
     #[test]

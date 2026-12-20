@@ -108,8 +108,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             Some((meta, dir)) => {
                 let code = run_plugin(&meta, &dir, &opts.rest[1..], &namespace)?;
                 if code != 0 {
-                    // Propagate the plugin's exit code exactly.
-                    std::process::exit(code);
+                    // Propagate the plugin's exit code exactly,
+                    // via the typed exit error (no process::exit
+                    // in library code, #97).
+                    return Err(crate::util::ExitError(code).into());
                 }
                 Ok(())
             }
@@ -219,7 +221,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
             Ok(())
         }
         "env" => {
-            println!("HELM_BIN=\"helm\"");
+            println!("HELM_BIN=\"{}\"", current_helm_bin());
             println!(
                 "HELM_CACHE_HOME=\"{}\"",
                 helm_cache_dir()
@@ -256,10 +258,26 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         }
         "completion" => {
             let shell = args.first().map(|s| s.as_str()).unwrap_or("bash");
-            println!("# helm-oxide completion for {shell}");
-            println!(
-                "# commands: template lint show install upgrade uninstall list history status get rollback repo search package version env create pull dependency test registry plugin verify"
-            );
+            let commands = "template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull dependency dependencies test registry plugin verify completion help";
+            match shell {
+                "bash" => println!(
+                    "_helm_oxide() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{commands}\" -- \"$cur\") )\n}}\ncomplete -F _helm_oxide helm-oxide h-o"
+                ),
+                "zsh" => println!(
+                    "#compdef helm-oxide h-o\n_helm_oxide() {{\n  local -a commands\n  commands=({commands})\n  _describe 'command' commands\n}}\ncompdef _helm_oxide helm-oxide h-o"
+                ),
+                "fish" => {
+                    for cmd in commands.split_whitespace() {
+                        println!(
+                            "complete -c helm-oxide -c h-o -n '__fish_use_subcommand' -a {cmd}"
+                        );
+                    }
+                }
+                "powershell" => println!(
+                    "Register-ArgumentCompleter -CommandName 'helm-oxide','h-o' -ScriptBlock {{ param($wordToComplete) \"{commands}\" -split ' ' | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }} }}"
+                ),
+                other => bail!("error: unknown shell \"{other}\" (bash|zsh|fish|powershell)"),
+            }
             Ok(())
         }
         "create" => helm_cmd_create(opts, &sub, &args, &namespace).await,
@@ -733,7 +751,10 @@ pub(crate) async fn helm_cmd_install(
         values.clone(),
         revision,
         revision > 1,
-        false,
+        // Render templates/tests/* so test hooks are recorded
+        // in release.hooks for `helm test` (#96); the apply
+        // loop's hook_runs_for keeps them from executing here.
+        true,
         lookup,
     )
     .await?;
