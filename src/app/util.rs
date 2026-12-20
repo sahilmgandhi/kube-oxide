@@ -2,6 +2,7 @@
 //! Display/parse helpers (split from app.rs, #87).
 
 use super::*;
+use crate::types as t;
 
 /// Minimal JSONPath for views.yaml columns: `.a.b`, `.a[0].b`,
 /// `.a['key']`.
@@ -137,7 +138,7 @@ pub fn suffixed_name(name: &str, suffix: &str) -> String {
 }
 
 pub fn object_key(obj: &Value) -> String {
-    if let Some(uid) = obj.pointer("/metadata/uid").and_then(Value::as_str) {
+    if let Some(uid) = t::KubeObject::parse(obj).metadata.uid {
         return uid.to_string();
     }
     format!("{}/{}", obj_namespace(obj), obj_name(obj))
@@ -235,11 +236,11 @@ pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
     for obj in objects {
         match def.gvr.resource.as_str() {
             "pods" => {
-                if let Some(containers) = obj.pointer("/spec/containers").and_then(Value::as_array)
-                {
+                let pod = t::Pod::parse(obj);
+                if let Some(containers) = &pod.spec.containers {
                     for container in containers {
-                        let name = container.get("name").and_then(Value::as_str).unwrap_or("");
-                        let image = container.get("image").and_then(Value::as_str).unwrap_or("");
+                        let name = container.name.unwrap_or("");
+                        let image = container.image.unwrap_or("");
                         if !crate::agent::image_pinned(image) {
                             push(
                                 obj,
@@ -247,28 +248,36 @@ pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
                                 &format!("container {name} uses unpinned image {image}"),
                             );
                         }
-                        if container.pointer("/resources/limits").is_none() {
+                        if container
+                            .resources
+                            .as_ref()
+                            .is_none_or(|r| r.limits.is_none())
+                        {
                             push(
                                 obj,
                                 "WARN",
                                 &format!("container {name} has no resource limits"),
                             );
                         }
-                        if container.pointer("/resources/requests").is_none() {
+                        if container
+                            .resources
+                            .as_ref()
+                            .is_none_or(|r| r.requests.is_none())
+                        {
                             push(
                                 obj,
                                 "INFO",
                                 &format!("container {name} has no resource requests"),
                             );
                         }
-                        if container.get("livenessProbe").is_none() {
+                        if container.liveness_probe.is_none() {
                             push(
                                 obj,
                                 "INFO",
                                 &format!("container {name} has no liveness probe"),
                             );
                         }
-                        if container.get("readinessProbe").is_none() {
+                        if container.readiness_probe.is_none() {
                             push(
                                 obj,
                                 "INFO",
@@ -276,49 +285,52 @@ pub fn sanitize(def: &ResourceDef, objects: &[Value]) -> Vec<Vec<String>> {
                             );
                         }
                         if container
-                            .pointer("/securityContext/runAsUser")
-                            .and_then(Value::as_u64)
+                            .security_context
+                            .as_ref()
+                            .and_then(|sc| sc.run_as_user)
+                            .flatten()
                             == Some(0)
                         {
                             push(obj, "WARN", &format!("container {name} runs as root"));
                         }
                     }
                 }
-                let restarts: u64 = obj
-                    .pointer("/status/containerStatuses")
-                    .and_then(Value::as_array)
-                    .map(|statuses| {
-                        statuses
-                            .iter()
-                            .filter_map(|s| s.get("restartCount").and_then(Value::as_u64))
-                            .sum()
-                    })
-                    .unwrap_or(0);
+                let restarts: u64 = pod
+                    .status
+                    .container_statuses
+                    .iter()
+                    .filter_map(|s| s.restart_count)
+                    .sum();
                 if restarts > 5 {
                     push(obj, "WARN", &format!("high restart count ({restarts})"));
                 }
             }
             "services" => {
-                if obj.pointer("/spec/selector").is_none()
-                    && obj.pointer("/spec/type").and_then(Value::as_str) != Some("ExternalName")
-                {
+                let svc = t::Service::parse(obj);
+                if svc.spec.selector.is_none() && svc.spec.type_ != Some("ExternalName") {
                     push(obj, "WARN", "service has no selector");
                 }
             }
             "deployments" | "statefulsets" => {
-                if obj.pointer("/spec/replicas").and_then(Value::as_u64) == Some(1) {
+                let spec = if def.gvr.resource == "deployments" {
+                    t::Deployment::parse(obj).spec
+                } else {
+                    t::StatefulSet::parse(obj).spec
+                };
+                if spec.replicas == Some(1) {
                     push(obj, "INFO", "single replica (no HA)");
                 }
-                if obj
-                    .pointer("/spec/template/spec/containers/0/resources/limits")
-                    .is_none()
-                {
+                let first_limits_absent = spec
+                    .template
+                    .as_ref()
+                    .and_then(|t| t.spec.containers.as_ref())
+                    .and_then(|cs| cs.first())
+                    .is_none_or(|c| c.resources.as_ref().is_none_or(|r| r.limits.is_none()));
+                if first_limits_absent {
                     push(obj, "WARN", "pod template has no resource limits");
                 }
             }
-            "namespaces"
-                if obj.pointer("/status/phase").and_then(Value::as_str) == Some("Terminating") =>
-            {
+            "namespaces" if t::Namespace::parse(obj).status.phase == Some("Terminating") => {
                 push(obj, "WARN", "namespace stuck terminating");
             }
             _ => {}

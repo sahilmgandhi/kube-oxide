@@ -1,0 +1,337 @@
+use super::*;
+
+impl KubeClient {
+    pub(crate) fn list_path(
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+        cont: Option<&str>,
+    ) -> String {
+        let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
+        if let Some(sel) = selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&labelSelector={}", url_encode(sel)));
+        }
+        if let Some(sel) = field_selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&fieldSelector={}", url_encode(sel)));
+        }
+        if let Some(token) = cont {
+            path.push_str(&format!("&continue={}", url_encode(token)));
+        }
+        path
+    }
+
+    /// Paginated plain-JSON list with selectors (Table fallback).
+    pub(crate) async fn list_json(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
+        loop {
+            let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            let page = ListResponse::parse(&doc);
+            let next = page.cont();
+            if let Some(page_items) = page.items {
+                items.extend(page_items);
+            }
+            cont = advance_continue(&mut seen_cont, next)?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// List as a server-rendered `meta.k8s.io/v1` Table (#54).
+    /// Selectors go to the server, like kubectl. Falls back to the
+    /// plain JSON list when the server ignores `as=Table` (answers
+    /// with a list) or rejects it (406, e.g. some aggregated APIs).
+    pub async fn list_table(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<TableResult> {
+        let mut table: Option<TableData> = None;
+        let mut objects: Option<Vec<Value>> = None;
+        let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
+        loop {
+            let path = Self::list_path(gvr, namespace, selector, field_selector, cont.as_deref());
+            let text = match self.request_text_accept(&path, TABLE_ACCEPT).await {
+                Ok(text) => text,
+                Err(e) if is_table_unsupported(&e) => {
+                    return Ok(TableResult::Objects(
+                        self.list_json(gvr, namespace, selector, field_selector)
+                            .await?,
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            let (page, next) = parse_table_page(&text)?;
+            match page {
+                TableResult::Table(page) if objects.is_none() => match &mut table {
+                    Some(acc) => acc.rows.extend(page.rows),
+                    None => table = Some(page),
+                },
+                TableResult::Objects(page) if table.is_none() => match &mut objects {
+                    Some(acc) => acc.extend(page),
+                    None => objects = Some(page),
+                },
+                // Mixed Table/JSON pages: restart as plain JSON.
+                _ => {
+                    return Ok(TableResult::Objects(
+                        self.list_json(gvr, namespace, selector, field_selector)
+                            .await?,
+                    ));
+                }
+            }
+            cont = advance_continue(&mut seen_cont, next)?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(match (table, objects) {
+            (Some(table), _) => TableResult::Table(table),
+            (_, Some(objects)) => TableResult::Objects(objects),
+            _ => TableResult::Objects(Vec::new()),
+        })
+    }
+
+    /// Single-object `get` as a server-rendered Table (#54), with
+    /// the same JSON fallback as `list_table`. A 404 stays a 404.
+    pub async fn get_table(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<TableResult> {
+        let path = gvr.object_path(namespace, name);
+        let text = match self.request_text_accept(&path, TABLE_ACCEPT).await {
+            Ok(text) => text,
+            Err(e) if is_table_unsupported(&e) => {
+                return Ok(TableResult::Objects(vec![
+                    self.get(gvr, namespace, name).await?,
+                ]));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(parse_table_page(&text)?.0)
+    }
+
+    /// List a collection. `namespace: None` = cluster scope / all namespaces.
+    pub async fn list(&self, gvr: &Gvr, namespace: Option<&str>) -> Result<Vec<Value>> {
+        Ok(self.list_with_rv(gvr, namespace).await?.0)
+    }
+
+    /// List plus the collection resourceVersion, for starting a watch.
+    pub async fn list_with_rv(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let mut items = Vec::new();
+        let mut rv = None;
+        let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
+        loop {
+            let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
+            if let Some(token) = &cont {
+                path.push_str(&format!("&continue={}", url_encode(token)));
+            }
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            let page = ListResponse::parse(&doc);
+            if rv.is_none() {
+                rv = page.metadata.resource_version.clone();
+            }
+            let next = page.cont();
+            if let Some(page_items) = page.items {
+                items.extend(page_items);
+            }
+            cont = advance_continue(&mut seen_cont, next)?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok((items, rv))
+    }
+
+    /// Watch a collection from a resourceVersion. Yields one
+    /// JSON watch event per item
+    /// (`{"type":"ADDED|MODIFIED|DELETED|ERROR",...}`), each
+    /// capped at `MAX_WATCH_EVENT_BYTES`: an oversized event is
+    /// an `Err` item ending the stream, and callers relist
+    /// instead of buffering it unbounded.
+    pub async fn watch_stream(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        resource_version: &str,
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
+        let path = format!(
+            "{}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
+            gvr.collection_path(namespace),
+            url_encode(resource_version)
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header("accept", "application/json")
+            .body(Vec::new())?;
+        let stream = self
+            .client
+            .request_stream(req)
+            .await
+            .map_err(|e| anyhow!("watch {}: {e}", gvr.resource))?;
+        Ok(capped_lines(stream, MAX_WATCH_EVENT_BYTES, LineCap::Error))
+    }
+
+    pub async fn get(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<Value> {
+        self.request_json(Method::GET, &gvr.object_path(namespace, name), None)
+            .await
+    }
+
+    /// Paginated list following `continue` tokens; `query` is the
+    /// selector parameter (already encoded), without limit/continue.
+    pub(crate) async fn list_paginated(&self, base: &str, query: &str) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+        let mut seen_cont = std::collections::HashSet::new();
+        loop {
+            let mut path = format!("{base}?{query}&limit=1000");
+            if let Some(token) = &cont {
+                path.push_str(&format!("&continue={}", url_encode(token)));
+            }
+            let doc = self.request_json(Method::GET, &path, None).await?;
+            let page = ListResponse::parse(&doc);
+            let next = page.cont();
+            if let Some(page_items) = page.items {
+                items.extend(page_items);
+            }
+            cont = advance_continue(&mut seen_cont, next)?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// List with a field selector (e.g. pods on a node, events for an object).
+    pub async fn list_field_selector(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: &str,
+    ) -> Result<Vec<Value>> {
+        self.list_paginated(
+            &gvr.collection_path(namespace),
+            &format!("fieldSelector={}", url_encode(selector)),
+        )
+        .await
+    }
+
+    pub async fn list_label_selector(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: &str,
+    ) -> Result<Vec<Value>> {
+        self.list_paginated(
+            &gvr.collection_path(namespace),
+            &format!("labelSelector={}", url_encode(selector)),
+        )
+        .await
+    }
+
+    /// Create an object in a collection.
+    pub async fn create(&self, gvr: &Gvr, namespace: Option<&str>, object: Value) -> Result<Value> {
+        self.request_json(Method::POST, &gvr.collection_path(namespace), Some(object))
+            .await
+    }
+
+    /// Force delete (grace period 0) — k9s "kill".
+    pub async fn kill(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "kind": "DeleteOptions",
+            "apiVersion": "v1",
+            "gracePeriodSeconds": 0,
+            "propagationPolicy": "Background"
+        });
+        self.request_json(
+            Method::DELETE,
+            &gvr.object_path(namespace, name),
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Evict a pod (drain).
+    pub async fn evict_pod(&self, namespace: &str, pod: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "kind": "Eviction",
+            "apiVersion": "policy/v1",
+            "metadata": {"name": pod, "namespace": namespace}
+        });
+        let path = format!(
+            "/api/v1/namespaces/{}/pods/{}/eviction",
+            encode_segment(namespace),
+            encode_segment(pod)
+        );
+        self.request_json(Method::POST, &path, Some(body)).await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "kind": "DeleteOptions",
+            "apiVersion": "v1",
+            "propagationPolicy": "Background"
+        });
+        self.request_json(
+            Method::DELETE,
+            &gvr.object_path(namespace, name),
+            Some(body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Replace an object (edit flow). Caller supplies the full object
+    /// including metadata.resourceVersion.
+    pub async fn replace(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+        object: Value,
+    ) -> Result<Value> {
+        self.request_json(Method::PUT, &gvr.object_path(namespace, name), Some(object))
+            .await
+    }
+
+    /// Strategic-merge style patch via JSON merge patch.
+    pub async fn merge_patch(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+        patch: Value,
+    ) -> Result<Value> {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri(gvr.object_path(namespace, name))
+            .header("accept", "application/json")
+            .header("content-type", "application/merge-patch+json")
+            .body(serde_json::to_vec(&patch)?)?;
+        let value: Value = self.client.request(req).await?;
+        Ok(value)
+    }
+}

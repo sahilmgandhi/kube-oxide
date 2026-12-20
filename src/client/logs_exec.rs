@@ -1,0 +1,331 @@
+use super::*;
+
+impl KubeClient {
+    /// Pod logs (tail, one-shot) for TUI/agent surfaces: lines
+    /// capped at `MAX_LOG_LINE_BYTES` and the whole body at
+    /// 16 MiB, enforced while streaming rather than after
+    /// buffering the response whole.
+    pub async fn pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+    ) -> Result<String> {
+        self.pod_logs_capped(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            false,
+            MAX_LOG_LINE_BYTES,
+            Some(16 * 1024 * 1024),
+        )
+        .await
+    }
+
+    /// Pod logs (tail, one-shot) for CLI output: lines capped at
+    /// `MAX_CLI_LOG_LINE_BYTES`; total size is the caller's
+    /// `--tail` choice, as with kubectl.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pod_logs_ts(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+    ) -> Result<String> {
+        self.pod_logs_capped(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            timestamps,
+            MAX_CLI_LOG_LINE_BYTES,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn pod_logs_capped(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+        max_line_bytes: usize,
+        max_total_bytes: Option<usize>,
+    ) -> Result<String> {
+        use futures::StreamExt;
+        let mut path = format!(
+            "/api/v1/namespaces/{}/pods/{}/log?tailLines={tail_lines}&timestamps={timestamps}",
+            encode_segment(namespace),
+            encode_segment(pod)
+        );
+        if let Some(c) = container {
+            path.push_str(&format!("&container={}", url_encode(c)));
+        }
+        if previous {
+            path.push_str("&previous=true");
+        }
+        if let Some(since) = since_seconds {
+            path.push_str(&format!("&sinceSeconds={since}"));
+        }
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header("accept", "application/json")
+            .body(Vec::new())?;
+        let stream = self
+            .client
+            .request_stream(req)
+            .await
+            .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+        let mut lines = capped_lines(stream, max_line_bytes, LineCap::Truncate);
+        let mut text = String::new();
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+            if let Some(max_total) = max_total_bytes
+                && text.len() + line.len() + 1 > max_total
+            {
+                text.push_str("…[log output truncated]\n");
+                break;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        Ok(text)
+    }
+
+    /// Streaming pod logs (follow). Lines arrive as they are
+    /// written, each truncated at `max_line_bytes` (see
+    /// `MAX_LOG_LINE_BYTES` / `MAX_CLI_LOG_LINE_BYTES`) instead
+    /// of being buffered until a newline however far away.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pod_logs_stream(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        timestamps: bool,
+        since_seconds: Option<u64>,
+        max_line_bytes: usize,
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
+        let mut path = format!(
+            "/api/v1/namespaces/{}/pods/{}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}",
+            encode_segment(namespace),
+            encode_segment(pod)
+        );
+        if let Some(c) = container {
+            path.push_str(&format!("&container={}", url_encode(c)));
+        }
+        if let Some(since) = since_seconds {
+            path.push_str(&format!("&sinceSeconds={since}"));
+        }
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header("accept", "application/json")
+            .body(Vec::new())?;
+        let stream = self
+            .client
+            .request_stream(req)
+            .await
+            .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
+        Ok(capped_lines(stream, max_line_bytes, LineCap::Truncate))
+    }
+
+    /// Exec a shell in a pod container (interactive TTY).
+    pub async fn exec_shell(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: false, // tty merges stderr into stdout
+            tty: true,
+            ..AttachParams::default()
+        };
+        // k9s tries bash then sh; a single sh -c keeps it one round trip.
+        let attached = pods
+            .exec(
+                pod,
+                vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "command -v bash >/dev/null && exec bash || exec sh".to_string(),
+                ],
+                &params,
+            )
+            .await
+            .map_err(|e| anyhow!("exec {namespace}/{pod}: {e}"))?;
+        Ok(attached)
+    }
+
+    /// Exec an arbitrary command in a pod container.
+    pub async fn exec_command(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        command: &[String],
+        tty: bool,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: !tty, // tty merges stderr into stdout
+            tty,
+            ..AttachParams::default()
+        };
+        let attached = pods
+            .exec(pod, command.to_vec(), &params)
+            .await
+            .map_err(|e| anyhow!("exec {namespace}/{pod}: {e}"))?;
+        Ok(attached)
+    }
+
+    /// Attach to a pod container's main process (interactive TTY).
+    pub async fn attach(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+    ) -> Result<kube::api::AttachedProcess> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::{Api, AttachParams};
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let params = AttachParams {
+            container: container.map(|c| c.to_string()),
+            stdin: true,
+            stdout: true,
+            stderr: false, // tty merges stderr into stdout
+            tty: true,
+            ..AttachParams::default()
+        };
+        let attached = pods
+            .attach(pod, &params)
+            .await
+            .map_err(|e| anyhow!("attach {namespace}/{pod}: {e}"))?;
+        Ok(attached)
+    }
+
+    /// Open a port-forward stream to a pod port.
+    pub async fn portforward(
+        &self,
+        namespace: &str,
+        pod: &str,
+        port: u16,
+    ) -> Result<kube::api::Portforwarder> {
+        use k8s_openapi::api::core::v1::Pod;
+        use kube::api::Api;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let forwarder = pods
+            .portforward(pod, &[port])
+            .await
+            .map_err(|e| anyhow!("port-forward {namespace}/{pod}:{port}: {e}"))?;
+        Ok(forwarder)
+    }
+
+    /// Pod/node metrics from metrics-server, keyed by "namespace/name"
+    /// (pods) or "name" (nodes) -> (cpu, memory) display strings.
+    /// Per-container pod metrics: (ns, pod, container, cpu, mem).
+    pub async fn metrics_containers(
+        &self,
+        namespace: Option<&str>,
+    ) -> Vec<(String, String, String, String, String)> {
+        let gvr = Gvr::new("metrics.k8s.io", "v1beta1", "pods");
+        let mut out = Vec::new();
+        let Ok(items) = self.list(&gvr, namespace).await else {
+            return out;
+        };
+        for item in &items {
+            let metrics = PodMetrics::parse(item);
+            let pod = metrics.metadata.name.unwrap_or("");
+            let ns = metrics.metadata.namespace.unwrap_or("");
+            if let Some(containers) = &metrics.containers {
+                for c in containers {
+                    out.push((
+                        ns.to_string(),
+                        pod.to_string(),
+                        c.name.unwrap_or("").to_string(),
+                        format_cpu_millis(crate::util::parse_cpu_millis(
+                            c.usage.cpu.unwrap_or("0"),
+                        )),
+                        format_memory(crate::util::parse_memory_bytes(
+                            c.usage.memory.unwrap_or("0"),
+                        )),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub async fn metrics(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> std::collections::HashMap<String, (String, String)> {
+        let gvr = Gvr::new("metrics.k8s.io", "v1beta1", kind);
+        let mut out = std::collections::HashMap::new();
+        let Ok(items) = self.list(&gvr, namespace).await else {
+            return out;
+        };
+        for item in &items {
+            let pod_metrics = PodMetrics::parse(item);
+            let name = pod_metrics.metadata.name.unwrap_or("").to_string();
+            let ns = pod_metrics.metadata.namespace.unwrap_or("");
+            let key = if ns.is_empty() {
+                name
+            } else {
+                format!("{ns}/{name}")
+            };
+            let (cpu, mem) = if kind == "pods" {
+                let mut cpu_m = 0.0;
+                let mut mem_b = 0.0;
+                if let Some(containers) = &pod_metrics.containers {
+                    for c in containers {
+                        cpu_m += crate::util::parse_cpu_millis(c.usage.cpu.unwrap_or("0"));
+                        mem_b += crate::util::parse_memory_bytes(c.usage.memory.unwrap_or("0"));
+                    }
+                }
+                (format_cpu_millis(cpu_m), format_memory(mem_b))
+            } else {
+                let usage = NodeMetrics::parse(item).usage;
+                (
+                    format_cpu_millis(crate::util::parse_cpu_millis(usage.cpu.unwrap_or("0"))),
+                    format_memory(crate::util::parse_memory_bytes(usage.memory.unwrap_or("0"))),
+                )
+            };
+            out.insert(key, (cpu, mem));
+        }
+        out
+    }
+}

@@ -10,17 +10,10 @@ mod workloads;
 pub(crate) use resources::*;
 pub(crate) use workloads::*;
 
-/// JSON-pointer field accessors for the per-kind describe
-/// renderers: missing/wrong-typed fields read as ""/0.
-pub(crate) fn ptr_string(obj: &Value, ptr: &str) -> String {
-    obj.pointer(ptr)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-pub(crate) fn ptr_i64(obj: &Value, ptr: &str) -> i64 {
-    obj.pointer(ptr).and_then(|v| v.as_i64()).unwrap_or(0)
+/// `name` of a named-list entry (containers, env, ports),
+/// typed instead of stringly `.get("name")`.
+fn entry_name(entry: &Value) -> Option<&str> {
+    crate::types::ObjectRef::parse(entry).name
 }
 
 /// Client-side apply three-way merge patch, kubectl style:
@@ -48,22 +41,19 @@ pub fn three_way_patch(original: &Value, modified: &Value, current: &Value) -> V
         (Value::Array(orig), Value::Array(modi), Value::Array(curr)) => {
             // Lists of named maps (containers, env, ports) merge by name;
             // other lists replace wholesale when changed.
-            let named = |arr: &[Value]| {
-                arr.iter()
-                    .all(|v| v.get("name").and_then(|n| n.as_str()).is_some())
-            };
+            let named = |arr: &[Value]| arr.iter().all(|v| entry_name(v).is_some());
             if named(modi) && named(curr) && !modi.is_empty() {
                 let mut result: Vec<Value> = Vec::new();
                 for modi_item in modi {
-                    let name = modi_item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let name = entry_name(modi_item).unwrap_or("");
                     let orig_item = orig
                         .iter()
-                        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                        .find(|v| entry_name(v) == Some(name))
                         .cloned()
                         .unwrap_or(Value::Null);
                     let curr_item = curr
                         .iter()
-                        .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                        .find(|v| entry_name(v) == Some(name))
                         .cloned()
                         .unwrap_or(Value::Null);
                     // Start from current, apply three-way changes.
@@ -88,13 +78,9 @@ pub fn three_way_patch(original: &Value, modified: &Value, current: &Value) -> V
                 // (added by someone else); items in original but
                 // removed from modified are dropped.
                 for curr_item in curr {
-                    let name = curr_item.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    let in_modi = modi
-                        .iter()
-                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name));
-                    let in_orig = orig
-                        .iter()
-                        .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(name));
+                    let name = entry_name(curr_item).unwrap_or("");
+                    let in_modi = modi.iter().any(|v| entry_name(v) == Some(name));
+                    let in_orig = orig.iter().any(|v| entry_name(v) == Some(name));
                     if !in_modi && !in_orig {
                         result.push(curr_item.clone());
                     }

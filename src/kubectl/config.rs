@@ -7,14 +7,17 @@ mod subcommands;
 pub(crate) use subcommands::*;
 
 pub(crate) fn config_entry_exists(config: &Value, section: &str, name: &str) -> bool {
-    config
-        .get(section)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
-        })
-        .unwrap_or(false)
+    crate::types::Kubeconfig::parse(config)
+        .entry_names(section)
+        .into_iter()
+        .any(|entry| entry == Some(name))
+}
+
+/// Entry name of one kubeconfig list entry being edited in
+/// place (the document itself stays `Value` so unknown fields
+/// and ordering survive the round-trip).
+pub(crate) fn config_entry_name(entry: &Value) -> Option<String> {
+    crate::types::KubeconfigNamed::parse(entry).name
 }
 
 pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
@@ -40,11 +43,36 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             }
         }
     }
+    let (path, mut config, merged, merged_current, save_path) =
+        config_load(opts, &pos, &sub, &paths)?;
+    let mut ctx = ConfigCmdCtx {
+        opts,
+        pos: &pos,
+        sub: &sub,
+        path: &path,
+        paths: &paths,
+        config: &mut config,
+        merged: &merged,
+        merged_current: &merged_current,
+        save_path: &save_path,
+    };
+    if cmd_config_a(&mut ctx)? || cmd_config_b(&mut ctx)? || cmd_config_c(&mut ctx)? {
+        return Ok(());
+    }
+    bail!("error: unknown config subcommand \"{sub}\"")
+}
+
+fn config_load(
+    opts: &GlobalOpts,
+    pos: &[String],
+    sub: &str,
+    paths: &[String],
+) -> Result<(String, Value, Value, Option<String>, String)> {
     let path = paths.first().cloned().unwrap_or_default();
     // Merge all KUBECONFIG files like kubectl (first definition wins).
     let mut config = json!({});
     let mut per_file: Vec<(String, Value)> = Vec::new();
-    for file_path in &paths {
+    for file_path in paths {
         let file_config = load_kubeconfig(file_path)?;
         if let Some(map) = file_config.as_object() {
             for (key, value) in map {
@@ -58,11 +86,8 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                         (existing.as_array_mut(), value.as_array())
                     {
                         for entry in incoming {
-                            let name = entry.get("name").and_then(|v| v.as_str());
-                            if !existing
-                                .iter()
-                                .any(|e| e.get("name").and_then(|v| v.as_str()) == name)
-                            {
+                            let name = config_entry_name(entry);
+                            if !existing.iter().any(|e| config_entry_name(e) == name) {
                                 existing.push(entry.clone());
                             }
                         }
@@ -77,7 +102,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     // Mutations go to the file defining the entry, else the first file;
     // reload that file alone so merged entries aren't duplicated into it.
     let mutating = matches!(
-        sub.as_str(),
+        sub,
         "use-context"
             | "set-context"
             | "delete-context"
@@ -89,16 +114,13 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     // Merged view for existence validation; `config` below may be
     // reloaded from a single file for the actual mutation.
     let merged = config.clone();
-    let merged_current = config
-        .get("current-context")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let merged_current = crate::types::Kubeconfig::parse(&config).current_context;
     let mut save_path = path.clone();
     if mutating && paths.len() > 1 {
         // current-context is read first-file-wins, so use-context
         // must write it to the first file even when the context is
         // defined in a later one, or the switch is shadowed.
-        let section = match sub.as_str() {
+        let section = match sub {
             "set-cluster" => Some("clusters"),
             "set-credentials" => Some("users"),
             "set-context" | "delete-context" | "rename-context" => Some("contexts"),
@@ -118,24 +140,15 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 .map(|(_, name)| name.to_string())
                 .unwrap_or_default()
         } else if sub == "set-context" && opts.has("--current") {
-            config
-                .get("current-context")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
+            crate::types::Kubeconfig::parse(&config)
+                .current_context
+                .unwrap_or_default()
         } else {
             pos.get(1).cloned().unwrap_or_default()
         };
         if let Some(section) = section {
             for (file_path, file_config) in &per_file {
-                let found = file_config
-                    .get(section)
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .any(|e| e.get("name").and_then(|v| v.as_str()) == Some(&entry_name))
-                    })
-                    .unwrap_or(false);
+                let found = config_entry_exists(file_config, section, &entry_name);
                 if found {
                     save_path = file_path.clone();
                     break;
@@ -145,15 +158,38 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         config = load_kubeconfig(&save_path)?;
         if sub == "set-context"
             && opts.has("--current")
-            && config.get("current-context").is_none()
+            && crate::types::Kubeconfig::parse(&config)
+                .current_context
+                .is_none()
             && let Some(current) = &merged_current
         {
             config["current-context"] = Value::String(current.clone());
         }
     }
-    let save_config = |config: &Value| save_kubeconfig(&save_path, config);
-    match sub.as_str() {
-        "view" => config_cmd_view(opts, &mut config, &save_path, &path)?,
+    Ok((path, config, merged, merged_current, save_path))
+}
+
+/// Loaded kubeconfig state shared by the `config` subcommand
+/// groups; each returns whether it handled `sub`.
+struct ConfigCmdCtx<'a> {
+    opts: &'a GlobalOpts,
+    pos: &'a [String],
+    sub: &'a str,
+    path: &'a str,
+    paths: &'a [String],
+    config: &'a mut Value,
+    merged: &'a Value,
+    merged_current: &'a Option<String>,
+    save_path: &'a str,
+}
+
+fn cmd_config_a(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
+    let (opts, pos, sub, path) = (ctx.opts, ctx.pos, ctx.sub, ctx.path);
+    let (merged, save_path) = (ctx.merged, ctx.save_path);
+    let config = &mut *ctx.config;
+    let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    match sub {
+        "view" => config_cmd_view(opts, config, save_path, path)?,
         "current-context" => {
             if pos.len() > 1 {
                 bail!("error: unexpected argument \"{}\"", pos[1]);
@@ -161,45 +197,56 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             println!(
                 "{}",
                 crate::ui::clean_text(
-                    config
-                        .get("current-context")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
+                    crate::types::Kubeconfig::parse(config)
+                        .current_context
+                        .as_deref()
+                        .unwrap_or(""),
                 )
             );
         }
-        "get-contexts" => config_cmd_get_contexts(opts, &mut config, &save_path, &path)?,
+        "get-contexts" => config_cmd_get_contexts(opts, config, save_path, path)?,
         "use-context" => {
             let name = pos.get(1).cloned().unwrap_or_default();
             if name.is_empty() || name.starts_with('-') || pos.len() > 2 {
                 bail!("error: you must specify a context name");
             }
-            if !config_entry_exists(&merged, "contexts", &name) {
+            if !config_entry_exists(merged, "contexts", &name) {
                 bail!("error: no context exists with the name \"{name}\"");
             }
             config["current-context"] = Value::String(name.clone());
-            save_config(&config)?;
+            save_config(config)?;
             println!("Switched to context \"{}\".", crate::ui::clean_text(&name));
         }
-        "set-context" => config_cmd_set_context(opts, &mut config, &save_path, &path)?,
+        "set-context" => config_cmd_set_context(opts, config, save_path, path)?,
         "delete-context" => {
             let name = pos.get(1).cloned().unwrap_or_default();
             if name.is_empty() || pos.len() > 2 {
                 bail!("error: you must specify a context name");
             }
-            if !config_entry_exists(&merged, "contexts", &name) {
+            if !config_entry_exists(merged, "contexts", &name) {
                 bail!("error: no context exists with the name \"{name}\"");
             }
             if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
-                arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
+                arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
             }
-            save_config(&config)?;
+            save_config(config)?;
             println!(
                 "Deleted context {} from {}",
                 crate::ui::clean_text(&name),
-                crate::ui::clean_text(&save_path)
+                crate::ui::clean_text(save_path)
             );
         }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn cmd_config_b(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
+    let (opts, pos, sub, path) = (ctx.opts, ctx.pos, ctx.sub, ctx.path);
+    let (merged, merged_current, save_path) = (ctx.merged, ctx.merged_current, ctx.save_path);
+    let config = &mut *ctx.config;
+    let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    match sub {
         "rename-context" => {
             let (old, new) = (
                 pos.get(1).cloned().unwrap_or_default(),
@@ -208,31 +255,35 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
             if old.is_empty() || new.is_empty() || new.starts_with('-') || pos.len() > 3 {
                 bail!("error: you must specify the old and new context names");
             }
-            if !config_entry_exists(&merged, "contexts", &old) {
+            if !config_entry_exists(merged, "contexts", &old) {
                 bail!("error: no context exists with the name \"{old}\"");
             }
-            if config_entry_exists(&merged, "contexts", &new) {
+            if config_entry_exists(merged, "contexts", &new) {
                 bail!("error: context \"{new}\" already exists");
             }
             if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                 for c in arr.iter_mut() {
-                    if c.get("name").and_then(|v| v.as_str()) == Some(old.as_str()) {
+                    if config_entry_name(c).as_deref() == Some(old.as_str()) {
                         c["name"] = Value::String(new.clone());
                     }
                 }
             }
-            if config.get("current-context").and_then(|v| v.as_str()) == Some(old.as_str()) {
+            if crate::types::Kubeconfig::parse(config)
+                .current_context
+                .as_deref()
+                == Some(old.as_str())
+            {
                 config["current-context"] = Value::String(new.clone());
             }
-            save_config(&config)?;
+            save_config(config)?;
             // The effective current-context is first-file-wins; if
             // the renamed context was current and its entry lives
             // in a later file, update the first file too or the
             // merged view still points at the old name.
             if merged_current.as_deref() == Some(old.as_str()) && save_path != path {
-                let mut first = load_kubeconfig(&path)?;
+                let mut first = load_kubeconfig(path)?;
                 first["current-context"] = Value::String(new.clone());
-                save_kubeconfig(&path, &first)?;
+                save_kubeconfig(path, &first)?;
             }
             println!(
                 "Context \"{}\" renamed to \"{}\".",
@@ -240,8 +291,19 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 crate::ui::clean_text(&new)
             );
         }
-        "set-cluster" => config_cmd_set_cluster(opts, &mut config, &save_path, &path)?,
-        "set-credentials" => config_cmd_set_credentials(opts, &mut config, &save_path, &path)?,
+        "set-cluster" => config_cmd_set_cluster(opts, config, save_path, path)?,
+        "set-credentials" => config_cmd_set_credentials(opts, config, save_path, path)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn cmd_config_c(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
+    let (pos, sub, paths) = (ctx.pos, ctx.sub, ctx.paths);
+    let (merged, save_path) = (ctx.merged, ctx.save_path);
+    let config = &mut *ctx.config;
+    let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    match sub {
         "unset" => {
             let key = pos.get(1).cloned().unwrap_or_default();
             if key.is_empty() || pos.len() > 2 {
@@ -252,7 +314,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                 if paths.len() > 1 {
                     // Remove from every file defining it, or a later
                     // file's value resurfaces in the merged view.
-                    for file_path in &paths {
+                    for file_path in paths {
                         let mut file_config = load_kubeconfig(file_path)?;
                         if let Some(map) = file_config.as_object_mut()
                             && map.remove("current-context").is_some()
@@ -264,18 +326,18 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
                     if let Some(map) = config.as_object_mut() {
                         map.remove("current-context");
                     }
-                    save_config(&config)?;
+                    save_config(config)?;
                 }
             } else if let Some((section, name)) = key.split_once('.')
                 && ["contexts", "clusters", "users"].contains(&section)
             {
-                if !config_entry_exists(&merged, section, name) {
+                if !config_entry_exists(merged, section, name) {
                     bail!("error: no {section} entry exists with the name \"{name}\"");
                 }
                 if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                    arr.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name));
+                    arr.retain(|c| config_entry_name(c).as_deref() != Some(name));
                 }
-                save_config(&config)?;
+                save_config(config)?;
             } else {
                 bail!("error: unknown property \"{key}\"");
             }
@@ -283,7 +345,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
         }
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) const KUBECTL_COMMANDS: &[&str] = &[
@@ -404,12 +466,13 @@ pub(crate) fn load_kubeconfig(path: &str) -> Result<Value> {
 
 pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
     let mut owned;
-    let config = if config.get("apiVersion").is_none() || config.get("kind").is_none() {
+    let typed = crate::types::Kubeconfig::parse(config);
+    let config = if typed.api_version.is_none() || typed.kind.is_none() {
         owned = config.clone();
-        if owned.get("apiVersion").is_none() {
+        if typed.api_version.is_none() {
             owned["apiVersion"] = json!("v1");
         }
-        if owned.get("kind").is_none() {
+        if typed.kind.is_none() {
             owned["kind"] = json!("Config");
         }
         &owned
@@ -508,19 +571,14 @@ pub(crate) fn merged_contexts(opts: &GlobalOpts) -> Result<(Vec<Value>, Option<S
         }
         let config = load_kubeconfig(&path)?;
         if current.is_none() {
-            current = config
-                .get("current-context")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
+            current = crate::types::Kubeconfig::parse(&config)
+                .current_context
+                .filter(|s| !s.is_empty());
         }
-        if let Some(entries) = config.get("contexts").and_then(|v| v.as_array()) {
+        if let Some(entries) = config["contexts"].as_array() {
             for entry in entries {
-                let name = entry.get("name").and_then(|v| v.as_str());
-                if !contexts
-                    .iter()
-                    .any(|c| c.get("name").and_then(|v| v.as_str()) == name)
-                {
+                let name = config_entry_name(entry);
+                if !contexts.iter().any(|c| config_entry_name(c) == name) {
                     contexts.push(entry.clone());
                 }
             }

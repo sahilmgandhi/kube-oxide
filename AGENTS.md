@@ -56,16 +56,19 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
   stdio server (`k9s-oxide mcp`), read-only unless `--write`.
 - `src/kubectl/` — kubectl-oxide command surface (`mod.rs` dispatch +
   typed/opts/helpers/get/write/debug/cluster/config/kustomize/describe/
-  tools/conform/helm_cmd/krew_cmd submodules), extra tools, and the
-  helm/krew command implementations.
+  tools/conform submodules) and extra tools. `opts`/`typed` are the
+  shared flag-parsing surface for kubectl/helm/krew.
+- `src/cli_shared.rs` — shared CLI pre-dispatch for kubectl/helm/krew
+  (runtime setup, help/version, leading globals, exit codes); each
+  tool keeps its own entry point and dispatch.
 - `src/helm.rs` + `src/helm/` — Helm chart loading, Go-template/Sprig
-  subset, and OCI pulls.
+  subset, OCI pulls, and the helm-oxide CLI (`src/helm/cli*`).
 - `src/types.rs` — typed projections of cluster/config/chart objects.
 - `src/util.rs`, `src/fsutil.rs`, `src/http_client.rs`, `src/yaml.rs`,
   `src/crypto.rs`, `src/describe.rs` — shared helpers (base64/quantity/
   dates, private files, in-process HTTPS, YAML, TLS provider, describe
   formatting).
-- `src/krew.rs` — krew-oxide entry point (implementation in
-  `src/kubectl/krew_cmd*`).
+- `src/krew.rs` + `src/krew/cli*` — krew-oxide entry point and CLI
+  implementation.
 - `src/main.rs` + `src/multicall.rs` — single `kube-oxide` multicall binary,
   dispatched by argv[0] symlink name or `kube-oxide <tool>` selector.

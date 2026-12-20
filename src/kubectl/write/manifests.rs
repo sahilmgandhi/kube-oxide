@@ -386,7 +386,7 @@ pub(super) fn parse_manifest_sources(sources: &[String]) -> Result<Vec<Value>> {
             // List / PodList / ...: flatten items, inheriting
             // apiVersion (and kind for typed lists) the items
             // omit, as kubectl's builder does.
-            let kind = value.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = crate::types::KubeObject::parse(&value).kind.unwrap_or("");
             if kind == "List" || kind.strip_suffix("List").is_some_and(|k| !k.is_empty()) {
                 match value.get("items").and_then(|v| v.as_array()) {
                     Some(items) => {
@@ -452,14 +452,11 @@ pub(super) fn parse_manifest_sources(sources: &[String]) -> Result<Vec<Value>> {
 }
 
 pub(crate) async fn def_for_object(client: &KubeClient, obj: &Value) -> Result<ResourceDef> {
-    let kind = obj
-        .get("kind")
-        .and_then(|v| v.as_str())
+    let identity = crate::types::KubeObject::parse(obj);
+    let kind = identity
+        .kind
         .ok_or_else(|| anyhow::anyhow!("error: object has no kind"))?;
-    let api_version = obj
-        .get("apiVersion")
-        .and_then(|v| v.as_str())
-        .unwrap_or("v1");
+    let api_version = identity.api_version.unwrap_or("v1");
     let (group, version) = match api_version.split_once('/') {
         Some((g, v)) => (g.to_string(), v.to_string()),
         None => (String::new(), api_version.to_string()),
@@ -492,8 +489,9 @@ pub(crate) fn object_ns(
     if !def.namespaced {
         return None;
     }
-    obj.pointer("/metadata/namespace")
-        .and_then(|v| v.as_str())
+    crate::types::KubeObject::parse(obj)
+        .metadata
+        .namespace
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| opts.namespace.clone())
@@ -516,14 +514,11 @@ pub(crate) async fn def_for_object_optional(
     match client {
         Some(client) => def_for_object(client, obj).await,
         None => {
-            let kind = obj
-                .get("kind")
-                .and_then(|v| v.as_str())
+            let identity = crate::types::KubeObject::parse(obj);
+            let kind = identity
+                .kind
                 .ok_or_else(|| anyhow::anyhow!("error: object has no kind"))?;
-            let api_version = obj
-                .get("apiVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or("v1");
+            let api_version = identity.api_version.unwrap_or("v1");
             let (group, version) = match api_version.split_once('/') {
                 Some((g, v)) => (g, v),
                 None => ("", api_version),
@@ -550,8 +545,9 @@ pub(crate) fn object_ns_optional(
     if !def.namespaced {
         return None;
     }
-    obj.pointer("/metadata/namespace")
-        .and_then(|v| v.as_str())
+    crate::types::KubeObject::parse(obj)
+        .metadata
+        .namespace
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .or_else(|| opts.namespace.clone())
@@ -574,9 +570,9 @@ pub(crate) fn check_manifest_namespace(
 ) -> Result<()> {
     if def.namespaced
         && let Some(flag_ns) = opts.namespace.as_deref()
-        && let Some(manifest_ns) = obj
-            .pointer("/metadata/namespace")
-            .and_then(|v| v.as_str())
+        && let Some(manifest_ns) = crate::types::KubeObject::parse(obj)
+            .metadata
+            .namespace
             .filter(|s| !s.is_empty())
         && manifest_ns != flag_ns
     {
@@ -773,5 +769,37 @@ pub(crate) fn parse_token_duration(duration: Option<&str>) -> Result<i64> {
             }
             Ok(secs as i64)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_patch_recurses_and_null_deletes() {
+        let mut base = json!({"a": {"x": 1, "y": 2}, "b": 3});
+        apply_merge_patch(&mut base, &json!({"a": {"y": null, "z": 4}, "b": [1]}));
+        assert_eq!(base, json!({"a": {"x": 1, "z": 4}, "b": [1]}));
+    }
+
+    #[test]
+    fn dry_run_verbs() {
+        let mut opts = GlobalOpts::default();
+        assert!(!is_client_dry(&opts) && !is_server_dry(&opts));
+        assert_eq!(dry_verb(&opts, "created"), "created");
+        opts.dry_run = Some("client".into());
+        assert!(is_client_dry(&opts) && !is_server_dry(&opts));
+        assert_eq!(dry_verb(&opts, "created"), "created (dry run)");
+        opts.dry_run = Some("server".into());
+        assert!(is_server_dry(&opts) && !is_client_dry(&opts));
+    }
+
+    #[test]
+    fn token_duration_bounds() {
+        assert_eq!(parse_token_duration(None).unwrap(), 3600);
+        assert_eq!(parse_token_duration(Some("90s")).unwrap(), 90);
+        assert!(parse_token_duration(Some("0s")).is_err());
+        assert!(parse_token_duration(Some("soon")).is_err());
     }
 }

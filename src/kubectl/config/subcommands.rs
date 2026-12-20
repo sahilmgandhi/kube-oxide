@@ -81,106 +81,10 @@ pub(crate) fn config_cmd_view(
 ) -> Result<()> {
     let mut view = config.clone();
     if opts.has("--minify") {
-        let current = view
-            .get("current-context")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let ctx = view
-            .get("contexts")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(&current))
-                    .cloned()
-            });
-        let cluster_name = ctx
-            .as_ref()
-            .and_then(|c| c.pointer("/context/cluster"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let user_name = ctx
-            .as_ref()
-            .and_then(|c| c.pointer("/context/user"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let pick = |view: &Value, section: &str, name: &str| -> Vec<Value> {
-            view.get(section)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|e| e.get("name").and_then(|v| v.as_str()) == Some(name))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut minified = json!({
-            "apiVersion": "v1",
-            "kind": "Config",
-            "current-context": current,
-            "contexts": ctx.map(|c| vec![c]).unwrap_or_default(),
-            "clusters": pick(&view, "clusters", &cluster_name),
-            "users": pick(&view, "users", &user_name),
-        });
-        if let Some(prefs) = view.get("preferences") {
-            minified["preferences"] = prefs.clone();
-        }
-        view = minified;
+        config_view_minify(opts, &mut view);
     }
     if opts.has("--flatten") {
-        // Relative cert paths resolve against the kubeconfig's
-        // directory, not the process cwd. An unreadable file keeps
-        // its path entry instead of silently vanishing.
-        let dirs: Vec<std::path::PathBuf> =
-            crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
-                .iter()
-                .filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()))
-                .collect();
-        fn flatten(value: &mut Value, dirs: &[std::path::PathBuf]) {
-            match value {
-                Value::Object(map) => {
-                    for (file_key, data_key) in [
-                        ("certificate-authority", "certificate-authority-data"),
-                        ("client-certificate", "client-certificate-data"),
-                        ("client-key", "client-key-data"),
-                    ] {
-                        if let Some(file) = map
-                            .get(file_key)
-                            .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        {
-                            // Capped: cert/key files are small; a
-                            // kubeconfig pointing at a huge file
-                            // must not OOM `config view --flatten`.
-                            let bytes = crate::fsutil::read_bytes_capped(
-                                std::path::Path::new(&file),
-                                4 * 1024 * 1024,
-                            )
-                            .or_else(|| {
-                                dirs.iter().find_map(|d| {
-                                    crate::fsutil::read_bytes_capped(
-                                        &d.join(&file),
-                                        4 * 1024 * 1024,
-                                    )
-                                })
-                            });
-                            if let Some(bytes) = bytes {
-                                map.remove(file_key);
-                                map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
-                            }
-                        }
-                    }
-                    for v in map.values_mut() {
-                        flatten(v, dirs);
-                    }
-                }
-                Value::Array(arr) => arr.iter_mut().for_each(|v| flatten(v, dirs)),
-                _ => {}
-            }
-        }
-        flatten(&mut view, &dirs);
+        config_view_flatten(opts, &mut view);
     }
     // --flatten alone is not --raw (see config_view_redacts):
     // flattened cert/key data becomes DATA+OMITTED/REDACTED
@@ -207,6 +111,99 @@ pub(crate) fn config_cmd_view(
     Ok(())
 }
 
+fn config_view_minify(_opts: &GlobalOpts, view: &mut Value) {
+    let typed = crate::types::Kubeconfig::parse(view);
+    let current = typed.current_context.clone().unwrap_or_default();
+    let ctx = view["contexts"].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|c| config_entry_name(c).as_deref() == Some(&current))
+            .cloned()
+    });
+    let ctx_body = ctx
+        .as_ref()
+        .and_then(|c| crate::types::KubeconfigContext::parse(c).context);
+    let cluster_name = ctx_body
+        .as_ref()
+        .and_then(|b| b.cluster.clone())
+        .unwrap_or_default();
+    let user_name = ctx_body
+        .as_ref()
+        .and_then(|b| b.user.clone())
+        .unwrap_or_default();
+    let pick = |view: &Value, section: &str, name: &str| -> Vec<Value> {
+        view.get(section)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| config_entry_name(e).as_deref() == Some(name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut minified = json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": current,
+        "contexts": ctx.map(|c| vec![c]).unwrap_or_default(),
+        "clusters": pick(view, "clusters", &cluster_name),
+        "users": pick(view, "users", &user_name),
+    });
+    if let Some(prefs) = &typed.preferences {
+        minified["preferences"] = prefs.clone();
+    }
+    *view = minified;
+}
+
+fn config_view_flatten(opts: &GlobalOpts, view: &mut Value) {
+    // Relative cert paths resolve against the kubeconfig's
+    // directory, not the process cwd. An unreadable file keeps
+    // its path entry instead of silently vanishing.
+    let dirs: Vec<std::path::PathBuf> = crate::util::kubeconfig_paths(opts.kubeconfig.as_deref())
+        .iter()
+        .filter_map(|p| std::path::Path::new(p).parent().map(|d| d.to_path_buf()))
+        .collect();
+    fn flatten(value: &mut Value, dirs: &[std::path::PathBuf]) {
+        match value {
+            Value::Object(map) => {
+                for (file_key, data_key) in [
+                    ("certificate-authority", "certificate-authority-data"),
+                    ("client-certificate", "client-certificate-data"),
+                    ("client-key", "client-key-data"),
+                ] {
+                    if let Some(file) = map
+                        .get(file_key)
+                        .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    {
+                        // Capped: cert/key files are small; a
+                        // kubeconfig pointing at a huge file
+                        // must not OOM `config view --flatten`.
+                        let bytes = crate::fsutil::read_bytes_capped(
+                            std::path::Path::new(&file),
+                            4 * 1024 * 1024,
+                        )
+                        .or_else(|| {
+                            dirs.iter().find_map(|d| {
+                                crate::fsutil::read_bytes_capped(&d.join(&file), 4 * 1024 * 1024)
+                            })
+                        });
+                        if let Some(bytes) = bytes {
+                            map.remove(file_key);
+                            map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
+                        }
+                    }
+                }
+                for v in map.values_mut() {
+                    flatten(v, dirs);
+                }
+            }
+            Value::Array(arr) => arr.iter_mut().for_each(|v| flatten(v, dirs)),
+            _ => {}
+        }
+    }
+    flatten(view, &dirs);
+}
+
 pub(crate) fn config_cmd_get_contexts(
     opts: &GlobalOpts,
     config: &mut Value,
@@ -222,54 +219,35 @@ pub(crate) fn config_cmd_get_contexts(
             bail!("error: no context exists with the name \"{name}\"");
         }
         if let Some(arr) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
-            arr.retain(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+            arr.retain(|c| config_entry_name(c).as_deref() == Some(name.as_str()));
         }
     }
+    let typed = crate::types::Kubeconfig::parse(config);
     if opts.output.as_deref() == Some("name") {
-        if let Some(ctxs) = config.get("contexts").and_then(|v| v.as_array()) {
-            for c in ctxs {
-                println!(
-                    "{}",
-                    crate::ui::clean_text(c.get("name").and_then(|v| v.as_str()).unwrap_or(""))
-                );
-            }
+        for c in &typed.contexts {
+            println!("{}", crate::ui::clean_text(c.name.as_deref().unwrap_or("")));
         }
     } else {
-        let current = config
-            .get("current-context")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let rows: Vec<Vec<String>> = config
-            .get("contexts")
-            .and_then(|v| v.as_array())
-            .map(|ctxs| {
-                ctxs.iter()
-                    .map(|c| {
-                        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        vec![
-                            if name == current {
-                                "*".into()
-                            } else {
-                                "".into()
-                            },
-                            name.into(),
-                            c.pointer("/context/cluster")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .into(),
-                            c.pointer("/context/user")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .into(),
-                            c.pointer("/context/namespace")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .into(),
-                        ]
-                    })
-                    .collect()
+        let current = typed.current_context.as_deref().unwrap_or("");
+        let rows: Vec<Vec<String>> = typed
+            .contexts
+            .iter()
+            .map(|c| {
+                let name = c.name.as_deref().unwrap_or("");
+                let body = c.context.as_ref();
+                vec![
+                    if name == current {
+                        "*".into()
+                    } else {
+                        "".into()
+                    },
+                    name.into(),
+                    body.and_then(|b| b.cluster.clone()).unwrap_or_default(),
+                    body.and_then(|b| b.user.clone()).unwrap_or_default(),
+                    body.and_then(|b| b.namespace.clone()).unwrap_or_default(),
+                ]
             })
-            .unwrap_or_default();
+            .collect();
         print_table(
             &[
                 "CURRENT".into(),
@@ -310,9 +288,9 @@ pub(crate) fn config_cmd_set_context(
 ) -> Result<()> {
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     let name = if opts.has("--current") {
-        config
-            .get("current-context")
-            .and_then(|v| v.as_str())
+        crate::types::Kubeconfig::parse(config)
+            .current_context
+            .as_deref()
             .unwrap_or("")
             .to_string()
     } else {
@@ -324,14 +302,7 @@ pub(crate) fn config_cmd_set_context(
     if positionals(&opts.rest).len() > 2 {
         bail!("error: unexpected argument");
     }
-    let existed = config
-        .get("contexts")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))
-        })
-        .unwrap_or(false);
+    let existed = config_entry_exists(config, "contexts", &name);
     let contexts = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("error: kubeconfig is not a mapping"))?
@@ -340,7 +311,7 @@ pub(crate) fn config_cmd_set_context(
     if let Some(arr) = contexts.as_array_mut() {
         let existing = arr
             .iter_mut()
-            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+            .find(|c| config_entry_name(c).as_deref() == Some(name.as_str()));
         let entry = match existing {
             Some(e) => e,
             None => {
@@ -389,7 +360,7 @@ pub(crate) fn config_cmd_set_cluster(
     if let Some(arr) = clusters.as_array_mut() {
         let existing = arr
             .iter_mut()
-            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+            .find(|c| config_entry_name(c).as_deref() == Some(name.as_str()));
         let entry = match existing {
             Some(e) => e,
             None => {
@@ -451,7 +422,7 @@ pub(crate) fn config_cmd_set_credentials(
     if let Some(arr) = users.as_array_mut() {
         let existing = arr
             .iter_mut()
-            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
+            .find(|c| config_entry_name(c).as_deref() == Some(name.as_str()));
         let entry = match existing {
             Some(e) => e,
             None => {

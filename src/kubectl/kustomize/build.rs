@@ -113,8 +113,6 @@ pub(crate) fn kustomize_apply_transforms(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let namespace = kust.get("namespace").and_then(|v| v.as_str());
-    let common_labels = kust.get("commonLabels").and_then(|v| v.as_object());
-    let images = kust.get("images").and_then(|v| v.as_array());
     // Name mapping for reference rewriting after prefix/suffix.
     let name_mapping: Vec<(String, String)> = if prefix.is_empty() && suffix.is_empty() {
         Vec::new()
@@ -128,6 +126,31 @@ pub(crate) fn kustomize_apply_transforms(
             .collect()
     };
     for doc in docs.iter_mut() {
+        kustomize_transform_doc(doc, kust, component_labels);
+    }
+    if !name_mapping.is_empty() {
+        kustomize_rewrite_refs(docs, &name_mapping);
+    }
+    (
+        prefix.to_string(),
+        suffix.to_string(),
+        namespace.map(|s| s.to_string()),
+    )
+}
+
+fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Value]) {
+    let prefix = kust
+        .get("namePrefix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let suffix = kust
+        .get("nameSuffix")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let namespace = kust.get("namespace").and_then(|v| v.as_str());
+    let common_labels = kust.get("commonLabels").and_then(|v| v.as_object());
+    let images = kust.get("images").and_then(|v| v.as_array());
+    for doc in std::iter::once(doc) {
         if let Some(name) = doc
             .pointer("/metadata/name")
             .and_then(|v| v.as_str())
@@ -184,62 +207,69 @@ pub(crate) fn kustomize_apply_transforms(
                 }
             }
         }
-        if let Some(images) = images {
-            fn rewrite_images(value: &mut Value, images: &[Value]) {
-                match value {
-                    Value::Object(map) => {
-                        if let Some(image) = map
-                            .get("image")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                        {
-                            for img in images {
-                                let name = img.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                // name may itself carry a tag/digest to match.
-                                let base = name
-                                    .split('@')
-                                    .next()
-                                    .unwrap_or(name)
-                                    .rsplit_once(':')
-                                    .filter(|(_, tail)| !tail.contains('/'))
-                                    .map(|(head, _)| head)
-                                    .unwrap_or(name.split('@').next().unwrap_or(name));
-                                if image == name
-                                    || image == base
-                                    || image.starts_with(&format!("{base}:"))
-                                    || image.starts_with(&format!("{base}@"))
-                                {
-                                    let new_name =
-                                        img.get("newName").and_then(|v| v.as_str()).unwrap_or(base);
-                                    let new_tag = img.get("newTag").and_then(|v| v.as_str());
-                                    let digest = img.get("digest").and_then(|v| v.as_str());
-                                    map.insert(
-                                        "image".into(),
-                                        Value::String(match (digest, new_tag) {
-                                            (Some(digest), Some(tag)) => {
-                                                format!("{new_name}:{tag}@{digest}")
-                                            }
-                                            (Some(digest), None) => {
-                                                format!("{new_name}@{digest}")
-                                            }
-                                            (None, Some(tag)) => format!("{new_name}:{tag}"),
-                                            (None, None) => new_name.into(),
-                                        }),
-                                    );
-                                }
+        kustomize_transform_images(doc, images);
+    }
+}
+
+fn kustomize_transform_images(doc: &mut Value, images: Option<&Vec<Value>>) {
+    if let Some(images) = images {
+        fn rewrite_images(value: &mut Value, images: &[Value]) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(image) = map
+                        .get("image")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                    {
+                        for img in images {
+                            let name = img.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            // name may itself carry a tag/digest to match.
+                            let base = name
+                                .split('@')
+                                .next()
+                                .unwrap_or(name)
+                                .rsplit_once(':')
+                                .filter(|(_, tail)| !tail.contains('/'))
+                                .map(|(head, _)| head)
+                                .unwrap_or(name.split('@').next().unwrap_or(name));
+                            if image == name
+                                || image == base
+                                || image.starts_with(&format!("{base}:"))
+                                || image.starts_with(&format!("{base}@"))
+                            {
+                                let new_name =
+                                    img.get("newName").and_then(|v| v.as_str()).unwrap_or(base);
+                                let new_tag = img.get("newTag").and_then(|v| v.as_str());
+                                let digest = img.get("digest").and_then(|v| v.as_str());
+                                map.insert(
+                                    "image".into(),
+                                    Value::String(match (digest, new_tag) {
+                                        (Some(digest), Some(tag)) => {
+                                            format!("{new_name}:{tag}@{digest}")
+                                        }
+                                        (Some(digest), None) => {
+                                            format!("{new_name}@{digest}")
+                                        }
+                                        (None, Some(tag)) => format!("{new_name}:{tag}"),
+                                        (None, None) => new_name.into(),
+                                    }),
+                                );
                             }
                         }
-                        for v in map.values_mut() {
-                            rewrite_images(v, images);
-                        }
                     }
-                    Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_images(v, images)),
-                    _ => {}
+                    for v in map.values_mut() {
+                        rewrite_images(v, images);
+                    }
                 }
+                Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_images(v, images)),
+                _ => {}
             }
-            rewrite_images(doc, images);
         }
+        rewrite_images(doc, images);
     }
+}
+
+fn kustomize_rewrite_refs(docs: &mut [Value], name_mapping: &[(String, String)]) {
     if !name_mapping.is_empty() {
         fn rewrite_name_refs(value: &mut Value, mapping: &[(String, String)]) {
             match value {
@@ -282,14 +312,9 @@ pub(crate) fn kustomize_apply_transforms(
             }
         }
         for doc in docs.iter_mut() {
-            rewrite_name_refs(doc, &name_mapping);
+            rewrite_name_refs(doc, name_mapping);
         }
     }
-    (
-        prefix.to_string(),
-        suffix.to_string(),
-        namespace.map(|s| s.to_string()),
-    )
 }
 
 pub(crate) fn kustomize_generators(
@@ -302,127 +327,20 @@ pub(crate) fn kustomize_generators(
     namespace: Option<&str>,
 ) -> Result<()> {
     let mut generated_names: Vec<(String, String)> = Vec::new();
+    let ctx = KustomizeGenCtx {
+        kust,
+        dir,
+        check_contained,
+        prefix,
+        suffix,
+        namespace,
+    };
     // configMapGenerator / secretGenerator
     for (field, kind) in [
         ("configMapGenerator", "ConfigMap"),
         ("secretGenerator", "Secret"),
     ] {
-        if let Some(generators) = kust.get(field).and_then(|v| v.as_array()) {
-            for generator in generators {
-                let name = generator.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let mut data = serde_json::Map::new();
-                if let Some(literals) = generator.get("literals").and_then(|v| v.as_array()) {
-                    for lit in literals {
-                        if let Some((k, v)) = lit.as_str().and_then(|s| s.split_once('=')) {
-                            data.insert(k.into(), Value::String(v.into()));
-                        }
-                    }
-                }
-                if let Some(files) = generator.get("files").and_then(|v| v.as_array()) {
-                    for file in files {
-                        if let Some(file) = file.as_str() {
-                            let (key, path) = match file.split_once('=') {
-                                Some((k, p)) => (k.to_string(), p.to_string()),
-                                None => (file.to_string(), file.to_string()),
-                            };
-                            check_contained(&dir.join(&path))?;
-                            let content = read_kustomize_text(&dir.join(&path))?;
-                            data.insert(key, Value::String(content));
-                        }
-                    }
-                }
-                if let Some(envs) = generator.get("envs").and_then(|v| v.as_array()) {
-                    for env_file in envs {
-                        if let Some(env_file) = env_file.as_str()
-                            && check_contained(&dir.join(env_file)).is_ok()
-                            && let Ok(content) = read_kustomize_text(&dir.join(env_file))
-                        {
-                            for line in content.lines() {
-                                if let Some((k, v)) = line.split_once('=') {
-                                    data.insert(k.trim().into(), Value::String(v.trim().into()));
-                                }
-                            }
-                        }
-                    }
-                }
-                // Kustomize hash suffix: SHA-256 of the JSON encoding
-                // {"data":{...},"kind":K,"name":""[,"type":T]} (secret
-                // data base64-encoded), hex transcoded 0->g 1->h 3->k
-                // a->m e->t, first 10 chars. Verified against
-                // kubectl kustomize output in issue #13.
-                let secret_type = generator
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Opaque")
-                    .to_string();
-                let encoded: serde_json::Map<String, Value> = data
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            Value::String(base64_encode(v.as_str().unwrap_or("").as_bytes())),
-                        )
-                    })
-                    .collect();
-                let disable_hash = generator
-                    .pointer("/options/disableNameSuffixHash")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || kust
-                        .pointer("/generatorOptions/disableNameSuffixHash")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                let final_name = if disable_hash {
-                    format!("{prefix}{name}{suffix}")
-                } else {
-                    let mut sorted_data = serde_json::Map::new();
-                    let source = if kind == "Secret" { &encoded } else { &data };
-                    let mut keys: Vec<&String> = source.keys().collect();
-                    keys.sort();
-                    for key in keys {
-                        sorted_data.insert(key.clone(), source[key].clone());
-                    }
-                    let mut hash_obj = serde_json::Map::new();
-                    hash_obj.insert("data".into(), Value::Object(sorted_data));
-                    hash_obj.insert("kind".into(), json!(kind));
-                    hash_obj.insert("name".into(), json!(""));
-                    if kind == "Secret" {
-                        hash_obj.insert("type".into(), json!(secret_type));
-                    }
-                    let hash_input =
-                        serde_json::to_string(&Value::Object(hash_obj)).unwrap_or_default();
-                    let hex = sha256_hex(hash_input.as_bytes());
-                    let suffix_hash: String = hex
-                        .chars()
-                        .take(10)
-                        .map(|c| match c {
-                            '0' => 'g',
-                            '1' => 'h',
-                            '3' => 'k',
-                            'a' => 'm',
-                            'e' => 't',
-                            other => other,
-                        })
-                        .collect();
-                    format!("{prefix}{name}{suffix}-{suffix_hash}")
-                };
-                let mut obj = json!({
-                    "apiVersion": "v1", "kind": kind,
-                    "metadata": {"name": final_name},
-                });
-                if let Some(ns) = namespace {
-                    obj["metadata"]["namespace"] = Value::String(ns.into());
-                }
-                if kind == "Secret" {
-                    obj["type"] = json!(secret_type);
-                    obj["data"] = Value::Object(encoded);
-                } else {
-                    obj["data"] = Value::Object(data);
-                }
-                generated_names.push((name.to_string(), final_name.clone()));
-                docs.push(obj);
-            }
-        }
+        kustomize_generator_kind(&ctx, docs, field, kind, &mut generated_names)?;
     }
     // Rewrite references to generated configs (envFrom, volumes).
     if !generated_names.is_empty() {
@@ -458,6 +376,164 @@ pub(crate) fn kustomize_generators(
         }
     }
     Ok(())
+}
+
+/// Generator inputs shared by configMap/secret generation:
+/// the kustomization, its directory, and name transforms.
+struct KustomizeGenCtx<'a> {
+    kust: &'a Value,
+    dir: &'a std::path::Path,
+    check_contained: &'a (dyn Fn(&std::path::Path) -> Result<()> + 'a),
+    prefix: &'a str,
+    suffix: &'a str,
+    namespace: Option<&'a str>,
+}
+
+fn kustomize_generator_kind(
+    ctx: &KustomizeGenCtx<'_>,
+    docs: &mut Vec<Value>,
+    field: &str,
+    kind: &str,
+    generated_names: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if let Some(generators) = ctx.kust.get(field).and_then(|v| v.as_array()) {
+        for generator in generators {
+            kustomize_generator_one(ctx, generator, docs, kind, generated_names)?;
+        }
+    }
+    Ok(())
+}
+
+fn kustomize_generator_one(
+    ctx: &KustomizeGenCtx<'_>,
+    generator: &Value,
+    docs: &mut Vec<Value>,
+    kind: &str,
+    generated_names: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let (kust, dir, check_contained) = (ctx.kust, ctx.dir, ctx.check_contained);
+    let (prefix, suffix, namespace) = (ctx.prefix, ctx.suffix, ctx.namespace);
+    let name = generator.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let data = kustomize_generator_data(generator, dir, check_contained)?;
+    // Kustomize hash suffix: SHA-256 of the JSON encoding
+    // {"data":{...},"kind":K,"name":""[,"type":T]} (secret
+    // data base64-encoded), hex transcoded 0->g 1->h 3->k
+    // a->m e->t, first 10 chars. Verified against
+    // kubectl kustomize output in issue #13.
+    let secret_type = generator
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Opaque")
+        .to_string();
+    let encoded: serde_json::Map<String, Value> = data
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                Value::String(base64_encode(v.as_str().unwrap_or("").as_bytes())),
+            )
+        })
+        .collect();
+    let disable_hash = generator
+        .pointer("/options/disableNameSuffixHash")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || kust
+            .pointer("/generatorOptions/disableNameSuffixHash")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let final_name = if disable_hash {
+        format!("{prefix}{name}{suffix}")
+    } else {
+        let mut sorted_data = serde_json::Map::new();
+        let source = if kind == "Secret" { &encoded } else { &data };
+        let mut keys: Vec<&String> = source.keys().collect();
+        keys.sort();
+        for key in keys {
+            sorted_data.insert(key.clone(), source[key].clone());
+        }
+        let mut hash_obj = serde_json::Map::new();
+        hash_obj.insert("data".into(), Value::Object(sorted_data));
+        hash_obj.insert("kind".into(), json!(kind));
+        hash_obj.insert("name".into(), json!(""));
+        if kind == "Secret" {
+            hash_obj.insert("type".into(), json!(secret_type));
+        }
+        let hash_input = serde_json::to_string(&Value::Object(hash_obj)).unwrap_or_default();
+        let hex = sha256_hex(hash_input.as_bytes());
+        let suffix_hash: String = hex
+            .chars()
+            .take(10)
+            .map(|c| match c {
+                '0' => 'g',
+                '1' => 'h',
+                '3' => 'k',
+                'a' => 'm',
+                'e' => 't',
+                other => other,
+            })
+            .collect();
+        format!("{prefix}{name}{suffix}-{suffix_hash}")
+    };
+    let mut obj = json!({
+        "apiVersion": "v1", "kind": kind,
+        "metadata": {"name": final_name},
+    });
+    if let Some(ns) = namespace {
+        obj["metadata"]["namespace"] = Value::String(ns.into());
+    }
+    if kind == "Secret" {
+        obj["type"] = json!(secret_type);
+        obj["data"] = Value::Object(encoded);
+    } else {
+        obj["data"] = Value::Object(data);
+    }
+    generated_names.push((name.to_string(), final_name.clone()));
+    docs.push(obj);
+    Ok(())
+}
+
+fn kustomize_generator_data(
+    generator: &Value,
+    dir: &std::path::Path,
+    check_contained: &dyn Fn(&std::path::Path) -> Result<()>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut data = serde_json::Map::new();
+    if let Some(literals) = generator.get("literals").and_then(|v| v.as_array()) {
+        for lit in literals {
+            if let Some((k, v)) = lit.as_str().and_then(|s| s.split_once('=')) {
+                data.insert(k.into(), Value::String(v.into()));
+            }
+        }
+    }
+    if let Some(files) = generator.get("files").and_then(|v| v.as_array()) {
+        for file in files {
+            if let Some(file) = file.as_str() {
+                let (key, path) = match file.split_once('=') {
+                    Some((k, p)) => (k.to_string(), p.to_string()),
+                    None => (file.to_string(), file.to_string()),
+                };
+                check_contained(&dir.join(&path))?;
+                let content = read_kustomize_text(&dir.join(&path))?;
+                data.insert(key, Value::String(content));
+            }
+        }
+    }
+    if let Some(envs) = generator.get("envs").and_then(|v| v.as_array()) {
+        for env_file in envs {
+            if let Some(env_file) = env_file.as_str()
+                && check_contained(&dir.join(env_file)).is_ok()
+                && let Ok(content) = read_kustomize_text(&dir.join(env_file))
+            {
+                for line in content.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        data.insert(k.trim().into(), Value::String(v.trim().into()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(data)
 }
 
 pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result<()> {

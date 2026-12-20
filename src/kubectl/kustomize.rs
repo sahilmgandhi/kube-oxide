@@ -428,29 +428,25 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         }
         None => 1,
     };
-    let port_flag: Option<i64> = match &args.port {
-        Some(v) => Some(parse_port(v, "--port")?),
-        None => None,
-    };
+    let port_flag = args
+        .port
+        .as_deref()
+        .map(|v| parse_port(v, "--port"))
+        .transpose()?;
     let port: i64 = port_flag.unwrap_or(80);
     let schedule = match &args.schedule {
         Some(schedule) if !schedule.is_empty() => schedule.clone(),
         _ if matches!(kind, "cronjob" | "cj") => bail!("error: --schedule is required"),
         _ => String::new(),
     };
-    if svc_subtype == "externalname"
-        && args
-            .external_name
-            .as_deref()
-            .map(|v| v.is_empty())
-            .unwrap_or(true)
-    {
+    if svc_subtype == "externalname" && args.external_name.as_deref().is_none_or(|v| v.is_empty()) {
         bail!("error: --external-name is required");
     }
-    let node_port: Option<i64> = match &args.node_port {
-        Some(v) => Some(parse_port(v, "--node-port")?),
-        None => None,
-    };
+    let node_port = args
+        .node_port
+        .as_deref()
+        .map(|v| parse_port(v, "--node-port"))
+        .transpose()?;
     let mut tcp_ports: Vec<(i64, i64)> = Vec::new();
     for tcp in &args.tcp {
         let (p, target) = match tcp.split_once(':') {
@@ -473,6 +469,45 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         container["command"] = json!(args.command_args);
     }
     // create job NAME --from=cronjob/CJ: copy the CronJob's jobTemplate.
+    if create_job_from_cronjob(opts, kind, args, &client, &name).await? {
+        return Ok(());
+    }
+    let (resource, obj) = create_workload_manifest(WorkloadSpec {
+        kind,
+        name: &name,
+        container,
+        replicas,
+        schedule: &schedule,
+        tcp_ports: &tcp_ports,
+        svc_subtype: &svc_subtype,
+        port,
+        node_port,
+        args,
+    });
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
+    result_line(
+        &def,
+        &created,
+        if opts.dry_run.is_some() {
+            "created (dry run)"
+        } else {
+            "created"
+        },
+        opts,
+    );
+    Ok(())
+}
+
+async fn create_job_from_cronjob(
+    opts: &GlobalOpts,
+    kind: &str,
+    args: &super::typed::CreateArgs,
+    client: &Option<KubeClient>,
+    name: &str,
+) -> Result<bool> {
     if kind == "job"
         && let Some(from) = &args.from
     {
@@ -509,8 +544,38 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             },
             opts,
         );
-        return Ok(());
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Validated `create` generator inputs for one workload/service.
+struct WorkloadSpec<'a> {
+    kind: &'a str,
+    name: &'a str,
+    container: Value,
+    replicas: i64,
+    schedule: &'a str,
+    tcp_ports: &'a [(i64, i64)],
+    svc_subtype: &'a str,
+    port: i64,
+    node_port: Option<i64>,
+    args: &'a super::typed::CreateArgs,
+}
+
+fn create_workload_manifest(spec: WorkloadSpec<'_>) -> (&'static str, Value) {
+    let WorkloadSpec {
+        kind,
+        name,
+        container,
+        replicas,
+        schedule,
+        tcp_ports,
+        svc_subtype,
+        port,
+        node_port,
+        args,
+    } = spec;
     let (resource, obj) = match kind {
         "deployment" | "deploy" => (
             "deployments",
@@ -543,7 +608,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         ),
         _ => {
             let mut ports: Vec<Value> = Vec::new();
-            for (p, target) in &tcp_ports {
+            for (p, target) in tcp_ports {
                 ports.push(json!({"port": p, "targetPort": target, "protocol": "TCP"}));
             }
             if ports.is_empty() && svc_subtype != "externalname" {
@@ -556,7 +621,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
                     ports.push(json!({"port": port, "targetPort": port, "nodePort": node_port}));
                 }
             }
-            let svc_type = match svc_subtype.as_str() {
+            let svc_type = match svc_subtype {
                 "nodeport" => "NodePort",
                 "loadbalancer" => "LoadBalancer",
                 "externalname" => "ExternalName",
@@ -585,21 +650,7 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
             )
         }
     };
-    let def = resolve_def_optional(client.as_ref(), resource).await?;
-    let ns = scope_ns_optional(opts, client.as_ref(), &def);
-    let created =
-        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
-    result_line(
-        &def,
-        &created,
-        if opts.dry_run.is_some() {
-            "created (dry run)"
-        } else {
-            "created"
-        },
-        opts,
-    );
-    Ok(())
+    (resource, obj)
 }
 
 #[cfg(test)]

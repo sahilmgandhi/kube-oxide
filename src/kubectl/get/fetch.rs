@@ -1,0 +1,435 @@
+use super::*;
+
+/// `kubectl get -f FILE|-|DIR|URL|GLOB [-R]` / `get -k DIR`:
+/// fetch the objects the manifest names from the cluster and
+/// print them in the requested format; `--watch`/`--watch-only`
+/// then watches exactly those objects. Namespace: the
+/// manifest's own namespace wins, an explicit `-n` must match
+/// it (upstream errors on a conflict rather than overriding),
+/// `-n` applies when the manifest omits one, else the context
+/// namespace/default.
+pub(crate) async fn cmd_get_filename(
+    opts: &GlobalOpts,
+    args: &super::typed::GetArgs,
+) -> Result<()> {
+    if !args.resources.is_empty() {
+        bail!("error: -f/--filename and resource names cannot be specified together");
+    }
+    // Read/parse the manifest before connecting: a bad file is
+    // a usage error, not masked by a cluster error.
+    let manifests = load_manifests_or_kustomize(opts).await?;
+    if manifests.is_empty() {
+        bail!("error: no objects passed to get");
+    }
+    let single = manifests.len() == 1;
+    let client = connect(opts).await?;
+    let targets = fetch_manifest_targets(&client, opts, &manifests).await?;
+    if !opts.watch_only {
+        // Named manifest objects all missing + --ignore-not-found:
+        // upstream is silent for table output (#98).
+        let suppress_empty = targets.is_empty()
+            && opts.ignore_not_found
+            && matches!(opts.output.as_deref(), None | Some("wide" | "name"));
+        if suppress_empty {
+            if opts.watch {
+                watch_manifest_targets(&client, opts, &targets).await?;
+            }
+            return Ok(());
+        }
+        let items: Vec<(ResourceDef, Value)> = targets
+            .iter()
+            .filter(|(_, _, _, obj)| !filter_objects(opts, vec![obj.clone()]).is_empty())
+            .map(|(def, _, _, obj)| (def.clone(), obj.clone()))
+            .collect();
+        print_objects_mixed(opts, &items, single)?;
+    }
+    if opts.watch {
+        watch_manifest_targets(&client, opts, &targets).await?;
+    }
+    Ok(())
+}
+
+/// One manifest-named live object: (def, namespace, name, object).
+pub(crate) type ManifestTarget = (ResourceDef, Option<String>, String, Value);
+
+/// Preflight every manifest object (kind resolves, name present,
+/// namespace conflict) before fetching any, then GET each from
+/// the cluster. --ignore-not-found skips missing ones. Returns
+/// (def, namespace, name, live object) unfiltered: callers apply
+/// selector filtering for printing, while `--watch` still
+/// watches a currently-filtered-out object for later matches.
+pub(crate) async fn fetch_manifest_targets(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    manifests: &[Value],
+) -> Result<Vec<ManifestTarget>> {
+    let mut targets: Vec<(ResourceDef, Option<String>, String)> = Vec::new();
+    for obj in manifests {
+        let def = def_for_object(client, obj).await?;
+        check_manifest_namespace(opts, &def, obj)?;
+        if obj_name(obj).is_empty() {
+            bail!(
+                "error: {} object has no metadata.name",
+                t::KubeObject::parse(obj).kind.unwrap_or("manifest")
+            );
+        }
+        let ns = object_ns(opts, client, &def, obj);
+        targets.push((def, ns, obj_name(obj).to_string()));
+    }
+    let mut items = Vec::new();
+    for (def, ns, name) in targets {
+        match client.get(&def.gvr, ns.as_deref(), &name).await {
+            Ok(obj) => items.push((def, ns, name, obj)),
+            Err(e)
+                if opts.ignore_not_found
+                    && (e.to_string().contains("NotFound") || e.to_string().contains("404")) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) async fn fetch_manifest_objects(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    manifests: &[Value],
+) -> Result<Vec<(ResourceDef, Value)>> {
+    Ok(fetch_manifest_targets(client, opts, manifests)
+        .await?
+        .into_iter()
+        .filter(|(_, _, _, obj)| !filter_objects(opts, vec![obj.clone()]).is_empty())
+        .map(|(def, _, _, obj)| (def, obj))
+        .collect())
+}
+
+/// Watch the manifest-named objects: one collection watch per
+/// (type, namespace) group, events filtered to the named
+/// objects (and the selector), merged in arrival order.
+pub(crate) async fn watch_manifest_targets(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    targets: &[ManifestTarget],
+) -> Result<()> {
+    use futures::StreamExt;
+    // Group names by (GVR, namespace), first-appearance order.
+    type WatchGroup = (ResourceDef, Option<String>, Vec<String>, Vec<Value>);
+    let mut groups: Vec<WatchGroup> = Vec::new();
+    for (def, ns, name, obj) in targets {
+        if let Some((_, _, names, objects)) = groups
+            .iter_mut()
+            .find(|(d, n, _, _)| d.gvr == def.gvr && n == ns)
+        {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+            objects.push(obj.clone());
+        } else {
+            groups.push((
+                def.clone(),
+                ns.clone(),
+                vec![name.clone()],
+                vec![obj.clone()],
+            ));
+        }
+    }
+    let multiple_types = groups.len() > 1;
+    let mut streams = Vec::new();
+    for (def, ns, names, objects) in groups {
+        // Start from the collection's current resourceVersion so
+        // the initial objects are not replayed as ADDED; a
+        // get-only RBAC grant may refuse the list, in which case
+        // the newest fetched object's resourceVersion is the
+        // best available starting point.
+        let rv = match client.list_with_rv(&def.gvr, ns.as_deref()).await {
+            Ok((_, rv)) => rv.unwrap_or_else(|| "0".into()),
+            Err(_) => objects
+                .iter()
+                .filter_map(|obj| {
+                    t::KubeObject::parse(obj)
+                        .metadata
+                        .resource_version
+                        .and_then(|rv| rv.parse::<u64>().ok())
+                })
+                .max()
+                .map(|rv| rv.to_string())
+                .unwrap_or_else(|| "0".into()),
+        };
+        let stream = client.watch_stream(&def.gvr, ns.as_deref(), &rv).await?;
+        streams.push(stream.map(move |item| (def.clone(), names.clone(), item)));
+    }
+    let mut merged = futures::stream::select_all(streams);
+    let mut first = true;
+    while let Some((def, names, item)) = merged.next().await {
+        let line = item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
+        let Ok(event_value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let event = t::WatchEvent::parse(&event_value);
+        if event.type_ == Some("ERROR") {
+            let message = event.error_message().unwrap_or("watch error");
+            bail!(
+                "error: watch {}: {}",
+                def.gvr.resource,
+                crate::ui::clean_text(message)
+            );
+        }
+        let Some(obj) = event.object else {
+            continue;
+        };
+        if !names.iter().any(|name| name == obj_name(&obj)) {
+            continue;
+        }
+        if filter_objects(opts, vec![obj.clone()]).is_empty() {
+            continue;
+        }
+        let mut obj = obj;
+        if multiple_types && opts.output.is_none() {
+            let name = obj_name(&obj).to_string();
+            obj["metadata"]["name"] = Value::String(format!("{}/{name}", def.kind.to_lowercase()));
+        }
+        // Header once: with --watch the initial table had it;
+        // with --watch-only the first event carries it.
+        let mut event_opts = opts.clone();
+        if !(first && opts.watch_only) {
+            event_opts.no_headers = true;
+        }
+        first = false;
+        print_objects_mixed(&event_opts, &[(def, obj)], true)?;
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Get(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    if !opts.filename.is_empty() || args.kustomize.is_some() {
+        return cmd_get_filename(opts, args).await;
+    }
+    if args.resources.is_empty() {
+        bail!("error: You must specify the type of resource to get.");
+    }
+    let client = connect(opts).await?;
+    // `get all` = pods, services, daemonsets, deployments, replicasets,
+    // statefulsets, jobs, cronjobs (kubectl's list).
+    let mut targets: Vec<(String, Vec<String>)> = Vec::new();
+    for arg in &args.resources {
+        if let Some((ty, name)) = arg.split_once('/') {
+            // `get cm/a cm/b` is one combined table.
+            if let Some(existing) = targets.iter_mut().find(|(t, _)| t == ty) {
+                existing.1.push(name.to_string());
+            } else {
+                targets.push((ty.to_string(), vec![name.to_string()]));
+            }
+        } else if arg.contains(',') {
+            for ty in arg.split(',') {
+                targets.push((ty.to_string(), Vec::new()));
+            }
+        } else if arg == "all" {
+            for ty in [
+                "pods",
+                "services",
+                "daemonsets",
+                "deployments",
+                "replicasets",
+                "statefulsets",
+                "jobs",
+                "cronjobs",
+            ] {
+                targets.push((ty.to_string(), Vec::new()));
+            }
+        } else if let Some(last) = targets.last_mut() {
+            last.1.push(arg.clone());
+        } else {
+            targets.push((arg.clone(), Vec::new()));
+        }
+    }
+    let multiple_types = targets.len() > 1;
+    // Plain/wide table output goes through server-side `as=Table`
+    // (#54) unless the request needs full objects client-side:
+    // --sort-by (arbitrary fields), --watch (event objects), or
+    // selectors applied to named gets. Non-table output formats
+    // (json/yaml/name/jsonpath/...) always fetch objects.
+    let table_output = matches!(opts.output.as_deref(), None | Some("wide"))
+        && !opts.watch
+        && opts.sort_by.is_none();
+    let mut state = GetRunState {
+        multiple_types,
+        first_type: true,
+        any_objects: false,
+        table_output,
+    };
+    for (ty, names) in &targets {
+        get_target(opts, &client, ty, names, &mut state).await?;
+    }
+    if multiple_types
+        && !state.any_objects
+        && opts.output.is_none()
+        && !opts.watch
+        && !opts.ignore_not_found
+    {
+        eprintln!("No resources found");
+    }
+    Ok(())
+}
+
+/// Cross-target `get` output state: whether several types are
+/// being printed, separator placement, and table mode.
+struct GetRunState {
+    multiple_types: bool,
+    first_type: bool,
+    any_objects: bool,
+    table_output: bool,
+}
+
+async fn get_target(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    ty: &str,
+    names: &[String],
+    state: &mut GetRunState,
+) -> Result<()> {
+    let multiple_types = state.multiple_types;
+    let def = resolve_def(client, ty).await?;
+    let ns = scope_ns(opts, client, &def);
+    let prefetched = match get_target_table(opts, client, &def, ns, names, state).await? {
+        Some(prefetched) => prefetched,
+        None => return Ok(()),
+    };
+    let mut objects = if let Some(objects) = prefetched {
+        objects
+    } else if names.is_empty() {
+        client.list(&def.gvr, ns).await?
+    } else {
+        let mut found = Vec::new();
+        for name in names {
+            match client.get(&def.gvr, ns, name).await {
+                Ok(obj) => found.push(obj),
+                Err(e)
+                    if opts.ignore_not_found
+                        && (e.to_string().contains("NotFound")
+                            || e.to_string().contains("404")) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        found
+    };
+    objects = filter_objects(opts, objects);
+    state.any_objects |= !objects.is_empty();
+    sort_objects(opts, &mut objects);
+    if multiple_types && opts.output.is_none() {
+        // kubectl prefixes NAME with kind/ when several types.
+        for obj in &mut objects {
+            if let Some(name) = obj
+                .pointer_mut("/metadata/name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+            {
+                obj["metadata"]["name"] =
+                    Value::String(format!("{}/{name}", def.kind.to_lowercase()));
+            }
+        }
+        if !state.first_type {
+            println!();
+        }
+    }
+    state.first_type = false;
+    let suppress = !names.is_empty() && objects.is_empty() && opts.ignore_not_found;
+    if !suppress
+        && !opts.watch_only
+        && !(multiple_types && objects.is_empty() && opts.output.is_none())
+    {
+        print_objects(opts, &def, &objects, names.len() == 1)?;
+    }
+    if opts.watch {
+        watch_objects(client, opts, &def).await?;
+    }
+    Ok(())
+}
+
+async fn get_target_table(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    names: &[String],
+    state: &mut GetRunState,
+) -> Result<Option<Option<Vec<Value>>>> {
+    let (multiple_types, table_output) = (state.multiple_types, state.table_output);
+    let (first_type, any_objects) = (&mut state.first_type, &mut state.any_objects);
+    let mut prefetched: Option<Vec<Value>> = None;
+    if table_output
+        && (names.is_empty() || (opts.selector.is_none() && opts.field_selector.is_none()))
+    {
+        let outcome = if names.is_empty() {
+            client
+                .list_table(
+                    &def.gvr,
+                    ns,
+                    opts.selector.as_deref(),
+                    opts.field_selector.as_deref(),
+                )
+                .await?
+        } else {
+            let mut combined: Option<TableData> = None;
+            let mut fallback = false;
+            for name in names {
+                match client.get_table(&def.gvr, ns, name).await {
+                    Ok(TableResult::Table(table)) if !fallback => match &mut combined {
+                        Some(acc) => acc.rows.extend(table.rows),
+                        None => combined = Some(table),
+                    },
+                    // Server answered plain JSON for some name:
+                    // refetch all names as objects below.
+                    Ok(_) => fallback = true,
+                    Err(e)
+                        if opts.ignore_not_found
+                            && (e.to_string().contains("NotFound")
+                                || e.to_string().contains("404")) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if fallback {
+                let mut found = Vec::new();
+                for name in names {
+                    match client.get(&def.gvr, ns, name).await {
+                        Ok(obj) => found.push(obj),
+                        Err(e)
+                            if opts.ignore_not_found
+                                && (e.to_string().contains("NotFound")
+                                    || e.to_string().contains("404")) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                TableResult::Objects(found)
+            } else {
+                TableResult::Table(combined.unwrap_or(TableData {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                }))
+            }
+        };
+        match outcome {
+            TableResult::Table(table) => {
+                *any_objects |= !table.rows.is_empty();
+                if multiple_types && opts.output.is_none() && !*first_type {
+                    println!();
+                }
+                *first_type = false;
+                // Named get, all missing, --ignore-not-found:
+                // upstream prints nothing at all (#81).
+                let suppress = !names.is_empty() && table.rows.is_empty() && opts.ignore_not_found;
+                if !suppress && !(multiple_types && table.rows.is_empty() && opts.output.is_none())
+                {
+                    print_server_table(opts, def, &table, multiple_types);
+                }
+                return Ok(None);
+            }
+            // JSON fallback: render client-side below, as before.
+            TableResult::Objects(objects) => prefetched = Some(objects),
+        }
+    }
+    Ok(Some(prefetched))
+}

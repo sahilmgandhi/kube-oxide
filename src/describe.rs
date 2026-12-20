@@ -8,7 +8,9 @@
 
 use serde_json::Value;
 
-use crate::resource::{ResourceDef, event_count, event_message, obj_age, obj_name, obj_namespace};
+use crate::resource::{ResourceDef, obj_age, obj_name, obj_namespace};
+use crate::types as t;
+use std::collections::BTreeMap;
 
 /// Cluster-controlled text in describe output: strip terminal
 /// escapes/bidi at the source so every consumer (TUI, agent
@@ -28,11 +30,6 @@ fn cap_lines(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-/// String field or "" (the shape every describe layout reads).
-fn str_field<'a>(obj: &'a Value, key: &str) -> &'a str {
-    obj.get(key).and_then(Value::as_str).unwrap_or("")
-}
-
 /// A kubectl-describe-flavored summary with events and per-kind
 /// sections.
 pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
@@ -47,13 +44,11 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
         def.kind,
         def.gvr.to_string_k9s()
     ));
-    if let Some(created) = obj
-        .pointer("/metadata/creationTimestamp")
-        .and_then(Value::as_str)
-    {
+    let meta = t::KubeObject::parse(obj).metadata;
+    if let Some(created) = meta.creation_timestamp {
         lines.push(format!("Created:      {}", clean(created)));
     }
-    if let Some(labels) = obj.pointer("/metadata/labels").and_then(Value::as_object) {
+    if let Some(labels) = &meta.labels {
         if labels.is_empty() {
             lines.push("Labels:       <none>".into());
         } else {
@@ -63,23 +58,16 @@ pub(crate) fn describe_lines(def: &ResourceDef, obj: &Value) -> Vec<String> {
                 } else {
                     "              "
                 };
-                lines.push(format!(
-                    "{prefix}{}={}",
-                    clean(k),
-                    clean(v.as_str().unwrap_or(""))
-                ));
+                lines.push(format!("{prefix}{}={}", clean(k), clean(v.unwrap_or(""))));
             }
         }
     }
-    if let Some(owners) = obj
-        .pointer("/metadata/ownerReferences")
-        .and_then(Value::as_array)
-    {
+    if let Some(owners) = &meta.owner_references {
         for owner in owners {
             lines.push(format!(
                 "Controlled By: {}/{}",
-                clean(str_field(owner, "kind")),
-                clean(str_field(owner, "name"))
+                clean(owner.kind.unwrap_or("")),
+                clean(owner.name.unwrap_or(""))
             ));
         }
     }
@@ -114,9 +102,9 @@ fn pointer_section(lines: &mut Vec<String>, obj: &Value, title: &str, ptr: &str)
 }
 
 /// One scalar `Label: value` row (label padded to column 14),
-/// skipped when the pointer is missing or not a string.
-fn scalar_row(lines: &mut Vec<String>, obj: &Value, label: &str, ptr: &str) {
-    if let Some(value) = obj.pointer(ptr).and_then(Value::as_str) {
+/// skipped when the field is missing or not a string.
+fn scalar_row(lines: &mut Vec<String>, label: &str, value: Option<&str>) {
+    if let Some(value) = value {
         lines.push(format!("{label:<14}{}", clean(value)));
     }
 }
@@ -130,13 +118,18 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
             pointer_section(&mut lines, obj, "Init Containers", "/spec/initContainers");
             pointer_section(&mut lines, obj, "Conditions", "/status/conditions");
             pointer_section(&mut lines, obj, "Volumes", "/spec/volumes");
-            scalar_row(&mut lines, obj, "Node:", "/spec/nodeName");
-            scalar_row(&mut lines, obj, "IP:", "/status/podIP");
+            let pod = t::Pod::parse(obj);
+            scalar_row(&mut lines, "Node:", pod.spec.node_name);
+            scalar_row(&mut lines, "IP:", pod.status.pod_ip);
         }
         "services" => {
             pointer_section(&mut lines, obj, "Ports", "/spec/ports");
             pointer_section(&mut lines, obj, "Selector", "/spec/selector");
-            scalar_row(&mut lines, obj, "ClusterIP:", "/spec/clusterIP");
+            scalar_row(
+                &mut lines,
+                "ClusterIP:",
+                t::Service::parse(obj).spec.cluster_ip,
+            );
         }
         "deployments" | "statefulsets" | "daemonsets" | "replicasets" => {
             pointer_section(&mut lines, obj, "Strategy", "/spec/strategy");
@@ -175,11 +168,21 @@ pub(crate) fn describe_sections(def: &ResourceDef, obj: &Value) -> Vec<String> {
             );
         }
         "cronjobs" => {
-            scalar_row(&mut lines, obj, "Schedule:", "/spec/schedule");
+            scalar_row(
+                &mut lines,
+                "Schedule:",
+                t::CronJob::parse(obj).spec.schedule,
+            );
             pointer_section(&mut lines, obj, "Active Jobs", "/status/active");
         }
         "secrets" | "configmaps" => {
-            if let Some(data) = obj.get("data").and_then(Value::as_object) {
+            // Keys only, never values (secret redaction).
+            let data = if def.gvr.resource == "secrets" {
+                t::Secret::parse(obj).data
+            } else {
+                t::ConfigMap::parse(obj).data
+            };
+            if let Some(data) = data {
                 lines.push(String::new());
                 lines.push("Data keys:".into());
                 for key in data.keys() {
@@ -218,114 +221,102 @@ pub(crate) fn kv_lines(pairs: &[(String, String)], width: usize) -> Vec<String> 
         .collect()
 }
 
-pub(crate) fn labels_kv(obj: &Value, ptr: &str) -> String {
-    match obj.pointer(ptr).and_then(|v| v.as_object()) {
+/// `k=v,k2=v2` rendering of a label/selector map, `<none>`
+/// when absent or empty. Non-string values render empty, like
+/// the old `as_object` walk.
+pub(crate) fn labels_kv(labels: Option<&BTreeMap<&str, Option<&str>>>) -> String {
+    match labels {
         Some(map) if !map.is_empty() => map
             .iter()
-            .map(|(k, v)| format!("{}={}", clean(k), clean(v.as_str().unwrap_or(""))))
+            .map(|(k, v)| format!("{}={}", clean(k), clean(v.unwrap_or(""))))
             .collect::<Vec<_>>()
             .join(","),
         _ => "<none>".into(),
     }
 }
 
-pub(crate) fn annotations_kv(obj: &Value) -> String {
-    match obj
-        .pointer("/metadata/annotations")
-        .and_then(|v| v.as_object())
-    {
-        Some(map) if !map.is_empty() => {
-            let rendered: Vec<String> = map
-                .iter()
-                .filter(|(k, _)| *k != "kubectl.kubernetes.io/last-applied-configuration")
-                .map(|(k, v)| {
-                    format!(
-                        "{}: {}",
-                        clean(k),
-                        crate::ui::clean_lines(v.as_str().unwrap_or(""))
-                    )
-                })
-                .collect();
-            if rendered.is_empty() {
-                "<none>".into()
-            } else {
-                rendered.join("\n                        ")
-            }
-        }
-        _ => "<none>".into(),
+pub(crate) fn annotations_kv(meta: &t::ObjectMeta) -> String {
+    let rendered: Vec<String> = meta
+        .annotations
+        .iter()
+        .filter(|(k, _)| **k != "kubectl.kubernetes.io/last-applied-configuration")
+        .map(|(k, v)| format!("{}: {}", clean(k), crate::ui::clean_lines(v.unwrap_or(""))))
+        .collect();
+    if rendered.is_empty() {
+        "<none>".into()
+    } else {
+        rendered.join("\n                        ")
     }
 }
 
-pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<String> {
+pub(crate) fn container_lines(
+    containers: &[t::Container],
+    statuses: &[t::ContainerStatus],
+) -> Vec<String> {
     let mut lines = Vec::new();
     for container in containers {
-        let name = str_field(container, "name");
+        let name = container.name.unwrap_or("");
         lines.push(format!("   {}:", clean(name)));
-        let status = statuses
-            .iter()
-            .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
+        let status = statuses.iter().find(|s| s.name == Some(name));
         if let Some(status) = status
-            && let Some(id) = status.get("containerID").and_then(|v| v.as_str())
+            && let Some(id) = status.container_id
         {
             lines.push(format!("    Container ID:  {}", clean(id)));
         }
         lines.push(format!(
             "    Image:         {}",
-            clean(str_field(container, "image"))
+            clean(container.image.unwrap_or(""))
         ));
-        if let Some(ports) = container.get("ports").and_then(|v| v.as_array()) {
+        if let Some(ports) = &container.ports {
             for port in ports {
                 lines.push(format!(
                     "    Port:          {}/{}",
-                    port.get("containerPort")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    clean(
-                        port.get("protocol")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("TCP")
-                    )
+                    port.container_port.unwrap_or(0),
+                    clean(port.protocol.unwrap_or("TCP"))
                 ));
             }
         }
-        for (label, field) in [("Limits", "limits"), ("Requests", "requests")] {
-            if let Some(resources) = container
-                .pointer(&format!("/resources/{field}"))
-                .and_then(|v| v.as_object())
-                && !resources.is_empty()
-            {
-                lines.push(format!("    {label}:"));
-                for (k, v) in resources {
-                    lines.push(format!(
-                        "      {}:  {}",
-                        clean(k),
-                        clean(v.as_str().unwrap_or(""))
-                    ));
+        if let Some(resources) = &container.resources {
+            for (label, map) in [
+                ("Limits", &resources.limits),
+                ("Requests", &resources.requests),
+            ] {
+                if let Some(Some(map)) = map
+                    && !map.is_empty()
+                {
+                    lines.push(format!("    {label}:"));
+                    for (k, v) in map {
+                        lines.push(format!(
+                            "      {}:  {}",
+                            clean(k),
+                            clean(v.as_str().unwrap_or(""))
+                        ));
+                    }
                 }
             }
         }
-        match container.get("env").and_then(|v| v.as_array()) {
+        match &container.env {
             Some(env) if !env.is_empty() => {
                 lines.push("    Environment:".into());
                 for e in env {
                     lines.push(format!(
                         "      {}:  {}",
-                        clean(str_field(e, "name")),
-                        clean(str_field(e, "value"))
+                        clean(e.name.unwrap_or("")),
+                        clean(e.value.unwrap_or(""))
                     ));
                 }
             }
             _ => lines.push("    Environment:   <none>".into()),
         }
-        match container.get("volumeMounts").and_then(|v| v.as_array()) {
+        match &container.volume_mounts {
             Some(mounts) if !mounts.is_empty() => {
                 lines.push("    Mounts:".into());
                 for m in mounts {
                     lines.push(format!(
                         "      {} from {} ({})",
-                        clean(str_field(m, "mountPath")),
-                        clean(str_field(m, "name")),
-                        if m.get("readOnly").and_then(|v| v.as_bool()) == Some(true) {
+                        clean(m.mount_path.unwrap_or("")),
+                        clean(m.name.unwrap_or("")),
+                        if m.read_only == Some(true) {
                             "ro"
                         } else {
                             "rw"
@@ -336,36 +327,32 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
             _ => lines.push("    Mounts:        <none>".into()),
         }
         if let Some(status) = status {
-            let state = status
-                .pointer("/state/running")
-                .map(|_| "Running")
-                .or_else(|| {
-                    status
-                        .pointer("/state/waiting/reason")
-                        .and_then(|v| v.as_str())
-                        .map(|_| "Waiting")
-                })
-                .or_else(|| {
-                    status
-                        .pointer("/state/terminated/reason")
-                        .and_then(|v| v.as_str())
-                        .map(|_| "Terminated")
-                })
-                .unwrap_or("Unknown");
+            let state = if status.state.running.is_some() {
+                "Running"
+            } else if status
+                .state
+                .waiting
+                .as_ref()
+                .and_then(|w| w.reason)
+                .is_some()
+            {
+                "Waiting"
+            } else if status
+                .state
+                .terminated
+                .as_ref()
+                .and_then(|w| w.reason)
+                .is_some()
+            {
+                "Terminated"
+            } else {
+                "Unknown"
+            };
             lines.push(format!("    State:         {state}"));
-            lines.push(format!(
-                "    Ready:         {}",
-                status
-                    .get("ready")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            ));
+            lines.push(format!("    Ready:         {}", status.ready));
             lines.push(format!(
                 "    Restart Count: {}",
-                status
-                    .get("restartCount")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
+                status.restart_count.unwrap_or(0)
             ));
         }
     }
@@ -375,8 +362,12 @@ pub(crate) fn container_lines(containers: &[Value], statuses: &[Value]) -> Vec<S
 /// Conditions table shared by the deployment/pod/node kubectl
 /// layouts: `type_width` is the Type column width, `with_reason`
 /// adds the Reason column. Empty when the object has none.
-pub(crate) fn condition_lines(obj: &Value, type_width: usize, with_reason: bool) -> Vec<String> {
-    let Some(conditions) = obj.pointer("/status/conditions").and_then(|v| v.as_array()) else {
+pub(crate) fn condition_lines(
+    conditions: Option<&[t::Condition]>,
+    type_width: usize,
+    with_reason: bool,
+) -> Vec<String> {
+    let Some(conditions) = conditions else {
         return Vec::new();
     };
     let mut lines = vec![
@@ -392,10 +383,10 @@ pub(crate) fn condition_lines(obj: &Value, type_width: usize, with_reason: bool)
         ),
     ];
     for cond in conditions {
-        let ty = clean(str_field(cond, "type"));
-        let status = clean(str_field(cond, "status"));
+        let ty = clean(cond.type_.unwrap_or(""));
+        let status = clean(cond.status.unwrap_or(""));
         if with_reason {
-            let reason = clean(str_field(cond, "reason"));
+            let reason = clean(cond.reason.unwrap_or(""));
             lines.push(format!("  {ty:<type_width$}{status:<8}{reason}"));
         } else {
             lines.push(format!("  {ty:<type_width$}{status}"));
@@ -413,18 +404,13 @@ pub(crate) fn event_lines(events: &[Value]) -> Vec<String> {
     }
     let mut lines = vec![String::new(), format!("Events ({}):", events.len())];
     for event in events {
-        let kind = event
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Normal");
-        let reason = str_field(event, "reason");
-        let message = event_message(event).unwrap_or("");
-        let count = event_count(event).unwrap_or(1);
+        let event = t::Event::parse(event).unwrap_or_default();
         lines.push(format!(
-            "  {} {} x{count}: {}",
-            clean(kind),
-            clean(reason),
-            clean(message)
+            "  {} {} x{}: {}",
+            clean(event.type_.unwrap_or("Normal")),
+            clean(event.reason.unwrap_or("")),
+            event.count(),
+            clean(event.message().unwrap_or(""))
         ));
     }
     cap_lines(lines)
@@ -441,19 +427,21 @@ pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> 
         "Events:".into(),
         "  Type\tReason\tAge\tFrom\tMessage".into(),
     ];
-    for event in events {
+    for raw in events {
+        let event = t::Event::parse(raw).unwrap_or_default();
         lines.push(format!(
             "  {}\t{}\t{}\t{}\t{}",
-            clean(str_field(event, "type")),
-            clean(str_field(event, "reason")),
-            obj_age(event, now_unix),
+            clean(event.type_.unwrap_or("")),
+            clean(event.reason.unwrap_or("")),
+            obj_age(raw, now_unix),
             clean(
                 event
-                    .pointer("/source/component")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.component)
+                    .unwrap_or("")
             ),
-            clean(str_field(event, "message")),
+            clean(event.message.unwrap_or("")),
         ));
     }
     cap_lines(lines)
@@ -495,24 +483,24 @@ mod tests {
                 .any(|l| l == "Containers:")
         );
         assert_eq!(kv_lines(&[("Name".into(), "x".into())], 6), ["Name: x"]);
-        assert_eq!(labels_kv(&obj, "/metadata/labels"), "app=web");
-        assert_eq!(annotations_kv(&obj), "<none>");
-        let containers = obj.pointer("/spec/containers").unwrap().as_array().unwrap();
+        let pod_typed = t::Pod::parse(&obj);
+        assert_eq!(labels_kv(pod_typed.metadata.labels.as_ref()), "app=web");
+        assert_eq!(annotations_kv(&pod_typed.metadata), "<none>");
         assert!(
-            container_lines(containers, &[])
+            container_lines(pod_typed.spec.containers.as_deref().unwrap(), &[])
                 .iter()
                 .any(|l| l.contains("Image:         nginx:1"))
         );
         // Both condition layouts come from the one helper.
         assert_eq!(
-            condition_lines(&obj, 15, true)[1],
+            condition_lines(pod_typed.status.conditions.as_deref(), 15, true)[1],
             "  Type           Status  Reason"
         );
         assert_eq!(
-            condition_lines(&obj, 28, false)[1],
+            condition_lines(pod_typed.status.conditions.as_deref(), 28, false)[1],
             "  Type                        Status"
         );
-        assert!(condition_lines(&json!({}), 15, true).is_empty());
+        assert!(condition_lines(None, 15, true).is_empty());
     }
 
     #[test]
@@ -561,11 +549,15 @@ mod tests {
                 "{line:?}"
             );
         }
-        let containers = vec![json!({"name": evil, "image": evil,
+        let evil_pod = json!({"spec": {"containers": [{"name": evil, "image": evil,
             "env": [{"name": evil, "value": evil}],
-            "volumeMounts": [{"mountPath": evil, "name": evil}]})];
-        let statuses = vec![json!({"name": evil, "containerID": evil})];
-        for line in container_lines(&containers, &statuses) {
+            "volumeMounts": [{"mountPath": evil, "name": evil}]}]},
+            "status": {"containerStatuses": [{"name": evil, "containerID": evil}]}});
+        let evil_pod = t::Pod::parse(&evil_pod);
+        for line in container_lines(
+            evil_pod.spec.containers.as_deref().unwrap(),
+            &evil_pod.status.container_statuses,
+        ) {
             assert!(
                 !line.contains('\x1b') && !line.contains('\u{202e}'),
                 "{line:?}"
@@ -573,7 +565,8 @@ mod tests {
         }
         let cond_obj = json!({"status": {"conditions":
             [{"type": evil, "status": evil, "reason": evil}]}});
-        for line in condition_lines(&cond_obj, 15, true) {
+        let cond_obj = t::StatusConditions::parse(&cond_obj);
+        for line in condition_lines(cond_obj.status.conditions.as_deref(), 15, true) {
             assert!(
                 !line.contains('\x1b') && !line.contains('\u{202e}'),
                 "{line:?}"
@@ -582,7 +575,8 @@ mod tests {
         let (def, mut obj) = pod();
         obj["metadata"]["labels"] = json!({evil: evil});
         obj["metadata"]["annotations"] = json!({"a": evil});
-        let text = describe_lines(&def, &obj).join("\n") + &annotations_kv(&obj);
+        let text = describe_lines(&def, &obj).join("\n")
+            + &annotations_kv(&t::KubeObject::parse(&obj).metadata);
         assert!(
             !text.contains('\x1b') && !text.contains('\u{202e}'),
             "{text:?}"

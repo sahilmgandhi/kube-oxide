@@ -18,12 +18,25 @@ impl App {
     }
 
     pub(crate) fn on_enter(&mut self) -> Action {
-        match self.special {
+        if let Some(action) = self.on_enter_a() {
+            return action;
+        }
+        if let Some(action) = self.on_enter_b() {
+            return action;
+        }
+        if let Some(action) = self.on_enter_c() {
+            return action;
+        }
+        Action::None
+    }
+
+    fn on_enter_a(&mut self) -> Option<Action> {
+        Some(match self.special {
             Some(SpecialView::Contexts) => {
                 if let Some(row) = self.selected_synthetic()
                     && let Some(name) = row.first()
                 {
-                    return Action::SwitchContext(name.clone());
+                    return Some(Action::SwitchContext(name.clone()));
                 }
                 Action::None
             }
@@ -31,10 +44,10 @@ impl App {
                 if let Some(row) = self.selected_synthetic()
                     && let Some(container) = row.first().cloned()
                 {
-                    return Action::ShowLogs {
+                    return Some(Action::ShowLogs {
                         previous: false,
                         container: Some(container),
-                    };
+                    });
                 }
                 Action::None
             }
@@ -53,7 +66,7 @@ impl App {
                     if let Some(resolved) = resolve(resource, &self.user_aliases) {
                         let action = self.goto(resolved);
                         self.filter = name;
-                        return action;
+                        return Some(action);
                     }
                 }
                 Action::None
@@ -69,11 +82,17 @@ impl App {
                     self.push_history();
                     self.special = Some(SpecialView::HelmHistory);
                     self.selected = 0;
-                    return Action::Load;
+                    return Some(Action::Load);
                 }
                 Action::None
             }
             Some(SpecialView::HelmHistory) => Action::HelmValues,
+            _ => return None,
+        })
+    }
+
+    fn on_enter_b(&mut self) -> Option<Action> {
+        Some(match self.special {
             Some(SpecialView::Rbac) | Some(SpecialView::Users) | Some(SpecialView::Groups) => {
                 Action::RbacPolicy
             }
@@ -82,11 +101,17 @@ impl App {
                 if let Some(row) = self.selected_synthetic()
                     && let Some(target) = row.get(1).cloned()
                 {
-                    return self.goto_command(&target);
+                    return Some(self.goto_command(&target));
                 }
                 Action::None
             }
             Some(_) => Action::None,
+            _ => return None,
+        })
+    }
+
+    fn on_enter_c(&mut self) -> Option<Action> {
+        Some(match self.special {
             None => {
                 // Enter on a namespace warps into it (k9s behavior).
                 if self.def.gvr.resource == "namespaces" {
@@ -95,10 +120,10 @@ impl App {
                         self.scope = Scope::Namespace(ns.clone());
                         self.status = format!("namespace: {ns}");
                         if let Some(resolved) = resolve("pods", &self.user_aliases) {
-                            return self.goto(resolved);
+                            return Some(self.goto(resolved));
                         }
                     }
-                    return Action::None;
+                    return Some(Action::None);
                 }
                 // Enter on a pod shows its containers (k9s behavior).
                 if self.def.gvr.resource == "pods" {
@@ -109,9 +134,9 @@ impl App {
                         self.rows.clear();
                         self.selected = 0;
                         self.filter.clear();
-                        return Action::Load;
+                        return Some(Action::Load);
                     }
-                    return Action::None;
+                    return Some(Action::None);
                 }
                 // Enter on a deployment/statefulset/daemonset/job shows its pods.
                 if matches!(
@@ -127,15 +152,16 @@ impl App {
                         if let Some(resolved) = resolve("pods", &self.user_aliases) {
                             let action = self.goto(resolved);
                             self.filter = name;
-                            return action;
+                            return Some(action);
                         }
                     }
-                    return Action::None;
+                    return Some(Action::None);
                 }
                 self.show_yaml();
                 Action::None
             }
-        }
+            _ => return None,
+        })
     }
 
     pub(crate) fn request_mutation(&mut self, mutation: Mutation) -> Action {
@@ -360,12 +386,11 @@ impl App {
     pub fn selected_containers(&self) -> Vec<String> {
         self.target_obj()
             .as_ref()
-            .and_then(|obj| obj.pointer("/spec/containers"))
-            .and_then(Value::as_array)
+            .and_then(|obj| crate::types::Pod::parse(obj).spec.containers)
             .map(|containers| {
                 containers
                     .iter()
-                    .filter_map(|c| c.get("name").and_then(Value::as_str))
+                    .filter_map(|c| c.name)
                     .map(|s| s.to_string())
                     .collect()
             })
@@ -466,20 +491,33 @@ impl App {
     }
 
     pub(crate) fn on_key_logs(&mut self, key: KeyEvent) -> Action {
+        if let Some(action) = self.on_key_logs_searching(key) {
+            return action;
+        }
+        if let Some(action) = self.on_key_logs_a(key) {
+            return action;
+        }
+        if let Some(action) = self.on_key_logs_b(key) {
+            return action;
+        }
+        Action::None
+    }
+
+    fn on_key_logs_searching(&mut self, key: KeyEvent) -> Option<Action> {
         let Mode::Logs {
             lines,
             scroll,
             follow,
-            timestamps,
-            wrap,
-            since_seconds,
-            h_offset,
+            timestamps: _,
+            wrap: _,
+            since_seconds: _,
+            h_offset: _,
             search,
             searching,
             ..
         } = &mut self.mode
         else {
-            return Action::None;
+            return Some(Action::None);
         };
         if *searching {
             match key.code {
@@ -503,8 +541,27 @@ impl App {
                 KeyCode::Char(c) => search.push(c),
                 _ => {}
             }
-            return Action::None;
+            return Some(Action::None);
         }
+        None
+    }
+
+    fn on_key_logs_a(&mut self, key: KeyEvent) -> Option<Action> {
+        let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            timestamps,
+            wrap,
+            since_seconds,
+            h_offset,
+            search,
+            searching,
+            ..
+        } = &mut self.mode
+        else {
+            return None;
+        };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
             KeyCode::Char('f') => {
@@ -515,18 +572,18 @@ impl App {
             }
             KeyCode::Char('t') => {
                 *timestamps = !*timestamps;
-                return Action::ReloadLogs {
+                return Some(Action::ReloadLogs {
                     all_containers: false,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
-                };
+                });
             }
             KeyCode::Char('a') => {
-                return Action::ReloadLogs {
+                return Some(Action::ReloadLogs {
                     all_containers: true,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
-                };
+                });
             }
             KeyCode::Char('w') => *wrap = !*wrap,
             KeyCode::Char('l') | KeyCode::Right => *h_offset += 20,
@@ -540,16 +597,37 @@ impl App {
                     Some(900) => Some(3600),
                     _ => None,
                 };
-                return Action::ReloadLogs {
+                return Some(Action::ReloadLogs {
                     all_containers: false,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
-                };
+                });
             }
             KeyCode::Char('/') => {
                 *searching = true;
                 search.clear();
             }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn on_key_logs_b(&mut self, key: KeyEvent) -> Option<Action> {
+        let Mode::Logs {
+            lines,
+            scroll,
+            follow,
+            timestamps: _,
+            wrap: _,
+            since_seconds: _,
+            h_offset: _,
+            search,
+            ..
+        } = &mut self.mode
+        else {
+            return None;
+        };
+        match key.code {
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 if !search.is_empty() {
                     let needle = search.to_lowercase();
@@ -569,7 +647,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('s') => return Action::SaveLogs,
+            KeyCode::Char('s') => return Some(Action::SaveLogs),
             KeyCode::Down | KeyCode::Char('j') => {
                 *follow = false;
                 if *scroll + 1 < lines.len() {
@@ -596,9 +674,9 @@ impl App {
                 *follow = true;
                 *scroll = lines.len().saturating_sub(1);
             }
-            _ => {}
+            _ => return None,
         }
-        Action::None
+        Some(Action::None)
     }
 }
 

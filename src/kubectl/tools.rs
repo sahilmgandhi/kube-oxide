@@ -2,6 +2,7 @@
 //! Extra tools: stern, tree, capacity, ctx/ns, popeye.
 
 use super::*;
+use crate::types as t;
 
 /// stern `--since 5m`: checked multiplication, so a huge value
 /// errors instead of overflow-panicking / wrapping to a small
@@ -76,7 +77,7 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     };
     let includes = compile_all("--include", &args.include)?;
     let excludes = compile_all("--exclude", &args.exclude)?;
-    let line_ok = |line: &str| {
+    let _line_ok = |line: &str| {
         (includes.is_empty() || includes.iter().any(|re| re.is_match(line)))
             && !excludes.iter().any(|re| re.is_match(line))
     };
@@ -111,13 +112,36 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     };
     let reset = if use_color { "\x1b[0m" } else { "" };
     // (namespace, pod, container)
+    let matched = stern_matched(opts, &pods, &pod_re, &container_re);
+    if matched.is_empty() {
+        bail!("error: no pods match");
+    }
+    check_stern_match_count(matched.len())?;
+    let stern = SternOpts {
+        tail,
+        since,
+        timestamps,
+        colors,
+        reset,
+        includes,
+        excludes,
+    };
+    if follow {
+        return stern_follow(opts, matched, stern).await;
+    }
+    stern_tail(&client, &matched, &stern).await
+}
+
+fn stern_matched(
+    opts: &GlobalOpts,
+    pods: &[Value],
+    pod_re: &Option<regex::Regex>,
+    container_re: &Option<regex::Regex>,
+) -> Vec<(String, String, String)> {
     let mut matched: Vec<(String, String, String)> = Vec::new();
-    for pod in &pods {
+    for pod in pods {
         let name = obj_name(pod);
-        let labels = pod
-            .pointer("/metadata/labels")
-            .cloned()
-            .unwrap_or(json!({}));
+        let labels = labels_value(&crate::types::Pod::parse(pod).metadata);
         let selector_ok = opts
             .selector
             .as_deref()
@@ -127,15 +151,17 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             continue;
         }
         let mut containers: Vec<String> = Vec::new();
-        for ptr in ["/spec/containers", "/spec/initContainers"] {
-            if let Some(cs) = pod.pointer(ptr).and_then(|v| v.as_array()) {
+        let pod_typed = t::Pod::parse(pod);
+        for (cs, init) in [
+            (&pod_typed.spec.containers, false),
+            (&pod_typed.spec.init_containers, true),
+        ] {
+            if let Some(cs) = cs {
                 for c in cs {
-                    if ptr.ends_with("initContainers")
-                        && c.get("restartPolicy").and_then(|v| v.as_str()) != Some("Always")
-                    {
+                    if init && c.restart_policy != Some("Always") {
                         continue;
                     }
-                    if let Some(cname) = c.get("name").and_then(|v| v.as_str())
+                    if let Some(cname) = c.name
                         && container_re
                             .as_ref()
                             .map(|re| re.is_match(cname))
@@ -150,74 +176,115 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
             matched.push((obj_namespace(pod).to_string(), name.to_string(), container));
         }
     }
-    if matched.is_empty() {
-        bail!("error: no pods match");
-    }
-    check_stern_match_count(matched.len())?;
-    if follow {
-        let mut handles = Vec::new();
-        for (i, (pod_ns, name, container)) in matched.into_iter().enumerate() {
-            let client = connect(opts).await?;
-            let color = colors[i % colors.len()];
-            let includes = includes.clone();
-            let excludes = excludes.clone();
-            handles.push(tokio::spawn(async move {
-                match client
-                    .pod_logs_stream(
-                        &pod_ns,
-                        &name,
-                        Some(&container),
-                        tail,
-                        timestamps,
-                        since,
-                        crate::client::MAX_CLI_LOG_LINE_BYTES,
-                    )
-                    .await
-                {
-                    Ok(stream) => {
-                        use futures::StreamExt;
-                        let mut lines = stream;
-                        while let Some(item) = lines.next().await {
-                            let line = match item {
-                                Ok(line) => line,
-                                Err(e) => {
-                                    eprintln!(
-                                        "warning: logs for {}/{} {}: {e}",
-                                        crate::ui::clean_text(&pod_ns),
-                                        crate::ui::clean_text(&name),
-                                        crate::ui::clean_text(&container)
-                                    );
-                                    break;
-                                }
-                            };
-                            if (!includes.is_empty()
-                                && !includes.iter().any(|re| re.is_match(&line)))
-                                || excludes.iter().any(|re| re.is_match(&line))
-                            {
-                                continue;
+    matched
+}
+
+/// Log-stream options shared by stern follow/tail modes.
+struct SternOpts {
+    tail: u32,
+    since: Option<u64>,
+    timestamps: bool,
+    colors: [&'static str; 6],
+    reset: &'static str,
+    includes: Vec<regex::Regex>,
+    excludes: Vec<regex::Regex>,
+}
+
+async fn stern_follow(
+    opts: &GlobalOpts,
+    matched: Vec<(String, String, String)>,
+    stern: SternOpts,
+) -> Result<()> {
+    let SternOpts {
+        tail,
+        since,
+        timestamps,
+        colors,
+        reset,
+        includes,
+        excludes,
+    } = stern;
+    let _line_ok = |line: &str| {
+        (includes.is_empty() || includes.iter().any(|re| re.is_match(line)))
+            && !excludes.iter().any(|re| re.is_match(line))
+    };
+
+    let mut handles = Vec::new();
+    for (i, (pod_ns, name, container)) in matched.into_iter().enumerate() {
+        let client = connect(opts).await?;
+        let color = colors[i % colors.len()];
+        let includes = includes.clone();
+        let excludes = excludes.clone();
+        handles.push(tokio::spawn(async move {
+            match client
+                .pod_logs_stream(
+                    &pod_ns,
+                    &name,
+                    Some(&container),
+                    tail,
+                    timestamps,
+                    since,
+                    crate::client::MAX_CLI_LOG_LINE_BYTES,
+                )
+                .await
+            {
+                Ok(stream) => {
+                    use futures::StreamExt;
+                    let mut lines = stream;
+                    while let Some(item) = lines.next().await {
+                        let line = match item {
+                            Ok(line) => line,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: logs for {}/{} {}: {e}",
+                                    crate::ui::clean_text(&pod_ns),
+                                    crate::ui::clean_text(&name),
+                                    crate::ui::clean_text(&container)
+                                );
+                                break;
                             }
-                            println!(
-                                "{color}{} {}{reset} {}",
-                                crate::ui::clean_text(&name),
-                                crate::ui::clean_text(&container),
-                                crate::ui::clean_text(&line)
-                            );
+                        };
+                        if (!includes.is_empty() && !includes.iter().any(|re| re.is_match(&line)))
+                            || excludes.iter().any(|re| re.is_match(&line))
+                        {
+                            continue;
                         }
+                        println!(
+                            "{color}{} {}{reset} {}",
+                            crate::ui::clean_text(&name),
+                            crate::ui::clean_text(&container),
+                            crate::ui::clean_text(&line)
+                        );
                     }
-                    Err(e) => eprintln!(
-                        "warning: logs for {}/{} {}: {e}",
-                        crate::ui::clean_text(&pod_ns),
-                        crate::ui::clean_text(&name),
-                        crate::ui::clean_text(&container)
-                    ),
                 }
-            }));
-        }
-        for handle in handles {
-            let _ = handle.await;
-        }
-        return Ok(());
+                Err(e) => eprintln!(
+                    "warning: logs for {}/{} {}: {e}",
+                    crate::ui::clean_text(&pod_ns),
+                    crate::ui::clean_text(&name),
+                    crate::ui::clean_text(&container)
+                ),
+            }
+        }));
     }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    Ok(())
+}
+
+async fn stern_tail(
+    client: &KubeClient,
+    matched: &[(String, String, String)],
+    stern: &SternOpts,
+) -> Result<()> {
+    let (tail, since, timestamps) = (stern.tail, stern.since, stern.timestamps);
+    let (colors, reset) = (&stern.colors, stern.reset);
+    let (includes, excludes) = (&stern.includes, &stern.excludes);
+    let line_ok = |line: &str| {
+        (includes.is_empty() || includes.iter().any(|re| re.is_match(line)))
+            && !excludes.iter().any(|re| re.is_match(line))
+    };
+
     let mut failures = 0;
     for (i, (pod_ns, name, container)) in matched.iter().enumerate() {
         let color = colors[i % colors.len()];
@@ -312,11 +379,8 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         depth: usize,
         visited: &mut std::collections::HashSet<String>,
     ) {
-        let kind = obj
-            .get("_kind")
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("kind").and_then(|v| v.as_str()))
-            .unwrap_or("");
+        let kube_obj = t::KubeObject::parse(obj);
+        let kind = kube_obj.internal_kind.or(kube_obj.kind).unwrap_or("");
         if color_enabled() {
             println!(
                 "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
@@ -333,24 +397,17 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         if depth > 8 {
             return;
         }
-        let uid = obj
-            .pointer("/metadata/uid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let uid = kube_obj.metadata.uid.unwrap_or("");
         if uid.is_empty() || !visited.insert(uid.to_string()) {
             return;
         }
         let children: Vec<&Value> = all
             .iter()
             .filter(|child| {
-                child
-                    .pointer("/metadata/ownerReferences")
-                    .and_then(|v| v.as_array())
-                    .map(|owners| {
-                        owners
-                            .iter()
-                            .any(|o| o.get("uid").and_then(|v| v.as_str()) == Some(uid))
-                    })
+                t::KubeObject::parse(child)
+                    .metadata
+                    .owner_references
+                    .map(|owners| owners.iter().any(|o| o.uid == Some(uid)))
                     .unwrap_or(false)
             })
             .collect();
@@ -408,69 +465,23 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     };
     for node in &nodes {
         let name = obj_name(node);
-        let quantity = |v: Option<&Value>| match v {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(n)) => n.to_string(),
+        let quantity = |v: Option<&t::QuantityValue>| match v {
+            Some(t::QuantityValue::Text(text)) => text.clone(),
+            Some(t::QuantityValue::Other(Value::Number(n))) => n.to_string(),
             _ => "0".to_string(),
         };
-        let cpu_cap = crate::util::parse_cpu_millis(&quantity(
-            node.pointer("/status/allocatable/cpu")
-                .or_else(|| node.pointer("/status/capacity/cpu")),
-        ));
-        let mem_cap = crate::util::parse_memory_bytes(&quantity(
-            node.pointer("/status/allocatable/memory")
-                .or_else(|| node.pointer("/status/capacity/memory")),
-        ));
-        let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
-        let mut pod_count = 0;
-        for pod in &pods {
-            if pod.pointer("/spec/nodeName").and_then(|v| v.as_str()) != Some(name) {
-                continue;
-            }
-            // Terminal pods hold no node capacity.
-            if matches!(
-                pod.pointer("/status/phase").and_then(|v| v.as_str()),
-                Some("Succeeded" | "Failed")
-            ) {
-                continue;
-            }
-            pod_count += 1;
-            // Effective: max(app+sidecars, largest one-shot init +
-            // sidecars) + overhead. Native sidecars (initContainers
-            // with restartPolicy: Always) run alongside app containers.
-            let sum = |ptr: &str, parse: fn(&str) -> f64| -> f64 {
-                let app: f64 = pod
-                    .pointer("/spec/containers")
-                    .and_then(|v| v.as_array())
-                    .map(|cs| cs.iter().map(|c| parse(&quantity(c.pointer(ptr)))).sum())
-                    .unwrap_or(0.0);
-                let (mut sidecar, mut init) = (0.0f64, 0.0f64);
-                if let Some(cs) = pod
-                    .pointer("/spec/initContainers")
-                    .and_then(|v| v.as_array())
-                {
-                    for c in cs {
-                        let v = parse(&quantity(c.pointer(ptr)));
-                        if c.get("restartPolicy").and_then(|r| r.as_str()) == Some("Always") {
-                            sidecar += v;
-                        } else {
-                            init = init.max(v);
-                        }
-                    }
-                }
-                (app + sidecar).max(init + sidecar)
-            };
-            cpu_req += sum("/resources/requests/cpu", crate::util::parse_cpu_millis)
-                + crate::util::parse_cpu_millis(&quantity(pod.pointer("/spec/overhead/cpu")));
-            cpu_lim += sum("/resources/limits/cpu", crate::util::parse_cpu_millis);
-            mem_req += sum(
-                "/resources/requests/memory",
-                crate::util::parse_memory_bytes,
-            ) + crate::util::parse_memory_bytes(&quantity(
-                pod.pointer("/spec/overhead/memory"),
-            ));
-            mem_lim += sum("/resources/limits/memory", crate::util::parse_memory_bytes);
-        }
+        let node_typed = t::Node::parse(node);
+        let node_quantity = |key: &str| {
+            node_typed
+                .status
+                .allocatable
+                .as_ref()
+                .and_then(|m| m.get(key))
+                .or_else(|| node_typed.status.capacity.as_ref().and_then(|m| m.get(key)))
+        };
+        let cpu_cap = crate::util::parse_cpu_millis(&quantity(node_quantity("cpu")));
+        let mem_cap = crate::util::parse_memory_bytes(&quantity(node_quantity("memory")));
+        let (pod_count, cpu_req, cpu_lim, mem_req, mem_lim) = capacity_pod_totals(&pods, name);
         let pct = |used: f64, cap: f64| {
             if cap > 0.0 {
                 format!("{:.0}%", used / cap * 100.0)
@@ -521,6 +532,28 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         }
         rows.push(row);
     }
+    capacity_output(
+        opts,
+        args,
+        rows,
+        json_rows,
+        &pods,
+        (
+            t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap,
+        ),
+    )?;
+    Ok(())
+}
+
+fn capacity_output(
+    opts: &GlobalOpts,
+    args: &super::typed::CapacityArgs,
+    mut rows: Vec<Vec<String>>,
+    mut json_rows: Vec<Value>,
+    pods: &[Value],
+    totals: (usize, f64, f64, f64, f64, f64, f64),
+) -> Result<()> {
+    let (t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap) = totals;
     let pct = |used: f64, cap: f64| {
         if cap > 0.0 {
             format!("{:.0}%", used / cap * 100.0)
@@ -577,18 +610,13 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     print_table(&headers, &rows, opts.no_headers);
     if args.pods {
         let mut pod_rows = Vec::new();
-        for pod in &pods {
-            if matches!(
-                pod.pointer("/status/phase").and_then(|v| v.as_str()),
-                Some("Succeeded" | "Failed")
-            ) {
+        for pod in pods {
+            let pod_typed = t::Pod::parse(pod);
+            if matches!(pod_typed.status.phase, Some("Succeeded" | "Failed")) {
                 continue;
             }
             pod_rows.push(vec![
-                pod.pointer("/spec/nodeName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("<none>")
-                    .into(),
+                pod_typed.spec.node_name.unwrap_or("<none>").into(),
                 obj_namespace(pod).into(),
                 obj_name(pod).into(),
             ]);
@@ -602,6 +630,67 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn capacity_pod_totals(pods: &[Value], name: &str) -> (usize, f64, f64, f64, f64) {
+    let quantity = |v: Option<&t::QuantityValue>| match v {
+        Some(t::QuantityValue::Text(text)) => text.clone(),
+        Some(t::QuantityValue::Other(Value::Number(n))) => n.to_string(),
+        _ => "0".to_string(),
+    };
+    let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
+    let mut pod_count = 0;
+    for pod in pods {
+        let pod_typed = t::Pod::parse(pod);
+        if pod_typed.spec.node_name != Some(name) {
+            continue;
+        }
+        // Terminal pods hold no node capacity.
+        if matches!(pod_typed.status.phase, Some("Succeeded" | "Failed")) {
+            continue;
+        }
+        pod_count += 1;
+        // Effective: max(app+sidecars, largest one-shot init +
+        // sidecars) + overhead. Native sidecars (initContainers
+        // with restartPolicy: Always) run alongside app containers.
+        let sum = |limits: bool, key: &str, parse: fn(&str) -> f64| -> f64 {
+            let quantity_of = |c: &t::Container| {
+                let resources = c.resources.as_ref();
+                let value = if limits {
+                    resources.and_then(|r| r.limit_quantity(key))
+                } else {
+                    resources.and_then(|r| r.request_quantity(key))
+                };
+                parse(&quantity(value))
+            };
+            let app: f64 = pod_typed
+                .spec
+                .containers
+                .as_ref()
+                .map(|cs| cs.iter().map(quantity_of).sum())
+                .unwrap_or(0.0);
+            let (mut sidecar, mut init) = (0.0f64, 0.0f64);
+            if let Some(cs) = &pod_typed.spec.init_containers {
+                for c in cs {
+                    let v = quantity_of(c);
+                    if c.restart_policy == Some("Always") {
+                        sidecar += v;
+                    } else {
+                        init = init.max(v);
+                    }
+                }
+            }
+            (app + sidecar).max(init + sidecar)
+        };
+        let overhead = |key: &str| pod_typed.spec.overhead.as_ref().and_then(|m| m.get(key));
+        cpu_req += sum(false, "cpu", crate::util::parse_cpu_millis)
+            + crate::util::parse_cpu_millis(&quantity(overhead("cpu")));
+        cpu_lim += sum(true, "cpu", crate::util::parse_cpu_millis);
+        mem_req += sum(false, "memory", crate::util::parse_memory_bytes)
+            + crate::util::parse_memory_bytes(&quantity(overhead("memory")));
+        mem_lim += sum(true, "memory", crate::util::parse_memory_bytes);
+    }
+    (pod_count, cpu_req, cpu_lim, mem_req, mem_lim)
 }
 
 pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
@@ -637,112 +726,155 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
     }
 
     if namespace_mode {
-        let (contexts, current) = merged_contexts(opts)?;
-        let current = current.ok_or_else(|| anyhow::anyhow!("error: no current-context set"))?;
-        let current_ns = contexts
-            .iter()
-            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(current.as_str()))
-            .and_then(|c| c.pointer("/context/namespace"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        // Write namespace into the file that holds the current context.
-        let set_namespace = |ns: Option<&str>| -> Result<()> {
-            for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
-                let mut config = load_kubeconfig(&path)?;
-                let mut found = false;
-                if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
-                    for entry in entries.iter_mut() {
-                        if entry.get("name").and_then(|v| v.as_str()) == Some(current.as_str()) {
-                            found = true;
-                            match ns {
-                                Some(ns) => {
-                                    entry["context"]["namespace"] = Value::String(ns.to_string())
-                                }
-                                None => {
-                                    if let Some(ctx) =
-                                        entry.get_mut("context").and_then(|v| v.as_object_mut())
-                                    {
-                                        ctx.remove("namespace");
-                                    }
+        return cmd_ns(opts, &positional, &delete, unset, current_flag).await;
+    }
+
+    // ctx mode
+    if cmd_ctx_delete_unset(opts, &delete, unset)? {
+        return Ok(());
+    }
+    let (contexts, current) = merged_contexts(opts)?;
+    if current_flag {
+        match &current {
+            Some(name) => println!("{}", crate::ui::clean_text(name)),
+            None => bail!("error: no current-context set"),
+        }
+        return Ok(());
+    }
+    if !positional.is_empty() {
+        return cmd_ctx_switch(opts, &positional, &contexts, &current);
+    }
+    for entry in &contexts {
+        let raw_name = config_entry_name(entry).unwrap_or_default();
+        // Kubeconfig-controlled: strip terminal escapes/bidi.
+        let name = crate::ui::clean_text(&raw_name);
+        if Some(raw_name.as_str()) == current.as_deref() {
+            if opts.color {
+                println!("\x1b[32m* {name}\x1b[0m");
+            } else {
+                println!("* {name}");
+            }
+        } else {
+            println!("  {name}");
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_ns(
+    opts: &GlobalOpts,
+    positional: &[String],
+    _delete: &[String],
+    unset: bool,
+    current_flag: bool,
+) -> Result<()> {
+    let (contexts, current) = merged_contexts(opts)?;
+    let current = current.ok_or_else(|| anyhow::anyhow!("error: no current-context set"))?;
+    let current_ns = contexts
+        .iter()
+        .find(|c| config_entry_name(c).as_deref() == Some(current.as_str()))
+        .and_then(|c| crate::types::KubeconfigContext::parse(c).context)
+        .and_then(|b| b.namespace);
+    // Write namespace into the file that holds the current context.
+    let set_namespace = |ns: Option<&str>| -> Result<()> {
+        for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
+            let mut config = load_kubeconfig(&path)?;
+            let mut found = false;
+            if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
+                for entry in entries.iter_mut() {
+                    if config_entry_name(entry).as_deref() == Some(current.as_str()) {
+                        found = true;
+                        match ns {
+                            Some(ns) => {
+                                entry["context"]["namespace"] = Value::String(ns.to_string())
+                            }
+                            None => {
+                                if let Some(ctx) =
+                                    entry.get_mut("context").and_then(|v| v.as_object_mut())
+                                {
+                                    ctx.remove("namespace");
                                 }
                             }
                         }
                     }
                 }
-                if found {
-                    return save_kubeconfig(&path, &config);
-                }
             }
-            bail!(
-                "error: context \"{}\" not found in kubeconfig",
-                crate::ui::clean_text(&current)
-            )
-        };
-        if unset {
-            set_namespace(None)?;
-            println!(
-                "Namespace unset for context \"{}\".",
-                crate::ui::clean_text(&current)
-            );
-            return Ok(());
-        }
-        if current_flag {
-            println!(
-                "{}",
-                crate::ui::clean_text(current_ns.as_deref().unwrap_or("default"))
-            );
-            return Ok(());
-        }
-        if let Some(ns) = positional.first() {
-            let ns = if ns == "-" {
-                read_previous(opts, "namespace")
-                    .ok_or_else(|| anyhow::anyhow!("error: no previous namespace"))?
-            } else {
-                ns.clone()
-            };
-            // Verify namespace exists before writing.
-            let client = connect(opts).await?;
-            client
-                .get(&Gvr::new("", "v1", "namespaces"), None, &ns)
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "error: namespace \"{}\" not found",
-                        crate::ui::clean_text(&ns)
-                    )
-                })?;
-            let prev = current_ns.as_deref().unwrap_or("default");
-            if prev != ns {
-                write_previous(opts, "namespace", prev);
+            if found {
+                return save_kubeconfig(&path, &config);
             }
-            set_namespace(Some(&ns))?;
-            println!("Active namespace is \"{}\".", crate::ui::clean_text(&ns));
-            return Ok(());
         }
-        let client = connect(opts).await?;
-        let namespaces = client.list(&Gvr::new("", "v1", "namespaces"), None).await?;
-        for ns in namespaces {
-            println!("{}", crate::ui::clean_text(obj_name(&ns)));
-        }
+        bail!(
+            "error: context \"{}\" not found in kubeconfig",
+            crate::ui::clean_text(&current)
+        )
+    };
+    if unset {
+        set_namespace(None)?;
+        println!(
+            "Namespace unset for context \"{}\".",
+            crate::ui::clean_text(&current)
+        );
         return Ok(());
     }
+    if current_flag {
+        println!(
+            "{}",
+            crate::ui::clean_text(current_ns.as_deref().unwrap_or("default"))
+        );
+        return Ok(());
+    }
+    if let Some(ns) = positional.first() {
+        let ns = if ns == "-" {
+            read_previous(opts, "namespace")
+                .ok_or_else(|| anyhow::anyhow!("error: no previous namespace"))?
+        } else {
+            ns.clone()
+        };
+        // Verify namespace exists before writing.
+        let client = connect(opts).await?;
+        client
+            .get(&Gvr::new("", "v1", "namespaces"), None, &ns)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "error: namespace \"{}\" not found",
+                    crate::ui::clean_text(&ns)
+                )
+            })?;
+        let prev = current_ns.as_deref().unwrap_or("default");
+        if prev != ns {
+            write_previous(opts, "namespace", prev);
+        }
+        set_namespace(Some(&ns))?;
+        println!("Active namespace is \"{}\".", crate::ui::clean_text(&ns));
+        return Ok(());
+    }
+    let client = connect(opts).await?;
+    let namespaces = client.list(&Gvr::new("", "v1", "namespaces"), None).await?;
+    for ns in namespaces {
+        println!("{}", crate::ui::clean_text(obj_name(&ns)));
+    }
+    Ok(())
+}
 
-    // ctx mode
+fn cmd_ctx_delete_unset(opts: &GlobalOpts, delete: &[String], unset: bool) -> Result<bool> {
     if !delete.is_empty() {
-        for name in &delete {
+        for name in delete {
             let mut removed = false;
             for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
                 let mut config = load_kubeconfig(&path)?;
                 let mut changed = false;
                 if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                     let before = entries.len();
-                    entries
-                        .retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
+                    entries.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
                     changed = entries.len() != before;
                 }
                 if changed {
                     removed = true;
-                    if config.get("current-context").and_then(|v| v.as_str()) == Some(name.as_str())
+                    if crate::types::Kubeconfig::parse(&config)
+                        .current_context
+                        .as_deref()
+                        == Some(name.as_str())
                         && let Some(map) = config.as_object_mut()
                     {
                         map.remove("current-context");
@@ -762,7 +894,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 );
             }
         }
-        return Ok(());
+        return Ok(true);
     }
     if unset {
         for path in crate::util::kubeconfig_paths(opts.kubeconfig.as_deref()) {
@@ -774,16 +906,17 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
             }
         }
         println!("Unset current context.");
-        return Ok(());
+        return Ok(true);
     }
-    let (contexts, current) = merged_contexts(opts)?;
-    if current_flag {
-        match &current {
-            Some(name) => println!("{}", crate::ui::clean_text(name)),
-            None => bail!("error: no current-context set"),
-        }
-        return Ok(());
-    }
+    Ok(false)
+}
+
+fn cmd_ctx_switch(
+    opts: &GlobalOpts,
+    positional: &[String],
+    contexts: &[Value],
+    current: &Option<String>,
+) -> Result<()> {
     if let Some(arg) = positional.first() {
         // Rename: ctx new=old
         if let Some((new, old)) = arg.split_once('=') {
@@ -792,7 +925,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
             }
             if contexts
                 .iter()
-                .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(new))
+                .any(|c| config_entry_name(c).as_deref() == Some(new))
             {
                 bail!(
                     "error: context \"{}\" already exists",
@@ -805,7 +938,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 let mut changed = false;
                 if let Some(entries) = config.get_mut("contexts").and_then(|v| v.as_array_mut()) {
                     for entry in entries.iter_mut() {
-                        if entry.get("name").and_then(|v| v.as_str()) == Some(old) {
+                        if config_entry_name(entry).as_deref() == Some(old) {
                             entry["name"] = Value::String(new.to_string());
                             changed = true;
                         }
@@ -813,7 +946,11 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
                 }
                 if changed {
                     renamed = true;
-                    if config.get("current-context").and_then(|v| v.as_str()) == Some(old) {
+                    if crate::types::Kubeconfig::parse(&config)
+                        .current_context
+                        .as_deref()
+                        == Some(old)
+                    {
                         config["current-context"] = Value::String(new.to_string());
                     }
                     save_kubeconfig(&path, &config)?;
@@ -840,7 +977,7 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         };
         if !contexts
             .iter()
-            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some(target.as_str()))
+            .any(|c| config_entry_name(c).as_deref() == Some(target.as_str()))
         {
             bail!(
                 "error: no context exists with the name: \"{}\"",
@@ -867,20 +1004,6 @@ pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Resul
         );
         return Ok(());
     }
-    for entry in &contexts {
-        let raw_name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        // Kubeconfig-controlled: strip terminal escapes/bidi.
-        let name = crate::ui::clean_text(raw_name);
-        if Some(raw_name) == current.as_deref() {
-            if opts.color {
-                println!("\x1b[32m* {name}\x1b[0m");
-            } else {
-                println!("* {name}");
-            }
-        } else {
-            println!("  {name}");
-        }
-    }
     Ok(())
 }
 
@@ -901,222 +1024,17 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
     };
     let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
     let mut issues: Vec<(String, String, String)> = Vec::new();
-    let push =
-        |issues: &mut Vec<(String, String, String)>, level: &str, object: &str, issue: String| {
-            issues.push((level.into(), object.into(), issue));
-        };
     for pod in &pods {
-        let name = format!("{}/{}", obj_namespace(pod), obj_name(pod));
-        let phase = pod
-            .pointer("/status/phase")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if phase != "Running" && phase != "Succeeded" {
-            push(&mut issues, "WARN", &name, format!("pod phase {phase}"));
-        }
-        // Completed/failed job pods: no probe/resource nagging.
-        if matches!(phase, "Succeeded" | "Failed") {
-            continue;
-        }
-        let pod_run_as = pod.pointer("/spec/securityContext/runAsUser");
-        if let Some(containers) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
-            for container in containers {
-                let cname = container.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                for (ptr, label) in [
-                    ("/resources/requests/cpu", "no CPU request"),
-                    ("/resources/requests/memory", "no memory request"),
-                    ("/resources/limits/cpu", "no CPU limit"),
-                    ("/resources/limits/memory", "no memory limit"),
-                ] {
-                    if container.pointer(ptr).is_none() {
-                        let level = if label.contains("request") {
-                            "WARN"
-                        } else {
-                            "INFO"
-                        };
-                        push(
-                            &mut issues,
-                            level,
-                            &name,
-                            format!("container {cname} has {label}"),
-                        );
-                    }
-                }
-                let image = container
-                    .get("image")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !image_is_pinned(image) {
-                    push(
-                        &mut issues,
-                        "WARN",
-                        &name,
-                        format!("container {cname} uses unpinned image {image}"),
-                    );
-                }
-                if container.pointer("/livenessProbe").is_none() {
-                    push(
-                        &mut issues,
-                        "INFO",
-                        &name,
-                        format!("container {cname} has no liveness probe"),
-                    );
-                }
-                if container.pointer("/readinessProbe").is_none() {
-                    push(
-                        &mut issues,
-                        "INFO",
-                        &name,
-                        format!("container {cname} has no readiness probe"),
-                    );
-                }
-                let sc = container.pointer("/securityContext");
-                if sc
-                    .and_then(|s| s.get("privileged"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
-                    push(
-                        &mut issues,
-                        "WARN",
-                        &name,
-                        format!("container {cname} is privileged"),
-                    );
-                }
-                if sc
-                    .and_then(|s| s.get("allowPrivilegeEscalation"))
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
-                    push(
-                        &mut issues,
-                        "WARN",
-                        &name,
-                        format!("container {cname} allows privilege escalation"),
-                    );
-                }
-                let run_as = sc.and_then(|s| s.get("runAsUser")).or(pod_run_as);
-                if run_as.and_then(|v| v.as_i64()) == Some(0) {
-                    push(
-                        &mut issues,
-                        "WARN",
-                        &name,
-                        format!("container {cname} runs as root (runAsUser: 0)"),
-                    );
-                }
-            }
-        }
-        if let Some(statuses) = pod
-            .pointer("/status/containerStatuses")
-            .and_then(|v| v.as_array())
-        {
-            for status in statuses {
-                let restarts = status
-                    .get("restartCount")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                if restarts > 5 {
-                    push(&mut issues, "WARN", &name, format!("{restarts} restarts"));
-                }
-            }
-        }
+        popeye_pod_issues(pod, &mut issues);
     }
     // Unused ConfigMaps/Secrets (not referenced by any scanned pod).
-    let mut used_cm: std::collections::HashSet<(String, String)> = Default::default();
-    let mut used_secret: std::collections::HashSet<(String, String)> = Default::default();
-    for pod in &pods {
-        let pod_ns = obj_namespace(pod).to_string();
-        let text = pod.to_string();
-        // Reference scan over the pod spec JSON: configMap/secret refs
-        // appear as "configMap":{"name":...}, "secretName":..., etc.
-        for (needle, is_secret) in [
-            ("\"configMap\":{\"name\":\"", false),
-            ("\"configMapRef\":{\"name\":\"", false),
-            ("\"configMapKeyRef\":{\"name\":\"", false),
-            ("\"secret\":{\"secretName\":\"", true),
-            ("\"secretRef\":{\"name\":\"", true),
-            ("\"secretKeyRef\":{\"name\":\"", true),
-            ("\"secretName\":\"", true),
-        ] {
-            let mut rest = text.as_str();
-            while let Some(i) = rest.find(needle) {
-                rest = &rest[i + needle.len()..];
-                if let Some(end) = rest.find('"') {
-                    let key = (pod_ns.clone(), rest[..end].to_string());
-                    if is_secret {
-                        used_secret.insert(key);
-                    } else {
-                        used_cm.insert(key);
-                    }
-                }
-            }
-        }
-    }
-    for (resource, used, kind) in [
-        ("configmaps", &used_cm, "ConfigMap"),
-        ("secrets", &used_secret, "Secret"),
-    ] {
-        if let Ok(objects) = client.list(&Gvr::new("", "v1", resource), ns).await {
-            for obj in &objects {
-                let key = (obj_namespace(obj).to_string(), obj_name(obj).to_string());
-                let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if ty.contains("service-account-token")
-                    || obj_name(obj).starts_with("sh.helm.release.")
-                {
-                    continue;
-                }
-                if !used.contains(&key) {
-                    push(
-                        &mut issues,
-                        "INFO",
-                        &format!("{}/{}", key.0, key.1),
-                        format!("{kind} is not used by any pod"),
-                    );
-                }
-            }
-        }
-    }
-    // Dangling Services: selector set but no endpoints.
-    if let Ok(services) = client.list(&Gvr::new("", "v1", "services"), ns).await {
-        for svc in &services {
-            if svc.pointer("/spec/selector").is_none()
-                || svc.pointer("/spec/clusterIP").and_then(|v| v.as_str()) == Some("None")
-            {
-                continue;
-            }
-            let endpoints = client
-                .get(
-                    &Gvr::new("", "v1", "endpoints"),
-                    Some(obj_namespace(svc)),
-                    obj_name(svc),
-                )
-                .await
-                .ok();
-            let has_addrs = endpoints
-                .as_ref()
-                .and_then(|ep| ep.get("subsets"))
-                .and_then(|v| v.as_array())
-                .map(|subsets| {
-                    subsets.iter().any(|subset| {
-                        subset
-                            .get("addresses")
-                            .and_then(|v| v.as_array())
-                            .map(|a| !a.is_empty())
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if !has_addrs {
-                push(
-                    &mut issues,
-                    "WARN",
-                    &format!("{}/{}", obj_namespace(svc), obj_name(svc)),
-                    "Service has no endpoints".into(),
-                );
-            }
-        }
-    }
-    // WARN before INFO, then object/issue for stable output.
+    popeye_unused(&client, ns, &pods, &mut issues).await;
+    popeye_services(&client, ns, &mut issues).await;
+    popeye_report(opts, std::mem::take(&mut issues))?;
+    Ok(())
+}
+
+fn popeye_report(opts: &GlobalOpts, mut issues: Vec<(String, String, String)>) -> Result<()> {
     issues.sort_by(|a, b| {
         let rank = |level: &str| if level == "WARN" { 0 } else { 1 };
         (rank(&a.0), &a.1, &a.2).cmp(&(rank(&b.0), &b.1, &b.2))
@@ -1165,6 +1083,258 @@ pub(crate) async fn cmd_popeye(opts: &GlobalOpts) -> Result<()> {
         bail!("error: {warnings} warning(s) found");
     }
     Ok(())
+}
+
+fn popeye_pod_issues(pod: &Value, issues: &mut Vec<(String, String, String)>) {
+    let push =
+        |issues: &mut Vec<(String, String, String)>, level: &str, object: &str, issue: String| {
+            issues.push((level.into(), object.into(), issue));
+        };
+
+    let name = format!("{}/{}", obj_namespace(pod), obj_name(pod));
+    let pod_typed = t::Pod::parse(pod);
+    let phase = pod_typed.status.phase.unwrap_or("");
+    if phase != "Running" && phase != "Succeeded" {
+        push(issues, "WARN", &name, format!("pod phase {phase}"));
+    }
+    // Completed/failed job pods: no probe/resource nagging.
+    if matches!(phase, "Succeeded" | "Failed") {
+        return;
+    }
+    let pod_run_as = pod_typed
+        .spec
+        .security_context
+        .as_ref()
+        .and_then(|sc| sc.run_as_user);
+    popeye_container_issues(&pod_typed, &name, pod_run_as, issues);
+    for status in &pod_typed.status.container_statuses {
+        let restarts = status.restart_count.unwrap_or(0);
+        if restarts > 5 {
+            push(issues, "WARN", &name, format!("{restarts} restarts"));
+        }
+    }
+}
+
+fn popeye_container_issues(
+    pod_typed: &t::Pod,
+    name: &str,
+    pod_run_as: Option<Option<i64>>,
+    issues: &mut Vec<(String, String, String)>,
+) {
+    let push =
+        |issues: &mut Vec<(String, String, String)>, level: &str, object: &str, issue: String| {
+            issues.push((level.into(), object.into(), issue));
+        };
+    if let Some(containers) = &pod_typed.spec.containers {
+        for container in containers {
+            let cname = container.name.unwrap_or("");
+            let resources = container.resources.as_ref();
+            for (present, label) in [
+                (
+                    resources.is_some_and(|r| r.has_request("cpu")),
+                    "no CPU request",
+                ),
+                (
+                    resources.is_some_and(|r| r.has_request("memory")),
+                    "no memory request",
+                ),
+                (
+                    resources.is_some_and(|r| r.has_limit("cpu")),
+                    "no CPU limit",
+                ),
+                (
+                    resources.is_some_and(|r| r.has_limit("memory")),
+                    "no memory limit",
+                ),
+            ] {
+                if !present {
+                    let level = if label.contains("request") {
+                        "WARN"
+                    } else {
+                        "INFO"
+                    };
+                    push(
+                        issues,
+                        level,
+                        name,
+                        format!("container {cname} has {label}"),
+                    );
+                }
+            }
+            let image = container.image.unwrap_or("");
+            if !image_is_pinned(image) {
+                push(
+                    issues,
+                    "WARN",
+                    name,
+                    format!("container {cname} uses unpinned image {image}"),
+                );
+            }
+            if container.liveness_probe.is_none() {
+                push(
+                    issues,
+                    "INFO",
+                    name,
+                    format!("container {cname} has no liveness probe"),
+                );
+            }
+            if container.readiness_probe.is_none() {
+                push(
+                    issues,
+                    "INFO",
+                    name,
+                    format!("container {cname} has no readiness probe"),
+                );
+            }
+            let sc = container.security_context.as_ref();
+            if sc.and_then(|s| s.privileged) == Some(true) {
+                push(
+                    issues,
+                    "WARN",
+                    name,
+                    format!("container {cname} is privileged"),
+                );
+            }
+            if sc.and_then(|s| s.allow_privilege_escalation) == Some(true) {
+                push(
+                    issues,
+                    "WARN",
+                    name,
+                    format!("container {cname} allows privilege escalation"),
+                );
+            }
+            // Present-but-null container runAsUser
+            // overrides the pod-level value (old pointer
+            // `Some(Null).or(pod)` chain).
+            let run_as = sc.and_then(|s| s.run_as_user).or(pod_run_as).flatten();
+            if run_as == Some(0) {
+                push(
+                    issues,
+                    "WARN",
+                    name,
+                    format!("container {cname} runs as root (runAsUser: 0)"),
+                );
+            }
+        }
+    }
+}
+
+async fn popeye_unused(
+    client: &KubeClient,
+    ns: Option<&str>,
+    pods: &[Value],
+    issues: &mut Vec<(String, String, String)>,
+) {
+    let push =
+        |issues: &mut Vec<(String, String, String)>, level: &str, object: &str, issue: String| {
+            issues.push((level.into(), object.into(), issue));
+        };
+
+    let mut used_cm: std::collections::HashSet<(String, String)> = Default::default();
+    let mut used_secret: std::collections::HashSet<(String, String)> = Default::default();
+    for pod in pods {
+        let pod_ns = obj_namespace(pod).to_string();
+        let text = pod.to_string();
+        // Reference scan over the pod spec JSON: configMap/secret refs
+        // appear as "configMap":{"name":...}, "secretName":..., etc.
+        for (needle, is_secret) in [
+            ("\"configMap\":{\"name\":\"", false),
+            ("\"configMapRef\":{\"name\":\"", false),
+            ("\"configMapKeyRef\":{\"name\":\"", false),
+            ("\"secret\":{\"secretName\":\"", true),
+            ("\"secretRef\":{\"name\":\"", true),
+            ("\"secretKeyRef\":{\"name\":\"", true),
+            ("\"secretName\":\"", true),
+        ] {
+            let mut rest = text.as_str();
+            while let Some(i) = rest.find(needle) {
+                rest = &rest[i + needle.len()..];
+                if let Some(end) = rest.find('"') {
+                    let key = (pod_ns.clone(), rest[..end].to_string());
+                    if is_secret {
+                        used_secret.insert(key);
+                    } else {
+                        used_cm.insert(key);
+                    }
+                }
+            }
+        }
+    }
+    for (resource, used, kind) in [
+        ("configmaps", &used_cm, "ConfigMap"),
+        ("secrets", &used_secret, "Secret"),
+    ] {
+        if let Ok(objects) = client.list(&Gvr::new("", "v1", resource), ns).await {
+            for obj in &objects {
+                let key = (obj_namespace(obj).to_string(), obj_name(obj).to_string());
+                let ty = t::Secret::parse(obj).type_.unwrap_or("");
+                if ty.contains("service-account-token")
+                    || obj_name(obj).starts_with("sh.helm.release.")
+                {
+                    continue;
+                }
+                if !used.contains(&key) {
+                    push(
+                        issues,
+                        "INFO",
+                        &format!("{}/{}", key.0, key.1),
+                        format!("{kind} is not used by any pod"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn popeye_services(
+    client: &KubeClient,
+    ns: Option<&str>,
+    issues: &mut Vec<(String, String, String)>,
+) {
+    let push =
+        |issues: &mut Vec<(String, String, String)>, level: &str, object: &str, issue: String| {
+            issues.push((level.into(), object.into(), issue));
+        };
+
+    // Dangling Services: selector set but no endpoints.
+    if let Ok(services) = client.list(&Gvr::new("", "v1", "services"), ns).await {
+        for svc in &services {
+            let svc_typed = t::Service::parse(svc);
+            if svc_typed.spec.selector.is_none() || svc_typed.spec.cluster_ip == Some("None") {
+                continue;
+            }
+            let endpoints = client
+                .get(
+                    &Gvr::new("", "v1", "endpoints"),
+                    Some(obj_namespace(svc)),
+                    obj_name(svc),
+                )
+                .await
+                .ok();
+            let has_addrs = endpoints
+                .as_ref()
+                .and_then(|ep| t::Endpoints::parse(ep).subsets)
+                .map(|subsets| {
+                    subsets.iter().any(|subset| {
+                        subset
+                            .addresses
+                            .as_ref()
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !has_addrs {
+                push(
+                    issues,
+                    "WARN",
+                    &format!("{}/{}", obj_namespace(svc), obj_name(svc)),
+                    "Service has no endpoints".into(),
+                );
+            }
+        }
+    }
+    // WARN before INFO, then object/issue for stable output.
 }
 
 #[cfg(test)]

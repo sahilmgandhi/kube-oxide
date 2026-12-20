@@ -20,34 +20,27 @@ pub(crate) fn drain_pod_action(
     delete_emptydir_data: bool,
     force: bool,
 ) -> DrainAction {
-    let phase = pod
-        .pointer("/status/phase")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let typed = crate::types::Pod::parse(pod);
+    let phase = typed.status.phase.unwrap_or("");
     if matches!(phase, "Succeeded" | "Failed") {
         return DrainAction::Skip("terminal phase");
     }
-    if pod
-        .pointer("/metadata/annotations/kubernetes.io~1config.mirror")
-        .is_some()
+    if typed
+        .metadata
+        .annotations
+        .contains_key("kubernetes.io/config.mirror")
     {
         return DrainAction::Skip("mirror pod");
     }
     // The controller owner decides, not whichever reference is
     // listed first (a DaemonSet controller behind another owner
     // reference is still DaemonSet-managed).
-    let owners = pod
-        .pointer("/metadata/ownerReferences")
-        .and_then(|v| v.as_array());
+    let owners = typed.metadata.owner_references.as_deref().unwrap_or(&[]);
     let owner_kind = owners
-        .and_then(|owners| {
-            owners
-                .iter()
-                .find(|o| o.get("controller").and_then(|v| v.as_bool()) == Some(true))
-                .or_else(|| owners.first())
-        })
-        .and_then(|o| o.get("kind"))
-        .and_then(|v| v.as_str())
+        .iter()
+        .find(|o| o.controller)
+        .or_else(|| owners.first())
+        .and_then(|o| o.kind)
         .unwrap_or("");
     if owner_kind == "DaemonSet" {
         return if ignore_daemonsets {
@@ -58,11 +51,12 @@ pub(crate) fn drain_pod_action(
             )
         };
     }
-    let has_emptydir = pod
-        .pointer("/spec/volumes")
-        .and_then(|v| v.as_array())
-        .map(|vols| vols.iter().any(|v| v.get("emptyDir").is_some()))
-        .unwrap_or(false);
+    let has_emptydir = typed
+        .spec
+        .volumes
+        .iter()
+        .flatten()
+        .any(|v| v.empty_dir.is_some());
     if has_emptydir && !delete_emptydir_data {
         return DrainAction::Blocked(
             "Pods with local storage (use --delete-emptydir-data to override)".into(),
@@ -168,19 +162,17 @@ pub(crate) fn apply_taints(
     for taint in taints {
         match parse_taint_arg(taint)? {
             TaintOp::Remove { key, effect } => current.retain(|t| {
-                t.get("key").and_then(|v| v.as_str()) != Some(&key)
-                    || effect
-                        .as_deref()
-                        .is_some_and(|e| t.get("effect").and_then(|v| v.as_str()) != Some(e))
+                let t = crate::types::Taint::parse(t);
+                t.key != Some(&key) || effect.as_deref().is_some_and(|e| t.effect != Some(e))
             }),
             TaintOp::Add { key, value, effect } => {
                 let existing = current.iter_mut().find(|t| {
-                    t.get("key").and_then(|v| v.as_str()) == Some(&key)
-                        && t.get("effect").and_then(|v| v.as_str()) == Some(&effect)
+                    let t = crate::types::Taint::parse(t);
+                    t.key == Some(&key) && t.effect == Some(&effect)
                 });
                 match existing {
                     Some(t) => {
-                        let old = t.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        let old = crate::types::Taint::parse(t).value.unwrap_or("");
                         if old == value {
                             continue;
                         }
@@ -258,194 +250,226 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let node_def = resolve_def(&client, "nodes").await?;
     for node in positionals(&opts.rest) {
-        // Pre-flight (#61): classify every pod on the node before
-        // cordoning or evicting anything, so a blocked pod (e.g.
-        // unmanaged) cannot leave the node cordoned and
-        // half-evicted.
-        let pods = await_before_deadline(
-            deadline,
-            &format!("error: timed out draining node {node}"),
-            client.list_field_selector(
-                &Gvr::new("", "v1", "pods"),
-                None,
-                &format!("spec.nodeName={node}"),
-            ),
-        )
-        .await?;
-        let mut to_evict: Vec<(String, String)> = Vec::new();
-        for pod in &pods {
-            let ns = obj_namespace(pod).to_string();
-            let name = obj_name(pod).to_string();
-            match drain_pod_action(
-                pod,
-                args.ignore_daemonsets,
-                args.delete_emptydir_data,
-                args.force,
-            ) {
-                DrainAction::Skip(_) => {}
-                DrainAction::Blocked(why) => bail!("error: {why}: {ns}/{name}"),
-                DrainAction::Evict => to_evict.push((ns, name)),
-            }
-        }
-        // Client dry-run sends no cordon patch at all; server
-        // dry-run sends it with dryRun=All. Either way nothing is
-        // actually cordoned or evicted below (#59).
-        await_before_deadline(
-            deadline,
-            &format!("error: timed out draining node {node}"),
-            merge_patch_maybe_dry(
-                opts,
-                &client,
-                &node_def,
-                None,
-                &node,
-                json!({"spec": {"unschedulable": true}}),
-                None,
-            ),
-        )
-        .await?;
-        println!(
-            "node/{} {}",
-            crate::ui::clean_text(&node),
-            dry_verb(opts, "cordoned")
-        );
-        let mut evicted: Vec<(String, String)> = Vec::new();
-        for (ns, name) in &to_evict {
-            if is_client_dry(opts) {
-                println!(
-                    "evicting pod {}/{} (dry run)",
-                    crate::ui::clean_text(ns),
-                    crate::ui::clean_text(name)
-                );
-                continue;
-            }
-            if is_server_dry(opts) {
-                // Dry eviction: apiserver/PDB validation only; the
-                // pod keeps running, so there is nothing to wait
-                // for and a PDB refusal is reported, not retried.
-                await_before_deadline(
-                    deadline,
-                    &format!("error: timed out draining node {node}"),
-                    client.raw_request(
-                        "POST",
-                        &format!(
-                            "/api/v1/namespaces/{}/pods/{}/eviction?dryRun=All",
-                            crate::resource::encode_segment(ns),
-                            crate::resource::encode_segment(name)
-                        ),
-                        Some(json!({
-                            "kind": "Eviction",
-                            "apiVersion": "policy/v1",
-                            "metadata": {"name": name, "namespace": ns},
-                            "deleteOptions": {"dryRun": ["All"]}
-                        })),
-                    ),
-                )
-                .await?;
-                println!(
-                    "evicting pod {}/{} (dry run)",
-                    crate::ui::clean_text(ns),
-                    crate::ui::clean_text(name)
-                );
-                continue;
-            }
-            // PDB refusals (429) are retried until the budget
-            // allows the eviction or the shared deadline expires.
-            // Each attempt is bounded by the deadline: the kube-rs
-            // retry layer otherwise retries 429 with its own
-            // backoff and hangs far past --timeout (#61).
-            loop {
-                let attempt = await_before_deadline(
-                    deadline,
-                    &format!(
-                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
-                    ),
-                    client.evict_pod(ns, name),
-                )
-                .await;
-                match attempt {
-                    Ok(()) => break,
-                    // Already gone (deleted since pre-flight).
-                    Err(e) if is_not_found(&e.to_string()) => break,
-                    Err(e) if is_pdb_block(&e.to_string()) => {
-                        let sleep = match deadline {
-                            Some(deadline) => {
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if remaining.is_zero() {
-                                    bail!(
-                                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
-                                    );
-                                }
-                                remaining.min(std::time::Duration::from_secs(5))
-                            }
-                            None => std::time::Duration::from_secs(5),
-                        };
-                        println!(
-                            "evicting pod {}/{} blocked by PodDisruptionBudget, retrying",
-                            crate::ui::clean_text(ns),
-                            crate::ui::clean_text(name)
-                        );
-                        tokio::time::sleep(sleep).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            println!(
-                "evicting pod {}/{}",
-                crate::ui::clean_text(ns),
-                crate::ui::clean_text(name)
-            );
-            evicted.push((ns.clone(), name.clone()));
-        }
+        let to_evict = drain_preflight(opts, args, &client, &node_def, &node, deadline).await?;
+        let evicted = drain_evict(opts, args, &client, &node, &to_evict, deadline).await?;
         // Wait for evicted pods to actually terminate, still under
         // the same shared deadline. Only HTTP 404 means gone; any
         // other error is a failure, not an eviction (#61).
-        for (ns, name) in &evicted {
-            loop {
-                let got = await_before_deadline(
-                    deadline,
-                    &format!("error: timed out waiting for pod {ns}/{name} to terminate"),
-                    client.get(&Gvr::new("", "v1", "pods"), Some(ns), name),
-                )
-                .await;
-                match got {
-                    Err(e) if is_not_found(&e.to_string()) => break,
-                    Err(e) => return Err(e),
-                    Ok(pod)
-                        if pod.pointer("/metadata/deletionTimestamp").is_some()
-                            && matches!(
-                                pod.pointer("/status/phase").and_then(|v| v.as_str()),
-                                Some("Succeeded" | "Failed")
-                            ) =>
-                    {
-                        break;
-                    }
-                    Ok(_) => {
-                        let sleep = match deadline {
-                            Some(deadline) => {
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if remaining.is_zero() {
-                                    bail!(
-                                        "error: timed out waiting for pod {ns}/{name} to terminate"
-                                    );
-                                }
-                                remaining.min(std::time::Duration::from_millis(500))
-                            }
-                            None => std::time::Duration::from_millis(500),
-                        };
-                        tokio::time::sleep(sleep).await;
-                    }
-                }
-            }
-            println!("pod/{} evicted", crate::ui::clean_text(name));
-        }
+        drain_wait(opts, &client, &evicted, deadline).await?;
         println!(
             "node/{} {}",
             crate::ui::clean_text(&node),
             dry_verb(opts, "drained")
         );
+    }
+    Ok(())
+}
+
+async fn drain_preflight(
+    opts: &GlobalOpts,
+    args: &super::typed::DrainArgs,
+    client: &KubeClient,
+    node_def: &ResourceDef,
+    node: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<(String, String)>> {
+    // Pre-flight (#61): classify every pod on the node before
+    // cordoning or evicting anything, so a blocked pod (e.g.
+    // unmanaged) cannot leave the node cordoned and
+    // half-evicted.
+    let pods = await_before_deadline(
+        deadline,
+        &format!("error: timed out draining node {node}"),
+        client.list_field_selector(
+            &Gvr::new("", "v1", "pods"),
+            None,
+            &format!("spec.nodeName={node}"),
+        ),
+    )
+    .await?;
+    let mut to_evict: Vec<(String, String)> = Vec::new();
+    for pod in &pods {
+        let ns = obj_namespace(pod).to_string();
+        let name = obj_name(pod).to_string();
+        match drain_pod_action(
+            pod,
+            args.ignore_daemonsets,
+            args.delete_emptydir_data,
+            args.force,
+        ) {
+            DrainAction::Skip(_) => {}
+            DrainAction::Blocked(why) => bail!("error: {why}: {ns}/{name}"),
+            DrainAction::Evict => to_evict.push((ns, name)),
+        }
+    }
+    // Client dry-run sends no cordon patch at all; server
+    // dry-run sends it with dryRun=All. Either way nothing is
+    // actually cordoned or evicted below (#59).
+    await_before_deadline(
+        deadline,
+        &format!("error: timed out draining node {node}"),
+        merge_patch_maybe_dry(
+            opts,
+            client,
+            node_def,
+            None,
+            node,
+            json!({"spec": {"unschedulable": true}}),
+            None,
+        ),
+    )
+    .await?;
+    println!(
+        "node/{} {}",
+        crate::ui::clean_text(node),
+        dry_verb(opts, "cordoned")
+    );
+    Ok(to_evict)
+}
+
+async fn drain_evict(
+    opts: &GlobalOpts,
+    _args: &super::typed::DrainArgs,
+    client: &KubeClient,
+    node: &str,
+    to_evict: &[(String, String)],
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<(String, String)>> {
+    let mut evicted: Vec<(String, String)> = Vec::new();
+    for (ns, name) in to_evict {
+        if is_client_dry(opts) {
+            println!(
+                "evicting pod {}/{} (dry run)",
+                crate::ui::clean_text(ns),
+                crate::ui::clean_text(name)
+            );
+            continue;
+        }
+        if is_server_dry(opts) {
+            // Dry eviction: apiserver/PDB validation only; the
+            // pod keeps running, so there is nothing to wait
+            // for and a PDB refusal is reported, not retried.
+            await_before_deadline(
+                deadline,
+                &format!("error: timed out draining node {node}"),
+                client.raw_request(
+                    "POST",
+                    &format!(
+                        "/api/v1/namespaces/{}/pods/{}/eviction?dryRun=All",
+                        crate::resource::encode_segment(ns),
+                        crate::resource::encode_segment(name)
+                    ),
+                    Some(json!({
+                        "kind": "Eviction",
+                        "apiVersion": "policy/v1",
+                        "metadata": {"name": name, "namespace": ns},
+                        "deleteOptions": {"dryRun": ["All"]}
+                    })),
+                ),
+            )
+            .await?;
+            println!(
+                "evicting pod {}/{} (dry run)",
+                crate::ui::clean_text(ns),
+                crate::ui::clean_text(name)
+            );
+            continue;
+        }
+        // PDB refusals (429) are retried until the budget
+        // allows the eviction or the shared deadline expires.
+        // Each attempt is bounded by the deadline: the kube-rs
+        // retry layer otherwise retries 429 with its own
+        // backoff and hangs far past --timeout (#61).
+        loop {
+            let attempt = await_before_deadline(
+                deadline,
+                &format!(
+                    "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                ),
+                client.evict_pod(ns, name),
+            )
+            .await;
+            match attempt {
+                Ok(()) => break,
+                // Already gone (deleted since pre-flight).
+                Err(e) if is_not_found(&e.to_string()) => break,
+                Err(e) if is_pdb_block(&e.to_string()) => {
+                    let sleep = match deadline {
+                        Some(deadline) => {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                bail!(
+                                    "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                                );
+                            }
+                            remaining.min(std::time::Duration::from_secs(5))
+                        }
+                        None => std::time::Duration::from_secs(5),
+                    };
+                    println!(
+                        "evicting pod {}/{} blocked by PodDisruptionBudget, retrying",
+                        crate::ui::clean_text(ns),
+                        crate::ui::clean_text(name)
+                    );
+                    tokio::time::sleep(sleep).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        println!(
+            "evicting pod {}/{}",
+            crate::ui::clean_text(ns),
+            crate::ui::clean_text(name)
+        );
+        evicted.push((ns.to_string(), name.to_string()));
+    }
+    Ok(evicted)
+}
+
+async fn drain_wait(
+    _opts: &GlobalOpts,
+    client: &KubeClient,
+    evicted: &[(String, String)],
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    for (ns, name) in evicted {
+        loop {
+            let got = await_before_deadline(
+                deadline,
+                &format!("error: timed out waiting for pod {ns}/{name} to terminate"),
+                client.get(&Gvr::new("", "v1", "pods"), Some(ns), name),
+            )
+            .await;
+            match got {
+                Err(e) if is_not_found(&e.to_string()) => break,
+                Err(e) => return Err(e),
+                Ok(pod)
+                    if {
+                        let pod = crate::types::Pod::parse(&pod);
+                        pod.metadata.deletion_timestamp.is_some()
+                            && matches!(pod.status.phase, Some("Succeeded" | "Failed"))
+                    } =>
+                {
+                    break;
+                }
+                Ok(_) => {
+                    let sleep = match deadline {
+                        Some(deadline) => {
+                            let remaining =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                bail!("error: timed out waiting for pod {ns}/{name} to terminate");
+                            }
+                            remaining.min(std::time::Duration::from_millis(500))
+                        }
+                        None => std::time::Duration::from_millis(500),
+                    };
+                    tokio::time::sleep(sleep).await;
+                }
+            }
+        }
+        println!("pod/{} evicted", crate::ui::clean_text(name));
     }
     Ok(())
 }
@@ -480,11 +504,14 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
     let def = resolve_def(&client, "nodes").await?;
     for node in &nodes {
         let mut obj = client.get(&def.gvr, None, node).await?;
-        let mut current: Vec<Value> = obj
-            .pointer("/spec/taints")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let mut current: Vec<Value> = if crate::types::Node::parse(&obj).spec.taints.is_some() {
+            obj["spec"]["taints"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         apply_taints(&mut current, &taints, args.overwrite)?;
         obj["spec"]["taints"] = json!(current);
         let replaced = replace_maybe_dry(opts, &client, &def, None, node, obj).await?;

@@ -465,103 +465,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             })
             .collect()
     } else {
-        app.visible_indices()
-            .iter()
-            .map(|&i| {
-                let obj = &app.rows[i];
-                let mut cells = row_for(&app.def, obj, app.all_namespaces(), now);
-                if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
-                    let key = if app.def.gvr.resource == "pods" {
-                        format!("{}/{}", crate::resource::obj_namespace(obj), obj_name(obj))
-                    } else {
-                        obj_name(obj).to_string()
-                    };
-                    if let Some((cpu, mem)) = app.metrics.get(&key) {
-                        let cols = app.columns();
-                        if let Some(idx) = cols.iter().position(|c| c == "CPU")
-                            && let Some(cell) = cells.get_mut(idx)
-                        {
-                            *cell = cpu.clone();
-                        }
-                        if let Some(idx) = cols.iter().position(|c| c == "MEM")
-                            && let Some(cell) = cells.get_mut(idx)
-                        {
-                            *cell = mem.clone();
-                        }
-                    }
-                }
-                if app.marked.contains(&crate::app::object_key(obj))
-                    && let Some(name_cell) = cells.iter_mut().find(|c| *c == obj_name(obj))
-                {
-                    *name_cell = format!("✓ {name_cell}");
-                }
-                // Custom views: subset/reorder cells to chosen columns;
-                // JSONPath columns (`NAME:.metadata.name`) read the object.
-                let full = columns_for(&app.def, app.all_namespaces());
-                let wanted = app.columns();
-                if wanted.len() != full.len() || wanted.iter().any(|c| !full.contains(&c.as_str()))
-                {
-                    let view = app.custom_view().cloned();
-                    cells = wanted
-                        .iter()
-                        .map(|col| {
-                            if let Some(view) = &view
-                                && let Some(i) = view.columns.iter().position(|c| c == col)
-                                && let Some(Some(expr)) = view.column_exprs.get(i)
-                            {
-                                // A views.yaml JSONPath column
-                                // (.data.token) must not reveal
-                                // Secret values in read-only mode.
-                                // Tokenise so bracket notation
-                                // (['data'], ["stringData"]) is
-                                // caught too, while .metadata
-                                // (token "metadata") is not.
-                                if app.readonly
-                                    && expr
-                                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                                        .any(|t| {
-                                            matches!(t, "data" | "stringData" | "binaryData")
-                                                || t.contains("last-applied")
-                                        })
-                                {
-                                    return "<redacted>".to_string();
-                                }
-                                return crate::app::jsonpath_cell(obj, expr);
-                            }
-                            full.iter()
-                                .position(|c| c == col)
-                                .and_then(|idx| cells.get(idx).cloned())
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                }
-                if keep.len() != cells.len() {
-                    cells = keep
-                        .iter()
-                        .map(|&i| cells.get(i).cloned().unwrap_or_default())
-                        .collect();
-                }
-                let health = row_health(&app.def, obj);
-                Row::new(
-                    cells
-                        .into_iter()
-                        .enumerate()
-                        .map(|(col, text)| {
-                            let style = if health == 2
-                                && (text == obj_name(obj) || col == status_col(app))
-                            {
-                                Style::default().fg(Color::Red)
-                            } else if health == 1 && col == status_col(app) {
-                                Style::default().fg(Color::Yellow)
-                            } else {
-                                Style::default()
-                            };
-                            Cell::from(clean_text(&text)).style(style)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect()
+        draw_table_rows(app, &columns, &keep, now)
     };
 
     let widths: Vec<Constraint> = columns
@@ -597,6 +501,104 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_stateful_widget(table, area, &mut state);
     app.table_offset.set(state.offset());
+}
+
+fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> Vec<Row<'static>> {
+    app.visible_indices()
+        .iter()
+        .map(|&i| {
+            let obj = &app.rows[i];
+            let mut cells = row_for(&app.def, obj, app.all_namespaces(), now);
+            if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+                let key = if app.def.gvr.resource == "pods" {
+                    format!("{}/{}", crate::resource::obj_namespace(obj), obj_name(obj))
+                } else {
+                    obj_name(obj).to_string()
+                };
+                if let Some((cpu, mem)) = app.metrics.get(&key) {
+                    let cols = app.columns();
+                    if let Some(idx) = cols.iter().position(|c| c == "CPU")
+                        && let Some(cell) = cells.get_mut(idx)
+                    {
+                        *cell = cpu.clone();
+                    }
+                    if let Some(idx) = cols.iter().position(|c| c == "MEM")
+                        && let Some(cell) = cells.get_mut(idx)
+                    {
+                        *cell = mem.clone();
+                    }
+                }
+            }
+            if app.marked.contains(&crate::app::object_key(obj))
+                && let Some(name_cell) = cells.iter_mut().find(|c| *c == obj_name(obj))
+            {
+                *name_cell = format!("✓ {name_cell}");
+            }
+            // Custom views: subset/reorder cells to chosen columns;
+            // JSONPath columns (`NAME:.metadata.name`) read the object.
+            let full = columns_for(&app.def, app.all_namespaces());
+            let wanted = app.columns();
+            if wanted.len() != full.len() || wanted.iter().any(|c| !full.contains(&c.as_str())) {
+                let view = app.custom_view().cloned();
+                cells = wanted
+                    .iter()
+                    .map(|col| {
+                        if let Some(view) = &view
+                            && let Some(i) = view.columns.iter().position(|c| c == col)
+                            && let Some(Some(expr)) = view.column_exprs.get(i)
+                        {
+                            // A views.yaml JSONPath column
+                            // (.data.token) must not reveal
+                            // Secret values in read-only mode.
+                            // Tokenise so bracket notation
+                            // (['data'], ["stringData"]) is
+                            // caught too, while .metadata
+                            // (token "metadata") is not.
+                            if app.readonly
+                                && expr
+                                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                                    .any(|t| {
+                                        matches!(t, "data" | "stringData" | "binaryData")
+                                            || t.contains("last-applied")
+                                    })
+                            {
+                                return "<redacted>".to_string();
+                            }
+                            return crate::app::jsonpath_cell(obj, expr);
+                        }
+                        full.iter()
+                            .position(|c| c == col)
+                            .and_then(|idx| cells.get(idx).cloned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+            }
+            if keep.len() != cells.len() {
+                cells = keep
+                    .iter()
+                    .map(|&i| cells.get(i).cloned().unwrap_or_default())
+                    .collect();
+            }
+            let health = row_health(&app.def, obj);
+            Row::new(
+                cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(col, text)| {
+                        let style =
+                            if health == 2 && (text == obj_name(obj) || col == status_col(app)) {
+                                Style::default().fg(Color::Red)
+                            } else if health == 1 && col == status_col(app) {
+                                Style::default().fg(Color::Yellow)
+                            } else {
+                                Style::default()
+                            };
+                        Cell::from(clean_text(&text)).style(style)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 fn status_col(app: &App) -> usize {

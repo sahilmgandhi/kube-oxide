@@ -270,6 +270,45 @@ impl App {
             }
             return Action::None;
         }
+        if let Some(action) = self.on_key_text_n(key) {
+            return action;
+        }
+        if let Some(action) = self.on_key_text_m(key) {
+            return action;
+        }
+        if key.code == KeyCode::Char('Y')
+            && let Mode::Text { lines, .. } = &self.mode
+        {
+            let text = lines.join("\n");
+            self.status = "copied to clipboard".into();
+            return Action::Copy(text);
+        }
+        if let Some(action) = self.on_key_text_x(key) {
+            return action;
+        }
+        let Mode::Text { lines, scroll, .. } = &mut self.mode else {
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
+            KeyCode::Down | KeyCode::Char('j') => {
+                if *scroll + 1 < lines.len() {
+                    *scroll += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+            KeyCode::Char('g') => *scroll = 0,
+            KeyCode::Char('G') => *scroll = lines.len().saturating_sub(1),
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn on_key_text_n(&mut self, key: KeyEvent) -> Option<Action> {
         if matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
             if let Mode::Text {
                 lines,
@@ -295,8 +334,12 @@ impl App {
                     *scroll = *idx;
                 }
             }
-            return Action::None;
+            return Some(Action::None);
         }
+        None
+    }
+
+    fn on_key_text_m(&mut self, key: KeyEvent) -> Option<Action> {
         if key.code == KeyCode::Char('m') {
             if let Mode::Text {
                 lines,
@@ -315,15 +358,12 @@ impl App {
                     "managedFields hidden".into()
                 };
             }
-            return Action::None;
+            return Some(Action::None);
         }
-        if key.code == KeyCode::Char('Y')
-            && let Mode::Text { lines, .. } = &self.mode
-        {
-            let text = lines.join("\n");
-            self.status = "copied to clipboard".into();
-            return Action::Copy(text);
-        }
+        None
+    }
+
+    fn on_key_text_x(&mut self, key: KeyEvent) -> Option<Action> {
         if key.code == KeyCode::Char('x') {
             if let Mode::Text {
                 lines,
@@ -334,7 +374,7 @@ impl App {
             {
                 if !*decoded && self.readonly {
                     self.status = "read-only mode: secret decode disabled".into();
-                    return Action::None;
+                    return Some(Action::None);
                 }
                 *decoded = !*decoded;
                 let obj = if *decoded {
@@ -350,28 +390,9 @@ impl App {
                     "secret data encoded".into()
                 };
             }
-            return Action::None;
+            return Some(Action::None);
         }
-        let Mode::Text { lines, scroll, .. } = &mut self.mode else {
-            return Action::None;
-        };
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
-            KeyCode::Down | KeyCode::Char('j') => {
-                if *scroll + 1 < lines.len() {
-                    *scroll += 1;
-                }
-            }
-            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char(' ') => {
-                *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
-            }
-            KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
-            KeyCode::Char('g') => *scroll = 0,
-            KeyCode::Char('G') => *scroll = lines.len().saturating_sub(1),
-            _ => {}
-        }
-        Action::None
+        None
     }
 
     pub(crate) fn on_key_confirm(&mut self, key: KeyEvent) -> Action {
@@ -409,7 +430,7 @@ impl App {
                 if self
                     .synthetic_context
                     .as_ref()
-                    .is_some_and(|c| c.get("workload").is_some())
+                    .is_some_and(|c| crate::types::WorkloadContext::parse(c).workload.is_some())
                 {
                     self.synthetic_context = None;
                 }
@@ -429,7 +450,7 @@ impl App {
                     if self
                         .synthetic_context
                         .as_ref()
-                        .is_some_and(|c| c.get("workload").is_some())
+                        .is_some_and(|c| crate::types::WorkloadContext::parse(c).workload.is_some())
                     {
                         self.synthetic_context = None;
                     }

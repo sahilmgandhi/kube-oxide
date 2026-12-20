@@ -16,19 +16,18 @@ pub(crate) use crate::resource::{
     row_for,
 };
 
+mod clap_front;
 mod cluster;
 mod config;
 mod conform;
 mod debug;
 mod describe;
 mod get;
-mod helm_cmd;
 mod helpers;
-mod krew_cmd;
 mod kustomize;
 mod opts;
 mod tools;
-pub mod typed;
+pub(crate) mod typed;
 mod write;
 
 pub(crate) use cluster::*;
@@ -36,9 +35,7 @@ pub(crate) use config::*;
 pub(crate) use conform::*;
 pub(crate) use debug::*;
 pub(crate) use get::*;
-pub(crate) use helm_cmd::*;
 pub(crate) use helpers::*;
-pub(crate) use krew_cmd::*;
 pub(crate) use kustomize::*;
 pub(crate) use opts::*;
 pub(crate) use tools::*;
@@ -53,609 +50,258 @@ pub(crate) use kustomize::go_template;
 pub(crate) use opts::{GlobalOpts, parse_args_for};
 pub(crate) use write::{flag_value, positionals};
 
-pub(crate) fn print_help() {
-    print_help_for(&[]);
-}
-
-/// Per-command usage (#29): `help <cmd>`, `<cmd> --help`,
-/// `helm help <sub>`, `krew help <sub>` all print the specific
-/// usage offline. Returns false for an unknown topic.
-pub(crate) fn print_help_for(topic: &[String]) -> bool {
-    let usage = match topic {
-        [] => {
-            let prog = std::env::args()
-                .next()
-                .as_deref()
-                .map(|a| {
-                    std::path::Path::new(a)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "kubectl-oxide".into())
-                })
-                .unwrap_or_else(|| "kubectl-oxide".into());
-            println!("{prog} controls the Kubernetes cluster manager (Rust port of kubectl).\n");
-            println!("Commands:");
-            for cmd in KUBECTL_COMMANDS {
-                println!("  {cmd}");
-            }
-            println!("  helm, krew (also the helm-oxide / krew-oxide symlink names)");
-            println!(
-                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
-            );
-            println!("Run `{prog} help <command>` for command usage.");
-            return true;
-        }
-        [cmd] => match cmd.as_str() {
-            "get" => {
-                "get TYPE [NAME...] | get -f FILE|-|DIR|URL|GLOB [-R] | get -k DIR [-o json|yaml|wide|name|jsonpath=...] [-l selector] [-A] [-w] [--sort-by field] [--show-labels] [--no-headers] [--ignore-not-found]"
-            }
-            "describe" => {
-                "describe TYPE [NAME...] | describe -f FILE|-|DIR|URL|GLOB [-R] | describe -k DIR"
-            }
-            "create" => {
-                "create -f FILE | create namespace|configmap|secret|serviceaccount|deployment|job|cronjob|service|token NAME [flags]"
-            }
-            "apply" => {
-                "apply -f FILE|-k DIR [--server-side] [--prune -l selector] [--force-conflicts] [-R] [--dry-run=client|server]"
-            }
-            "delete" => {
-                "delete TYPE NAME... | delete -f FILE|-|DIR|URL|GLOB [-R] | delete -k DIR [--all] [-l selector] [--cascade background|foreground|orphan] [--wait[=false]] [--timeout DURATION] [--force] [--grace-period N] [-o name|json|yaml|jsonpath=...] [--ignore-not-found] [--dry-run=client|server]"
-            }
-            "edit" => "edit TYPE NAME",
-            "patch" => "patch TYPE NAME -p PATCH [--type strategic|merge|json]",
-            "replace" => "replace -f FILE [--force]",
-            "scale" => "scale TYPE NAME --replicas N",
-            "rollout" => {
-                "rollout status|history|restart|pause|resume|undo TYPE NAME [--timeout S] [--to-revision N]"
-            }
-            "set" => "set image|env|resources TYPE NAME [KEY=VALUE...] [--limits L] [--requests R]",
-            "expose" => {
-                "expose TYPE NAME --port P [--target-port P] [--type ClusterIP|NodePort|LoadBalancer] [--name NAME]"
-            }
-            "run" => {
-                "run NAME --image IMAGE [--restart Always|OnFailure|Never] [--port P] [--command] [-- CMD...]"
-            }
-            "autoscale" => "autoscale TYPE NAME --min N --max N [--cpu-percent N]",
-            "wait" => "wait TYPE NAME --for=condition=Ready|delete|jsonpath=... [--timeout S]",
-            "diff" => "diff -f FILE",
-            "label" => "label TYPE NAME KEY=VALUE... [--overwrite]",
-            "annotate" => "annotate TYPE NAME KEY=VALUE... [--overwrite]",
-            "logs" => {
-                "logs POD [-c CONTAINER] [--all-containers] [-f] [-p] [--tail N] [--since S] [--timestamps] [--prefix] [-l selector]"
-            }
-            "exec" => "exec POD [-c CONTAINER] [-i] [-t] -- CMD...",
-            "attach" => "attach POD [-c CONTAINER] [-i] [-t]",
-            "port-forward" => "port-forward TYPE/NAME [LOCAL:]REMOTE... [--address ADDR]",
-            "cp" => "cp SRC DST [-c CONTAINER]  (pod path: [NS/]POD:/path)",
-            "stern" => {
-                "stern QUERY [-c CONTAINER-REGEX] [-l selector] [--tail N] [--since S] [--timestamps] [--include RE] [--exclude RE] [--no-follow]"
-            }
-            "tree" => "tree TYPE NAME",
-            "capacity" => "capacity [--util] [--pods] [-o json]",
-            "ctx" => "ctx [CONTEXT|-] [-d CONTEXT...] [-u] [-c] [NEW=OLD]",
-            "ns" => "ns [NAMESPACE|-] [-u] [-c]",
-            "popeye" => "popeye [-A] [-o json|yaml]",
-            "conform" | "validate" => {
-                "conform FILE... [-f FILE] [-o json] [-summary] [-ignore-missing-schemas] [--kubernetes-version V] [--live]"
-            }
-            "kubecm" => "kubecm merge FILE... [-f FILE] [-o OUTPUT]",
-            "alpha" => "alpha events|debug ...",
-            "debug" => "debug POD|node/NODE [--image IMAGE] [-c CONTAINER] [-i] [-t] [-- CMD...]",
-            "proxy" => "proxy [--port P] [--address ADDR]",
-            "top" => "top pods|nodes [-A]",
-            "events" => "events [-A] [-w]",
-            "explain" => "explain TYPE[.FIELD...] [--recursive]",
-            "api-resources" => {
-                "api-resources [-o wide|name|json|yaml] [--api-group GROUP] [--namespaced[=true|false]] [--verbs list,get] [--categories all] [--sort-by=name|kind] [--cached=false] [--no-headers]"
-            }
-            "api-versions" => "api-versions",
-            "cluster-info" => "cluster-info",
-            "version" => "version [--client]",
-            "auth" => "auth can-i VERB RESOURCE | auth can-i --list | auth whoami",
-            "cordon" => "cordon NODE...",
-            "uncordon" => "uncordon NODE...",
-            "drain" => {
-                "drain NODE [--ignore-daemonsets] [--delete-emptydir-data] [--force] [--timeout S]"
-            }
-            "taint" => "taint NODE KEY=VALUE:EFFECT... [--overwrite]",
-            "certificate" => "certificate approve|deny CSR...",
-            "config" => {
-                "config view [--minify] [--flatten] [--raw] | current-context | get-contexts | use-context NAME | set-context NAME [--current] | delete-context NAME | rename-context OLD NEW | set-cluster NAME --server URL | set-credentials NAME | unset PATH"
-            }
-            "completion" => "completion bash|zsh|fish",
-            "kustomize" => "kustomize DIR",
-            "helm" => {
-                return {
-                    println!("helm-oxide: the Kubernetes package manager (Rust port of Helm).\n");
-                    println!("Commands:");
-                    for c in [
-                        "template",
-                        "lint",
-                        "show",
-                        "install",
-                        "upgrade",
-                        "uninstall",
-                        "list",
-                        "history",
-                        "status",
-                        "get",
-                        "rollback",
-                        "repo",
-                        "search",
-                        "package",
-                        "pull",
-                        "create",
-                        "env",
-                        "dependency",
-                        "test",
-                        "registry",
-                        "plugin",
-                        "verify",
-                        "version",
-                        "completion",
-                    ] {
-                        println!("  {c}");
-                    }
-                    let plugins = list_plugins(&helm_plugins_dir());
-                    if !plugins.is_empty() {
-                        println!("\nPlugins:");
-                        for (meta, _) in &plugins {
-                            println!(
-                                "  {}{}",
-                                meta.name,
-                                if meta.description.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" - {}", crate::ui::clean_text(&meta.description))
-                                }
-                            );
-                        }
-                    }
-                    println!("\nRun `helm-oxide help <command>` for command usage.");
-                    true
-                };
-            }
-            "krew" => {
-                return {
-                    println!("krew-oxide: kubectl plugin manager (Rust port of Krew).\n");
-                    println!("Commands:");
-                    for c in [
-                        "index",
-                        "update",
-                        "search",
-                        "info",
-                        "list",
-                        "install",
-                        "uninstall",
-                        "upgrade",
-                        "version",
-                    ] {
-                        println!("  {c}");
-                    }
-                    println!("\nRun `krew-oxide help <command>` for command usage.");
-                    true
-                };
-            }
-            "plugin" => "plugin list",
-            _ => return false,
-        },
-        [cmd, sub] if cmd == "helm" => match sub.as_str() {
-            "template" => {
-                "helm template [RELEASE] CHART [--generate-name] [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
-            }
-            "lint" => "helm lint CHART [-f VALUES] [--set K=V]",
-            "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
-            "install" => {
-                "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--atomic] [--timeout S] [--dry-run]"
-            }
-            "upgrade" => {
-                "helm upgrade RELEASE CHART [--install] [--reuse-values] [-f VALUES] [--set K=V] [--wait] [--atomic] [--timeout S] [--dry-run]"
-            }
-            "uninstall" => "helm uninstall RELEASE [-n NS] [--keep-history] [--dry-run]",
-            "list" | "ls" => "helm list [-n NS] [-A] [-o json|yaml]",
-            "history" => "helm history RELEASE [-n NS]",
-            "status" => "helm status RELEASE [-n NS]",
-            "get" => "helm get manifest|values|notes|hooks|metadata|all RELEASE [--all]",
-            "rollback" => "helm rollback RELEASE [REVISION]",
-            "repo" => "helm repo add NAME URL [--force-update] | list | update | remove NAME",
-            "search" => "helm search repo KEYWORD [-o json|yaml]",
-            "package" => "helm package CHART [-d DIR]",
-            "pull" => "helm pull CHART [--version V] [-d DIR] [--untar] [--plain-http]",
-            "create" => "helm create NAME",
-            "env" => "helm env",
-            "dependency" | "dependencies" => "helm dependency list|update|build CHART",
-            "test" => "helm test RELEASE [-n NS]",
-            "registry" => "helm registry login|logout HOST [-u USER] [-p PASSWORD] [--plain-http]",
-            "plugin" => "helm plugin list | install SOURCE | uninstall NAME... | update [NAME...]",
-            "verify" => "helm verify CHART.tgz [--keyring FILE]",
-            "version" => "helm version",
-            "completion" => "helm completion bash|zsh|fish",
-            "help" => "helm help [subcommand]",
-            _ => return false,
-        },
-        [cmd, sub, nested] if cmd == "helm" => match (sub.as_str(), nested.as_str()) {
-            ("registry", "login") => {
-                "helm registry login HOST [-u USER] [-p PASSWORD] [--plain-http] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
-            }
-            ("registry", "logout") => "helm registry logout HOST",
-            ("plugin", "list") => "helm plugin list",
-            ("plugin", "install") => "helm plugin install SOURCE",
-            ("plugin", "uninstall") => "helm plugin uninstall NAME...",
-            ("plugin", "update") => "helm plugin update [NAME...]",
-            ("repo", "add") => "helm repo add NAME URL [--force-update] [--plain-http]",
-            ("repo", "list") => "helm repo list",
-            ("repo", "update") => "helm repo update [REPO...]",
-            ("repo", "remove") => "helm repo remove NAME...",
-            ("dependency", "list") => "helm dependency list [CHART]",
-            ("dependency", "update") => "helm dependency update [CHART]",
-            ("dependency", "build") => "helm dependency build [CHART]",
-            ("search", "repo") => "helm search repo [KEYWORD] [-o json|yaml]",
-            ("search", "hub") => "helm search hub [KEYWORD] [-o json|yaml]",
-            _ => return false,
-        },
-        [cmd, sub] if cmd == "krew" => match sub.as_str() {
-            "index" => "krew index list | add NAME URL | remove NAME",
-            "update" => "krew update",
-            "search" => "krew search [KEYWORD]",
-            "info" => "krew info PLUGIN",
-            "list" => "krew list",
-            "install" => "krew install PLUGIN",
-            "uninstall" => "krew uninstall PLUGIN",
-            "upgrade" => "krew upgrade [PLUGIN...]",
-            "version" => "krew version",
-            "help" => "krew help [subcommand]",
-            _ => return false,
-        },
-        _ => return false,
-    };
-    println!("Usage: {usage}");
-    println!("\nGlobal flags may appear before or after the command. Unknown flags are errors.");
-    true
-}
-
+/// kubectl-oxide CLI entry point. Shared pre-dispatch
+/// (help/version/leading globals/flag parsing) lives in
+/// `crate::cli_shared`; helm/krew subcommands delegate to
+/// their own dispatch (#33).
 pub async fn run(args: Vec<String>) -> i32 {
-    // Before anything can open a TLS connection; in a `fips` build
-    // this installs the aws-lc-rs provider and asserts FIPS mode.
-    // Covers kubectl/helm/krew (all route through here).
-    if let Err(e) = crate::cli_shared::install_runtime() {
-        eprintln!("error: {e}");
-        return 1;
-    }
-    let mut args = args;
-    if args.first().map(|s| s.as_str()) == Some("alpha") {
-        // `alpha --help`, `alpha help`, `alpha events --help`
-        // print usage and exit 0, like every other command.
-        let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
-        let help_topic: Option<Vec<String>> = match rest.as_slice() {
-            ["--help" | "-h" | "help"] => Some(vec!["alpha".into()]),
-            ["events" | "debug", "--help" | "-h"] => Some(vec![rest[0].into()]),
-            ["help", topic @ ("events" | "debug")] => Some(vec![topic.to_string()]),
-            _ => None,
-        };
-        if let Some(topic) = help_topic {
-            return if print_help_for(&topic) { 0 } else { 2 };
-        }
-        args.remove(0);
-        match args.first().map(|s| s.as_str()) {
-            Some("events") | Some("debug") => {}
-            _ => {
-                eprintln!("error: unknown alpha subcommand (events|debug)");
-                return 2;
-            }
-        }
-    }
-    // --help/-h anywhere before `--` prints per-command usage and
-    // exits 0 without contacting the API server (#29).
-    {
-        let help_flag = args
-            .iter()
-            .take_while(|a| a.as_str() != "--")
-            .any(|a| matches!(a.as_str(), "--help" | "-h" | "--help=true"));
-        if args.is_empty() {
-            print_help();
-            return 0;
-        }
-        if args[0] == "help" {
-            return if print_help_for(&args[1..]) {
-                0
-            } else {
-                eprintln!("error: unknown help topic \"{}\"", args[1..].join(" "));
-                2
-            };
-        }
-        if matches!(args[0].as_str(), "helm" | "krew")
-            && args.get(1).map(|s| s.as_str()) == Some("help")
-        {
-            let mut topic = vec![args[0].clone()];
-            topic.extend_from_slice(&args[2..]);
-            return if print_help_for(&topic) || (topic.len() == 3 && print_help_for(&topic[..2])) {
-                0
-            } else {
-                eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
-                2
-            };
-        }
-        if help_flag && (args[0].starts_with('-') || KNOWN_COMMANDS.contains(&args[0].as_str())) {
-            let mut topic: Vec<String> = Vec::new();
-            for arg in &args {
-                if arg.starts_with('-') {
-                    break;
-                }
-                topic.push(arg.clone());
-                // helm registry login / plugin list: 3 levels.
-                let max = if matches!(topic[0].as_str(), "helm" | "krew") {
-                    3
-                } else {
-                    1
-                };
-                if topic.len() == max {
-                    break;
-                }
-            }
-            return if print_help_for(&topic) || (topic.len() == 3 && print_help_for(&topic[..2])) {
-                0
-            } else {
-                eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
-                2
-            };
-        }
-        if matches!(args[0].as_str(), "helm" | "krew")
-            && args.len() == 2
-            && matches!(args[1].as_str(), "--version" | "-v")
-        {
-            args[1] = "version".into();
-        }
-        if matches!(args[0].as_str(), "--version" | "-v") && args.len() == 1 {
-            println!("kubectl-oxide {}", env!("CARGO_PKG_VERSION"));
-            return 0;
-        }
-    }
-    // Global flags may precede the subcommand (kubectl --context x
-    // get, helm-oxide --kube-context x list). Reorder them after it
-    // so one parser handles both positions.
-    {
-        const VALUE_GLOBALS: &[&str] = &[
-            "-n",
-            "--namespace",
-            "-o",
-            "--output",
-            "-l",
-            "--selector",
-            "--field-selector",
-            "--sort-by",
-            "--context",
-            "--kube-context",
-            "--kubeconfig",
-            "--cluster",
-            "--user",
-            "--as",
-            "--as-group",
-            "--token",
-            "--server",
-            "-s",
-            "--color",
-            "--dry-run",
-            "-f",
-            "--filename",
-        ];
-        let prefix = if matches!(args[0].as_str(), "helm" | "krew") {
-            1
-        } else {
-            0
-        };
-        let mut leading: Vec<String> = Vec::new();
-        let mut idx = prefix;
-        while idx < args.len() && args[idx].starts_with('-') && args[idx] != "-" {
-            let flag = args[idx].split('=').next().unwrap_or("").to_string();
-            leading.push(args[idx].clone());
-            idx += 1;
-            if VALUE_GLOBALS.contains(&flag.as_str()) && !leading.last().unwrap().contains('=') {
-                let needs_value = flag != "--color" && flag != "--dry-run";
-                match args.get(idx) {
-                    Some(value)
-                        if !(flag == "--color"
-                            && !matches!(value.as_str(), "always" | "never" | "auto"))
-                            && !(flag == "--dry-run"
-                                && !matches!(
-                                    value.as_str(),
-                                    "client" | "server" | "none" | "true" | "false"
-                                )) =>
-                    {
-                        if needs_value
-                            && value.starts_with('-')
-                            && value.len() > 1
-                            && !value[1..].starts_with(|c: char| c.is_ascii_digit())
-                        {
-                            eprintln!("error: flag {flag} needs a value");
-                            return 2;
-                        }
-                        leading.push(value.clone());
-                        idx += 1;
-                    }
-                    _ if needs_value => {
-                        eprintln!("error: flag {flag} needs a value");
-                        return 2;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Helm plugin dispatch: leading globals belong to helm
-        // (e.g. `helm -n prod <plugin>` sets HELM_NAMESPACE) and
-        // must not be reordered after the plugin name, where
-        // they would become plugin args.
-        let helm_plugin = args[0] == "helm"
-            && args
-                .get(idx)
-                .is_some_and(|sub| !HELM_BUILTIN_SUBCOMMANDS.contains(&sub.as_str()));
-        if !leading.is_empty() && (!helm_plugin || idx >= args.len()) {
-            if idx >= args.len() {
-                eprintln!(
-                    "error: missing command (flags given: {})",
-                    leading.join(" ")
-                );
-                return 2;
-            }
-            let mut reordered: Vec<String> = args[..prefix].to_vec();
-            reordered.push(args[idx].clone());
-            reordered.extend(leading);
-            reordered.extend_from_slice(&args[idx + 1..]);
-            args = reordered;
-        }
-    }
-    let Some(command) = args.first().cloned() else {
-        print_help();
-        return 0;
+    let prepared = match crate::cli_shared::prepare(crate::cli_shared::CliTool::Kubectl, args) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
     };
-    let opts = match parse_args_for(&command, &args[1..]) {
-        Ok(opts) => {
-            set_color_enabled(opts.color);
-            opts
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
+    let crate::cli_shared::Prepared {
+        command,
+        args,
+        opts,
+    } = prepared;
     // Dispatch through the typed command struct (#84): the variant
     // is the command, populated by parse_args_for after strict
     // flag validation. Unknown = kubectl plugin forwarding.
-    let result = match &opts.typed {
-        typed::TypedCommand::Get(_) => cmd_get(&opts).await,
-        typed::TypedCommand::Describe(_) => cmd_describe(&opts).await,
-        typed::TypedCommand::ApiResources(_) => cmd_api_resources(&opts).await,
-        typed::TypedCommand::ApiVersions(_) => cmd_api_versions(&opts).await,
-        typed::TypedCommand::Version(_) => cmd_version(&opts).await,
-        typed::TypedCommand::ClusterInfo(_) => cmd_cluster_info(&opts).await,
-        typed::TypedCommand::Events(_) => cmd_events(&opts).await,
-        typed::TypedCommand::Top(_) => cmd_top(&opts).await,
-        typed::TypedCommand::Auth(_) => cmd_auth(&opts).await,
-        typed::TypedCommand::Explain(_) => cmd_explain(&opts).await,
-        typed::TypedCommand::Cordon(_) => cmd_cordon(&opts, true).await,
-        typed::TypedCommand::Uncordon(_) => cmd_cordon(&opts, false).await,
-        typed::TypedCommand::Completion(_) => cmd_completion(&opts),
-        typed::TypedCommand::Kustomize(_) => cmd_kustomize(&opts).await,
-        typed::TypedCommand::Config(_) => cmd_config(&opts).await,
-        typed::TypedCommand::Certificate(_) => cmd_certificate(&opts).await,
-        typed::TypedCommand::Taint(_) => cmd_taint(&opts).await,
-        typed::TypedCommand::Drain(_) => cmd_drain(&opts).await,
-        typed::TypedCommand::Proxy(_) => cmd_proxy(&opts).await,
-        typed::TypedCommand::Debug(_) => cmd_debug(&opts).await,
-        typed::TypedCommand::Cp(_) => cmd_cp(&opts).await,
-        typed::TypedCommand::PortForward(_) => cmd_port_forward(&opts).await,
-        typed::TypedCommand::Attach(_) => cmd_attach(&opts).await,
-        typed::TypedCommand::Exec(_) => cmd_exec(&opts).await,
-        typed::TypedCommand::Logs(_) => cmd_logs(&opts).await,
-        typed::TypedCommand::Label(_) => cmd_label_annotate(&opts, false).await,
-        typed::TypedCommand::Annotate(_) => cmd_label_annotate(&opts, true).await,
-        typed::TypedCommand::Edit(_) => cmd_edit(&opts).await,
-        typed::TypedCommand::Diff(_) => cmd_diff(&opts).await,
-        typed::TypedCommand::Wait(_) => cmd_wait(&opts).await,
-        typed::TypedCommand::Autoscale(_) => cmd_autoscale(&opts).await,
-        typed::TypedCommand::Run(_) => cmd_run(&opts).await,
-        typed::TypedCommand::Expose(_) => cmd_expose(&opts).await,
-        typed::TypedCommand::Set(_) => cmd_set(&opts).await,
-        typed::TypedCommand::Rollout(_) => cmd_rollout(&opts).await,
-        typed::TypedCommand::Scale(_) => cmd_scale(&opts).await,
-        typed::TypedCommand::Patch(_) => cmd_patch(&opts).await,
-        typed::TypedCommand::Delete(_) => cmd_delete(&opts).await,
-        typed::TypedCommand::Replace(_) => cmd_replace(&opts).await,
-        typed::TypedCommand::Apply(_) => cmd_apply(&opts).await,
-        typed::TypedCommand::Create(_) => cmd_create(&opts).await,
-        typed::TypedCommand::Stern(_) => cmd_stern(&opts).await,
-        typed::TypedCommand::Tree(_) => cmd_tree(&opts).await,
-        typed::TypedCommand::Capacity(_) => cmd_capacity(&opts).await,
-        typed::TypedCommand::Ctx(_) => cmd_ctx_ns(&opts, false).await,
-        typed::TypedCommand::Ns(_) => cmd_ctx_ns(&opts, true).await,
-        typed::TypedCommand::Popeye(_) => cmd_popeye(&opts).await,
-        typed::TypedCommand::Conform(_) => cmd_conform(&opts).await,
-        typed::TypedCommand::Kubecm(_) => cmd_kubecm(&opts).await,
-        typed::TypedCommand::Helm(_) => cmd_helm(&opts).await,
-        typed::TypedCommand::Krew(_) => cmd_krew(&opts).await,
-        typed::TypedCommand::Plugin(_) => {
-            // kubectl plugin list: kubectl-* executables on PATH.
-            let mut seen = std::collections::BTreeSet::new();
-            if let Some(path) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path) {
-                    if let Ok(entries) = std::fs::read_dir(&dir) {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            if name.starts_with("kubectl-") && seen.insert(name.clone()) {
-                                println!(
-                                    "{}/{}",
-                                    crate::ui::clean_text(&dir.display().to_string()),
-                                    crate::ui::clean_text(&name)
-                                );
+    let result = match run_dispatch_a(&opts, &command, &args)
+        .await
+        .or(run_dispatch_b(&opts, &command, &args).await)
+        .or(run_dispatch_c(&opts, &command, &args).await)
+    {
+        Some(Ok(result)) => result,
+        Some(Err(code)) => return code,
+        None => unreachable!("run_dispatch dispatch"),
+    };
+    crate::cli_shared::finish(result)
+}
+
+async fn run_dispatch_a(
+    opts: &GlobalOpts,
+    _command: &str,
+    _args: &[String],
+) -> Option<Result<Result<()>, i32>> {
+    if !run_dispatch_a_matches(opts) {
+        return None;
+    }
+    let result: Result<Result<()>, i32> = async {
+        Ok(match &opts.typed {
+            typed::TypedCommand::Get(_) => cmd_get(opts).await,
+            typed::TypedCommand::Describe(_) => cmd_describe(opts).await,
+            typed::TypedCommand::ApiResources(_) => cmd_api_resources(opts).await,
+            typed::TypedCommand::ApiVersions(_) => cmd_api_versions(opts).await,
+            typed::TypedCommand::Version(_) => cmd_version(opts).await,
+            typed::TypedCommand::ClusterInfo(_) => cmd_cluster_info(opts).await,
+            typed::TypedCommand::Events(_) => cmd_events(opts).await,
+            typed::TypedCommand::Top(_) => cmd_top(opts).await,
+            typed::TypedCommand::Auth(_) => cmd_auth(opts).await,
+            typed::TypedCommand::Explain(_) => cmd_explain(opts).await,
+            typed::TypedCommand::Cordon(_) => cmd_cordon(opts, true).await,
+            typed::TypedCommand::Uncordon(_) => cmd_cordon(opts, false).await,
+            typed::TypedCommand::Completion(_) => cmd_completion(opts),
+            typed::TypedCommand::Kustomize(_) => cmd_kustomize(opts).await,
+            typed::TypedCommand::Config(_) => cmd_config(opts).await,
+            typed::TypedCommand::Certificate(_) => cmd_certificate(opts).await,
+            typed::TypedCommand::Taint(_) => cmd_taint(opts).await,
+            typed::TypedCommand::Drain(_) => cmd_drain(opts).await,
+            typed::TypedCommand::Proxy(_) => cmd_proxy(opts).await,
+            typed::TypedCommand::Debug(_) => cmd_debug(opts).await,
+            typed::TypedCommand::Cp(_) => cmd_cp(opts).await,
+            typed::TypedCommand::PortForward(_) => cmd_port_forward(opts).await,
+            typed::TypedCommand::Attach(_) => cmd_attach(opts).await,
+            typed::TypedCommand::Exec(_) => cmd_exec(opts).await,
+            typed::TypedCommand::Logs(_) => cmd_logs(opts).await,
+            typed::TypedCommand::Label(_) => cmd_label_annotate(opts, false).await,
+            typed::TypedCommand::Annotate(_) => cmd_label_annotate(opts, true).await,
+            typed::TypedCommand::Edit(_) => cmd_edit(opts).await,
+            typed::TypedCommand::Diff(_) => cmd_diff(opts).await,
+            typed::TypedCommand::Wait(_) => cmd_wait(opts).await,
+            typed::TypedCommand::Autoscale(_) => cmd_autoscale(opts).await,
+            typed::TypedCommand::Run(_) => cmd_run(opts).await,
+            typed::TypedCommand::Expose(_) => cmd_expose(opts).await,
+            typed::TypedCommand::Set(_) => cmd_set(opts).await,
+            typed::TypedCommand::Rollout(_) => cmd_rollout(opts).await,
+            typed::TypedCommand::Scale(_) => cmd_scale(opts).await,
+            typed::TypedCommand::Patch(_) => cmd_patch(opts).await,
+            typed::TypedCommand::Delete(_) => cmd_delete(opts).await,
+            typed::TypedCommand::Replace(_) => cmd_replace(opts).await,
+            typed::TypedCommand::Apply(_) => cmd_apply(opts).await,
+            typed::TypedCommand::Create(_) => cmd_create(opts).await,
+            typed::TypedCommand::Stern(_) => cmd_stern(opts).await,
+            typed::TypedCommand::Tree(_) => cmd_tree(opts).await,
+            typed::TypedCommand::Capacity(_) => cmd_capacity(opts).await,
+            typed::TypedCommand::Ctx(_) => cmd_ctx_ns(opts, false).await,
+            typed::TypedCommand::Ns(_) => cmd_ctx_ns(opts, true).await,
+            typed::TypedCommand::Popeye(_) => cmd_popeye(opts).await,
+            typed::TypedCommand::Conform(_) => cmd_conform(opts).await,
+            typed::TypedCommand::Kubecm(_) => cmd_kubecm(opts).await,
+            // Helm/krew dispatch lives in their own modules (#33);
+            // delegate with the opts prepared by cli_shared.
+            typed::TypedCommand::Helm(_) => return Err(crate::helm::run_prepared(opts).await),
+            typed::TypedCommand::Krew(_) => return Err(crate::krew::run_prepared(opts).await),
+            _ => unreachable!(),
+        })
+    }
+    .await;
+    Some(result)
+}
+
+fn run_dispatch_a_matches(opts: &GlobalOpts) -> bool {
+    matches!(
+        &opts.typed,
+        typed::TypedCommand::Get(_)
+            | typed::TypedCommand::Describe(_)
+            | typed::TypedCommand::ApiResources(_)
+            | typed::TypedCommand::ApiVersions(_)
+            | typed::TypedCommand::Version(_)
+            | typed::TypedCommand::ClusterInfo(_)
+            | typed::TypedCommand::Events(_)
+            | typed::TypedCommand::Top(_)
+            | typed::TypedCommand::Auth(_)
+            | typed::TypedCommand::Explain(_)
+            | typed::TypedCommand::Cordon(_)
+            | typed::TypedCommand::Uncordon(_)
+            | typed::TypedCommand::Completion(_)
+            | typed::TypedCommand::Kustomize(_)
+            | typed::TypedCommand::Config(_)
+            | typed::TypedCommand::Certificate(_)
+            | typed::TypedCommand::Taint(_)
+            | typed::TypedCommand::Drain(_)
+            | typed::TypedCommand::Proxy(_)
+            | typed::TypedCommand::Debug(_)
+            | typed::TypedCommand::Cp(_)
+            | typed::TypedCommand::PortForward(_)
+            | typed::TypedCommand::Attach(_)
+            | typed::TypedCommand::Exec(_)
+            | typed::TypedCommand::Logs(_)
+            | typed::TypedCommand::Label(_)
+            | typed::TypedCommand::Annotate(_)
+            | typed::TypedCommand::Edit(_)
+            | typed::TypedCommand::Diff(_)
+            | typed::TypedCommand::Wait(_)
+            | typed::TypedCommand::Autoscale(_)
+            | typed::TypedCommand::Run(_)
+            | typed::TypedCommand::Expose(_)
+            | typed::TypedCommand::Set(_)
+            | typed::TypedCommand::Rollout(_)
+            | typed::TypedCommand::Scale(_)
+            | typed::TypedCommand::Patch(_)
+            | typed::TypedCommand::Delete(_)
+            | typed::TypedCommand::Replace(_)
+            | typed::TypedCommand::Apply(_)
+            | typed::TypedCommand::Create(_)
+            | typed::TypedCommand::Stern(_)
+            | typed::TypedCommand::Tree(_)
+            | typed::TypedCommand::Capacity(_)
+            | typed::TypedCommand::Ctx(_)
+            | typed::TypedCommand::Ns(_)
+            | typed::TypedCommand::Popeye(_)
+            | typed::TypedCommand::Conform(_)
+            | typed::TypedCommand::Kubecm(_)
+            | typed::TypedCommand::Helm(_)
+            | typed::TypedCommand::Krew(_)
+    )
+}
+
+async fn run_dispatch_b(
+    opts: &GlobalOpts,
+    _command: &str,
+    _args: &[String],
+) -> Option<Result<Result<()>, i32>> {
+    if !matches!(&opts.typed, typed::TypedCommand::Plugin(_)) {
+        return None;
+    }
+    let result: Result<Result<()>, i32> = async {
+        Ok(match &opts.typed {
+            typed::TypedCommand::Plugin(_) => {
+                // kubectl plugin list: kubectl-* executables on PATH.
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some(path) = std::env::var_os("PATH") {
+                    for dir in std::env::split_paths(&path) {
+                        if let Ok(entries) = std::fs::read_dir(&dir) {
+                            for entry in entries.flatten() {
+                                let name = entry.file_name().to_string_lossy().to_string();
+                                if name.starts_with("kubectl-") && seen.insert(name.clone()) {
+                                    println!(
+                                        "{}/{}",
+                                        crate::ui::clean_text(&dir.display().to_string()),
+                                        crate::ui::clean_text(&name)
+                                    );
+                                }
                             }
                         }
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
-        typed::TypedCommand::Unknown => {
-            let other = command.as_str();
-            if other.contains('/') || other.starts_with('-') || other.contains("..") {
-                Err(anyhow::anyhow!("error: unknown command \"{other}\""))
-            } else {
-                // Spec: hyphens -> underscores; multi-word joins with '-'.
-                let mut candidates = vec![(format!("kubectl-{}", other.replace('-', "_")), 1usize)];
-                // args[1] becomes part of the executable name: a
-                // slash/dot there would turn PATH lookup into
-                // executing an arbitrary relative path.
-                if args.len() > 1
-                    && !args[1].starts_with('-')
-                    && args[1]
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
-                    candidates.push((format!("kubectl-{other}-{}", args[1]), 2));
-                    candidates.push((
-                        format!(
-                            "kubectl-{}_{}",
-                            other.replace('-', "_"),
-                            args[1].replace('-', "_")
-                        ),
-                        2,
-                    ));
-                }
-                let mut result = None;
-                for (plugin, consumed) in candidates {
-                    match std::process::Command::new(&plugin)
-                        .args(&args[consumed..])
-                        .env_remove("KUBE_OXIDE_TOKEN")
-                        .status()
-                    {
-                        Ok(status) => return status.code().unwrap_or(1),
-                        Err(e) => result = Some(e),
-                    }
-                }
-                let _ = result;
-                Err(anyhow::anyhow!("error: unknown command \"{other}\""))
-            }
-        }
-    };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            if let Some(code) = crate::util::exit_code_of(&e) {
-                return code;
-            }
-            let message = e.to_string();
-            eprintln!("{}", crate::ui::clean_lines(&format_api_error(&message)));
-            if message.starts_with("error: unknown")
-                || message.starts_with("error: flag")
-                || message.contains("needs a value")
-            {
-                2
-            } else {
-                1
-            }
-        }
+            _ => unreachable!(),
+        })
     }
+    .await;
+    Some(result)
 }
 
-pub(crate) use crate::util::format_api_error;
+async fn run_dispatch_c(
+    opts: &GlobalOpts,
+    command: &str,
+    args: &[String],
+) -> Option<Result<Result<()>, i32>> {
+    if !matches!(&opts.typed, typed::TypedCommand::Unknown) {
+        return None;
+    }
+    let result: Result<Result<()>, i32> = async {
+        Ok(match &opts.typed {
+            typed::TypedCommand::Unknown => {
+                let other = command;
+                if other.contains('/') || other.starts_with('-') || other.contains("..") {
+                    Err(anyhow::anyhow!("error: unknown command \"{other}\""))
+                } else {
+                    // Spec: hyphens -> underscores; multi-word joins with '-'.
+                    let mut candidates =
+                        vec![(format!("kubectl-{}", other.replace('-', "_")), 1usize)];
+                    // args[1] becomes part of the executable name: a
+                    // slash/dot there would turn PATH lookup into
+                    // executing an arbitrary relative path.
+                    if args.len() > 1
+                        && !args[1].starts_with('-')
+                        && args[1]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        candidates.push((format!("kubectl-{other}-{}", args[1]), 2));
+                        candidates.push((
+                            format!(
+                                "kubectl-{}_{}",
+                                other.replace('-', "_"),
+                                args[1].replace('-', "_")
+                            ),
+                            2,
+                        ));
+                    }
+                    let mut result = None;
+                    for (plugin, consumed) in candidates {
+                        match std::process::Command::new(&plugin)
+                            .args(&args[consumed..])
+                            .env_remove("KUBE_OXIDE_TOKEN")
+                            .status()
+                        {
+                            Ok(status) => return Err(status.code().unwrap_or(1)),
+                            Err(e) => result = Some(e),
+                        }
+                    }
+                    let _ = result;
+                    Err(anyhow::anyhow!("error: unknown command \"{other}\""))
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+    .await;
+    Some(result)
+}
 
 #[cfg(test)]
 mod tests {
@@ -704,7 +350,7 @@ mod tests {
             notes: Some("hello notes".into()),
             ..Default::default()
         };
-        let secret = helm_release_secret(&release, 1_700_000_000).unwrap();
+        let secret = crate::helm::cli::helm_release_secret(&release, 1_700_000_000).unwrap();
         let labels = &secret["metadata"]["labels"];
         assert_eq!(labels["modifiedAt"], "1700000000");
         assert_eq!(labels["owner"], "helm");
@@ -774,25 +420,25 @@ mod tests {
         assert_eq!(opts.typed.timeout(), Some("60s"));
         // Mixed regular + hook file splits per document.
         let rendered = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: regular\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: hook\n  annotations:\n    helm.sh/hook: pre-install\n";
-        let docs = split_manifest_docs(rendered);
+        let docs = crate::helm::cli::split_manifest_docs(rendered);
         assert_eq!(docs.len(), 2, "{docs:?}");
         assert!(docs[0].contains("regular") && !docs[0].contains("helm.sh/hook"));
         assert!(docs[1].contains("pre-install"));
         // Job with failed pods but no Failed condition is not failed
         // yet (backoffLimit retries may still succeed).
         assert_eq!(
-            job_hook_outcome(&json!({"status": {"failed": 1, "active": 0}})),
+            crate::helm::cli::job_hook_outcome(&json!({"status": {"failed": 1, "active": 0}})),
             None
         );
         assert_eq!(
-            job_hook_outcome(&json!({"status": {
+            crate::helm::cli::job_hook_outcome(&json!({"status": {
                 "failed": 3,
                 "conditions": [{"type": "Failed", "status": "True"}]
             }})),
             Some(false)
         );
         assert_eq!(
-            job_hook_outcome(&json!({"status": {"succeeded": 1}})),
+            crate::helm::cli::job_hook_outcome(&json!({"status": {"succeeded": 1}})),
             Some(true)
         );
         // Install hooks run for install, not upgrade (upgrade
@@ -800,8 +446,8 @@ mod tests {
         let hook = json!({"kind": "Job", "metadata": {
             "name": "h", "annotations": {"helm.sh/hook": "pre-install,post-install"}
         }});
-        assert!(hook_runs_for(&hook, "install"));
-        assert!(!hook_runs_for(&hook, "upgrade"));
+        assert!(crate::helm::cli::hook_runs_for(&hook, "install"));
+        assert!(!crate::helm::cli::hook_runs_for(&hook, "upgrade"));
     }
 
     #[test]
@@ -999,12 +645,21 @@ mod tests {
 
     #[test]
     fn help_topics() {
-        assert!(print_help_for(&[]));
-        assert!(print_help_for(&["get".into()]));
-        assert!(print_help_for(&["helm".into(), "template".into()]));
-        assert!(print_help_for(&["krew".into(), "search".into()]));
-        assert!(!print_help_for(&["bogus".into()]));
-        assert!(!print_help_for(&["helm".into(), "bogus".into()]));
+        assert!(crate::cli_shared::print_help_for(&[]));
+        assert!(crate::cli_shared::print_help_for(&["get".into()]));
+        assert!(crate::cli_shared::print_help_for(&[
+            "helm".into(),
+            "template".into()
+        ]));
+        assert!(crate::cli_shared::print_help_for(&[
+            "krew".into(),
+            "search".into()
+        ]));
+        assert!(!crate::cli_shared::print_help_for(&["bogus".into()]));
+        assert!(!crate::cli_shared::print_help_for(&[
+            "helm".into(),
+            "bogus".into()
+        ]));
     }
 
     #[test]
@@ -1208,7 +863,7 @@ mod tests {
             vec!["valid.yaml"]
         );
         assert_eq!(
-            format_api_error(
+            crate::util::format_api_error(
                 r#"ApiError: Status { status: "Failure", message: "pods \"x\" not found", reason: "NotFound", code: 404 }"#
             ),
             "Error from server (NotFound): pods \"x\" not found"

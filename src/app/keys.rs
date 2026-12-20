@@ -16,123 +16,12 @@ impl App {
             self.status = "noExitOnCtrlC: use :quit to exit".into();
             return Action::None;
         }
-        // Keybinding overrides: pressed key -> canonical key.
-        // Not inside text inputs, where a remapped letter must
-        // still be typeable, and never for an empty binding
-        // (which would match every non-char key: arrows, Enter).
-        let pressed = key_name(key);
-        let in_input = matches!(
-            self.mode,
-            Mode::Command { .. }
-                | Mode::Filter { .. }
-                | Mode::Scale { .. }
-                | Mode::PortForward { .. }
-                | Mode::Prompt { .. }
-                | Mode::Text {
-                    searching: true,
-                    ..
-                }
-                | Mode::Logs {
-                    searching: true,
-                    ..
-                }
-        );
-        let key = if in_input || pressed.is_empty() {
-            key
-        } else {
-            match self
-                .keybindings
-                .iter()
-                .find(|(from, _)| !from.is_empty() && key_binding_matches(from, &pressed))
-            {
-                Some((_, to)) => parse_key_name(to).unwrap_or(key),
-                None => key,
-            }
-        };
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return Action::Quit;
+        let key = self.on_key_remap(key);
+        if let Some(action) = self.on_key_ctrl(key) {
+            return action;
         }
-        // ctrl-u/ctrl-d half-page scroll in text/logs (k9s #4241).
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('d'))
-        {
-            let down = key.code == KeyCode::Char('d');
-            match &mut self.mode {
-                Mode::Text { lines, scroll, .. } | Mode::Logs { lines, scroll, .. } => {
-                    if down {
-                        *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
-                    } else {
-                        *scroll = scroll.saturating_sub(20);
-                    }
-                    return Action::None;
-                }
-                _ => {}
-            }
-        }
-        // ctrl-u clears any text input (command/filter/prompt/scale/pf).
-        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            match &mut self.mode {
-                Mode::Command { input }
-                | Mode::Filter { input }
-                | Mode::Scale { input, .. }
-                | Mode::PortForward { input, .. }
-                | Mode::Prompt { input, .. } => {
-                    input.clear();
-                    if matches!(self.mode, Mode::Filter { .. }) {
-                        self.filter.clear();
-                        self.clamp_selection();
-                    }
-                    return Action::None;
-                }
-                _ => {}
-            }
-        }
-        // Ctrl/Alt/Super+letter is not the plain letter: it must
-        // not confirm dialogs, insert into inputs, or trigger
-        // text/log actions. (Explicit ctrl combos above and in
-        // table mode are handled separately.)
-        if matches!(key.code, KeyCode::Char(_))
-            && key.modifiers.intersects(
-                KeyModifiers::CONTROL
-                    | KeyModifiers::ALT
-                    | KeyModifiers::SUPER
-                    | KeyModifiers::META,
-            )
-            && !matches!(self.mode, Mode::Table)
-        {
-            return Action::None;
-        }
-        match &self.mode {
-            Mode::Command { .. } => return self.on_key_command(key),
-            Mode::Filter { .. } => return self.on_key_filter(key),
-            Mode::Text { .. } => return self.on_key_text(key),
-            Mode::Logs { .. } => return self.on_key_logs(key),
-            Mode::Picker { .. } => return self.on_key_picker(key),
-            Mode::ConfirmDelete { .. } => return self.on_key_confirm(key),
-            Mode::ConfirmAction { .. } => return self.on_key_confirm_action(key),
-            Mode::ConfirmPlugin { .. } => return self.on_key_confirm_plugin(key),
-            Mode::ConfirmNodeShell { node, .. } => {
-                let node = node.clone();
-                self.mode = Mode::Table;
-                return match key.code {
-                    KeyCode::Char('y') | KeyCode::Enter => {
-                        if self.selected_obj().map(obj_name) == Some(node.as_str()) {
-                            Action::NodeShell
-                        } else {
-                            self.status = SELECTION_CHANGED.into();
-                            Action::None
-                        }
-                    }
-                    _ => {
-                        self.status = "cancelled".into();
-                        Action::None
-                    }
-                };
-            }
-            Mode::Scale { .. } => return self.on_key_scale(key),
-            Mode::PortForward { .. } => return self.on_key_port_forward(key),
-            Mode::Prompt { .. } => return self.on_key_prompt(key),
-            Mode::Table => {}
+        if let Some(action) = self.on_key_mode(key) {
+            return action;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -189,6 +78,136 @@ impl App {
         Action::None
     }
 
+    fn on_key_ctrl(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Some(Action::Quit);
+        }
+        // ctrl-u/ctrl-d half-page scroll in text/logs (k9s #4241).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('d'))
+        {
+            let down = key.code == KeyCode::Char('d');
+            match &mut self.mode {
+                Mode::Text { lines, scroll, .. } | Mode::Logs { lines, scroll, .. } => {
+                    if down {
+                        *scroll = (*scroll + 20).min(lines.len().saturating_sub(1));
+                    } else {
+                        *scroll = scroll.saturating_sub(20);
+                    }
+                    return Some(Action::None);
+                }
+                _ => {}
+            }
+        }
+        // ctrl-u clears any text input (command/filter/prompt/scale/pf).
+        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            match &mut self.mode {
+                Mode::Command { input }
+                | Mode::Filter { input }
+                | Mode::Scale { input, .. }
+                | Mode::PortForward { input, .. }
+                | Mode::Prompt { input, .. } => {
+                    input.clear();
+                    if matches!(self.mode, Mode::Filter { .. }) {
+                        self.filter.clear();
+                        self.clamp_selection();
+                    }
+                    return Some(Action::None);
+                }
+                _ => {}
+            }
+        }
+        // Ctrl/Alt/Super+letter is not the plain letter: it must
+        // not confirm dialogs, insert into inputs, or trigger
+        // text/log actions. (Explicit ctrl combos above and in
+        // table mode are handled separately.)
+        if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::ALT
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::META,
+            )
+            && !matches!(self.mode, Mode::Table)
+        {
+            return Some(Action::None);
+        }
+        None
+    }
+
+    fn on_key_mode(&mut self, key: KeyEvent) -> Option<Action> {
+        match &self.mode {
+            Mode::Command { .. } => return Some(self.on_key_command(key)),
+            Mode::Filter { .. } => return Some(self.on_key_filter(key)),
+            Mode::Text { .. } => return Some(self.on_key_text(key)),
+            Mode::Logs { .. } => return Some(self.on_key_logs(key)),
+            Mode::Picker { .. } => return Some(self.on_key_picker(key)),
+            Mode::ConfirmDelete { .. } => return Some(self.on_key_confirm(key)),
+            Mode::ConfirmAction { .. } => return Some(self.on_key_confirm_action(key)),
+            Mode::ConfirmPlugin { .. } => return Some(self.on_key_confirm_plugin(key)),
+            Mode::ConfirmNodeShell { node, .. } => {
+                let node = node.clone();
+                self.mode = Mode::Table;
+                return Some(match key.code {
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        if self.selected_obj().map(obj_name) == Some(node.as_str()) {
+                            Action::NodeShell
+                        } else {
+                            self.status = SELECTION_CHANGED.into();
+                            Action::None
+                        }
+                    }
+                    _ => {
+                        self.status = "cancelled".into();
+                        Action::None
+                    }
+                });
+            }
+            Mode::Scale { .. } => return Some(self.on_key_scale(key)),
+            Mode::PortForward { .. } => return Some(self.on_key_port_forward(key)),
+            Mode::Prompt { .. } => return Some(self.on_key_prompt(key)),
+            Mode::Table => {}
+        }
+        None
+    }
+
+    fn on_key_remap(&self, key: KeyEvent) -> KeyEvent {
+        // Keybinding overrides: pressed key -> canonical key.
+        // Not inside text inputs, where a remapped letter must
+        // still be typeable, and never for an empty binding
+        // (which would match every non-char key: arrows, Enter).
+        let pressed = key_name(key);
+        let in_input = matches!(
+            self.mode,
+            Mode::Command { .. }
+                | Mode::Filter { .. }
+                | Mode::Scale { .. }
+                | Mode::PortForward { .. }
+                | Mode::Prompt { .. }
+                | Mode::Text {
+                    searching: true,
+                    ..
+                }
+                | Mode::Logs {
+                    searching: true,
+                    ..
+                }
+        );
+
+        if in_input || pressed.is_empty() {
+            key
+        } else {
+            match self
+                .keybindings
+                .iter()
+                .find(|(from, _)| !from.is_empty() && key_binding_matches(from, &pressed))
+            {
+                Some((_, to)) => parse_key_name(to).unwrap_or(key),
+                None => key,
+            }
+        }
+    }
+
     pub(crate) fn on_key_table1(&mut self, key: KeyEvent, _ctrl: bool) -> Option<Action> {
         if matches!(key.code, KeyCode::Char(_))
             && key.modifiers.intersects(
@@ -200,6 +219,19 @@ impl App {
         {
             return None;
         }
+        if let Some(action) = self.on_key_table1_a(key) {
+            return Some(action);
+        }
+        if let Some(action) = self.on_key_table1_b(key) {
+            return Some(action);
+        }
+        if let Some(action) = self.on_key_table1_c(key) {
+            return Some(action);
+        }
+        None
+    }
+
+    fn on_key_table1_a(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
             KeyCode::Char(':') => {
                 self.mode = Mode::Command {
@@ -276,6 +308,13 @@ impl App {
                     return Some(Action::DescribeEvents);
                 }
             }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn on_key_table1_b(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
             KeyCode::Char('Y') => {
                 if let Some(obj) = self.target_obj() {
                     let ns = obj_namespace(&obj);
@@ -351,6 +390,13 @@ impl App {
                     }
                 }
             }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn on_key_table1_c(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
             KeyCode::Char('s') => {
                 if let Some((resource, namespace, name)) = self.workload_target() {
                     if self.readonly {
@@ -389,8 +435,8 @@ impl App {
                     } else {
                         let current = self
                             .selected_obj()
-                            .and_then(|o| o.pointer("/spec/replicas"))
-                            .and_then(|v| v.as_u64())
+                            .and_then(|o| crate::types::Deployment::parse(o).spec.replicas)
+                            .filter(|n| *n >= 0)
                             .map(|n| n.to_string())
                             .unwrap_or_default();
                         self.mode = Mode::Scale {
@@ -443,13 +489,29 @@ impl App {
         {
             return None;
         }
+        if let Some(action) = self.on_key_table2_a(key) {
+            return Some(action);
+        }
+        if let Some(action) = self.on_key_table2_b(key) {
+            return Some(action);
+        }
+        if let Some(action) = self.on_key_table2_c(key) {
+            return Some(action);
+        }
+        None
+    }
+
+    fn on_key_table2_a(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
             KeyCode::Char('b') => {
                 if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
                     let obj = self.selected_obj().cloned().unwrap();
-                    let port = obj
-                        .pointer("/spec/ports/0/port")
-                        .and_then(Value::as_u64)
+                    let port = crate::types::Service::parse(&obj)
+                        .spec
+                        .ports
+                        .as_ref()
+                        .and_then(|ports| ports.first())
+                        .and_then(|p| p.port)
                         .filter(|p| (1..=65535).contains(p))
                         .unwrap_or(80);
                     self.mode = Mode::Prompt {
@@ -488,8 +550,7 @@ impl App {
                 if self.def.gvr.resource == "nodes" {
                     let unschedulable = self
                         .selected_obj()
-                        .and_then(|o| o.pointer("/spec/unschedulable"))
-                        .and_then(Value::as_bool)
+                        .map(|o| crate::types::Node::parse(o).spec.unschedulable)
                         .unwrap_or(false);
                     return Some(self.request_mutation(Mutation::Cordon(!unschedulable)));
                 }
@@ -513,6 +574,13 @@ impl App {
                 }
                 self.status = "u suspends/resumes cronjobs".into();
             }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn on_key_table2_b(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = c as usize - '1' as usize;
                 if let Some(ns) = self.favorite_namespaces.get(idx).cloned() {
@@ -578,6 +646,13 @@ impl App {
                     };
                 }
             }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    fn on_key_table2_c(&mut self, key: KeyEvent) -> Option<Action> {
+        match key.code {
             KeyCode::Char('i') => {
                 if self.readonly {
                     self.status = "read-only mode: set image disabled".into();

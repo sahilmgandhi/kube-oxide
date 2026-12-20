@@ -48,74 +48,17 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
     } else {
         Some(default_ns)
     };
-    let (value, output) = match &cli.subcommand {
-        Some(Sub::List {
-            resource,
-            filter,
-            raw,
-            output,
-        }) => (
-            agent.list(resource, ns, filter.as_deref(), *raw).await,
-            output.clone(),
-        ),
-        Some(Sub::Get {
-            resource,
-            name,
-            output,
-        }) => (agent.get(resource, object_ns, name).await, output.clone()),
-        Some(Sub::Describe {
-            resource,
-            name,
-            output,
-        }) => (
-            agent.describe(resource, object_ns, name).await,
-            output.clone(),
-        ),
-        Some(Sub::Logs {
-            pod,
-            container,
-            tail,
-            previous,
-            since_seconds,
-            output,
-        }) => (
-            agent
-                .logs(
-                    default_ns,
-                    pod,
-                    container.as_deref(),
-                    *tail,
-                    *previous,
-                    *since_seconds,
-                )
-                .await,
-            output.clone(),
-        ),
-        Some(Sub::Events {
-            warnings_only,
-            output,
-        }) => (agent.events(ns, *warnings_only).await, output.clone()),
-        Some(Sub::Pulse { output }) => (agent.pulse(ns).await, output.clone()),
-        Some(Sub::Sanitize { output }) => (agent.sanitize(ns).await, output.clone()),
-        Some(Sub::Resources { output }) => (Ok(agent.resources()), output.clone()),
-        Some(Sub::Scale {
-            resource,
-            name,
-            replicas,
-        }) => (
-            agent.scale(resource, default_ns, name, *replicas).await,
-            "json".into(),
-        ),
-        Some(Sub::Restart { resource, name }) => (
-            agent.restart(resource, default_ns, name).await,
-            "json".into(),
-        ),
-        Some(Sub::Delete { resource, name }) => {
-            (agent.delete(resource, object_ns, name).await, "json".into())
-        }
-        Some(Sub::Mcp) => return crate::agent::run_mcp(agent).await,
-        _ => unreachable!("handled above"),
-    };
+    if is_mcp {
+        return crate::agent::run_mcp(agent).await;
+    }
+    let (value, output) =
+        if let Some(r) = agent_dispatch_a(cli, &agent, ns, default_ns, object_ns).await {
+            r
+        } else if let Some(r) = agent_dispatch_b(cli, &agent, ns, default_ns, object_ns).await {
+            r
+        } else {
+            unreachable!("agent_dispatch dispatch")
+        };
     match value {
         Ok(value) => {
             print_agent_output(&value, &output)?;
@@ -129,6 +72,124 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
             Err(crate::util::ExitError(1).into())
         }
     }
+}
+
+async fn agent_dispatch_a(
+    cli: &Cli,
+    agent: &crate::agent::Agent,
+    ns: Option<&str>,
+    default_ns: &str,
+    object_ns: Option<&str>,
+) -> Option<(Result<serde_json::Value>, String)> {
+    if !matches!(
+        &cli.subcommand,
+        Some(Sub::List { .. })
+            | Some(Sub::Get { .. })
+            | Some(Sub::Describe { .. })
+            | Some(Sub::Logs { .. })
+            | Some(Sub::Events { .. })
+            | Some(Sub::Pulse { .. })
+            | Some(Sub::Sanitize { .. })
+    ) {
+        return None;
+    }
+    let result: (Result<serde_json::Value>, String) = async {
+        match &cli.subcommand {
+            Some(Sub::List {
+                resource,
+                filter,
+                raw,
+                output,
+            }) => (
+                agent.list(resource, ns, filter.as_deref(), *raw).await,
+                output.clone(),
+            ),
+            Some(Sub::Get {
+                resource,
+                name,
+                output,
+            }) => (agent.get(resource, object_ns, name).await, output.clone()),
+            Some(Sub::Describe {
+                resource,
+                name,
+                output,
+            }) => (
+                agent.describe(resource, object_ns, name).await,
+                output.clone(),
+            ),
+            Some(Sub::Logs {
+                pod,
+                container,
+                tail,
+                previous,
+                since_seconds,
+                output,
+            }) => (
+                agent
+                    .logs(
+                        default_ns,
+                        pod,
+                        container.as_deref(),
+                        *tail,
+                        *previous,
+                        *since_seconds,
+                    )
+                    .await,
+                output.clone(),
+            ),
+            Some(Sub::Events {
+                warnings_only,
+                output,
+            }) => (agent.events(ns, *warnings_only).await, output.clone()),
+            Some(Sub::Pulse { output }) => (agent.pulse(ns).await, output.clone()),
+            Some(Sub::Sanitize { output }) => (agent.sanitize(ns).await, output.clone()),
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+async fn agent_dispatch_b(
+    cli: &Cli,
+    agent: &crate::agent::Agent,
+    _ns: Option<&str>,
+    default_ns: &str,
+    object_ns: Option<&str>,
+) -> Option<(Result<serde_json::Value>, String)> {
+    if !matches!(
+        &cli.subcommand,
+        Some(Sub::Resources { .. })
+            | Some(Sub::Scale { .. })
+            | Some(Sub::Restart { .. })
+            | Some(Sub::Delete { .. })
+    ) {
+        return None;
+    }
+    let result: (Result<serde_json::Value>, String) = async {
+        match &cli.subcommand {
+            Some(Sub::Resources { output }) => (Ok(agent.resources()), output.clone()),
+            Some(Sub::Scale {
+                resource,
+                name,
+                replicas,
+            }) => (
+                agent.scale(resource, default_ns, name, *replicas).await,
+                "json".into(),
+            ),
+            Some(Sub::Restart { resource, name }) => (
+                agent.restart(resource, default_ns, name).await,
+                "json".into(),
+            ),
+            Some(Sub::Delete { resource, name }) => {
+                (agent.delete(resource, object_ns, name).await, "json".into())
+            }
+
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
 }
 
 pub(crate) fn print_agent_output(value: &serde_json::Value, output: &str) -> Result<()> {
@@ -146,51 +207,102 @@ pub(crate) fn print_agent_output(value: &serde_json::Value, output: &str) -> Res
 /// text is cleaned so crafted names can't inject terminal codes.
 pub(crate) fn print_table(value: &serde_json::Value) {
     use serde_json::Value;
-    let cell = |v: Option<&Value>| -> String {
-        let s = match v {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|x| match x {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-            Some(Value::Null) | None => String::new(),
-            Some(other) => other.to_string(),
-        };
-        crate::ui::clean_text(&s)
-    };
-    let render = |headers: Vec<String>, rows: Vec<Vec<String>>| {
-        let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
-        for row in &rows {
-            for (i, c) in row.iter().enumerate() {
-                if i < widths.len() {
-                    widths[i] = widths[i].max(c.chars().count());
+    let cell = print_table_cell;
+    let render = print_table_render;
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if print_table_items(value) {
+        return;
+    }
+    if print_table_describe(value) {
+        return;
+    }
+    if print_table_events(value) {
+        return;
+    }
+    if print_table_resources(value) {
+        return;
+    }
+    if print_table_findings(value) {
+        return;
+    }
+    if let Some(lines) = arr("lines") {
+        for line in lines {
+            println!("{}", cell(Some(line)));
+        }
+    } else if let Some(obj) = value.as_object() {
+        // pulse / get / misc: key-value table, nested flattened one level.
+        let mut rows = Vec::new();
+        for (k, v) in obj {
+            match v {
+                Value::Object(inner) => {
+                    for (ik, iv) in inner {
+                        rows.push(vec![format!("{k}.{ik}"), cell(Some(iv))]);
+                    }
                 }
+                Value::Array(_) => rows.push(vec![
+                    k.clone(),
+                    format!("[{} items]", v.as_array().map(|a| a.len()).unwrap_or(0)),
+                ]),
+                _ => rows.push(vec![k.clone(), cell(Some(v))]),
             }
         }
-        let line = |row: &[String]| {
-            row.iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    format!(
-                        "{:<width$}",
-                        crate::ui::clean_text(c),
-                        width = widths.get(i).copied().unwrap_or(0)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("  ")
-                .trim_end()
-                .to_string()
-        };
-        println!("{}", line(&headers));
-        for row in &rows {
-            println!("{}", line(row));
-        }
+        render(vec!["KEY".into(), "VALUE".into()], rows);
+    } else {
+        println!("{}", cell(Some(value)));
+    }
+}
+
+fn print_table_cell(v: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    let s = match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
     };
+    crate::ui::clean_text(&s)
+}
+
+fn print_table_render(headers: Vec<String>, rows: Vec<Vec<String>>) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in &rows {
+        for (i, c) in row.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(c.chars().count());
+            }
+        }
+    }
+    let line = |row: &[String]| {
+        row.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                format!(
+                    "{:<width$}",
+                    crate::ui::clean_text(c),
+                    width = widths.get(i).copied().unwrap_or(0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_string()
+    };
+    println!("{}", line(&headers));
+    for row in &rows {
+        println!("{}", line(row));
+    }
+}
+
+fn print_table_items(value: &serde_json::Value) -> bool {
+    let cell = print_table_cell;
+    let render = print_table_render;
     let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
     if let Some(items) = arr("items") {
         // list: column_order from agent, no duplicated name/namespace.
@@ -220,7 +332,17 @@ pub(crate) fn print_table(value: &serde_json::Value) {
             })
             .collect();
         render(headers, rows);
-    } else if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
+        true
+    } else {
+        false
+    }
+}
+
+fn print_table_describe(value: &serde_json::Value) -> bool {
+    let cell = print_table_cell;
+    let render = print_table_render;
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(text) = value.get("describe").and_then(|v| v.as_str()) {
         // Describe carries an events array too; checking events
         // first dropped the description text (#52).
         // Clean per line: clean_text strips newlines too.
@@ -254,7 +376,17 @@ pub(crate) fn print_table(value: &serde_json::Value) {
                 .collect();
             render(headers, rows);
         }
-    } else if let Some(events) = arr("events") {
+        true
+    } else {
+        false
+    }
+}
+
+fn print_table_events(value: &serde_json::Value) -> bool {
+    let cell = print_table_cell;
+    let render = print_table_render;
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(events) = arr("events") {
         let headers = [
             "NAMESPACE",
             "TYPE",
@@ -285,7 +417,17 @@ pub(crate) fn print_table(value: &serde_json::Value) {
             })
             .collect();
         render(headers, rows);
-    } else if let Some(resources) = arr("resources") {
+        true
+    } else {
+        false
+    }
+}
+
+fn print_table_resources(value: &serde_json::Value) -> bool {
+    let cell = print_table_cell;
+    let render = print_table_render;
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(resources) = arr("resources") {
         let headers = [
             "RESOURCE",
             "GROUP",
@@ -314,7 +456,17 @@ pub(crate) fn print_table(value: &serde_json::Value) {
             })
             .collect();
         render(headers, rows);
-    } else if let Some(findings) = arr("findings") {
+        true
+    } else {
+        false
+    }
+}
+
+fn print_table_findings(value: &serde_json::Value) -> bool {
+    let cell = print_table_cell;
+    let render = print_table_render;
+    let arr = |key: &str| value.get(key).and_then(|v| v.as_array());
+    if let Some(findings) = arr("findings") {
         let headers = ["NAMESPACE", "POD", "CONTAINER", "SEVERITY", "ISSUE"]
             .iter()
             .map(|s| s.to_string())
@@ -329,30 +481,9 @@ pub(crate) fn print_table(value: &serde_json::Value) {
             })
             .collect();
         render(headers, rows);
-    } else if let Some(lines) = arr("lines") {
-        for line in lines {
-            println!("{}", cell(Some(line)));
-        }
-    } else if let Some(obj) = value.as_object() {
-        // pulse / get / misc: key-value table, nested flattened one level.
-        let mut rows = Vec::new();
-        for (k, v) in obj {
-            match v {
-                Value::Object(inner) => {
-                    for (ik, iv) in inner {
-                        rows.push(vec![format!("{k}.{ik}"), cell(Some(iv))]);
-                    }
-                }
-                Value::Array(_) => rows.push(vec![
-                    k.clone(),
-                    format!("[{} items]", v.as_array().map(|a| a.len()).unwrap_or(0)),
-                ]),
-                _ => rows.push(vec![k.clone(), cell(Some(v))]),
-            }
-        }
-        render(vec!["KEY".into(), "VALUE".into()], rows);
+        true
     } else {
-        println!("{}", cell(Some(value)));
+        false
     }
 }
 

@@ -17,99 +17,8 @@ impl Renderer {
         }
         let head = parts[0];
         budget_charge(1)?;
-        // Certificate/key generation is orders of magnitude more
-        // expensive than a node visit; a range over genCA must
-        // not turn into unbounded CPU (RSA keygen especially).
-        if matches!(
-            head,
-            "genCA"
-                | "genCAWithKey"
-                | "genSelfSignedCert"
-                | "genSelfSignedCertWithKey"
-                | "genSignedCert"
-                | "genSignedCertWithKey"
-                | "genPrivateKey"
-        ) {
-            // ~100 cert/key generations per chart render at most.
-            // RSA-4096 (genPrivateKey "rsa") is topped up below,
-            // once the evaluated type is known: the source text
-            // can hide it behind a variable or a pipeline.
-            budget_charge(500_000)?;
-        }
-        if head == "tpl" {
-            budget_charge(1_000)?;
-        }
-        if head == "getHostByName" || head == "lookup" {
-            // Network round-trips (DNS / API server), each with
-            // its own deadline: at most ~100 per chart render.
-            budget_charge(500_000)?;
-        }
-        // bcrypt (cost 10) is tens of milliseconds per call; a
-        // range over it must not turn into unbounded CPU (~20
-        // per chart render). htpasswd is charged below, where
-        // the evaluated algorithm is known: a password that
-        // merely contains "apr1"/"sha" must not dodge the
-        // bcrypt charge, and a piped algorithm must not either.
-        if head == "bcrypt" {
-            budget_charge(2_500_000)?;
-        }
-        // include/template hot path: `include "name" .` must not
-        // deep-clone the whole root context as an evaluated arg
-        // (ingress-nginx does this ~200 times per render).
-        if matches!(head, "include" | "template") && parts.len() >= 2 {
-            let name = value_to_string(&self.eval_atom(parts[1], ctx, root)?);
-            // `{{ $ctx | include "name" }}`: the piped value is
-            // the context (last argument), not the caller's dot.
-            let ctx_expr = match parts.get(2) {
-                Some(expr) => *expr,
-                None if piped.is_some() => "",
-                None => ".",
-            };
-            let owned;
-            let inner_ctx: &Value = match ctx_expr {
-                "." => ctx,
-                "$" => root,
-                "" => piped.as_ref().unwrap_or(ctx),
-                other => {
-                    owned = self.eval_atom(other, ctx, root)?;
-                    &owned
-                }
-            };
-            let rendered = self.render_include(&name, inner_ctx, ctx_expr, root)?;
-            if rendered.len() > MAX_TEMPLATE_STRING {
-                bail!("error: template string too large");
-            }
-            return Ok(Value::String(rendered));
-        }
-        // Go text/template `and`/`or` short-circuit: later args
-        // are not evaluated once the result is decided. Charts
-        // rely on it as a nil guard, e.g. cert-manager v1.22
-        // `or (not $config.tlsConfig) (and (not $tlsConfig.dynamic)
-        // ...)` where $tlsConfig is nil exactly when the first
-        // arm is true; eager evaluation errored on the nil chain.
-        // The piped value (final argument) is already evaluated
-        // by the pipeline, as in Go.
-        if matches!(head, "and" | "or") {
-            if parts.len() < 2 && piped.is_none() {
-                bail!("error: missing argument for {head}");
-            }
-            let mut last = Value::Null;
-            for part in &parts[1..] {
-                last = self.eval_atom(part, ctx, root)?;
-                if head == "and" && !truthy(&last) {
-                    return Ok(last);
-                }
-                if head == "or" && truthy(&last) {
-                    return Ok(last);
-                }
-            }
-            if let Some(piped_value) = piped {
-                // Piped value is the final argument; reaching it
-                // means no earlier arg decided, so it is the
-                // result either way (first empty/non-empty or last).
-                return Ok(piped_value);
-            }
-            return Ok(last);
+        if let Some(value) = self.eval_call_early(head, &parts, ctx, root, &piped)? {
+            return Ok(value);
         }
         let args: Vec<Value> = parts[1..]
             .iter()
@@ -119,49 +28,7 @@ impl Renderer {
         // pipeline value is the last argument: `2 | set $d "b"`,
         // `$src | mergeOverwrite $dest`. Only materialize the cloned
         // arg list for heads that read it (args can hold big dicts).
-        let needs_eff = matches!(
-            head,
-            "merge"
-                | "mustMerge"
-                | "mustMergeOverwrite"
-                | "mergeOverwrite"
-                | "set"
-                | "unset"
-                | "regexMatch"
-                | "mustRegexMatch"
-                | "regexReplaceAll"
-                | "mustRegexReplaceAll"
-                | "regexReplaceAllLiteral"
-                | "mustRegexReplaceAllLiteral"
-                | "regexFind"
-                | "mustRegexFind"
-                | "regexFindAll"
-                | "mustRegexFindAll"
-                | "regexSplit"
-                | "mustRegexSplit"
-                | "slice"
-                | "mustSlice"
-                | "dig"
-                | "quote"
-                | "omit"
-                | "pick"
-                | "pluck"
-                | "keys"
-                | "squote"
-                | "dateInZone"
-                | "htmlDateInZone"
-                | "htpasswd"
-                | "lookup"
-                | "dateModify"
-                | "mustDateModify"
-                | ".Capabilities.APIVersions.Has"
-                | ".Files.Glob"
-                | ".Files.Lines"
-                | "print"
-                | "println"
-                | "cat"
-                | "printf"
-        );
+        let needs_eff = Self::eval_call_needs_eff(head);
         let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
         if needs_eff && let Some(piped_value) = &piped {
             eff_args.push(piped_value.clone());
@@ -169,99 +36,7 @@ impl Renderer {
         let last = piped
             .clone()
             .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
-        // Expensive forms whose cost depends on an evaluated
-        // argument (see the pre-charges above).
-        if head == "genPrivateKey" && value_to_string(&last) == "rsa" {
-            // RSA-4096 key generation takes seconds; with the
-            // pre-charge this allows at most ~10 per chart.
-            budget_charge(4_500_000)?;
-        }
-        if head == "htpasswd" {
-            let algorithm = eff_args.get(2).map(value_to_string).unwrap_or_default();
-            if algorithm.is_empty() || algorithm == "bcrypt" {
-                budget_charge(2_500_000)?;
-            }
-        }
-        // A regex pattern is compiled (and cached) per distinct
-        // string; cap its size so a values-supplied pattern cannot
-        // force unbounded compile work. Source text is charged.
-        if head.starts_with("regex") || head.starts_with("mustRegex") {
-            if value_to_string(&arg(0)).len() > 8192 {
-                bail!("error: regex pattern too large");
-            }
-            budget_charge((value_to_string(&last).len() / 64) as u64)?;
-        }
-        // Transforming an already-huge string allocates a second
-        // copy before the result size check can reject it.
-        if matches!(
-            head,
-            "upper"
-                | "lower"
-                | "title"
-                | "untitle"
-                | "snakecase"
-                | "camelcase"
-                | "kebabcase"
-                | "swapcase"
-                | "nospace"
-                | "quote"
-                | "squote"
-                | "b64enc"
-                | "b32enc"
-                | "sha1sum"
-                | "sha256sum"
-                | "sha512sum"
-                | "md5sum"
-                | "adler32sum"
-                | "wrap"
-                | "wrapWith"
-                | "shuffle"
-                | "split"
-                | "splitn"
-                | "splitList"
-        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
-        {
-            bail!("error: template string too large");
-        }
-        // Serializing / concatenating a huge value allocates the
-        // full output before the result check can reject it.
-        if matches!(
-            head,
-            "toYaml"
-                | "mustToYaml"
-                | "toJson"
-                | "mustToJson"
-                | "toPrettyJson"
-                | "mustToPrettyJson"
-                | "toRawJson"
-                | "mustToRawJson"
-                | "toToml"
-        ) {
-            check_value_size(&last)?;
-        }
-        if matches!(
-            head,
-            "fromYaml"
-                | "mustFromYaml"
-                | "fromYamlArray"
-                | "mustFromYamlArray"
-                | "fromJson"
-                | "mustFromJson"
-                | "fromJsonArray"
-                | "mustFromJsonArray"
-        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
-        {
-            bail!("error: template string too large");
-        }
-        if matches!(head, "print" | "println" | "cat" | "squote")
-            && eff_args
-                .iter()
-                .map(|a| a.as_str().map(|s| s.len()).unwrap_or(0))
-                .sum::<usize>()
-                > MAX_TEMPLATE_STRING
-        {
-            bail!("error: template string too large");
-        }
+        self.eval_call_charge(head, &args, &eff_args, &last)?;
         let call = CallArgs {
             head,
             parts: &parts,
@@ -307,7 +82,64 @@ impl Renderer {
                 _ => bail!("error: function \"{head}\" not defined"),
             },
         };
-        // Bound constructed values (dict/list doubling, deep
+        self.eval_call_postprocess(head, &parts, &eff_args, &result)?;
+        result
+    }
+
+    fn eval_call_needs_eff(head: &str) -> bool {
+        let needs_eff = matches!(
+            head,
+            "merge"
+                | "mustMerge"
+                | "mustMergeOverwrite"
+                | "mergeOverwrite"
+                | "set"
+                | "unset"
+                | "regexMatch"
+                | "mustRegexMatch"
+                | "regexReplaceAll"
+                | "mustRegexReplaceAll"
+                | "regexReplaceAllLiteral"
+                | "mustRegexReplaceAllLiteral"
+                | "regexFind"
+                | "mustRegexFind"
+                | "regexFindAll"
+                | "mustRegexFindAll"
+                | "regexSplit"
+                | "mustRegexSplit"
+                | "slice"
+                | "mustSlice"
+                | "dig"
+                | "quote"
+                | "omit"
+                | "pick"
+                | "pluck"
+                | "keys"
+                | "squote"
+                | "dateInZone"
+                | "htmlDateInZone"
+                | "htpasswd"
+                | "lookup"
+                | "dateModify"
+                | "mustDateModify"
+                | ".Capabilities.APIVersions.Has"
+                | ".Files.Glob"
+                | ".Files.Lines"
+                | "print"
+                | "println"
+                | "cat"
+                | "printf"
+        );
+        needs_eff
+    }
+
+    fn eval_call_postprocess(
+        &self,
+        head: &str,
+        parts: &[&str],
+        eff_args: &[Value],
+        result: &Result<Value>,
+    ) -> Result<()> {
         // self-referential dicts, oversized strings). Pass-through
         // accessors and plain lookups return sub-values of an
         // already-bounded source; wrapping one in a new dict/list
@@ -370,18 +202,250 @@ impl Renderer {
             }
             propagate_write(&dest, value);
         }
-        result
+        Ok(())
+    }
+
+    fn eval_call_charge(
+        &self,
+        head: &str,
+        args: &[Value],
+        eff_args: &[Value],
+        last: &Value,
+    ) -> Result<()> {
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Expensive forms whose cost depends on an evaluated
+        // argument (see the pre-charges above).
+        if head == "genPrivateKey" && value_to_string(last) == "rsa" {
+            // RSA-4096 key generation takes seconds; with the
+            // pre-charge this allows at most ~10 per chart.
+            budget_charge(4_500_000)?;
+        }
+        if head == "htpasswd" {
+            let algorithm = eff_args.get(2).map(value_to_string).unwrap_or_default();
+            if algorithm.is_empty() || algorithm == "bcrypt" {
+                budget_charge(2_500_000)?;
+            }
+        }
+        // A regex pattern is compiled (and cached) per distinct
+        // string; cap its size so a values-supplied pattern cannot
+        // force unbounded compile work. Source text is charged.
+        if head.starts_with("regex") || head.starts_with("mustRegex") {
+            if value_to_string(&arg(0)).len() > 8192 {
+                bail!("error: regex pattern too large");
+            }
+            budget_charge((value_to_string(last).len() / 64) as u64)?;
+        }
+        // Transforming an already-huge string allocates a second
+        // copy before the result size check can reject it.
+        if matches!(
+            head,
+            "upper"
+                | "lower"
+                | "title"
+                | "untitle"
+                | "snakecase"
+                | "camelcase"
+                | "kebabcase"
+                | "swapcase"
+                | "nospace"
+                | "quote"
+                | "squote"
+                | "b64enc"
+                | "b32enc"
+                | "sha1sum"
+                | "sha256sum"
+                | "sha512sum"
+                | "md5sum"
+                | "adler32sum"
+                | "wrap"
+                | "wrapWith"
+                | "shuffle"
+                | "split"
+                | "splitn"
+                | "splitList"
+        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
+        // Serializing / concatenating a huge value allocates the
+        // full output before the result check can reject it.
+        if matches!(
+            head,
+            "toYaml"
+                | "mustToYaml"
+                | "toJson"
+                | "mustToJson"
+                | "toPrettyJson"
+                | "mustToPrettyJson"
+                | "toRawJson"
+                | "mustToRawJson"
+                | "toToml"
+        ) {
+            check_value_size(last)?;
+        }
+        if matches!(
+            head,
+            "fromYaml"
+                | "mustFromYaml"
+                | "fromYamlArray"
+                | "mustFromYamlArray"
+                | "fromJson"
+                | "mustFromJson"
+                | "fromJsonArray"
+                | "mustFromJsonArray"
+        ) && last.as_str().map(|s| s.len()).unwrap_or(0) > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
+        if matches!(head, "print" | "println" | "cat" | "squote")
+            && eff_args
+                .iter()
+                .map(|a| a.as_str().map(|s| s.len()).unwrap_or(0))
+                .sum::<usize>()
+                > MAX_TEMPLATE_STRING
+        {
+            bail!("error: template string too large");
+        }
+        Ok(())
+    }
+
+    fn eval_call_early(
+        &self,
+        head: &str,
+        parts: &[&str],
+        ctx: &Value,
+        root: &Value,
+        piped: &Option<Value>,
+    ) -> Result<Option<Value>> {
+        // Certificate/key generation is orders of magnitude more
+        // expensive than a node visit; a range over genCA must
+        // not turn into unbounded CPU (RSA keygen especially).
+        if matches!(
+            head,
+            "genCA"
+                | "genCAWithKey"
+                | "genSelfSignedCert"
+                | "genSelfSignedCertWithKey"
+                | "genSignedCert"
+                | "genSignedCertWithKey"
+                | "genPrivateKey"
+        ) {
+            // ~100 cert/key generations per chart render at most.
+            // RSA-4096 (genPrivateKey "rsa") is topped up below,
+            // once the evaluated type is known: the source text
+            // can hide it behind a variable or a pipeline.
+            budget_charge(500_000)?;
+        }
+        if head == "tpl" {
+            budget_charge(1_000)?;
+        }
+        if head == "getHostByName" || head == "lookup" {
+            // Network round-trips (DNS / API server), each with
+            // its own deadline: at most ~100 per chart render.
+            budget_charge(500_000)?;
+        }
+        // bcrypt (cost 10) is tens of milliseconds per call; a
+        // range over it must not turn into unbounded CPU (~20
+        // per chart render). htpasswd is charged below, where
+        // the evaluated algorithm is known: a password that
+        // merely contains "apr1"/"sha" must not dodge the
+        // bcrypt charge, and a piped algorithm must not either.
+        if head == "bcrypt" {
+            budget_charge(2_500_000)?;
+        }
+        // include/template hot path: `include "name" .` must not
+        // deep-clone the whole root context as an evaluated arg
+        // (ingress-nginx does this ~200 times per render).
+        if matches!(head, "include" | "template") && parts.len() >= 2 {
+            let name = value_to_string(&self.eval_atom(parts[1], ctx, root)?);
+            // `{{ $ctx | include "name" }}`: the piped value is
+            // the context (last argument), not the caller's dot.
+            let ctx_expr = match parts.get(2) {
+                Some(expr) => *expr,
+                None if piped.is_some() => "",
+                None => ".",
+            };
+            let owned;
+            let inner_ctx: &Value = match ctx_expr {
+                "." => ctx,
+                "$" => root,
+                "" => piped.as_ref().unwrap_or(ctx),
+                other => {
+                    owned = self.eval_atom(other, ctx, root)?;
+                    &owned
+                }
+            };
+            let rendered = self.render_include(&name, inner_ctx, ctx_expr, root)?;
+            if rendered.len() > MAX_TEMPLATE_STRING {
+                bail!("error: template string too large");
+            }
+            return Ok(Some(Value::String(rendered)));
+        }
+        // Go text/template `and`/`or` short-circuit: later args
+        // are not evaluated once the result is decided. Charts
+        // rely on it as a nil guard, e.g. cert-manager v1.22
+        // `or (not $config.tlsConfig) (and (not $tlsConfig.dynamic)
+        // ...)` where $tlsConfig is nil exactly when the first
+        // arm is true; eager evaluation errored on the nil chain.
+        // The piped value (final argument) is already evaluated
+        // by the pipeline, as in Go.
+        if matches!(head, "and" | "or") {
+            if parts.len() < 2 && piped.is_none() {
+                bail!("error: missing argument for {head}");
+            }
+            let mut last = Value::Null;
+            for part in &parts[1..] {
+                last = self.eval_atom(part, ctx, root)?;
+                if head == "and" && !truthy(&last) {
+                    return Ok(Some(last));
+                }
+                if head == "or" && truthy(&last) {
+                    return Ok(Some(last));
+                }
+            }
+            if let Some(piped_value) = piped.clone() {
+                // Piped value is the final argument; reaching it
+                // means no earlier arg decided, so it is the
+                // result either way (first empty/non-empty or last).
+                return Ok(Some(piped_value));
+            }
+            return Ok(Some(last));
+        }
+        Ok(None)
     }
 
     pub(crate) fn eval_call_fns1(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        if let Some(value) = self.eval_call_fns1_a(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_b(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_c(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_d(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_e(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_f(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns1_g(call)? {
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn eval_call_fns1_a(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
-            parts,
+            parts: _,
             args,
             eff_args,
             last,
-            piped,
-            ctx,
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
@@ -466,6 +530,23 @@ impl Renderer {
                     bail!("error: {}", value_to_string(&arg(0)))
                 }
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_b(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "printf" => {
                 // Go: the format operand must be a string;
                 // printf 5 / printf .Values.missing error rather
@@ -503,6 +584,24 @@ impl Renderer {
                 }))
             }
             "b64enc" => Ok(Value::String(b64_encode(value_to_string(&last).as_bytes()))),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_c(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args: _,
+            last,
+            piped,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let _last = last.clone();
+        let result: Result<Value> = match head {
             "index" => {
                 if args.is_empty() && piped.is_none() {
                     bail!("error: missing argument for index");
@@ -572,6 +671,24 @@ impl Renderer {
             "list" | "tuple" => Ok(Value::Array(
                 args.iter().cloned().chain(piped.iter().cloned()).collect(),
             )),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_d(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            piped,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "gt" | "lt" | "ge" | "le" => {
                 if args.len() + usize::from(piped.is_some()) != 2 {
                     bail!("error: {head} requires exactly two arguments");
@@ -651,6 +768,25 @@ impl Renderer {
                     .flat_map(|o| o.keys().map(|k| Value::String(k.clone())))
                     .collect(),
             )),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_e(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args,
+            last,
+            piped,
+            ctx,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "values" => Ok(Value::Array(
                 last.as_object()
                     .map(|o| o.values().cloned().collect())
@@ -730,6 +866,23 @@ impl Renderer {
                         .collect(),
                 ))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_f(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            ..
+        } = *call;
+        let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "uuidv4" => {
                 let mut bytes: [u8; 16] = random_bytes(16)?
                     .try_into()
@@ -804,6 +957,23 @@ impl Renderer {
             // `{{ .Values.foo | print | quote }}`.
             "print" => Ok(Value::String(go_sprint(eff_args, false))),
             "println" => Ok(Value::String(go_sprint(eff_args, true))),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns1_g(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            ..
+        } = *call;
+        let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let _last = last.clone();
+        let result: Result<Value> = match head {
             "cat" => Ok(Value::String(
                 eff_args
                     .iter()
@@ -812,452 +982,6 @@ impl Renderer {
                     .filter(|a| !a.is_empty())
                     .collect::<Vec<_>>()
                     .join(" "),
-            )),
-            _ => return Ok(None),
-        };
-        Ok(Some(result?))
-    }
-
-    pub(crate) fn eval_call_fns2(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
-        let CallArgs {
-            head,
-            args,
-            eff_args,
-            last,
-            piped,
-            ..
-        } = *call;
-        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
-        let last = last.clone();
-        let result: Result<Value> = match head {
-            "add" | "add1" | "sub" | "mul" | "div" => {
-                // Piped value is the final operand.
-                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
-                let result = match head {
-                    "add" => operands.iter().try_fold(0i64, |acc, n| acc.checked_add(*n)),
-                    "add1" => operands.first().copied().unwrap_or(0).checked_add(1),
-                    "sub" => match operands.as_slice() {
-                        [a, b, ..] => a.checked_sub(*b),
-                        _ => bail!("error: sub requires two arguments"),
-                    },
-                    "mul" => operands.iter().try_fold(1i64, |acc, n| acc.checked_mul(*n)),
-                    _ => match operands.as_slice() {
-                        [_, 0, ..] => bail!("error: division by zero"),
-                        [a, b, ..] => a.checked_div(*b),
-                        _ => bail!("error: div requires two arguments"),
-                    },
-                };
-                match result {
-                    Some(n) => Ok(json!(n)),
-                    None => bail!("error: {head} overflow"),
-                }
-            }
-            "addf" | "subf" | "mulf" | "divf" => {
-                let operands: Vec<f64> = args.iter().chain(piped.iter()).map(to_f64_cast).collect();
-                let result = match head {
-                    "addf" => operands.iter().sum(),
-                    "subf" => operands
-                        .split_first()
-                        .map(|(first, rest)| first - rest.iter().sum::<f64>())
-                        .unwrap_or(0.0),
-                    "mulf" => operands.iter().product(),
-                    _ => operands
-                        .split_first()
-                        .map(|(first, rest)| rest.iter().fold(*first, |acc, n| acc / n))
-                        .unwrap_or(0.0),
-                };
-                Ok(json!(result))
-            }
-            "max" | "biggest" | "min" => {
-                let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
-                let result = if head == "min" {
-                    operands.iter().min().copied()
-                } else {
-                    operands.iter().max().copied()
-                };
-                Ok(json!(result.unwrap_or(0)))
-            }
-            "int" | "int64" => Ok(json!(to_i64_cast(&last))),
-            "float64" => Ok(json!(to_f64_cast(&last))),
-            "toString" => Ok(Value::String(value_to_string(&last))),
-            "ternary" => Ok(if truthy(&last) { arg(0) } else { arg(1) }),
-            "empty" => Ok(Value::Bool(!truthy(&last))),
-            "coalesce" => Ok(args
-                .iter()
-                .chain(piped.iter())
-                .find(|a| truthy(a))
-                .cloned()
-                .unwrap_or(Value::Null)),
-            "join" => {
-                let separator = value_to_string(&arg(0));
-                let items: Vec<String> = str_slice(&last);
-                let estimated = items
-                    .iter()
-                    .map(|s| s.len())
-                    .sum::<usize>()
-                    .saturating_add(items.len().saturating_mul(separator.len()));
-                if estimated > MAX_TEMPLATE_STRING {
-                    bail!("error: template string too large");
-                }
-                Ok(Value::String(items.join(&separator)))
-            }
-            "splitList" => Ok(Value::Array(split_go(
-                &value_to_string(&arg(0)),
-                &value_to_string(&last),
-                -1,
-            ))),
-            "has" | "mustHas" => Ok(Value::Bool(
-                last.as_array()
-                    .map(|a| a.contains(&arg(0)))
-                    .unwrap_or(false),
-            )),
-            "first" | "mustFirst" => Ok(last
-                .as_array()
-                .and_then(|a| a.first().cloned())
-                .unwrap_or(Value::Null)),
-            "last" | "mustLast" => Ok(last
-                .as_array()
-                .and_then(|a| a.last().cloned())
-                .unwrap_or(Value::Null)),
-            "append" | "mustAppend" | "push" | "mustPush" => {
-                // Both `append $list $item` (sprig order, item may
-                // be piped) and `$list | append $item`.
-                let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
-                    (last.clone(), arg(0))
-                } else if piped.is_some() {
-                    (arg(0), last.clone())
-                } else {
-                    (arg(0), arg(1))
-                };
-                let mut out = list.as_array().cloned().unwrap_or_default();
-                out.push(item);
-                Ok(Value::Array(out))
-            }
-            "regexMatch" | "mustRegexMatch" => {
-                match crate::util::cached_regex(&re2_to_rust(&value_to_string(&arg(0)))) {
-                    Ok(r) => Ok(Value::Bool(r.is_match(&value_to_string(&last)))),
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: invalid regex: {e}")
-                    }
-                    Err(_) => Ok(Value::Bool(false)),
-                }
-            }
-            "regexReplaceAll"
-            | "mustRegexReplaceAll"
-            | "regexReplaceAllLiteral"
-            | "mustRegexReplaceAllLiteral" => {
-                let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
-                let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
-                let repl = value_to_string(&eff_args.get(2).cloned().unwrap_or(Value::Null));
-                let regex = match crate::util::cached_regex(&re2_to_rust(&pattern)) {
-                    Ok(r) => Some(r),
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: invalid regex: {e}")
-                    }
-                    Err(_) => None,
-                };
-                // Estimate before allocating: many matches times a
-                // long replacement amplifies like `replace`.
-                if let Some(r) = &regex {
-                    let matches = r.find_iter(&source).count();
-                    let estimated = source
-                        .len()
-                        .saturating_mul(2)
-                        .saturating_add(matches.saturating_mul(repl.len()));
-                    if estimated > MAX_TEMPLATE_STRING {
-                        bail!("error: template string too large");
-                    }
-                }
-                Ok(Value::String(
-                    regex
-                        .map(|r| {
-                            if head.contains("Literal") {
-                                r.replace_all(&source, regex::NoExpand(repl.as_str()))
-                                    .to_string()
-                            } else {
-                                r.replace_all(&source, repl.as_str()).to_string()
-                            }
-                        })
-                        .unwrap_or(source),
-                ))
-            }
-            "regexQuoteMeta" => Ok(Value::String(regex::escape(&value_to_string(&last)))),
-            "omit" | "pick" => {
-                // `omit $dict "a"` and `$dict | omit "a"` (and the
-                // sprig pipeline form where a key is piped in).
-                let (dict, keys): (Value, Vec<Value>) =
-                    if piped.is_some() && last.is_object() && !arg(0).is_object() {
-                        (last.clone(), args.to_vec())
-                    } else if piped.is_some() {
-                        let mut keys = args.get(1..).unwrap_or(&[]).to_vec();
-                        keys.push(last.clone());
-                        (arg(0), keys)
-                    } else {
-                        (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
-                    };
-                if head == "omit" {
-                    let mut out = dict;
-                    if let Some(obj) = out.as_object_mut() {
-                        for key in &keys {
-                            obj.remove(&value_to_string(key));
-                        }
-                    }
-                    Ok(out)
-                } else {
-                    let mut map = serde_json::Map::new();
-                    for key in &keys {
-                        let key = value_to_string(key);
-                        if let Some(value) = dict.get(&key) {
-                            map.insert(key, value.clone());
-                        }
-                    }
-                    Ok(Value::Object(map))
-                }
-            }
-            "pluck" => {
-                let key = value_to_string(&arg(0));
-                Ok(Value::Array(
-                    eff_args
-                        .get(1..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .filter_map(|dict| dict.get(&key).cloned())
-                        .collect(),
-                ))
-            }
-            "dig" => {
-                // dig key... default dict; the dict is the last
-                // argument, so `$dict | dig "a" "default"` works
-                // (eff_args carries the piped dict last).
-                if eff_args.len() < 3 {
-                    bail!("error: dig requires at least a key, a default, and a dict");
-                }
-                let (keys, rest) = eff_args.split_at(eff_args.len() - 2);
-                let (default, dict) = (&rest[0], &rest[1]);
-                let mut cur = dict.clone();
-                let mut found = true;
-                for key in keys {
-                    match cur.get(value_to_string(key)) {
-                        Some(value) if !value.is_null() => cur = value.clone(),
-                        _ => {
-                            found = false;
-                            break;
-                        }
-                    }
-                }
-                Ok(if found { cur } else { default.clone() })
-            }
-            "b64dec" => Ok(Value::String(
-                strict_b64_decode(&value_to_string(&last))
-                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-                    .unwrap_or_default(),
-            )),
-            "sha1sum" => {
-                crate::util::fips_gate("sha1sum")?;
-                Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes())))
-            }
-            "urlquery" => Ok(Value::String(
-                value_to_string(&last)
-                    .bytes()
-                    .map(|b| match b {
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                            (b as char).to_string()
-                        }
-                        b' ' => "+".to_string(),
-                        _ => format!("%{b:02X}"),
-                    })
-                    .collect(),
-            )),
-            "nospace" => Ok(Value::String(
-                value_to_string(&last).replace(char::is_whitespace, ""),
-            )),
-            "initials" => Ok(Value::String(
-                value_to_string(&last)
-                    .split_whitespace()
-                    .filter_map(|w| w.chars().next())
-                    .collect(),
-            )),
-            "abbrev" => {
-                let max = arg(0).as_u64().unwrap_or(0) as usize;
-                let s = value_to_string(&last);
-                Ok(Value::String(if s.len() > max && max > 3 {
-                    format!("{}...", s.chars().take(max - 3).collect::<String>())
-                } else {
-                    s
-                }))
-            }
-            "abbrevboth" => {
-                // abbrevboth left right string: "123...890".
-                let left = to_i64_cast(&arg(0)).max(0) as usize;
-                let right = to_i64_cast(&arg(1)).max(0) as usize;
-                let text = value_to_string(&last);
-                let chars: Vec<char> = text.chars().collect();
-                Ok(Value::String(
-                    if chars.len() <= right || right <= left + 3 {
-                        text
-                    } else {
-                        let tail = right - left - 3;
-                        format!(
-                            "{}...{}",
-                            chars[..left].iter().collect::<String>(),
-                            chars[chars.len() - tail..].iter().collect::<String>()
-                        )
-                    },
-                ))
-            }
-            "split" | "splitn" => {
-                let sep = value_to_string(&arg(0));
-                let text = value_to_string(&last);
-                let n = if head == "splitn" {
-                    to_i64_cast(&arg(1))
-                } else {
-                    -1
-                };
-                let parts = split_go(&sep, &text, n);
-                let mut map = serde_json::Map::new();
-                for (i, part) in parts.iter().enumerate() {
-                    map.insert(format!("_{i}"), part.clone());
-                }
-                Ok(Value::Object(map))
-            }
-            "regexSplit" | "mustRegexSplit" => {
-                let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
-                let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
-                let n = eff_args.get(2).map(to_i64_cast).unwrap_or(-1);
-                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
-                    Ok(r) => Ok(Value::Array(if n == 0 {
-                        Vec::new()
-                    } else if n > 0 {
-                        r.splitn(&source, n as usize)
-                            .map(|s| Value::String(s.to_string()))
-                            .collect()
-                    } else {
-                        r.split(&source)
-                            .map(|s| Value::String(s.to_string()))
-                            .collect()
-                    })),
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: invalid regex: {e}")
-                    }
-                    Err(_) => Ok(Value::Array(Vec::new())),
-                }
-            }
-            "regexFind" | "mustRegexFind" => {
-                let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
-                let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
-                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
-                    Ok(r) => Ok(Value::String(
-                        r.find(&source)
-                            .map(|m| m.as_str().to_string())
-                            .unwrap_or_default(),
-                    )),
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: invalid regex: {e}")
-                    }
-                    Err(_) => Ok(Value::String(String::new())),
-                }
-            }
-            "regexFindAll" | "mustRegexFindAll" => {
-                let pattern = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
-                let source = value_to_string(&eff_args.get(1).cloned().unwrap_or(Value::Null));
-                let n = eff_args.get(2).map(to_i64_cast).unwrap_or(-1);
-                match crate::util::cached_regex(&re2_to_rust(&pattern)) {
-                    Ok(r) => {
-                        let mut found: Vec<Value> = r
-                            .find_iter(&source)
-                            .map(|m| Value::String(m.as_str().to_string()))
-                            .collect();
-                        if n >= 0 {
-                            found.truncate(n as usize);
-                        }
-                        Ok(Value::Array(found))
-                    }
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: invalid regex: {e}")
-                    }
-                    Err(_) => Ok(Value::Array(Vec::new())),
-                }
-            }
-            "snakecase" => Ok(Value::String(words_of(&value_to_string(&last)).join("_"))),
-            "camelcase" => Ok(Value::String(
-                words_of(&value_to_string(&last))
-                    .iter()
-                    .map(|w| {
-                        let mut chars = w.chars();
-                        match chars.next() {
-                            Some(first) => {
-                                first.to_uppercase().collect::<String>() + chars.as_str()
-                            }
-                            None => String::new(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-            )),
-            "kebabcase" => Ok(Value::String(words_of(&value_to_string(&last)).join("-"))),
-            "swapcase" => Ok(Value::String(
-                value_to_string(&last)
-                    .chars()
-                    .map(|c| {
-                        if c.is_uppercase() {
-                            c.to_lowercase().next().unwrap_or(c)
-                        } else {
-                            c.to_uppercase().next().unwrap_or(c)
-                        }
-                    })
-                    .collect(),
-            )),
-            "untitle" => Ok(Value::String(title_case(&value_to_string(&last), false))),
-            "repeat" => {
-                let source = value_to_string(&last);
-                let count_i = to_i64_cast(&arg(0));
-                if count_i < 0 {
-                    bail!("error: repeat count must not be negative");
-                }
-                let count = count_i.min(1000) as usize;
-                // Check before allocating: pipelined repeats
-                // multiply (1000 x 1000 x 1000 from one byte).
-                if source.len().saturating_mul(count) > MAX_TEMPLATE_STRING {
-                    bail!("error: template string too large");
-                }
-                Ok(Value::String(source.repeat(count)))
-            }
-            "substr" => {
-                let chars: Vec<char> = value_to_string(&last).chars().collect();
-                let start = to_i64_cast(&arg(0)).clamp(0, chars.len() as i64) as usize;
-                let end_raw = to_i64_cast(&arg(1));
-                let end = if end_raw < 0 {
-                    chars.len()
-                } else {
-                    (end_raw as usize).min(chars.len())
-                };
-                Ok(Value::String(chars[start..end.max(start)].iter().collect()))
-            }
-            "concat" => {
-                let mut out = Vec::new();
-                for arg in args {
-                    if let Some(items) = arg.as_array() {
-                        out.extend(items.clone());
-                    }
-                }
-                if let Some(items) = piped.as_ref().and_then(|v| v.as_array()) {
-                    out.extend(items.clone());
-                }
-                Ok(Value::Array(out))
-            }
-            "uniq" | "mustUniq" => {
-                let mut out: Vec<Value> = Vec::new();
-                for item in last.as_array().cloned().unwrap_or_default() {
-                    if !out.contains(&item) {
-                        out.push(item);
-                    }
-                }
-                Ok(Value::Array(out))
-            }
-            "compact" | "mustCompact" => Ok(Value::Array(
-                last.as_array()
-                    .map(|a| a.iter().filter(|v| truthy(v)).cloned().collect())
-                    .unwrap_or_default(),
             )),
             _ => return Ok(None),
         };

@@ -49,17 +49,60 @@ pub(crate) async fn apply_mutation_to(
         None
     };
     let result: Result<String> = async {
-        match &mutation {
+        if let Some(r) = mutation_a(app, &client, ns_opt, &ns, &name, &obj, &mutation).await {
+            return r;
+        }
+        if let Some(r) = mutation_b(app, &client, ns_opt, &ns, &name, &obj, &mutation).await {
+            return r;
+        }
+        if let Some(r) = mutation_c(app, &client, ns_opt, &ns, &name, &obj, &mutation).await {
+            return r;
+        }
+        if let Some(r) = mutation_d(app, &client, ns_opt, &ns, &name, &obj, &mutation).await {
+            return r;
+        }
+        if let Some(r) = mutation_e(app, &client, ns_opt, &ns, &name, &obj, &mutation).await {
+            return r;
+        }
+        unreachable!("mutation dispatch")
+    }
+    .await;
+    match result {
+        Ok(message) => app.status = message,
+        Err(e) => app.error = Some(format!("{label} {name}: {e}")),
+    }
+    if reload {
+        load(app, runtime).await;
+    }
+}
+
+async fn mutation_a(
+    app: &App,
+    client: &KubeClient,
+    ns_opt: Option<&str>,
+    _ns: &str,
+    name: &str,
+    _obj: &serde_json::Value,
+    mutation: &Mutation,
+) -> Option<Result<String>> {
+    if !matches!(
+        mutation,
+        Mutation::Restart | Mutation::Cordon(_) | Mutation::Drain | Mutation::Kill
+    ) {
+        return None;
+    }
+    let result: Result<String> = async {
+        match mutation {
             Mutation::Restart => {
                 let patch = restart_patch();
                 client
-                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .merge_patch(&app.def.gvr, ns_opt, name, patch)
                     .await?;
                 Ok(format!("restarting {name}"))
             }
             Mutation::Cordon(on) => {
                 let patch = serde_json::json!({"spec": {"unschedulable": on}});
-                client.merge_patch(&app.def.gvr, None, &name, patch).await?;
+                client.merge_patch(&app.def.gvr, None, name, patch).await?;
                 Ok(format!(
                     "{} {name}",
                     if *on { "cordoned" } else { "uncordoned" }
@@ -77,7 +120,7 @@ pub(crate) async fn apply_mutation_to(
                     anyhow::bail!("invalid node name for drain: {name:?}");
                 }
                 let patch = serde_json::json!({"spec": {"unschedulable": true}});
-                client.merge_patch(&app.def.gvr, None, &name, patch).await?;
+                client.merge_patch(&app.def.gvr, None, name, patch).await?;
                 let pods_gvr = crate::resource::Gvr::new("", "v1", "pods");
                 let pods = client
                     .list_field_selector(&pods_gvr, None, &format!("spec.nodeName={name}"))
@@ -87,19 +130,13 @@ pub(crate) async fn apply_mutation_to(
                 for pod in &pods {
                     let pod_ns = obj_namespace(pod);
                     let pod_name = obj_name(pod);
-                    let daemonset_owned = pod
-                        .pointer("/metadata/ownerReferences")
-                        .and_then(|v| v.as_array())
-                        .map(|owners| {
-                            owners.iter().any(|o| {
-                                o.get("kind").and_then(|v| v.as_str()) == Some("DaemonSet")
-                            })
-                        })
+                    let meta = crate::types::KubeObject::parse(pod).metadata;
+                    let daemonset_owned = meta
+                        .owner_references
+                        .as_ref()
+                        .map(|owners| owners.iter().any(|o| o.kind == Some("DaemonSet")))
                         .unwrap_or(false);
-                    let mirror = pod
-                        .pointer("/metadata/annotations")
-                        .and_then(|a| a.get("kubernetes.io/config.mirror"))
-                        .is_some();
+                    let mirror = meta.annotations.contains_key("kubernetes.io/config.mirror");
                     if daemonset_owned || mirror {
                         skipped += 1;
                         continue;
@@ -114,9 +151,33 @@ pub(crate) async fn apply_mutation_to(
                 ))
             }
             Mutation::Kill => {
-                client.kill(&app.def.gvr, ns_opt, &name).await?;
+                client.kill(&app.def.gvr, ns_opt, name).await?;
                 Ok(format!("killed {name}"))
             }
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+async fn mutation_b(
+    app: &App,
+    client: &KubeClient,
+    ns_opt: Option<&str>,
+    ns: &str,
+    name: &str,
+    obj: &serde_json::Value,
+    mutation: &Mutation,
+) -> Option<Result<String>> {
+    if !matches!(
+        mutation,
+        Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob
+    ) {
+        return None;
+    }
+    let result: Result<String> = async {
+        match mutation {
             Mutation::TriggerCronJob => {
                 let template = obj
                     .pointer("/spec/jobTemplate")
@@ -129,32 +190,48 @@ pub(crate) async fn apply_mutation_to(
                 let mut job = template;
                 job["apiVersion"] = serde_json::json!("batch/v1");
                 job["kind"] = serde_json::json!("Job");
-                job["metadata"]["name"] = serde_json::json!(crate::app::suffixed_name(
-                    &name,
-                    &format!("-manual-{stamp}")
-                ));
+                job["metadata"]["name"] =
+                    serde_json::json!(crate::app::suffixed_name(name, &format!("-manual-{stamp}")));
                 job["metadata"]["namespace"] = serde_json::json!(ns);
                 if let Some(meta) = job.get_mut("metadata").and_then(|m| m.as_object_mut()) {
                     meta.remove("creationTimestamp");
                 }
                 let jobs_gvr = crate::resource::Gvr::new("batch", "v1", "jobs");
-                let created = client.create(&jobs_gvr, Some(&ns), job).await?;
+                let created = client.create(&jobs_gvr, Some(ns), job).await?;
                 Ok(format!("triggered job {}", obj_name(&created)))
             }
             Mutation::ToggleSuspendCronJob => {
-                let suspended = obj
-                    .pointer("/spec/suspend")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let suspended = crate::types::CronJob::parse(obj).spec.suspend;
                 let patch = serde_json::json!({"spec": {"suspend": !suspended}});
                 client
-                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .merge_patch(&app.def.gvr, ns_opt, name, patch)
                     .await?;
                 Ok(format!(
                     "{} {name}",
                     if suspended { "resumed" } else { "suspended" }
                 ))
             }
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+async fn mutation_c(
+    _app: &App,
+    client: &KubeClient,
+    _ns_opt: Option<&str>,
+    ns: &str,
+    name: &str,
+    obj: &serde_json::Value,
+    mutation: &Mutation,
+) -> Option<Result<String>> {
+    if !matches!(mutation, Mutation::RerunJob) {
+        return None;
+    }
+    let result: Result<String> = async {
+        match mutation {
             Mutation::RerunJob => {
                 let mut job = obj.clone();
                 let stamp = std::time::SystemTime::now()
@@ -165,7 +242,7 @@ pub(crate) async fn apply_mutation_to(
                     meta.insert(
                         "name".into(),
                         serde_json::json!(crate::app::suffixed_name(
-                            &name,
+                            name,
                             &format!("-rerun-{stamp}"),
                         )),
                     );
@@ -197,32 +274,53 @@ pub(crate) async fn apply_mutation_to(
                     obj_map.remove("status");
                 }
                 let jobs_gvr = crate::resource::Gvr::new("batch", "v1", "jobs");
-                let created = client.create(&jobs_gvr, Some(&ns), job).await?;
+                let created = client.create(&jobs_gvr, Some(ns), job).await?;
                 Ok(format!("rerun as {}", obj_name(&created)))
             }
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+async fn mutation_d(
+    app: &App,
+    client: &KubeClient,
+    ns_opt: Option<&str>,
+    ns: &str,
+    name: &str,
+    _obj: &serde_json::Value,
+    mutation: &Mutation,
+) -> Option<Result<String>> {
+    if !matches!(mutation, Mutation::Rollback | Mutation::Label { .. }) {
+        return None;
+    }
+    let result: Result<String> = async {
+        match mutation {
             Mutation::Rollback => {
                 // Find previous ReplicaSet for this deployment and restore
                 // its pod template.
                 let rs_gvr = crate::resource::Gvr::new("apps", "v1", "replicasets");
-                let replicasets = client.list(&rs_gvr, Some(&ns)).await?;
+                let replicasets = client.list(&rs_gvr, Some(ns)).await?;
                 let mut owned: Vec<&serde_json::Value> = replicasets
                     .iter()
                     .filter(|rs| {
-                        rs.pointer("/metadata/ownerReferences")
-                            .and_then(|v| v.as_array())
+                        crate::types::KubeObject::parse(rs)
+                            .metadata
+                            .owner_references
                             .map(|owners| {
-                                owners.iter().any(|o| {
-                                    o.get("kind").and_then(|v| v.as_str()) == Some("Deployment")
-                                        && o.get("name").and_then(|v| v.as_str())
-                                            == Some(name.as_str())
-                                })
+                                owners
+                                    .iter()
+                                    .any(|o| o.kind == Some("Deployment") && o.name == Some(name))
                             })
                             .unwrap_or(false)
                     })
                     .collect();
                 owned.sort_by_key(|rs| {
-                    rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
-                        .and_then(|v| v.as_str())
+                    crate::types::KubeObject::parse(rs)
+                        .metadata
+                        .annotation("deployment.kubernetes.io/revision")
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(0)
                 });
@@ -237,7 +335,7 @@ pub(crate) async fn apply_mutation_to(
                     .ok_or_else(|| anyhow::anyhow!("previous RS has no template"))?;
                 let patch = serde_json::json!({"spec": {"template": template}});
                 client
-                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .merge_patch(&app.def.gvr, ns_opt, name, patch)
                     .await?;
                 Ok(format!("rolled back {name}"))
             }
@@ -251,13 +349,34 @@ pub(crate) async fn apply_mutation_to(
                     "metadata": {field: {key.clone(): value.clone()}}
                 });
                 client
-                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .merge_patch(&app.def.gvr, ns_opt, name, patch)
                     .await?;
                 Ok(format!(
                     "{} {name}: {key}={value}",
                     if *annotate { "annotated" } else { "labeled" }
                 ))
             }
+            _ => unreachable!(),
+        }
+    }
+    .await;
+    Some(result)
+}
+
+async fn mutation_e(
+    app: &App,
+    client: &KubeClient,
+    ns_opt: Option<&str>,
+    _ns: &str,
+    name: &str,
+    obj: &serde_json::Value,
+    mutation: &Mutation,
+) -> Option<Result<String>> {
+    if !matches!(mutation, Mutation::SetImage(_)) {
+        return None;
+    }
+    let result: Result<String> = async {
+        match mutation {
             Mutation::SetImage(spec) => {
                 let (container, image) = spec
                     .split_once('=')
@@ -270,7 +389,7 @@ pub(crate) async fn apply_mutation_to(
                 let mut updated = containers.clone();
                 let mut found = false;
                 for c in updated.iter_mut() {
-                    if c.get("name").and_then(|v| v.as_str()) == Some(container.trim()) {
+                    if crate::types::ObjectRef::parse(c).name == Some(container.trim()) {
                         c["image"] = serde_json::json!(image.trim());
                         found = true;
                     }
@@ -282,20 +401,15 @@ pub(crate) async fn apply_mutation_to(
                     "spec": {"template": {"spec": {"containers": updated}}}
                 });
                 client
-                    .merge_patch(&app.def.gvr, ns_opt, &name, patch)
+                    .merge_patch(&app.def.gvr, ns_opt, name, patch)
                     .await?;
                 Ok(format!("set {name} {container}={image}"))
             }
+            _ => unreachable!(),
         }
     }
     .await;
-    match result {
-        Ok(message) => app.status = message,
-        Err(e) => app.error = Some(format!("{label} {name}: {e}")),
-    }
-    if reload {
-        load(app, runtime).await;
-    }
+    Some(result)
 }
 
 pub(crate) async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
@@ -359,10 +473,16 @@ pub(crate) async fn run_plugin(
         .unwrap_or_default();
     let image = obj
         .as_ref()
-        .and_then(|o| o.pointer("/spec/containers/0/image"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .and_then(|o| {
+            crate::types::Pod::parse(o)
+                .spec
+                .containers
+                .as_ref()
+                .and_then(|cs| cs.first())
+                .and_then(|c| c.image)
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
     let substitute = |text: &str| {
         substitute_plugin_vars(
             text,

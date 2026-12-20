@@ -2,20 +2,36 @@
 //! describe for storage/config/rbac/network resources (split from describe.rs, #87).
 
 use super::*;
+use crate::types as t;
+
+fn os(v: Option<&str>) -> String {
+    v.unwrap_or("").to_string()
+}
+
+fn oi(v: Option<i64>) -> i64 {
+    v.unwrap_or(0)
+}
+
+fn join_opt(values: Option<&[&str]>) -> String {
+    values.map(|v| v.join(" ")).unwrap_or_default()
+}
 
 pub(crate) fn describe_pvcs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let pvc = t::PersistentVolumeClaim::parse(obj);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("StorageClass".into(), s("/spec/storageClassName")),
-            ("Status".into(), s("/status/phase")),
-            ("Volume".into(), s("/spec/volumeName")),
+            ("StorageClass".into(), os(pvc.spec.storage_class_name)),
+            ("Status".into(), os(pvc.status.phase)),
+            ("Volume".into(), os(pvc.spec.volume_name)),
             (
                 "Capacity".into(),
-                obj.pointer("/status/capacity/storage")
-                    .and_then(|v| v.as_str())
+                pvc.status
+                    .capacity
+                    .get("storage")
+                    .copied()
+                    .flatten()
                     .unwrap_or("")
                     .into(),
             ),
@@ -25,28 +41,36 @@ pub(crate) fn describe_pvcs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let is_secret = def.gvr.resource == "secrets";
+    let (meta, data, secret_type) = if is_secret {
+        let secret = t::Secret::parse(obj);
+        (secret.metadata, secret.data, secret.type_)
+    } else {
+        let cm = t::ConfigMap::parse(obj);
+        (cm.metadata, cm.data, None)
+    };
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
+            ("Labels".into(), labels_kv(meta.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&meta)),
         ],
         24,
     );
-    if def.gvr.resource == "secrets" {
-        lines.push(format!("Type:  {}", s("/type")));
+    if is_secret {
+        lines.push(format!("Type:  {}", os(secret_type)));
     }
     lines.push("Data".into());
     lines.push("====".into());
-    if let Some(data) = obj.get("data").and_then(|v| v.as_object()) {
+    if let Some(data) = &data {
         for (key, value) in data {
-            let rendered = if def.gvr.resource == "secrets" {
+            // Secret values are never rendered, only their
+            // decoded byte count.
+            let rendered = if is_secret {
                 format!(
                     "{} bytes",
                     value
-                        .as_str()
                         .map(|s| {
                             let padding = s.bytes().rev().take_while(|b| *b == b'=').count();
                             (s.len() * 3 / 4).saturating_sub(padding)
@@ -54,9 +78,9 @@ pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec
                         .unwrap_or(0)
                 )
             } else {
-                value.as_str().unwrap_or("").to_string()
+                value.unwrap_or("").to_string()
             };
-            if def.gvr.resource == "secrets" {
+            if is_secret {
                 lines.push(format!("{key}:  {rendered}"));
             } else {
                 lines.push(format!("{key}:"));
@@ -70,13 +94,13 @@ pub(crate) fn describe_configmaps_secrets(def: &ResourceDef, obj: &Value) -> Vec
 }
 
 pub(crate) fn describe_namespaces(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let ns = t::Namespace::parse(obj);
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
-            ("Status".into(), s("/status/phase")),
+            ("Labels".into(), labels_kv(ns.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&ns.metadata)),
+            ("Status".into(), os(ns.status.phase)),
         ],
         24,
     );
@@ -86,19 +110,20 @@ pub(crate) fn describe_namespaces(_def: &ResourceDef, obj: &Value) -> Vec<String
 }
 
 pub(crate) fn describe_serviceaccounts(_def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let sa = t::ServiceAccount::parse(obj);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
+            ("Labels".into(), labels_kv(sa.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&sa.metadata)),
             (
                 "Image pull secrets".into(),
-                obj.pointer("/imagePullSecrets")
-                    .and_then(|v| v.as_array())
+                sa.image_pull_secrets
+                    .as_ref()
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
+                            .filter_map(|s| s.name)
                             .collect::<Vec<_>>()
                             .join(", ")
                     })
@@ -111,36 +136,26 @@ pub(crate) fn describe_serviceaccounts(_def: &ResourceDef, obj: &Value) -> Vec<S
 }
 
 pub(crate) fn describe_roles(_def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let role = t::Role::parse(obj);
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
+            ("Labels".into(), labels_kv(role.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&role.metadata)),
         ],
         24,
     );
     lines.push("PolicyRule:".into());
     lines.push("  Resources  Non-Resource URLs  Resource Names  Verbs".into());
     lines.push("  ---------  -----------------  --------------  -----".into());
-    if let Some(rules) = obj.get("rules").and_then(|v| v.as_array()) {
-        let _join = |rule: &Value, key: &str| {
-            rule.get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default()
-        };
+    if let Some(rules) = &role.rules {
         for rule in rules {
             lines.push(format!(
                 "  {}  {}  {}  {}",
-                join_strs(rule, "resources"),
-                join_strs(rule, "nonResourceURLs"),
-                join_strs(rule, "resourceNames"),
-                join_strs(rule, "verbs")
+                join_opt(rule.resources.as_deref()),
+                join_opt(rule.non_resource_urls.as_deref()),
+                join_opt(rule.resource_names.as_deref()),
+                join_opt(rule.verbs.as_deref())
             ));
         }
     }
@@ -148,28 +163,34 @@ pub(crate) fn describe_roles(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_rolebindings(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let binding = t::RoleBinding::parse(obj);
+    let role_ref = binding.role_ref.as_ref();
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
+            ("Labels".into(), labels_kv(binding.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&binding.metadata)),
             (
                 "Role".into(),
-                format!("{}/{}", s("/roleRef/kind"), s("/roleRef/name")),
+                format!(
+                    "{}/{}",
+                    os(role_ref.and_then(|r| r.kind)),
+                    os(role_ref.and_then(|r| r.name))
+                ),
             ),
             (
                 "Subjects".into(),
-                obj.get("subjects")
-                    .and_then(|v| v.as_array())
+                binding
+                    .subjects
+                    .as_ref()
                     .map(|arr| {
                         arr.iter()
                             .map(|sub| {
                                 format!(
                                     "{} {}/{}",
-                                    sub.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
-                                    sub.get("namespace").and_then(|v| v.as_str()).unwrap_or(""),
-                                    sub.get("name").and_then(|v| v.as_str()).unwrap_or("")
+                                    sub.kind.unwrap_or(""),
+                                    sub.namespace.unwrap_or(""),
+                                    sub.name.unwrap_or("")
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -183,30 +204,30 @@ pub(crate) fn describe_rolebindings(_def: &ResourceDef, obj: &Value) -> Vec<Stri
 }
 
 pub(crate) fn describe_hpas(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| ptr_i64(obj, ptr);
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let hpa = t::HorizontalPodAutoscaler::parse(obj);
+    let target = hpa.spec.scale_target_ref.as_ref();
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
+            ("Labels".into(), labels_kv(hpa.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&hpa.metadata)),
             (
                 "Reference".into(),
                 format!(
                     "{}/{}",
-                    s("/spec/scaleTargetRef/kind"),
-                    s("/spec/scaleTargetRef/name")
+                    os(target.and_then(|r| r.kind)),
+                    os(target.and_then(|r| r.name))
                 ),
             ),
-            ("Min replicas".into(), i("/spec/minReplicas").to_string()),
-            ("Max replicas".into(), i("/spec/maxReplicas").to_string()),
+            ("Min replicas".into(), oi(hpa.spec.min_replicas).to_string()),
+            ("Max replicas".into(), oi(hpa.spec.max_replicas).to_string()),
             (
                 "Deployment pods".into(),
                 format!(
                     "{} current / {} desired",
-                    i("/status/currentReplicas"),
-                    i("/status/desiredReplicas")
+                    oi(hpa.status.current_replicas),
+                    oi(hpa.status.desired_replicas)
                 ),
             ),
         ],
@@ -215,24 +236,26 @@ pub(crate) fn describe_hpas(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_networkpolicies(_def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let np = t::NetworkPolicy::parse(obj);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
             (
                 "PodSelector".into(),
-                labels_kv(obj, "/spec/podSelector/matchLabels"),
+                labels_kv(
+                    np.spec
+                        .pod_selector
+                        .as_ref()
+                        .and_then(|s| s.match_labels.as_ref()),
+                ),
             ),
             (
                 "Policy Types".into(),
-                obj.pointer("/spec/policyTypes")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
+                np.spec
+                    .policy_types
+                    .as_ref()
+                    .map(|arr| arr.join(", "))
                     .unwrap_or_default(),
             ),
         ],
@@ -241,19 +264,16 @@ pub(crate) fn describe_networkpolicies(_def: &ResourceDef, obj: &Value) -> Vec<S
 }
 
 pub(crate) fn describe_storageclasses(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let sc = t::StorageClass::parse(obj);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
-            ("Provisioner".into(), s("/provisioner")),
-            ("ReclaimPolicy".into(), s("/reclaimPolicy")),
-            ("VolumeBindingMode".into(), s("/volumeBindingMode")),
+            ("Provisioner".into(), os(sc.provisioner)),
+            ("ReclaimPolicy".into(), os(sc.reclaim_policy)),
+            ("VolumeBindingMode".into(), os(sc.volume_binding_mode)),
             (
                 "AllowVolumeExpansion".into(),
-                obj.get("allowVolumeExpansion")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    .to_string(),
+                sc.allow_volume_expansion.unwrap_or(false).to_string(),
             ),
         ],
         24,
@@ -261,42 +281,35 @@ pub(crate) fn describe_storageclasses(_def: &ResourceDef, obj: &Value) -> Vec<St
 }
 
 pub(crate) fn describe_pvs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let pv = t::PersistentVolume::parse(obj);
+    let claim = pv.spec.claim_ref.as_ref();
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
-            ("Annotations".into(), annotations_kv(obj)),
-            (
-                "Finalizers".into(),
-                obj.pointer("/metadata/finalizers")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default(),
-            ),
-            ("StorageClass".into(), s("/spec/storageClassName")),
-            ("Status".into(), s("/status/phase")),
+            ("Labels".into(), labels_kv(pv.metadata.labels.as_ref())),
+            ("Annotations".into(), annotations_kv(&pv.metadata)),
+            ("Finalizers".into(), pv.metadata.finalizers.join(", ")),
+            ("StorageClass".into(), os(pv.spec.storage_class_name)),
+            ("Status".into(), os(pv.status.phase)),
             (
                 "Claim".into(),
                 format!(
                     "{}/{}",
-                    s("/spec/claimRef/namespace"),
-                    s("/spec/claimRef/name")
+                    os(claim.and_then(|c| c.namespace)),
+                    os(claim.and_then(|c| c.name))
                 ),
             ),
             (
                 "Reclaim Policy".into(),
-                s("/spec/persistentVolumeReclaimPolicy"),
+                os(pv.spec.persistent_volume_reclaim_policy),
             ),
             (
                 "Capacity".into(),
-                obj.pointer("/spec/capacity/storage")
-                    .and_then(|v| v.as_str())
+                pv.spec
+                    .capacity
+                    .get("storage")
+                    .copied()
+                    .flatten()
                     .unwrap_or("")
                     .into(),
             ),
@@ -306,22 +319,23 @@ pub(crate) fn describe_pvs(_def: &ResourceDef, obj: &Value) -> Vec<String> {
 }
 
 pub(crate) fn describe_endpoints(_def: &ResourceDef, obj: &Value) -> Vec<String> {
+    let ep = t::Endpoints::parse(obj);
     let mut lines = kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("Labels".into(), labels_kv(obj, "/metadata/labels")),
+            ("Labels".into(), labels_kv(ep.metadata.labels.as_ref())),
         ],
         24,
     );
-    if let Some(subsets) = obj.get("subsets").and_then(|v| v.as_array()) {
+    if let Some(subsets) = &ep.subsets {
         for subset in subsets {
             let addrs: Vec<String> = subset
-                .get("addresses")
-                .and_then(|v| v.as_array())
+                .addresses
+                .as_ref()
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|a| a.get("ip").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                        .filter_map(|a| a.ip.map(|s| s.to_string()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -332,18 +346,17 @@ pub(crate) fn describe_endpoints(_def: &ResourceDef, obj: &Value) -> Vec<String>
 }
 
 pub(crate) fn describe_leases(_def: &ResourceDef, obj: &Value) -> Vec<String> {
-    let i = |ptr: &str| ptr_i64(obj, ptr);
-    let s = |ptr: &str| ptr_string(obj, ptr);
+    let lease = t::Lease::parse(obj);
     kv_lines(
         &[
             ("Name".into(), obj_name(obj).into()),
             ("Namespace".into(), obj_namespace(obj).into()),
-            ("Holder".into(), s("/spec/holderIdentity")),
+            ("Holder".into(), os(lease.spec.holder_identity)),
             (
                 "LeaseDurationSeconds".into(),
-                i("/spec/leaseDurationSeconds").to_string(),
+                oi(lease.spec.lease_duration_seconds).to_string(),
             ),
-            ("RenewTime".into(), s("/spec/renewTime")),
+            ("RenewTime".into(), os(lease.spec.renew_time)),
         ],
         24,
     )

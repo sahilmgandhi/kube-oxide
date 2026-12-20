@@ -66,8 +66,9 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                     .await?;
                 println!(
                     "{}",
-                    resp.pointer("/status/token")
-                        .and_then(|v| v.as_str())
+                    crate::types::TokenRequest::parse(&resp)
+                        .status
+                        .token
                         .unwrap_or("")
                 );
                 return Ok(());
@@ -170,14 +171,39 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
             }
         }
     }
+    let (resource, obj) = create_generator_manifest(kind, &subtype, &name, data, args)?;
+    let client = connect_optional_client_dry(opts).await?;
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
+    result_line(
+        &def,
+        &created,
+        if opts.dry_run.is_some() {
+            "created (dry run)"
+        } else {
+            "created"
+        },
+        opts,
+    );
+    Ok(())
+}
+
+fn create_generator_manifest(
+    kind: &str,
+    subtype: &str,
+    name: &str,
+    data: serde_json::Map<String, Value>,
+    args: &super::typed::CreateArgs,
+) -> Result<(&'static str, Value)> {
     let (resource, obj) = match kind {
         "configmap" | "cm" => (
             "configmaps",
             json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
         ),
         "secret" => {
-            let (secret_type, raw): (&str, serde_json::Map<String, Value>) = match subtype.as_str()
-            {
+            let (secret_type, raw): (&str, serde_json::Map<String, Value>) = match subtype {
                 "tls" => {
                     let cert = args
                         .cert
@@ -235,22 +261,13 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
             json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":name}}),
         ),
     };
-    let client = connect_optional_client_dry(opts).await?;
-    let def = resolve_def_optional(client.as_ref(), resource).await?;
-    let ns = scope_ns_optional(opts, client.as_ref(), &def);
-    let created =
-        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
-    result_line(
-        &def,
-        &created,
-        if opts.dry_run.is_some() {
-            "created (dry run)"
-        } else {
-            "created"
-        },
-        opts,
-    );
-    Ok(())
+    Ok((resource, obj))
+}
+
+fn require_client(client: &Option<KubeClient>) -> Result<&KubeClient> {
+    client.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("error: no kubeconfig available (only --dry-run=client works offline)")
+    })
 }
 
 pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
@@ -283,11 +300,6 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
             "error: --prune requires a cluster connection (cannot list objects to prune offline)"
         );
     }
-    fn require_client(client: &Option<KubeClient>) -> Result<&KubeClient> {
-        client.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("error: no kubeconfig available (only --dry-run=client works offline)")
-        })
-    }
     // Preflight every manifest before mutating any: a bad kind,
     // missing name, namespace mismatch, or non-object annotations
     // in document N must not leave documents 1..N applied.
@@ -298,8 +310,8 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         if obj_name(obj).is_empty() {
             bail!(
                 "error: {} object has no metadata.name",
-                obj.get("kind")
-                    .and_then(|v| v.as_str())
+                crate::types::KubeObject::parse(obj)
+                    .kind
                     .unwrap_or("manifest")
             );
         }
@@ -311,125 +323,146 @@ pub(crate) async fn cmd_apply(opts: &GlobalOpts) -> Result<()> {
         let ns = object_ns_optional(opts, client.as_ref(), &def, obj);
         prepared.push((def, ns, obj.clone()));
     }
-    for (def, ns, mut obj) in prepared {
-        let def = &def;
-        if let Some(ns) = &ns {
-            obj["metadata"]["namespace"] = Value::String(ns.clone());
-        }
-        let name = obj_name(&obj).to_string();
-        if opts.dry_run.as_deref() == Some("server") {
-            let fm = args
-                .field_manager
-                .clone()
-                .unwrap_or_else(|| "kubectl-oxide".into());
-            let path = format!(
-                "{}?fieldManager={}&dryRun=All",
-                def.gvr.object_path(ns.as_deref(), &name),
-                crate::resource::encode_segment(&fm)
-            );
-            let applied = require_client(&client)?
-                .patch_typed(
-                    &path,
-                    "application/apply-patch+yaml",
-                    crate::yaml::to_string(&obj)?.into_bytes(),
-                )
-                .await?;
-            result_line(def, &applied, "configured (dry run)", opts);
-            continue;
-        }
-        if opts.dry_run.is_some() {
-            result_line(def, &obj, "configured (dry run)", opts);
-            continue;
-        }
-        let client = require_client(&client)?;
-        let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
-        if server_side {
-            let force = if args.force_conflicts {
-                "&force=true"
-            } else {
-                ""
-            };
-            let fm = args
-                .field_manager
-                .clone()
-                .unwrap_or_else(|| "kubectl-oxide".into());
-            let path = format!(
-                "{}?fieldManager={}{force}",
-                def.gvr.object_path(ns.as_deref(), &name),
-                crate::resource::encode_segment(&fm)
-            );
-            let applied = client
-                .patch_typed(
-                    &path,
-                    "application/apply-patch+yaml",
-                    crate::yaml::to_string(&obj)?.into_bytes(),
-                )
-                .await?;
-            result_line(
-                def,
-                &applied,
-                if existing.is_some() {
-                    "configured"
-                } else {
-                    "created"
-                },
-                opts,
-            );
-            continue;
-        }
-        // Client-side apply: three-way merge against the
-        // last-applied-configuration annotation, like kubectl.
-        let manifest_json = serde_json::to_string(&obj)?;
-        if !obj.get("metadata").map(|m| m.is_object()).unwrap_or(false) {
-            obj["metadata"] = json!({});
-        }
-        if !obj
-            .pointer("/metadata/annotations")
-            .map(|a| a.is_object())
-            .unwrap_or(false)
-        {
-            obj["metadata"]["annotations"] = json!({});
-        }
-        obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
-            Value::String(manifest_json);
-        match existing {
-            None => {
-                let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
-                result_line(def, &created, "created", opts);
-            }
-            Some(current) => {
-                let original: Value = current
-                    .pointer(
-                        "/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration",
-                    )
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or(json!({}));
-                let mut patch = three_way_patch(&original, &obj, &current);
-                // Never patch server-owned fields.
-                if let Some(meta) = patch.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-                    for key in [
-                        "uid",
-                        "resourceVersion",
-                        "creationTimestamp",
-                        "generation",
-                        "managedFields",
-                    ] {
-                        meta.remove(key);
-                    }
-                }
-                if let Some(map) = patch.as_object_mut() {
-                    map.remove("status");
-                }
-                let patched = client
-                    .merge_patch(&def.gvr, ns.as_deref(), &name, patch)
-                    .await?;
-                result_line(def, &patched, "configured", opts);
-            }
-        }
+    for (def, ns, obj) in prepared {
+        apply_one(opts, args, &client, server_side, def, ns, obj).await?;
     }
     if prune {
         prune_applied(require_client(&client)?, opts, &manifests).await?;
+    }
+    Ok(())
+}
+
+async fn apply_one(
+    opts: &GlobalOpts,
+    args: &super::typed::ApplyArgs,
+    client: &Option<KubeClient>,
+    server_side: bool,
+    def: ResourceDef,
+    ns: Option<String>,
+    mut obj: Value,
+) -> Result<()> {
+    let def = &def;
+    if let Some(ns) = &ns {
+        obj["metadata"]["namespace"] = Value::String(ns.clone());
+    }
+    let name = obj_name(&obj).to_string();
+    if opts.dry_run.as_deref() == Some("server") {
+        let fm = args
+            .field_manager
+            .clone()
+            .unwrap_or_else(|| "kubectl-oxide".into());
+        let path = format!(
+            "{}?fieldManager={}&dryRun=All",
+            def.gvr.object_path(ns.as_deref(), &name),
+            crate::resource::encode_segment(&fm)
+        );
+        let applied = require_client(client)?
+            .patch_typed(
+                &path,
+                "application/apply-patch+yaml",
+                crate::yaml::to_string(&obj)?.into_bytes(),
+            )
+            .await?;
+        result_line(def, &applied, "configured (dry run)", opts);
+        return Ok(());
+    }
+    if opts.dry_run.is_some() {
+        result_line(def, &obj, "configured (dry run)", opts);
+        return Ok(());
+    }
+    let client = require_client(client)?;
+    let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
+    if server_side {
+        let force = if args.force_conflicts {
+            "&force=true"
+        } else {
+            ""
+        };
+        let fm = args
+            .field_manager
+            .clone()
+            .unwrap_or_else(|| "kubectl-oxide".into());
+        let path = format!(
+            "{}?fieldManager={}{force}",
+            def.gvr.object_path(ns.as_deref(), &name),
+            crate::resource::encode_segment(&fm)
+        );
+        let applied = client
+            .patch_typed(
+                &path,
+                "application/apply-patch+yaml",
+                crate::yaml::to_string(&obj)?.into_bytes(),
+            )
+            .await?;
+        result_line(
+            def,
+            &applied,
+            if existing.is_some() {
+                "configured"
+            } else {
+                "created"
+            },
+            opts,
+        );
+        return Ok(());
+    }
+    apply_one_client(opts, def, ns.as_deref(), &name, obj, existing, client).await
+}
+
+async fn apply_one_client(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    mut obj: Value,
+    existing: Option<Value>,
+    client: &KubeClient,
+) -> Result<()> {
+    // Client-side apply: three-way merge against the
+    // last-applied-configuration annotation, like kubectl.
+    let manifest_json = serde_json::to_string(&obj)?;
+    if !obj.get("metadata").map(|m| m.is_object()).unwrap_or(false) {
+        obj["metadata"] = json!({});
+    }
+    if !obj
+        .pointer("/metadata/annotations")
+        .map(|a| a.is_object())
+        .unwrap_or(false)
+    {
+        obj["metadata"]["annotations"] = json!({});
+    }
+    obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
+        Value::String(manifest_json);
+    match existing {
+        None => {
+            let created = client.create(&def.gvr, ns, obj).await?;
+            result_line(def, &created, "created", opts);
+        }
+        Some(current) => {
+            let original: Value = current
+                .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(json!({}));
+            let mut patch = three_way_patch(&original, &obj, &current);
+            // Never patch server-owned fields.
+            if let Some(meta) = patch.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                for key in [
+                    "uid",
+                    "resourceVersion",
+                    "creationTimestamp",
+                    "generation",
+                    "managedFields",
+                ] {
+                    meta.remove(key);
+                }
+            }
+            if let Some(map) = patch.as_object_mut() {
+                map.remove("status");
+            }
+            let patched = client.merge_patch(&def.gvr, ns, name, patch).await?;
+            result_line(def, &patched, "configured", opts);
+        }
     }
     Ok(())
 }
@@ -567,8 +600,8 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
         if obj_name(obj).is_empty() {
             bail!(
                 "error: {} object has no metadata.name",
-                obj.get("kind")
-                    .and_then(|v| v.as_str())
+                crate::types::KubeObject::parse(obj)
+                    .kind
                     .unwrap_or("manifest")
             );
         }
@@ -599,12 +632,38 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
             continue;
         }
         if let Ok(existing) = client.get(&def.gvr, ns.as_deref(), &name).await
-            && let Some(rv) = existing.pointer("/metadata/resourceVersion")
+            && let Some(rv) = crate::types::KubeObject::parse(&existing)
+                .metadata
+                .resource_version
         {
-            obj["metadata"]["resourceVersion"] = rv.clone();
+            obj["metadata"]["resourceVersion"] = Value::String(rv.to_string());
         }
         let replaced = replace_maybe_dry(opts, client, &def, ns.as_deref(), &name, obj).await?;
         result_line(&def, &replaced, &dry_verb(opts, "replaced"), opts);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_allowlist_matches_upstream_kinds() {
+        assert!(prune_allowlisted(&Gvr::new("", "v1", "configmaps")));
+        assert!(prune_allowlisted(&Gvr::new("apps", "v1", "deployments")));
+        assert!(prune_allowlisted(&Gvr::new(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "roles"
+        )));
+        // Secrets and cluster-scoped kinds are never pruned.
+        assert!(!prune_allowlisted(&Gvr::new("", "v1", "secrets")));
+        assert!(!prune_allowlisted(&Gvr::new("", "v1", "namespaces")));
+        assert!(!prune_allowlisted(&Gvr::new(
+            "example.com",
+            "v1",
+            "widgets"
+        )));
+    }
 }

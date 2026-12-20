@@ -42,7 +42,23 @@ fn pod(
 }
 
 pub fn demo_objects(gvr: &Gvr) -> Vec<Value> {
-    match gvr.resource.as_str() {
+    if let Some(r) = demo_objects_a(gvr.resource.as_str()) {
+        return r;
+    }
+    if let Some(r) = demo_objects_b(gvr.resource.as_str()) {
+        return r;
+    }
+    if let Some(r) = demo_objects_c(gvr.resource.as_str()) {
+        return r;
+    }
+    unreachable!("demo_objects dispatch")
+}
+
+fn demo_objects_a(resource: &str) -> Option<Vec<Value>> {
+    if !matches!(resource, "pods" | "deployments") {
+        return None;
+    }
+    let result: Vec<Value> = match resource {
         "pods" => vec![
             pod(
                 "default",
@@ -103,6 +119,25 @@ pub fn demo_objects(gvr: &Gvr) -> Vec<Value> {
                    "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "api"}}},
                    "status": {"readyReplicas": 1, "updatedReplicas": 3, "availableReplicas": 1}}),
         ],
+        _ => unreachable!(),
+    };
+    Some(result)
+}
+
+fn demo_objects_b(resource: &str) -> Option<Vec<Value>> {
+    if !matches!(
+        resource,
+        "services"
+            | "namespaces"
+            | "nodes"
+            | "configmaps"
+            | "secrets"
+            | "rolebindings"
+            | "clusterrolebindings"
+    ) {
+        return None;
+    }
+    let result: Vec<Value> = match resource {
         "services" => vec![
             json!({"apiVersion": "v1", "kind": "Service",
                    "metadata": {"name": "kubernetes", "namespace": "default", "creationTimestamp": ts(864_000)},
@@ -163,6 +198,16 @@ pub fn demo_objects(gvr: &Gvr) -> Vec<Value> {
                    "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
                    "subjects": [{"kind": "Group", "name": "system:masters"}]}),
         ],
+        _ => unreachable!(),
+    };
+    Some(result)
+}
+
+fn demo_objects_c(resource: &str) -> Option<Vec<Value>> {
+    if !matches!(resource, "events") {
+        return None;
+    }
+    let result: Vec<Value> = match resource {
         "events" => vec![
             json!({"apiVersion": "events.k8s.io/v1", "kind": "Event", "type": "Warning",
                    "reason": "BackOff", "note": "Back-off restarting failed container api",
@@ -177,8 +222,9 @@ pub fn demo_objects(gvr: &Gvr) -> Vec<Value> {
                    "regarding": {"kind": "Pod", "name": "web-7d9c4b6f8-abc12"},
                    "deprecatedCount": 1, "deprecatedLastTimestamp": ts(7_200), "eventTime": ts(7_200)}),
         ],
-        _ => Vec::new(),
-    }
+        _ => unreachable!(),
+    };
+    Some(result)
 }
 
 pub fn demo_logs(pod: &str) -> String {

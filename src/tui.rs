@@ -174,27 +174,7 @@ fn watch_backoff(failures: u32) -> Duration {
 }
 
 async fn run_tui(cli: Cli) -> Result<()> {
-    if let Some(path) = &cli.log_file {
-        use tokio::io::AsyncWriteExt;
-        // 0o600 on creation: logs must not be world-readable by
-        // default umask (existing files keep their mode).
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        if let Ok(mut file) = options.open(path).await {
-            let _ = file
-                .write_all(
-                    format!(
-                        "k9s-oxide {} starting (logLevel={})\n",
-                        env!("CARGO_PKG_VERSION"),
-                        crate::ui::clean_text(cli.log_level.as_deref().unwrap_or("info"))
-                    )
-                    .as_bytes(),
-                )
-                .await;
-        }
-    }
+    run_tui_log_file(&cli).await;
     let cfg = load_config_async().await;
     let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs);
     // #79: -r inf/1e20 panicked in Duration::from_secs_f64.
@@ -261,6 +241,106 @@ async fn run_tui(cli: Cli) -> Result<()> {
         Scope::All
     };
 
+    let mut app = run_tui_app(TuiAppInit {
+        cli: &cli,
+        cfg: &cfg,
+        def,
+        scope,
+        initial_special,
+        context_name,
+        cluster_url,
+        initial_unknown,
+        initial: &initial,
+    });
+
+    let mut runtime = Runtime {
+        cli,
+        client,
+        demo: app.demo,
+        log_rx: None,
+        log_task: None,
+        watch_rx: None,
+        watch_task: None,
+        watch_key: String::new(),
+        watch_failures: 0,
+        watch_retry_at: None,
+        forwards: Vec::new(),
+        log_target: None,
+        fast_forwards: cfg.fast_forwards.clone(),
+    };
+
+    if let Some(client) = &runtime.client {
+        if let Ok(version) = client.server_version().await {
+            app.server_version = version;
+        }
+    } else {
+        app.server_version = "demo".into();
+    }
+
+    let mut terminal = setup_terminal(cfg.mouse)?;
+    let result = event_loop(&mut terminal, &mut app, &mut runtime, refresh_secs).await;
+    // A restore failure must not mask the event-loop result (or
+    // vice versa): surface whichever failed, restore first since
+    // a broken terminal is what the user sees.
+    match restore_terminal(&mut terminal, cfg.mouse) {
+        Ok(()) => result,
+        Err(e) => match result {
+            Ok(()) => Err(e),
+            Err(loop_err) => Err(e.context(format!("event loop also failed: {loop_err}"))),
+        },
+    }
+}
+
+async fn run_tui_log_file(cli: &Cli) {
+    if let Some(path) = &cli.log_file {
+        use tokio::io::AsyncWriteExt;
+        // 0o600 on creation: logs must not be world-readable by
+        // default umask (existing files keep their mode).
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        if let Ok(mut file) = options.open(path).await {
+            let _ = file
+                .write_all(
+                    format!(
+                        "k9s-oxide {} starting (logLevel={})\n",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::ui::clean_text(cli.log_level.as_deref().unwrap_or("info"))
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    }
+}
+
+/// Resolved startup state for the TUI app: initial view/scope
+/// plus the context identity shown in the header.
+struct TuiAppInit<'a> {
+    cli: &'a Cli,
+    cfg: &'a AppConfig,
+    def: crate::resource::ResourceDef,
+    scope: Scope,
+    initial_special: Option<SpecialView>,
+    context_name: String,
+    cluster_url: String,
+    initial_unknown: bool,
+    initial: &'a str,
+}
+
+fn run_tui_app(init: TuiAppInit<'_>) -> App {
+    let TuiAppInit {
+        cli,
+        cfg,
+        def,
+        scope,
+        initial_special,
+        context_name,
+        cluster_url,
+        initial_unknown,
+        initial,
+    } = init;
     let mut app = App::new(def, scope);
     app.special = initial_special;
     app.readonly = if cli.write {
@@ -320,43 +400,7 @@ async fn run_tui(cli: Cli) -> Result<()> {
     app.logoless = cli.logoless || cfg.logoless;
     app.crumbsless = cli.crumbsless || cfg.crumbsless;
     app.mouse = cfg.mouse;
-
-    let mut runtime = Runtime {
-        cli,
-        client,
-        demo: app.demo,
-        log_rx: None,
-        log_task: None,
-        watch_rx: None,
-        watch_task: None,
-        watch_key: String::new(),
-        watch_failures: 0,
-        watch_retry_at: None,
-        forwards: Vec::new(),
-        log_target: None,
-        fast_forwards: cfg.fast_forwards.clone(),
-    };
-
-    if let Some(client) = &runtime.client {
-        if let Ok(version) = client.server_version().await {
-            app.server_version = version;
-        }
-    } else {
-        app.server_version = "demo".into();
-    }
-
-    let mut terminal = setup_terminal(cfg.mouse)?;
-    let result = event_loop(&mut terminal, &mut app, &mut runtime, refresh_secs).await;
-    // A restore failure must not mask the event-loop result (or
-    // vice versa): surface whichever failed, restore first since
-    // a broken terminal is what the user sees.
-    match restore_terminal(&mut terminal, cfg.mouse) {
-        Ok(()) => result,
-        Err(e) => match result {
-            Ok(()) => Err(e),
-            Err(loop_err) => Err(e.context(format!("event loop also failed: {loop_err}"))),
-        },
-    }
+    app
 }
 
 fn setup_terminal(mouse: bool) -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -493,64 +537,7 @@ async fn event_loop(
                 _ => {}
             }
         }
-        // Config hot-reload (checked on the poll cadence).
-        let mtime = config_mtime().await;
-        if mtime != last_config_mtime {
-            last_config_mtime = mtime;
-            let cfg = load_config_async().await;
-            app.plugins = cfg.plugins.clone();
-            app.hotkeys = cfg.hotkeys.clone();
-            app.views = cfg.views.clone();
-            app.keybindings = cfg.keybindings.clone();
-            app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
-            app.favorite_namespaces = cfg.favorite_namespaces.clone();
-            app.workload_resources = cfg.workload_resources.clone();
-            app.palette = if runtime.cli.invert {
-                cfg.palette.inverted()
-            } else {
-                cfg.palette
-            };
-            app.user_aliases = cfg.aliases.clone();
-            if app.mouse != cfg.mouse {
-                app.mouse = cfg.mouse;
-                let _ = if cfg.mouse {
-                    execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture)
-                } else {
-                    execute!(
-                        terminal.backend_mut(),
-                        crossterm::event::DisableMouseCapture
-                    )
-                };
-            }
-            runtime.fast_forwards = cfg.fast_forwards.clone();
-            // readOnly must hot-reload too: flipping it in config
-            // is a lockdown action, not a restart-required one.
-            // CLI --write/--readonly still win over config.
-            app.readonly = if runtime.cli.write {
-                false
-            } else if runtime.cli.readonly {
-                true
-            } else {
-                cfg.read_only
-            };
-            // Lockdown must also redact an already-decoded Secret
-            // view left on screen (copy/dump would exfiltrate it).
-            if app.readonly
-                && let Mode::Text {
-                    lines,
-                    source: Some(source),
-                    decoded,
-                    ..
-                } = &mut app.mode
-                && *decoded
-            {
-                *decoded = false;
-                let obj = crate::app::display_obj(source, true, false);
-                let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
-                *lines = yaml.lines().map(|l| l.to_string()).collect();
-            }
-            app.set_toast("config reloaded".into());
-        }
+        event_config_reload(terminal, app, runtime, &mut last_config_mtime).await;
         // Pane/window title for multiplexers (tmux, cmux, Rex):
         // context + view + namespace, updated only on change.
         let title = format!(
@@ -573,108 +560,8 @@ async fn event_loop(
         }
         terminal.draw(|frame| crate::ui::draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(200))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    if key.kind == KeyEventKind::Release {
-                        continue;
-                    }
-                    let action = app.on_key(key);
-                    if handle_action(terminal, app, runtime, action).await? {
-                        return Ok(());
-                    }
-                    last_refresh = Instant::now();
-                }
-                Event::Paste(text) => {
-                    // Strip controls and bidi/zero-width spoofing;
-                    // cap like typed input.
-                    let clean: String = crate::ui::clean_text(&text).chars().take(4096).collect();
-                    match &mut app.mode {
-                        Mode::Command { input }
-                        | Mode::Filter { input }
-                        | Mode::Prompt { input, .. } => {
-                            let room = 4096usize.saturating_sub(input.len());
-                            input.push_str(&clean.chars().take(room).collect::<String>());
-                        }
-                        _ => {}
-                    }
-                    if matches!(app.mode, Mode::Filter { .. })
-                        && let Mode::Filter { input } = &app.mode
-                    {
-                        app.filter = input.clone();
-                        app.error = crate::resource::validate_filter(input).err();
-                        app.selected = 0;
-                        app.clamp_selection();
-                    }
-                }
-                Event::Mouse(mouse) => {
-                    let header = if app.headless { 0 } else { 5 };
-                    let term_h = terminal.size().map(|s| s.height).unwrap_or(0);
-                    // Clicks on crumbs/footer/below the table must
-                    // not select (or double-click Enter) a row that
-                    // is not on screen.
-                    let row = mouse_table_row(
-                        mouse.row,
-                        term_h,
-                        header,
-                        !app.crumbsless,
-                        app.table_offset.get(),
-                    )
-                    .filter(|_| matches!(app.mode, Mode::Table));
-                    // Text/logs drag selection: line = scroll + offset.
-                    let text_line = mouse_text_offset(mouse.row, term_h, header, !app.crumbsless)
-                        .and_then(|offset| {
-                            let scroll = match &app.mode {
-                                Mode::Text { scroll, .. } => Some(*scroll),
-                                Mode::Logs { scroll, .. } => Some(*scroll),
-                                _ => None,
-                            }?;
-                            Some(scroll + offset)
-                        });
-                    let action = match mouse.kind {
-                        MouseEventKind::ScrollDown => app.on_mouse(Some(true), None),
-                        MouseEventKind::ScrollUp => app.on_mouse(Some(false), None),
-                        MouseEventKind::Down(MouseButton::Left) => match text_line {
-                            Some(line) => app.mouse_select(line, 0),
-                            None => {
-                                // Double-click row = Enter (k9s #4377).
-                                let now = Instant::now();
-                                let view = app.title();
-                                let double = matches!(
-                                    (&last_click, row),
-                                    (Some((at, r, v)), Some(cur))
-                                        if *r == cur
-                                            && *v == view
-                                            && now.duration_since(*at)
-                                                < Duration::from_millis(400)
-                                );
-                                last_click = row.map(|r| (now, r, view));
-                                if double {
-                                    app.on_key(crossterm::event::KeyEvent::new(
-                                        crossterm::event::KeyCode::Enter,
-                                        crossterm::event::KeyModifiers::NONE,
-                                    ))
-                                } else {
-                                    app.on_mouse(None, row)
-                                }
-                            }
-                        },
-                        MouseEventKind::Drag(MouseButton::Left) => match text_line {
-                            Some(line) => app.mouse_select(line, 1),
-                            None => Action::None,
-                        },
-                        MouseEventKind::Up(MouseButton::Left) => match text_line {
-                            Some(line) => app.mouse_select(line, 2),
-                            None => Action::None,
-                        },
-                        _ => Action::None,
-                    };
-                    if handle_action(terminal, app, runtime, action).await? {
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
+        if event_poll(terminal, app, runtime, &mut last_refresh, &mut last_click).await? {
+            return Ok(());
         }
         // Streamed log lines.
         if let Some(rx) = &mut runtime.log_rx {
@@ -727,6 +614,185 @@ async fn event_loop(
             last_refresh = Instant::now();
         }
     }
+}
+
+async fn event_config_reload(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+    last_config_mtime: &mut Option<std::time::SystemTime>,
+) {
+    // Config hot-reload (checked on the poll cadence).
+    let mtime = config_mtime().await;
+    if mtime != *last_config_mtime {
+        *last_config_mtime = mtime;
+        let cfg = load_config_async().await;
+        app.plugins = cfg.plugins.clone();
+        app.hotkeys = cfg.hotkeys.clone();
+        app.views = cfg.views.clone();
+        app.keybindings = cfg.keybindings.clone();
+        app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
+        app.favorite_namespaces = cfg.favorite_namespaces.clone();
+        app.workload_resources = cfg.workload_resources.clone();
+        app.palette = if runtime.cli.invert {
+            cfg.palette.inverted()
+        } else {
+            cfg.palette
+        };
+        app.user_aliases = cfg.aliases.clone();
+        if app.mouse != cfg.mouse {
+            app.mouse = cfg.mouse;
+            let _ = if cfg.mouse {
+                execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture)
+            } else {
+                execute!(
+                    terminal.backend_mut(),
+                    crossterm::event::DisableMouseCapture
+                )
+            };
+        }
+        runtime.fast_forwards = cfg.fast_forwards.clone();
+        // readOnly must hot-reload too: flipping it in config
+        // is a lockdown action, not a restart-required one.
+        // CLI --write/--readonly still win over config.
+        app.readonly = if runtime.cli.write {
+            false
+        } else if runtime.cli.readonly {
+            true
+        } else {
+            cfg.read_only
+        };
+        // Lockdown must also redact an already-decoded Secret
+        // view left on screen (copy/dump would exfiltrate it).
+        if app.readonly
+            && let Mode::Text {
+                lines,
+                source: Some(source),
+                decoded,
+                ..
+            } = &mut app.mode
+            && *decoded
+        {
+            *decoded = false;
+            let obj = crate::app::display_obj(source, true, false);
+            let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+            *lines = yaml.lines().map(|l| l.to_string()).collect();
+        }
+        app.set_toast("config reloaded".into());
+    }
+}
+
+async fn event_poll(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    runtime: &mut Runtime,
+    last_refresh: &mut Instant,
+    last_click: &mut Option<(Instant, usize, String)>,
+) -> Result<bool> {
+    if event::poll(Duration::from_millis(200))? {
+        match event::read()? {
+            Event::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    return Ok(false);
+                }
+                let action = app.on_key(key);
+                if handle_action(terminal, app, runtime, action).await? {
+                    return Ok(true);
+                }
+                *last_refresh = Instant::now();
+            }
+            Event::Paste(text) => {
+                // Strip controls and bidi/zero-width spoofing;
+                // cap like typed input.
+                let clean: String = crate::ui::clean_text(&text).chars().take(4096).collect();
+                match &mut app.mode {
+                    Mode::Command { input }
+                    | Mode::Filter { input }
+                    | Mode::Prompt { input, .. } => {
+                        let room = 4096usize.saturating_sub(input.len());
+                        input.push_str(&clean.chars().take(room).collect::<String>());
+                    }
+                    _ => {}
+                }
+                if matches!(app.mode, Mode::Filter { .. })
+                    && let Mode::Filter { input } = &app.mode
+                {
+                    app.filter = input.clone();
+                    app.error = crate::resource::validate_filter(input).err();
+                    app.selected = 0;
+                    app.clamp_selection();
+                }
+            }
+            Event::Mouse(mouse) => {
+                let header = if app.headless { 0 } else { 5 };
+                let term_h = terminal.size().map(|s| s.height).unwrap_or(0);
+                // Clicks on crumbs/footer/below the table must
+                // not select (or double-click Enter) a row that
+                // is not on screen.
+                let row = mouse_table_row(
+                    mouse.row,
+                    term_h,
+                    header,
+                    !app.crumbsless,
+                    app.table_offset.get(),
+                )
+                .filter(|_| matches!(app.mode, Mode::Table));
+                // Text/logs drag selection: line = scroll + offset.
+                let text_line = mouse_text_offset(mouse.row, term_h, header, !app.crumbsless)
+                    .and_then(|offset| {
+                        let scroll = match &app.mode {
+                            Mode::Text { scroll, .. } => Some(*scroll),
+                            Mode::Logs { scroll, .. } => Some(*scroll),
+                            _ => None,
+                        }?;
+                        Some(scroll + offset)
+                    });
+                let action = match mouse.kind {
+                    MouseEventKind::ScrollDown => app.on_mouse(Some(true), None),
+                    MouseEventKind::ScrollUp => app.on_mouse(Some(false), None),
+                    MouseEventKind::Down(MouseButton::Left) => match text_line {
+                        Some(line) => app.mouse_select(line, 0),
+                        None => {
+                            // Double-click row = Enter (k9s #4377).
+                            let now = Instant::now();
+                            let view = app.title();
+                            let double = matches!(
+                                (last_click.as_ref(), row),
+                                (Some((at, r, v)), Some(cur))
+                                    if *r == cur
+                                        && *v == view
+                                        && now.duration_since(*at)
+                                            < Duration::from_millis(400)
+                            );
+                            *last_click = row.map(|r| (now, r, view));
+                            if double {
+                                app.on_key(crossterm::event::KeyEvent::new(
+                                    crossterm::event::KeyCode::Enter,
+                                    crossterm::event::KeyModifiers::NONE,
+                                ))
+                            } else {
+                                app.on_mouse(None, row)
+                            }
+                        }
+                    },
+                    MouseEventKind::Drag(MouseButton::Left) => match text_line {
+                        Some(line) => app.mouse_select(line, 1),
+                        None => Action::None,
+                    },
+                    MouseEventKind::Up(MouseButton::Left) => match text_line {
+                        Some(line) => app.mouse_select(line, 2),
+                        None => Action::None,
+                    },
+                    _ => Action::None,
+                };
+                if handle_action(terminal, app, runtime, action).await? {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Table row index for a mouse click, bounded to the visible

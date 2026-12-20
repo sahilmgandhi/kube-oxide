@@ -1,0 +1,329 @@
+use super::*;
+
+/// List contexts from the kubeconfig file(s), for the contexts view.
+pub(crate) fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
+    let mut out = Vec::new();
+    for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
+        let Ok(kc) = Kubeconfig::read_from(&path) else {
+            continue;
+        };
+        let current = kc.current_context.clone().unwrap_or_default();
+        for named in &kc.contexts {
+            let ctx = named.context.clone().unwrap_or_default();
+            out.push(ContextInfo {
+                name: named.name.clone(),
+                cluster: ctx.cluster.clone(),
+                user: ctx.user.clone().unwrap_or_default(),
+                namespace: ctx.namespace.clone().unwrap_or_default(),
+                current: named.name == current,
+            });
+        }
+    }
+    out
+}
+
+/// Run a kubeconfig exec credential plugin exactly once and fold the
+/// result into the config. kube-rs otherwise invokes it repeatedly
+/// while building the client (auth layer + TLS identity), which is
+/// ~1s+ per extra `aws eks get-token` run (issue #8).
+/// Trade-off: the token is not auto-refreshed on expiry in a
+/// long-running process; restart/reconnect after it expires.
+/// Non-interactive exec plugins get this long to produce a
+/// credential; a hung plugin must not hang every command forever.
+/// Interactive plugins (a human may be typing a login/MFA
+/// prompt) get the longer cap below — generous, but still
+/// bounded: the default `IfAvailable` mode with a terminal is
+/// the common case, and exempting it would leave the usual
+/// invocation with no timeout at all.
+pub(crate) const EXEC_PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const EXEC_PLUGIN_INTERACTIVE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+/// Run an exec credential plugin, returning stdout capped at
+/// 1 MiB (an ExecCredential is a token or a PEM pair; anything
+/// larger is a runaway/malicious plugin, not a credential).
+/// With `timeout`, the child is killed on expiry. Stdout is read
+/// on a side thread so a plugin that never closes stdout (or
+/// never exits) is still bounded by the deadline; the reader
+/// thread is detached rather than joined on the kill path, since
+/// a grandchild inheriting the pipe could otherwise keep it —
+/// and us — blocked past the deadline.
+pub(crate) fn run_exec_plugin(
+    cmd: &mut std::process::Command,
+    command: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX_EXEC_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("unable to run auth exec {command}: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Vec<u8>>>();
+    match child.stdout.take() {
+        Some(out) => {
+            std::thread::spawn(move || {
+                let mut stdout = Vec::new();
+                let result = out
+                    .take(MAX_EXEC_CREDENTIAL_BYTES + 1)
+                    .read_to_end(&mut stdout)
+                    .map(|_| stdout);
+                let _ = tx.send(result);
+            });
+        }
+        None => {
+            let _ = tx.send(Ok(Vec::new()));
+        }
+    }
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut stdout: Option<Vec<u8>> = None;
+    let mut status: Option<std::process::ExitStatus> = None;
+    loop {
+        if stdout.is_none() {
+            match rx.try_recv() {
+                Ok(Ok(bytes)) if bytes.len() as u64 > MAX_EXEC_CREDENTIAL_BYTES => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "auth exec command '{command}' produced oversized output \
+                         (>{MAX_EXEC_CREDENTIAL_BYTES} bytes)"
+                    ));
+                }
+                Ok(Ok(bytes)) => stdout = Some(bytes),
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "auth exec command '{command}' produced unreadable output"
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(s)) => status = Some(s),
+                Ok(None) => {}
+                Err(e) => return Err(anyhow!("unable to run auth exec {command}: {e}")),
+            }
+        }
+        if let (Some(bytes), Some(status)) = (stdout.take(), status) {
+            if !status.success() {
+                return Err(anyhow!(
+                    "auth exec command '{command}' failed with status {status}"
+                ));
+            }
+            return Ok(bytes);
+        }
+        if let Some(deadline) = deadline
+            && std::time::Instant::now() >= deadline
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!(
+                "auth exec command '{command}' timed out after {:?} and was killed",
+                timeout.unwrap_or_default()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
+    let Some(exec) = config.auth_info.exec.take() else {
+        return Ok(());
+    };
+    // Explicit token / client cert already wins; don't run the plugin.
+    if config.auth_info.token.is_some()
+        || config.auth_info.client_certificate_data.is_some()
+        || config.auth_info.client_certificate.is_some()
+    {
+        return Ok(());
+    }
+    let command = exec
+        .command
+        .clone()
+        .ok_or_else(|| anyhow!("exec credential plugin: command must be specified"))?;
+    let mut cmd = std::process::Command::new(&command);
+    cmd.env_remove("KUBE_OXIDE_TOKEN");
+    cmd.args(exec.args.clone().unwrap_or_default());
+    if let Some(env) = &exec.env {
+        // kubeconfig exec.env is a list of {name, value} maps, not
+        // arbitrary key/value pairs (#44).
+        for pair in env {
+            if let (Some(name), Some(value)) = (pair.get("name"), pair.get("value")) {
+                cmd.env(name, value);
+            }
+        }
+    }
+    if exec.provide_cluster_info {
+        // Never hand the plugin userinfo/query credentials that
+        // happened to be embedded in the cluster URL.
+        let server = config.cluster_url.to_string();
+        let server = server.split(['?', '#']).next().unwrap_or(&server);
+        let info = serde_json::json!({
+            "kind": "ExecCredential",
+            "apiVersion": exec.api_version.clone().unwrap_or_else(|| "client.authentication.k8s.io/v1".into()),
+            "spec": {"cluster": {"server": crate::util::strip_url_userinfo(server)}}
+        });
+        cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
+    }
+    // interactiveMode: Never gets no stdin; IfAvailable/Always
+    // inherit it so login plugins can prompt. Stderr is inherited
+    // (prompts/diagnostics, like kubectl) instead of being
+    // captured and discarded; stdout is the credential channel
+    // and is size-capped so a runaway plugin cannot OOM us.
+    // A plugin is only treated as interactive when a human can
+    // actually answer it: Always, or IfAvailable (the default)
+    // with a terminal on stdin. Non-interactive runs get a
+    // timeout so a hung plugin cannot hang the command forever;
+    // interactive ones get a long but finite cap for MFA/login
+    // prompts.
+    use std::io::IsTerminal;
+    let interactive = match exec.interactive_mode {
+        Some(kube::config::ExecInteractiveMode::Never) => false,
+        Some(kube::config::ExecInteractiveMode::Always) => true,
+        _ => std::io::stdin().is_terminal(),
+    };
+    cmd.stdin(if interactive {
+        std::process::Stdio::inherit()
+    } else {
+        std::process::Stdio::null()
+    });
+    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stdout(std::process::Stdio::piped());
+    let timeout = Some(if interactive {
+        EXEC_PLUGIN_INTERACTIVE_TIMEOUT
+    } else {
+        EXEC_PLUGIN_TIMEOUT
+    });
+    let stdout = run_exec_plugin(&mut cmd, &command, timeout)?;
+    let cred_value: Value = serde_json::from_slice(&stdout)
+        .map_err(|e| anyhow!("failed to parse exec credential output: {e}"))?;
+    let cred = ExecCredential::parse(&cred_value);
+    if let Some(kind) = cred.kind
+        && kind != "ExecCredential"
+    {
+        return Err(anyhow!(
+            "exec-plugin response kind \"{kind}\" is not ExecCredential"
+        ));
+    }
+    if let (Some(want), Some(got)) = (exec.api_version.as_deref(), cred.api_version)
+        && want != got
+    {
+        return Err(anyhow!(
+            "exec-plugin response apiVersion \"{got}\" does not match requested \"{want}\""
+        ));
+    }
+    let status = cred
+        .status
+        .ok_or_else(|| anyhow!("exec-plugin response did not contain a status"))?;
+    if let (Some(cert), Some(key)) = (
+        status.client_certificate_data.filter(|s| !s.is_empty()),
+        status.client_key_data.filter(|s| !s.is_empty()),
+    ) {
+        // kubeconfig *-data fields are base64 PEM; ExecCredential
+        // returns raw PEM, so encode to match.
+        config.auth_info.client_certificate_data =
+            Some(crate::util::base64_encode(cert.as_bytes()));
+        config.auth_info.client_key_data = Some(crate::util::base64_encode(key.as_bytes()).into());
+    } else if let Some(token) = status.token.filter(|s| !s.is_empty()) {
+        config.auth_info.token = Some(token.to_string().into());
+    } else {
+        return Err(anyhow!(
+            "exec-plugin response contained neither token nor client certificate"
+        ));
+    }
+    Ok(())
+}
+
+/// Load one kubeconfig file, or a colon-separated list merged
+/// first-wins by entry name (kubectl semantics).
+pub(crate) fn load_kubeconfig_files(
+    path: &str,
+) -> Result<Kubeconfig, kube::config::KubeconfigError> {
+    let mut merged: Option<Kubeconfig> = None;
+    for file in path.split(':').filter(|f| !f.is_empty()) {
+        let kc = Kubeconfig::read_from(file)?;
+        match &mut merged {
+            None => merged = Some(kc),
+            Some(base) => {
+                for cluster in kc.clusters {
+                    if !base.clusters.iter().any(|c| c.name == cluster.name) {
+                        base.clusters.push(cluster);
+                    }
+                }
+                for auth in kc.auth_infos {
+                    if !base.auth_infos.iter().any(|a| a.name == auth.name) {
+                        base.auth_infos.push(auth);
+                    }
+                }
+                for context in kc.contexts {
+                    if !base.contexts.iter().any(|c| c.name == context.name) {
+                        base.contexts.push(context);
+                    }
+                }
+                if base.current_context.is_none() {
+                    base.current_context = kc.current_context;
+                }
+            }
+        }
+    }
+    merged.ok_or_else(|| {
+        kube::config::KubeconfigError::ReadConfig(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "empty --kubeconfig"),
+            path.into(),
+        )
+    })
+}
+
+/// HTTP method for `raw_request`: unknown verbs are an error, not
+/// a silent GET (a typo'd DELETE must never become a read that
+/// reports success, and proxy must not downgrade writes).
+pub(crate) fn parse_raw_method(method: &str) -> Result<Method> {
+    Ok(match method {
+        "GET" => Method::GET,
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        other => return Err(anyhow!("error: unsupported HTTP method \"{other}\"")),
+    })
+}
+
+/// API paths handed to kube-rs must stay path-absolute on the
+/// configured cluster: an absolute URI or `//host` path (e.g. via
+/// `kubectl proxy` or a future raw_request caller) must never turn
+/// the authenticated client into an SSRF oracle for another host.
+pub(crate) fn validate_api_path(path: &str) -> Result<()> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control() || c == ' ')
+    {
+        return Err(anyhow!("error: invalid API path"));
+    }
+    Ok(())
+}
+
+/// Path safe to echo in an error: query strings carry selectors
+/// and `continue` tokens, neither belongs in terminal output/logs.
+pub(crate) fn path_for_error(path: &str) -> String {
+    crate::ui::clean_text(path.split('?').next().unwrap_or(path))
+}
+
+/// Advance a list `continue` token, rejecting repeats: a server
+/// (or aggregated API) returning the same token forever would
+/// otherwise loop until OOM.
+pub(crate) fn advance_continue(
+    seen: &mut std::collections::HashSet<String>,
+    next: Option<String>,
+) -> Result<Option<String>> {
+    if let Some(token) = &next
+        && !seen.insert(token.clone())
+    {
+        return Err(anyhow!(
+            "error: server returned a repeated continue token; aborting list"
+        ));
+    }
+    Ok(next)
+}

@@ -855,6 +855,10 @@ pub fn parse_skin(text: &str) -> Palette {
 
 /// Bundled skins (47 names; user skins in skins/<name>.yaml win).
 pub fn bundled_skin(name: &str) -> Option<&'static str> {
+    bundled_skin_a(name).or_else(|| bundled_skin_b(name).or_else(|| bundled_skin_c(name)))
+}
+
+fn bundled_skin_a(name: &str) -> Option<&'static str> {
     Some(match name {
         "dracula" => {
             "k9s:\n  body: {fgColor: '#f8f8f2', bgColor: '#282a36', logoColor: '#bd93f9'}\n  info: {sectionColor: '#ff79c6'}\n  frame:\n    menu: {fgColor: '#6272a4'}\n    status: {completedColor: '#50fa7b', modifyColor: '#f1fa8c', errorColor: '#ff5555'}\n"
@@ -874,7 +878,6 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
         "tokyo-night" => {
             "k9s:\n  body: {fgColor: '#c0caf5', bgColor: '#1a1b26', logoColor: '#7aa2f7'}\n  info: {sectionColor: '#bb9af7'}\n  frame:\n    menu: {fgColor: '#565f89'}\n    status: {completedColor: '#9ece6a', modifyColor: '#e0af68', errorColor: '#f7768e'}\n"
         }
-
         "monokai" => {
             "k9s:\n  body: {fgColor: '#f8f8f2', bgColor: '#272822', logoColor: '#a6e22e'}\n  info: {sectionColor: '#f92672'}\n  frame:\n    menu: {fgColor: '#75715e'}\n    status: {completedColor: '#a6e22e', modifyColor: '#e6db74', errorColor: '#f92672'}\n"
         }
@@ -917,6 +920,12 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
         "flash" => {
             "k9s:\n  body: {fgColor: '#000000', bgColor: '#ffff00', logoColor: '#ff0000'}\n  info: {sectionColor: '#ff0000'}\n  frame:\n    menu: {fgColor: '#555555'}\n    status: {completedColor: '#008000', modifyColor: '#ff8c00', errorColor: '#ff0000'}\n"
         }
+        _ => return None,
+    })
+}
+
+fn bundled_skin_b(name: &str) -> Option<&'static str> {
+    Some(match name {
         "hotdog" => {
             "k9s:\n  body: {fgColor: '#ffff00', bgColor: '#ff0000', logoColor: '#ffffff'}\n  info: {sectionColor: '#ffffff'}\n  frame:\n    menu: {fgColor: '#ffd700'}\n    status: {completedColor: '#00ff00', modifyColor: '#ffa500', errorColor: '#8b0000'}\n"
         }
@@ -977,6 +986,12 @@ pub fn bundled_skin(name: &str) -> Option<&'static str> {
         "one-light" => {
             "k9s:\n  body: {fgColor: '#383a42', bgColor: '#fafafa', logoColor: '#4078f2'}\n  info: {sectionColor: '#4078f2'}\n  frame:\n    menu: {fgColor: '#a0a1a7'}\n    status: {completedColor: '#50a14f', modifyColor: '#c18401', errorColor: '#e45649'}\n"
         }
+        _ => return None,
+    })
+}
+
+fn bundled_skin_c(name: &str) -> Option<&'static str> {
+    Some(match name {
         "ayu-light" => {
             "k9s:\n  body: {fgColor: '#5c6166', bgColor: '#fafafa', logoColor: '#ff9940'}\n  info: {sectionColor: '#ff9940'}\n  frame:\n    menu: {fgColor: '#abb0b6'}\n    status: {completedColor: '#86b300', modifyColor: '#f29718', errorColor: '#f07171'}\n"
         }

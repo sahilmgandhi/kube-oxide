@@ -1,0 +1,247 @@
+use super::*;
+
+pub(crate) async fn oci_http_get_proto(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    plain_http: bool,
+) -> Result<HttpResponse> {
+    oci_http_get_vetted(url, headers, max_bytes, plain_http, !plain_http).await
+}
+
+/// Like `oci_http_get_proto`, but the caller decides private-DNS
+/// vetting: server-supplied URLs (redirect hops, token realms)
+/// that leave the registry origin are vetted even under
+/// `plain_http`, so a hostname resolving to loopback/LAN cannot
+/// be reached from a local-registry session.
+pub(crate) async fn oci_http_get_vetted(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    plain_http: bool,
+    block_private_dns: bool,
+) -> Result<HttpResponse> {
+    oci_validate_url(url, plain_http)?;
+    for (name, value) in headers {
+        if name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || value.contains(['\r', '\n', '\0'])
+        {
+            bail!("Error: refusing OCI request with malformed header");
+        }
+    }
+    // In-process hyper/rustls (#83): redirects are NOT followed
+    // here; callers handle 3xx so credentials are never forwarded
+    // to a redirect target (e.g. S3 blob storage).
+    crate::http_client::get(
+        url,
+        headers,
+        &crate::http_client::Options {
+            max_bytes,
+            timeout: std::time::Duration::from_secs(120),
+            allow_http: plain_http,
+            block_private_dns,
+        },
+    )
+    .await
+}
+
+pub(crate) fn url_query_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Stored registry credentials from `helm registry login`
+/// (~/.config/helm/registry/config.json, Docker config format).
+/// Scheme is part of what the user logged in to: an
+/// `https://`-keyed credential must not go over plain HTTP
+/// (and vice versa), and a bare-host key (what
+/// `helm registry login <host>` writes, with no scheme) must
+/// not go over plain HTTP either, except to loopback/localhost
+/// where plain HTTP is the local-registry login shape.
+pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<String> {
+    // No absolute HOME: do not read registry credentials from
+    // a cwd-relative `.config/helm` a checkout could plant.
+    let config_home = match std::env::var("HELM_CONFIG_HOME") {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => crate::util::home_dir()?.join(".config/helm"),
+    };
+    // Capped read: the config lives in a user-writable dir and
+    // a planted/huge file must not be buffered whole.
+    let file = tokio::fs::File::open(config_home.join("registry/config.json"))
+        .await
+        .ok()?;
+    if file.metadata().await.map(|m| m.len()).unwrap_or(u64::MAX) > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    use tokio::io::AsyncReadExt;
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let config: Value = serde_json::from_slice(&bytes).ok()?;
+    oci_stored_auth_from(&config, host, plain_http)
+}
+
+pub(crate) fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool) -> Option<String> {
+    let config = crate::types::DockerConfig::parse(config);
+    let auths = config.auths.as_ref()?;
+    let target_host = oci_normalize_host(host)?;
+    let default_port = if plain_http { 80 } else { 443 };
+    let target_port = oci_authority_port(host, default_port)?;
+    let loopback = target_host == "localhost"
+        || target_host.ends_with(".localhost")
+        || oci_host_ip(&target_host).is_some_and(|ip| ip.is_loopback());
+    // Scheme-keyed entries beat bare-host entries; within a
+    // class the first match wins (keys are unique authorities
+    // after normalization in any config Helm writes).
+    let mut best: Option<(u8, String)> = None;
+    for (key, entry) in auths {
+        let Some(auth) = entry.auth.as_deref().filter(|auth| !auth.is_empty()) else {
+            continue;
+        };
+        let (priority, authority) = if let Some((scheme, rest)) = key.split_once("://") {
+            let scheme_ok = if plain_http {
+                scheme.eq_ignore_ascii_case("http")
+            } else {
+                scheme.eq_ignore_ascii_case("https")
+            };
+            if !scheme_ok {
+                continue;
+            }
+            let (authority, path) = match rest.split_once('/') {
+                Some((authority, path)) => (authority, path),
+                None => (rest, ""),
+            };
+            if !path.is_empty() {
+                continue;
+            }
+            (2, authority)
+        } else {
+            // Bare host: no scheme was recorded at login, so
+            // only HTTPS (or loopback plain HTTP) may use it.
+            if plain_http && !loopback {
+                continue;
+            }
+            let (authority, path) = match key.split_once('/') {
+                Some((authority, path)) => (authority, path),
+                None => (key.as_str(), ""),
+            };
+            if !path.is_empty() {
+                continue;
+            }
+            (1, authority)
+        };
+        if oci_normalize_host(authority).as_deref() != Some(target_host.as_str()) {
+            continue;
+        }
+        if oci_authority_port(authority, default_port) != Some(target_port) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(p, _)| priority > *p) {
+            best = Some((priority, auth.to_string()));
+        }
+    }
+    best.map(|(_, auth)| auth)
+}
+
+/// Extract `name="value"` from a WWW-Authenticate challenge,
+/// matching `name` only at a parameter boundary (start, or after
+/// whitespace/comma/semicolon) so `xrealm=` cannot spoof `realm=`
+/// (#80).
+pub(crate) fn oci_challenge_field(challenge: &str, name: &str) -> Option<String> {
+    // Scan parameters, skipping quoted strings so a value like
+    // error="x realm=\"https://evil\"" cannot spoof a field.
+    // Parameter names are case-insensitive (RFC 9110).
+    let bytes = challenge.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            continue;
+        }
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b',' | b';');
+        if at_boundary {
+            let rest = &challenge[i..];
+            if rest.len() > name.len()
+                && rest
+                    .get(..name.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                && !rest[name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                let after = rest[name.len()..].trim_start_matches([' ', '\t']);
+                if let Some(quoted) = after.strip_prefix('=') {
+                    let quoted = quoted.trim_start_matches([' ', '\t']);
+                    if let Some(value) = quoted.strip_prefix('"') {
+                        let mut out = String::new();
+                        let mut chars = value.chars();
+                        loop {
+                            match chars.next()? {
+                                '\\' => out.push(chars.next()?),
+                                '"' => return Some(out),
+                                c => out.push(c),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Is `url` on the registry's own scheme://host:port authority?
+/// Server-supplied URLs (realms, redirects) on any other
+/// authority get private-DNS vetting even in plain-http
+/// local-registry mode. Scheme and each side's own default port
+/// matter: a plain-http registry on `127.0.0.1` (port 80) must
+/// not treat `https://127.0.0.1/...` (port 443, a different
+/// service) as itself.
+pub(crate) fn oci_same_authority(registry_host: &str, plain_http: bool, url: &str) -> bool {
+    let (Some(registry), Some(host)) = (oci_normalize_host(registry_host), oci_url_host(url))
+    else {
+        return false;
+    };
+    if registry != host {
+        return false;
+    }
+    let url_https = url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if url_https == plain_http {
+        return false;
+    }
+    let authority = url
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    oci_authority_port(registry_host, if plain_http { 80 } else { 443 })
+        == oci_authority_port(authority, if url_https { 443 } else { 80 })
+}

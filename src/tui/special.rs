@@ -2,6 +2,7 @@
 //! Special views: pulses/metrics/rbac/helm/xray (split from tui.rs, #87).
 
 use super::*;
+use crate::types as t;
 
 pub(crate) async fn load_special(app: &mut App, runtime: &mut Runtime) {
     let ns = app.scope.as_option().map(|s| s.to_string());
@@ -114,10 +115,8 @@ pub(crate) fn collect_refs(value: &serde_json::Value, rows: &mut Vec<Vec<String>
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    let name = val
-                        .as_str()
-                        .or_else(|| val.get("name").and_then(|v| v.as_str()))
-                        .or_else(|| val.get("claimName").and_then(|v| v.as_str()));
+                    let reference = crate::types::ObjectRef::parse(val);
+                    let name = val.as_str().or(reference.name).or(reference.claim_name);
                     if let Some(name) = name {
                         rows.push(vec!["references".into(), kind.into(), name.into()]);
                     }
@@ -138,31 +137,24 @@ pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&
     let secrets = list_or_demo(runtime, "", "v1", "secrets", ns).await;
     let mut rows = Vec::new();
     for secret in &secrets {
-        if secret.get("type").and_then(|v| v.as_str()) != Some("helm.sh/release.v1") {
+        let secret_typed = t::Secret::parse(secret);
+        if secret_typed.type_ != Some("helm.sh/release.v1") {
             continue;
         }
-        let release = secret
-            .pointer("/data/release")
-            .and_then(|v| v.as_str())
-            .and_then(decode_helm_release);
+        let release = secret_typed
+            .data_value("release")
+            .and_then(decode_helm_release)
+            .map(|r| t::HelmRelease::parse(&r));
         let (name, chart, version, status) = match &release {
             Some(r) => (
-                r.get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                r.pointer("/chart/metadata/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                r.get("version")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v.to_string())
+                r.name().to_string(),
+                r.chart_metadata()
+                    .map(|m| m.name().to_string())
                     .unwrap_or_default(),
-                r.pointer("/info/status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                // Absent/wrong-typed version renders empty,
+                // not "0" (the old as_u64 chain).
+                r.version.map(|v| v.to_string()).unwrap_or_default(),
+                r.status().to_string(),
             ),
             None => (
                 obj_name(secret).to_string(),
@@ -241,9 +233,8 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
     };
     let ns = obj_namespace(&root).to_string();
     let name = obj_name(&root).to_string();
-    let kind = root
-        .get("kind")
-        .and_then(|v| v.as_str())
+    let kind = t::KubeObject::parse(&root)
+        .kind
         .unwrap_or(&app.def.kind)
         .to_string();
     let mut lines = vec![format!("{kind} {ns}/{name}")];
@@ -262,16 +253,13 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         )
         .await;
         for item in items {
-            let owned = item
-                .pointer("/metadata/ownerReferences")
-                .and_then(|v| v.as_array())
+            let owned = t::KubeObject::parse(&item)
+                .metadata
+                .owner_references
                 .map(|owners| {
-                    owners.iter().any(|o| {
-                        o.get("name").and_then(|v| v.as_str()) == Some(&name)
-                            && o.get("kind")
-                                .and_then(|v| v.as_str())
-                                .is_none_or(|k| k == kind)
-                    })
+                    owners
+                        .iter()
+                        .any(|o| o.name == Some(name.as_str()) && o.kind.is_none_or(|k| k == kind))
                 })
                 .unwrap_or(false);
             let labeled = !name.is_empty() && obj_name(&item).starts_with(&name);
@@ -282,17 +270,13 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
                     obj_name(&item)
                 ));
                 if child_kind == "Pod"
-                    && let Some(containers) =
-                        item.pointer("/spec/containers").and_then(|v| v.as_array())
+                    && let Some(containers) = t::Pod::parse(&item).spec.containers
                 {
-                    for container in containers {
+                    for container in &containers {
                         lines.push(format!(
                             "       └─ Container {} ({})",
-                            container.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-                            container
-                                .get("image")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
+                            container.name.unwrap_or(""),
+                            container.image.unwrap_or("")
                         ));
                     }
                 }
@@ -302,15 +286,15 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
     // Service -> pods via selector; Ingress -> backend services;
     // Pod -> node/serviceaccount.
     if kind == "Service"
-        && let Some(selector) = root.pointer("/spec/selector").and_then(|v| v.as_object())
+        && let Some(Some(selector)) = t::Service::parse(&root).spec.selector
     {
         let pods = list_or_demo(runtime, "", "v1", "pods", Some(&ns)).await;
         for pod in pods {
-            let labels = pod.pointer("/metadata/labels").and_then(|v| v.as_object());
-            let matches = labels.is_some_and(|labels| {
+            let labels = t::KubeObject::parse(&pod).metadata.labels;
+            let matches = labels.as_ref().is_some_and(|labels| {
                 selector
                     .iter()
-                    .all(|(k, v)| labels.get(k).and_then(|x| x.as_str()) == v.as_str())
+                    .all(|(k, v)| labels.get(k).copied().flatten() == *v)
             });
             if matches {
                 lines.push(format!(
@@ -322,14 +306,16 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         }
     }
     if kind == "Ingress"
-        && let Some(rules) = root.pointer("/spec/rules").and_then(|v| v.as_array())
+        && let Some(rules) = t::Ingress::parse(&root).spec.rules
     {
-        for rule in rules {
-            if let Some(paths) = rule.pointer("/http/paths").and_then(|v| v.as_array()) {
+        for rule in &rules {
+            if let Some(paths) = rule.http.as_ref().and_then(|h| h.paths.as_ref()) {
                 for path in paths {
                     if let Some(svc) = path
-                        .pointer("/backend/service/name")
-                        .and_then(|v| v.as_str())
+                        .backend
+                        .as_ref()
+                        .and_then(|b| b.service.as_ref())
+                        .and_then(|s| s.name)
                     {
                         lines.push(format!("  └─ Service {ns}/{svc}"));
                     }
@@ -338,13 +324,11 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         }
     }
     if kind == "Pod" {
-        if let Some(node) = root.pointer("/spec/nodeName").and_then(|v| v.as_str()) {
+        let pod = t::Pod::parse(&root);
+        if let Some(node) = pod.spec.node_name {
             lines.push(format!("  └─ Node {node}"));
         }
-        if let Some(sa) = root
-            .pointer("/spec/serviceAccountName")
-            .and_then(|v| v.as_str())
-        {
+        if let Some(sa) = pod.spec.service_account_name {
             lines.push(format!("  └─ ServiceAccount {ns}/{sa}"));
         }
     }
@@ -366,23 +350,20 @@ pub(crate) async fn load_special_pulses(app: &mut App, runtime: &mut Runtime, ns
     let running = pods
         .iter()
         .filter(|p| {
-            if p.pointer("/status/phase").and_then(|v| v.as_str()) != Some("Running") {
+            let pod = t::Pod::parse(p);
+            if pod.status.phase != Some("Running") {
                 return false;
             }
-            match p
-                .pointer("/status/containerStatuses")
-                .and_then(|v| v.as_array())
-            {
-                Some(s) if !s.is_empty() => s
-                    .iter()
-                    .all(|c| c.get("ready").and_then(|v| v.as_bool()) == Some(true)),
-                _ => true,
-            }
+            // containerStatuses absent/wrong-typed reads as
+            // the empty vec here; both took the `_ => true`
+            // arm in the old pointer walk.
+            let statuses = &pod.status.container_statuses;
+            statuses.is_empty() || statuses.iter().all(|c| c.ready)
         })
         .count();
     let warnings = events
         .iter()
-        .filter(|e| e.get("type").and_then(|v| v.as_str()) == Some("Warning"))
+        .filter(|e| t::Event::parse(e).and_then(|ev| ev.type_) == Some("Warning"))
         .count();
     let mut rows = vec![
         vec!["Pods".into(), format!("{running}/{} running", pods.len())],
@@ -479,14 +460,16 @@ pub(crate) async fn load_special_rbac(app: &mut App, runtime: &mut Runtime, ns: 
     .await;
     let mut rows = Vec::new();
     for binding in bindings.iter().chain(cluster_bindings.iter()) {
-        let role = binding
-            .pointer("/roleRef/name")
-            .and_then(|v| v.as_str())
+        let binding_typed = t::RoleBinding::parse(binding);
+        let role = binding_typed
+            .role_ref
+            .as_ref()
+            .and_then(|r| r.name)
             .unwrap_or("");
-        if let Some(subjects) = binding.get("subjects").and_then(|v| v.as_array()) {
+        if let Some(subjects) = &binding_typed.subjects {
             for subject in subjects {
-                let kind = subject.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                let subject_name = subject.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let kind = subject.kind.unwrap_or("");
+                let subject_name = subject.name.unwrap_or("");
                 let include = match app.special {
                     Some(SpecialView::Users) => kind == "User",
                     Some(SpecialView::Groups) => kind == "Group",
@@ -576,23 +559,12 @@ pub(crate) async fn load_special_sanitizers(
 pub(crate) async fn load_special_references(app: &mut App, _runtime: &mut Runtime) {
     let mut rows = Vec::new();
     if let Some(root) = app.target_obj() {
-        if let Some(owners) = root
-            .pointer("/metadata/ownerReferences")
-            .and_then(|v| v.as_array())
-        {
-            for owner in owners {
+        if let Some(owners) = t::KubeObject::parse(&root).metadata.owner_references {
+            for owner in &owners {
                 rows.push(vec![
                     "owner".into(),
-                    owner
-                        .get("kind")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .into(),
-                    owner
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .into(),
+                    owner.kind.unwrap_or("").into(),
+                    owner.name.unwrap_or("").into(),
                 ]);
             }
         }
@@ -614,21 +586,13 @@ pub(crate) async fn load_special_scans(app: &mut App, runtime: &mut Runtime, ns:
     let pods = list_or_demo(runtime, "", "v1", "pods", ns).await;
     let mut rows = Vec::new();
     for pod in &pods {
-        if let Some(containers) = pod.pointer("/spec/containers").and_then(|v| v.as_array()) {
-            for container in containers {
+        if let Some(containers) = t::Pod::parse(pod).spec.containers {
+            for container in &containers {
                 rows.push(vec![
                     obj_namespace(pod).to_string(),
                     obj_name(pod).to_string(),
-                    container
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    container
-                        .get("image")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
+                    container.name.unwrap_or("").to_string(),
+                    container.image.unwrap_or("").to_string(),
                 ]);
             }
         }

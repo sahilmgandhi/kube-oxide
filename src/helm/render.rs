@@ -55,6 +55,22 @@ pub(crate) fn split_assignment(expr: &str) -> Option<(&str, &str)> {
     Some((vars, rest))
 }
 
+/// One `range` iteration: key, element, and the element's
+/// absolute value path when it aliases chart values.
+struct RangeEntry {
+    key: Value,
+    item: Value,
+    item_abs: Option<String>,
+}
+
+/// Parsed `range` header plus its collected entries.
+struct RangeItems {
+    vars: Vec<String>,
+    assign: bool,
+    entries: Vec<RangeEntry>,
+    synthetic: Option<String>,
+}
+
 impl Renderer {
     #[cfg(test)]
     pub fn new(chart: &Chart) -> Self {
@@ -311,282 +327,351 @@ impl Renderer {
                         .borrow_mut()
                         .insert(name.clone(), Rc::new(body.clone()));
                 }
-                Node::Action(action) => {
-                    if action.trim().is_empty() {
-                        bail!("error: missing value for action");
-                    }
-                    if action == "break" || action == "continue" {
-                        if RANGE_DEPTH.with(|d| d.get()) == 0 {
-                            bail!("error: {action} is not inside a range");
-                        }
-                        FLOW.with(|f| f.set(if action == "break" { 1 } else { 2 }));
-                        return Ok(());
-                    }
-                    if action.starts_with("/*") {
-                        continue;
-                    }
-                    if let Some((var, expr)) = action.split_once(":=") {
-                        let var = var.trim();
-                        if var.starts_with('$') {
-                            if !valid_var_name(var) {
-                                bail!("error: invalid variable name {var:?}");
-                            }
-                            let value = self.eval(expr.trim(), ctx, root)?;
-                            assign_var(var, expr.trim(), value, true);
-                            continue;
-                        }
-                    }
-                    // reassignment: $d = expr (Go templates; not ==)
-                    if let Some((var, expr)) = action.split_once('=') {
-                        let var = var.trim();
-                        if var.starts_with('$') && var.contains('.') && !expr.starts_with('=') {
-                            bail!("error: cannot assign to field {var:?}");
-                        }
-                        if valid_var_name(var) && !expr.starts_with('=') {
-                            // Go: assignment to an undeclared
-                            // variable is a parse error.
-                            check_defined_var(var)?;
-                            let value = self.eval(expr.trim(), ctx, root)?;
-                            assign_var(var, expr.trim(), value, false);
-                            continue;
-                        }
-                    }
-                    let value = self.eval(action, ctx, root)?;
-                    // Helm strips Go's "<no value>" for missing
-                    // keys; maps/slices print Go-style map[k:v]/[a b].
-                    let rendered = match &value {
-                        Value::Array(_) | Value::Object(_) => go_value_string(&value),
-                        Value::Null if self.missing_no_value => "<no value>".into(),
-                        other => value_to_string(other),
-                    };
-                    budget_charge((rendered.len() / 64) as u64)?;
-                    out.push_str(&rendered);
-                }
-                Node::If { cond, then, els } => {
-                    let shadowed = declared_var(cond).map(|v| {
-                        let old = take_var(&v);
-                        (v, old)
-                    });
-                    begin_scope();
-                    let value = self.eval_decl(cond, ctx, root);
-                    let result = match value {
-                        Ok(value) if truthy(&value) => self.render_nodes(then, ctx, root, out),
-                        Ok(_) => self.render_nodes(els, ctx, root, out),
-                        Err(e) => Err(e),
-                    };
-                    end_scope();
-                    if let Some((var, old)) = shadowed {
-                        break_var_aliases(&var);
-                        restore_var(&var, old);
-                    }
-                    result?;
-                }
+                Node::Action(action) => self.render_action(action, ctx, root, out)?,
+                Node::If { cond, then, els } => self.render_if(cond, then, els, ctx, root, out)?,
                 Node::Range { expr, body, els } => {
-                    // `range $v := ...` declares; `range $v = ...`
-                    // assigns to an already-declared variable (the
-                    // value survives the range, as in Go).
-                    let (range_vars, range_expr, range_assign) =
-                        if let Some((vars, rest)) = expr.split_once(":=") {
-                            (
-                                vars.split(',')
-                                    .map(|v| v.trim().to_string())
-                                    .collect::<Vec<_>>(),
-                                rest.trim().to_string(),
-                                false,
-                            )
-                        } else if let Some((vars, rest)) = split_assignment(expr) {
-                            (
-                                vars.split(',')
-                                    .map(|v| v.trim().to_string())
-                                    .collect::<Vec<_>>(),
-                                rest.trim().to_string(),
-                                true,
-                            )
-                        } else {
-                            (Vec::new(), expr.clone(), false)
-                        };
-                    if range_vars.len() > 2 || range_vars.iter().any(|v| !valid_var_name(v)) {
-                        bail!("error: invalid range variables {range_vars:?}");
-                    }
-                    if range_assign {
-                        for var in &range_vars {
-                            check_defined_var(var)?;
-                        }
-                    }
-                    let value = self.eval(&range_expr, ctx, root)?;
-                    // Item storage: $list[i] / $.Values.items[i] /
-                    // $map.key, so set $item / set . propagates.
-                    let (base, synthetic) = if value.is_array() || value.is_object() {
-                        ctx_for(&range_expr, &value)
-                    } else {
-                        (None, None)
-                    };
-                    // Charge for building + walking the item list
-                    // before collecting it: an empty-body nested
-                    // range visits no nodes, so node charges alone
-                    // would not bound it.
-                    // Go templates range over slices, maps,
-                    // strings (byte index + rune), and integers;
-                    // nil takes the else branch. Anything else is
-                    // an execution error, not an empty range.
-                    if !matches!(
-                        value,
-                        Value::Array(_) | Value::Object(_) | Value::String(_) | Value::Null
-                    ) && value.as_i64().is_none()
-                    {
-                        cleanup_synthetic(&synthetic);
-                        bail!("error: range can't iterate over {value}");
-                    }
-                    let item_count = match &value {
-                        Value::Number(n) => n.as_i64().unwrap_or(0).max(0) as u64,
-                        Value::Array(items) => items.len() as u64,
-                        Value::Object(map) => map.len() as u64,
-                        Value::String(text) => text.chars().count() as u64,
-                        _ => 0,
-                    };
-                    if let Err(e) = budget_charge(item_count) {
-                        cleanup_synthetic(&synthetic);
-                        return Err(e);
-                    }
-                    // Per-iteration charges (250) mean a range
-                    // this large can never finish within budget;
-                    // error instead of silently truncating it
-                    // (range 200000 used to stop at 100000) or
-                    // collecting tens of millions of items first.
-                    if item_count > 1_000_000 {
-                        cleanup_synthetic(&synthetic);
-                        bail!("error: template render budget exceeded");
-                    }
-                    let items: Vec<(Value, Value, Option<String>)> = match &value {
-                        Value::Number(n) => (0..n.as_i64().unwrap_or(0).max(0))
-                            .map(|i| (json!(i), json!(i), None))
-                            .collect(),
-                        Value::Array(items) => items
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                (
-                                    json!(i),
-                                    v.clone(),
-                                    base.as_ref().map(|b| format!("{b}[{i}]")),
-                                )
-                            })
-                            .collect(),
-                        Value::Object(map) => map
-                            .iter()
-                            .map(|(k, v)| {
-                                (
-                                    Value::String(k.clone()),
-                                    v.clone(),
-                                    base.as_ref().map(|b| join_field(b, k)),
-                                )
-                            })
-                            .collect(),
-                        // Go: key is the byte offset, element the
-                        // rune (an integer code point).
-                        Value::String(text) => text
-                            .char_indices()
-                            .map(|(i, c)| (json!(i), json!(c as u32), None))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    let mut result = Ok(());
-                    if items.is_empty() {
-                        begin_scope();
-                        result = self.render_nodes(els, ctx, root, out);
-                        end_scope();
-                    }
-                    for (key, item, item_abs) in &items {
-                        if result.is_err() {
-                            break;
-                        }
-                        // Per-iteration scope/alias work is real
-                        // even with an empty body. 250 (not 50):
-                        // at 50 a 100^5 nested range burned the
-                        // whole chart budget only after ~1M slow
-                        // iterations (fuzz timeout); 250 caps a
-                        // chart at ~200k iterations total.
-                        if let Err(e) = budget_charge(250) {
-                            result = Err(e);
-                            break;
-                        }
-                        // fresh copy: an earlier iteration may have
-                        // mutated this item through an alias
-                        let item = item_abs
-                            .as_ref()
-                            .and_then(|abs| read_path(abs))
-                            .unwrap_or_else(|| item.clone());
-                        begin_scope();
-                        let bind = |var: &str, value: Value| {
-                            break_var_aliases(var);
-                            if range_assign {
-                                set_var(var, value);
-                            } else {
-                                declare_var(var, value);
-                            }
-                        };
-                        if range_vars.len() == 2 {
-                            bind(&range_vars[0], key.clone());
-                            bind(&range_vars[1], item.clone());
-                            if let Some(abs) = item_abs {
-                                register_alias(&range_vars[1], abs);
-                            }
-                        } else if range_vars.len() == 1 {
-                            // Go templates: one variable is the element
-                            // value, not the index/key (#72).
-                            bind(&range_vars[0], item.clone());
-                            if let Some(abs) = item_abs {
-                                register_alias(&range_vars[0], abs);
-                            }
-                        }
-                        CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
-                        RANGE_DEPTH.with(|d| d.set(d.get() + 1));
-                        result = self.render_nodes(body, &item, root, out);
-                        RANGE_DEPTH.with(|d| d.set(d.get() - 1));
-                        end_scope();
-                        CTX_PATH.with(|c| {
-                            c.borrow_mut().pop();
-                        });
-                        let flow = FLOW.with(|f| f.replace(0));
-                        if flow == 1 {
-                            break;
-                        }
-                    }
-                    cleanup_synthetic(&synthetic);
-                    result?;
+                    self.render_range(expr, body, els, ctx, root, out)?
                 }
                 Node::With { expr, body, els } => {
-                    let shadowed = declared_var(expr).map(|v| {
-                        let old = take_var(&v);
-                        (v, old)
-                    });
-                    begin_scope();
-                    let value = self.eval_decl(expr, ctx, root)?;
-                    let result = if truthy(&value) {
-                        let inner_expr = match expr.split_once(":=") {
-                            Some((_, rest)) => rest.trim(),
-                            None => expr.trim(),
-                        };
-                        let (abs, synthetic) = ctx_for(inner_expr, &value);
-                        CTX_PATH.with(|c| c.borrow_mut().push(abs));
-                        let result = self.render_nodes(body, &value, root, out);
-                        CTX_PATH.with(|c| {
-                            c.borrow_mut().pop();
-                        });
-                        cleanup_synthetic(&synthetic);
-                        result
-                    } else {
-                        self.render_nodes(els, ctx, root, out)
-                    };
-                    end_scope();
-                    if let Some((var, old)) = shadowed {
-                        break_var_aliases(&var);
-                        restore_var(&var, old);
-                    }
-                    result?;
+                    self.render_with(expr, body, els, ctx, root, out)?
                 }
             }
         }
+        Ok(())
+    }
+
+    fn render_action(
+        &self,
+        action: &str,
+        ctx: &Value,
+        root: &Value,
+        out: &mut String,
+    ) -> Result<()> {
+        if action.trim().is_empty() {
+            bail!("error: missing value for action");
+        }
+        if action == "break" || action == "continue" {
+            if RANGE_DEPTH.with(|d| d.get()) == 0 {
+                bail!("error: {action} is not inside a range");
+            }
+            FLOW.with(|f| f.set(if action == "break" { 1 } else { 2 }));
+            return Ok(());
+        }
+        if action.starts_with("/*") {
+            return Ok(());
+        }
+        if let Some((var, expr)) = action.split_once(":=") {
+            let var = var.trim();
+            if var.starts_with('$') {
+                if !valid_var_name(var) {
+                    bail!("error: invalid variable name {var:?}");
+                }
+                let value = self.eval(expr.trim(), ctx, root)?;
+                assign_var(var, expr.trim(), value, true);
+                return Ok(());
+            }
+        }
+        // reassignment: $d = expr (Go templates; not ==)
+        if let Some((var, expr)) = action.split_once('=') {
+            let var = var.trim();
+            if var.starts_with('$') && var.contains('.') && !expr.starts_with('=') {
+                bail!("error: cannot assign to field {var:?}");
+            }
+            if valid_var_name(var) && !expr.starts_with('=') {
+                // Go: assignment to an undeclared
+                // variable is a parse error.
+                check_defined_var(var)?;
+                let value = self.eval(expr.trim(), ctx, root)?;
+                assign_var(var, expr.trim(), value, false);
+                return Ok(());
+            }
+        }
+        let value = self.eval(action, ctx, root)?;
+        // Helm strips Go's "<no value>" for missing
+        // keys; maps/slices print Go-style map[k:v]/[a b].
+        let rendered = match &value {
+            Value::Array(_) | Value::Object(_) => go_value_string(&value),
+            Value::Null if self.missing_no_value => "<no value>".into(),
+            other => value_to_string(other),
+        };
+        budget_charge((rendered.len() / 64) as u64)?;
+        out.push_str(&rendered);
+        Ok(())
+    }
+
+    fn render_if(
+        &self,
+        cond: &str,
+        then: &[Node],
+        els: &[Node],
+        ctx: &Value,
+        root: &Value,
+        out: &mut String,
+    ) -> Result<()> {
+        let shadowed = declared_var(cond).map(|v| {
+            let old = take_var(&v);
+            (v, old)
+        });
+        begin_scope();
+        let value = self.eval_decl(cond, ctx, root);
+        let result = match value {
+            Ok(value) if truthy(&value) => self.render_nodes(then, ctx, root, out),
+            Ok(_) => self.render_nodes(els, ctx, root, out),
+            Err(e) => Err(e),
+        };
+        end_scope();
+        if let Some((var, old)) = shadowed {
+            break_var_aliases(&var);
+            restore_var(&var, old);
+        }
+        result?;
+        Ok(())
+    }
+
+    fn render_range_items(&self, expr: &str, ctx: &Value, root: &Value) -> Result<RangeItems> {
+        // `range $v := ...` declares; `range $v = ...`
+        // assigns to an already-declared variable (the
+        // value survives the range, as in Go).
+        let (range_vars, range_expr, range_assign) =
+            if let Some((vars, rest)) = expr.split_once(":=") {
+                (
+                    vars.split(',')
+                        .map(|v| v.trim().to_string())
+                        .collect::<Vec<_>>(),
+                    rest.trim().to_string(),
+                    false,
+                )
+            } else if let Some((vars, rest)) = split_assignment(expr) {
+                (
+                    vars.split(',')
+                        .map(|v| v.trim().to_string())
+                        .collect::<Vec<_>>(),
+                    rest.trim().to_string(),
+                    true,
+                )
+            } else {
+                (Vec::new(), expr.to_string(), false)
+            };
+        if range_vars.len() > 2 || range_vars.iter().any(|v| !valid_var_name(v)) {
+            bail!("error: invalid range variables {range_vars:?}");
+        }
+        if range_assign {
+            for var in &range_vars {
+                check_defined_var(var)?;
+            }
+        }
+        let value = self.eval(&range_expr, ctx, root)?;
+        // Item storage: $list[i] / $.Values.items[i] /
+        // $map.key, so set $item / set . propagates.
+        let (base, synthetic) = if value.is_array() || value.is_object() {
+            ctx_for(&range_expr, &value)
+        } else {
+            (None, None)
+        };
+        // Charge for building + walking the item list
+        // before collecting it: an empty-body nested
+        // range visits no nodes, so node charges alone
+        // would not bound it.
+        // Go templates range over slices, maps,
+        // strings (byte index + rune), and integers;
+        // nil takes the else branch. Anything else is
+        // an execution error, not an empty range.
+        if !matches!(
+            value,
+            Value::Array(_) | Value::Object(_) | Value::String(_) | Value::Null
+        ) && value.as_i64().is_none()
+        {
+            cleanup_synthetic(&synthetic);
+            bail!("error: range can't iterate over {value}");
+        }
+        let item_count = match &value {
+            Value::Number(n) => n.as_i64().unwrap_or(0).max(0) as u64,
+            Value::Array(items) => items.len() as u64,
+            Value::Object(map) => map.len() as u64,
+            Value::String(text) => text.chars().count() as u64,
+            _ => 0,
+        };
+        if let Err(e) = budget_charge(item_count) {
+            cleanup_synthetic(&synthetic);
+            return Err(e);
+        }
+        // Per-iteration charges (250) mean a range
+        // this large can never finish within budget;
+        // error instead of silently truncating it
+        // (range 200000 used to stop at 100000) or
+        // collecting tens of millions of items first.
+        if item_count > 1_000_000 {
+            cleanup_synthetic(&synthetic);
+            bail!("error: template render budget exceeded");
+        }
+        let entries = Self::render_range_collect(&value, base.as_ref());
+        Ok(RangeItems {
+            vars: range_vars,
+            assign: range_assign,
+            entries,
+            synthetic,
+        })
+    }
+
+    fn render_range_collect(value: &Value, base: Option<&String>) -> Vec<RangeEntry> {
+        let entry = |key: Value, item: Value, item_abs: Option<String>| RangeEntry {
+            key,
+            item,
+            item_abs,
+        };
+        match value {
+            Value::Number(n) => (0..n.as_i64().unwrap_or(0).max(0))
+                .map(|i| entry(json!(i), json!(i), None))
+                .collect(),
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| entry(json!(i), v.clone(), base.map(|b| format!("{b}[{i}]"))))
+                .collect(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(k, v)| {
+                    entry(
+                        Value::String(k.clone()),
+                        v.clone(),
+                        base.map(|b| join_field(b, k)),
+                    )
+                })
+                .collect(),
+            // Go: key is the byte offset, element the
+            // rune (an integer code point).
+            Value::String(text) => text
+                .char_indices()
+                .map(|(i, c)| entry(json!(i), json!(c as u32), None))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn render_range(
+        &self,
+        expr: &str,
+        body: &[Node],
+        els: &[Node],
+        ctx: &Value,
+        root: &Value,
+        out: &mut String,
+    ) -> Result<()> {
+        let RangeItems {
+            vars: range_vars,
+            assign: range_assign,
+            entries: items,
+            synthetic,
+        } = self.render_range_items(expr, ctx, root)?;
+        let mut result = Ok(());
+        if items.is_empty() {
+            begin_scope();
+            result = self.render_nodes(els, ctx, root, out);
+            end_scope();
+        }
+        for RangeEntry {
+            key,
+            item,
+            item_abs,
+        } in &items
+        {
+            if result.is_err() {
+                break;
+            }
+            // Per-iteration scope/alias work is real
+            // even with an empty body. 250 (not 50):
+            // at 50 a 100^5 nested range burned the
+            // whole chart budget only after ~1M slow
+            // iterations (fuzz timeout); 250 caps a
+            // chart at ~200k iterations total.
+            if let Err(e) = budget_charge(250) {
+                result = Err(e);
+                break;
+            }
+            // fresh copy: an earlier iteration may have
+            // mutated this item through an alias
+            let item = item_abs
+                .as_ref()
+                .and_then(|abs| read_path(abs))
+                .unwrap_or_else(|| item.clone());
+            begin_scope();
+            let bind = |var: &str, value: Value| {
+                break_var_aliases(var);
+                if range_assign {
+                    set_var(var, value);
+                } else {
+                    declare_var(var, value);
+                }
+            };
+            if range_vars.len() == 2 {
+                bind(&range_vars[0], key.clone());
+                bind(&range_vars[1], item.clone());
+                if let Some(abs) = item_abs {
+                    register_alias(&range_vars[1], abs);
+                }
+            } else if range_vars.len() == 1 {
+                // Go templates: one variable is the element
+                // value, not the index/key (#72).
+                bind(&range_vars[0], item.clone());
+                if let Some(abs) = item_abs {
+                    register_alias(&range_vars[0], abs);
+                }
+            }
+            CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
+            RANGE_DEPTH.with(|d| d.set(d.get() + 1));
+            result = self.render_nodes(body, &item, root, out);
+            RANGE_DEPTH.with(|d| d.set(d.get() - 1));
+            end_scope();
+            CTX_PATH.with(|c| {
+                c.borrow_mut().pop();
+            });
+            let flow = FLOW.with(|f| f.replace(0));
+            if flow == 1 {
+                break;
+            }
+        }
+        cleanup_synthetic(&synthetic);
+        result?;
+        Ok(())
+    }
+
+    fn render_with(
+        &self,
+        expr: &str,
+        body: &[Node],
+        els: &[Node],
+        ctx: &Value,
+        root: &Value,
+        out: &mut String,
+    ) -> Result<()> {
+        let shadowed = declared_var(expr).map(|v| {
+            let old = take_var(&v);
+            (v, old)
+        });
+        begin_scope();
+        let value = self.eval_decl(expr, ctx, root)?;
+        let result = if truthy(&value) {
+            let inner_expr = match expr.split_once(":=") {
+                Some((_, rest)) => rest.trim(),
+                None => expr.trim(),
+            };
+            let (abs, synthetic) = ctx_for(inner_expr, &value);
+            CTX_PATH.with(|c| c.borrow_mut().push(abs));
+            let result = self.render_nodes(body, &value, root, out);
+            CTX_PATH.with(|c| {
+                c.borrow_mut().pop();
+            });
+            cleanup_synthetic(&synthetic);
+            result
+        } else {
+            self.render_nodes(els, ctx, root, out)
+        };
+        end_scope();
+        if let Some((var, old)) = shadowed {
+            break_var_aliases(&var);
+            restore_var(&var, old);
+        }
+        result?;
         Ok(())
     }
 

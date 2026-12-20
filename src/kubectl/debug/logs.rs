@@ -1,0 +1,498 @@
+use super::*;
+
+pub(crate) async fn resolve_pod(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    target: &str,
+) -> Result<(String, String)> {
+    // pod name, or deploy/name, svc/name, job/name -> a pod behind it.
+    if target.is_empty() {
+        bail!("error: You must specify a pod name.");
+    }
+    let ns = opts
+        .namespace
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if client.default_namespace.is_empty() {
+                "default".into()
+            } else {
+                client.default_namespace.clone()
+            }
+        });
+    if let Some((ty, name)) = target.split_once('/') {
+        if ty.is_empty() || name.is_empty() {
+            bail!("error: You must specify a pod name.");
+        }
+        let def = resolve_def(client, ty).await?;
+        if def.gvr.resource == "pods" {
+            return Ok((ns, name.to_string()));
+        }
+        let obj = client.get(&def.gvr, Some(&ns), name).await?;
+        // Workload selector.matchLabels wins; a plain
+        // spec.selector map is a Service selector. A present but
+        // non-object matchLabels means no usable selector.
+        let workload = crate::types::Deployment::parse(&obj);
+        let service = crate::types::Service::parse(&obj);
+        let selector_map = match workload
+            .spec
+            .selector
+            .as_ref()
+            .and_then(|s| s.match_labels.as_ref())
+        {
+            Some(map) => Some(map),
+            None => match service.spec.selector.as_ref() {
+                Some(Some(map)) if !map.contains_key("matchLabels") => Some(map),
+                _ => None,
+            },
+        };
+        let sel = selector_map
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| format!("{k}={}", v.unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let pods = client
+            .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
+            .await
+            .unwrap_or_default();
+        if sel.is_empty() {
+            bail!("error: {target} has no selector; specify a pod directly");
+        }
+        let pod = pods
+            .iter()
+            .find(|p| {
+                let pod = crate::types::Pod::parse(p);
+                let labels = labels_value(&pod.metadata);
+                selector_matches(&sel, &labels)
+                    && pod.metadata.deletion_timestamp.is_none()
+                    && pod.status.phase == Some("Running")
+            })
+            .ok_or_else(|| anyhow::anyhow!("error: no pods found for {target}"))?;
+        return Ok((ns, obj_name(pod).to_string()));
+    }
+    Ok((ns, target.to_string()))
+}
+
+/// Typed labels back to the generic map the selector engine
+/// consumes (non-string values stay non-matching nulls).
+pub(crate) fn labels_value(meta: &crate::types::ObjectMeta<'_>) -> Value {
+    match &meta.labels {
+        Some(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        v.map(|v| Value::String(v.to_string()))
+                            .unwrap_or(Value::Null),
+                    )
+                })
+                .collect(),
+        ),
+        None => json!({}),
+    }
+}
+
+pub(crate) async fn default_container(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<String>,
+) -> Result<Option<String>> {
+    if container.is_some() {
+        return Ok(container);
+    }
+    let pod_obj = client
+        .get(&Gvr::new("", "v1", "pods"), Some(ns), pod)
+        .await?;
+    // kubectl honors the default-container annotation, else first container.
+    let pod = crate::types::Pod::parse(&pod_obj);
+    if let Some(name) = pod
+        .metadata
+        .annotation("kubectl.kubernetes.io/default-container")
+    {
+        return Ok(Some(name.to_string()));
+    }
+    let names: Vec<String> = pod
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .filter_map(|c| c.name.map(String::from))
+        .collect();
+    if names.len() > 1 {
+        eprintln!(
+            "Defaulted container \"{}\" out of: {}",
+            crate::ui::clean_text(&names[0]),
+            crate::ui::clean_text(&names.join(", "))
+        );
+    }
+    Ok(names.into_iter().next())
+}
+
+pub(crate) fn pod_container_names(pod: &Value) -> Vec<String> {
+    crate::types::Pod::parse(pod)
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .filter_map(|c| c.name.map(String::from))
+        .collect()
+}
+
+/// `--tail`/`--since` validation: invalid values error instead of
+/// silently meaning "all logs" / "no since filter".
+pub(crate) fn parse_logs_tail(tail: Option<&str>) -> Result<u32> {
+    match tail {
+        None | Some("-1") => Ok(u32::MAX),
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("error: invalid --tail value \"{v}\"")),
+    }
+}
+
+pub(crate) fn parse_logs_since(since: Option<&str>) -> Result<Option<u64>> {
+    match since {
+        None => Ok(None),
+        Some(v) => crate::client::parse_duration_secs(v)
+            .map(|s| Some(s as u64))
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --since value \"{v}\"")),
+    }
+}
+
+pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Logs(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let client = connect(opts).await?;
+    let _positional = &args.args;
+    if let Some(selector) = &opts.selector {
+        return cmd_logs_selector(opts, args, &client, selector).await;
+    }
+    let target = args
+        .pod
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = args.container.clone();
+    let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
+    let previous = args.previous;
+    let follow = args.follow;
+    let timestamps = args.timestamps;
+    let since = parse_logs_since(args.since.as_deref())?;
+    let all_containers = args.all_containers;
+    let prefix = args.prefix;
+    if all_containers {
+        let pod_obj = client
+            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .await?;
+        let containers: Vec<String> = pod_container_names(&pod_obj);
+        for c in containers {
+            let text = client
+                .pod_logs_ts(&ns, &pod, Some(&c), tail, previous, since, timestamps)
+                .await?;
+            for line in text.lines() {
+                if prefix {
+                    println!(
+                        "[pod/{}/{}] {}",
+                        crate::ui::clean_text(&pod),
+                        crate::ui::clean_text(&c),
+                        crate::ui::clean_for_terminal(line)
+                    );
+                } else {
+                    println!("{}", crate::ui::clean_for_terminal(line));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if follow {
+        let container = default_container(&client, &ns, &pod, container.clone()).await?;
+        use futures::StreamExt;
+        let stream = client
+            .pod_logs_stream(
+                &ns,
+                &pod,
+                container.as_deref(),
+                tail,
+                timestamps,
+                since,
+                crate::client::MAX_CLI_LOG_LINE_BYTES,
+            )
+            .await?;
+        let mut lines = stream;
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
+            println!("{}", crate::ui::clean_for_terminal(&line));
+        }
+        return Ok(());
+    }
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let text = client
+        .pod_logs_ts(
+            &ns,
+            &pod,
+            container.as_deref(),
+            tail,
+            previous,
+            since,
+            timestamps,
+        )
+        .await?;
+    print!("{}", crate::ui::clean_for_terminal(&text));
+    if !text.ends_with('\n') && !text.is_empty() {
+        println!();
+    }
+    Ok(())
+}
+
+async fn cmd_logs_selector(
+    opts: &GlobalOpts,
+    args: &super::typed::LogsArgs,
+    client: &KubeClient,
+    _selector: &str,
+) -> Result<()> {
+    if let Some(selector) = &opts.selector {
+        // kubectl logs -l app=web [--all-containers] [--prefix]
+        let ns = opts
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if client.default_namespace.is_empty() {
+                    "default"
+                } else {
+                    &client.default_namespace
+                }
+            })
+            .to_string();
+        let pods = client.list(&Gvr::new("", "v1", "pods"), Some(&ns)).await?;
+        let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
+        let all_containers = args.all_containers;
+        let prefix = args.prefix;
+        let container = &args.container;
+        let previous = args.previous;
+        let timestamps = args.timestamps;
+        let since = parse_logs_since(args.since.as_deref())?;
+        for pod in pods {
+            let labels = labels_value(&crate::types::Pod::parse(&pod).metadata);
+            if !selector_matches(selector, &labels) {
+                continue;
+            }
+            let name = obj_name(&pod).to_string();
+            let containers = if all_containers {
+                pod_container_names(&pod)
+            } else if let Some(c) = &container {
+                vec![c.clone()]
+            } else {
+                pod_container_names(&pod).into_iter().take(1).collect()
+            };
+            for c in containers {
+                let text = client
+                    .pod_logs_ts(&ns, &name, Some(&c), tail, previous, since, timestamps)
+                    .await
+                    .unwrap_or_default();
+                for line in text.lines() {
+                    if prefix {
+                        println!(
+                            "[pod/{}/{}] {}",
+                            crate::ui::clean_text(&name),
+                            crate::ui::clean_text(&c),
+                            crate::ui::clean_for_terminal(line)
+                        );
+                    } else {
+                        println!("{}", crate::ui::clean_for_terminal(line));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+pub(crate) fn status_exit_code(
+    status: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Status,
+) -> Option<i32> {
+    status.details.as_ref().and_then(|d| {
+        d.causes.as_ref().and_then(|causes| {
+            causes
+                .iter()
+                .find(|c| c.reason.as_deref() == Some("ExitCode"))
+                .and_then(|c| c.message.as_deref())
+                .and_then(|m| m.parse::<i32>().ok())
+        })
+    })
+}
+
+pub(crate) async fn run_attached(
+    mut attached: kube::api::AttachedProcess,
+    stdin_enabled: bool,
+    tty: bool,
+) -> Result<i32> {
+    // A TTY session needs the local terminal in raw mode, or the
+    // local line discipline echoes input, buffers it until Enter,
+    // and Ctrl-C kills kubectl instead of reaching the container.
+    struct RawGuard(bool);
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
+        }
+    }
+    let _raw = RawGuard(
+        tty && std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && crossterm::terminal::enable_raw_mode().is_ok(),
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stdin = attached.stdin();
+    let mut stdout = attached.stdout();
+    let mut stderr = attached.stderr();
+    let status = attached.take_status();
+    let mut resize = attached.terminal_size();
+    let resize_task = tokio::spawn(async move {
+        use futures::SinkExt;
+        let mut tracker = crate::client::ResizeTracker::default();
+        loop {
+            if let Ok((w, h)) = crossterm::terminal::size()
+                && let Some((width, height)) = tracker.next(w, h)
+                && let Some(tx) = resize.as_mut()
+            {
+                let _ = tx.send(kube::api::TerminalSize { width, height }).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    });
+    let stdin_task = tokio::spawn(async move {
+        if !stdin_enabled {
+            if let Some(mut s) = stdin {
+                let _ = s.shutdown().await;
+            }
+            return;
+        }
+        let mut input = tokio::io::stdin();
+        let mut buf = [0u8; 4096];
+        loop {
+            match input.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(s) = stdin.as_mut() {
+                        let _ = s.write_all(&buf[..n]).await;
+                        let _ = s.flush().await;
+                    }
+                }
+            }
+        }
+        if let Some(mut s) = stdin {
+            // Dropping does not close stdin in kube-rs; shutdown signals EOF.
+            let _ = s.shutdown().await;
+        }
+    });
+    let stdout_task = tokio::spawn(async move {
+        if let Some(mut out) = stdout.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stdout();
+            loop {
+                match out.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut err) = stderr.take() {
+            let mut buf = [0u8; 8192];
+            let mut sink = tokio::io::stderr();
+            loop {
+                match err.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let _ = sink.write_all(&buf[..n]).await;
+                        let _ = sink.flush().await;
+                    }
+                }
+            }
+        }
+    });
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    stdin_task.abort();
+    resize_task.abort();
+    if let Some(status) = status
+        && let Some(status) = status.await
+        && status.status.as_deref() == Some("Failure")
+    {
+        if let Some(code) = status_exit_code(&status) {
+            eprintln!("command terminated with exit code {code}");
+            return Ok(code);
+        }
+        if let Some(message) = &status.message
+            && !message.is_empty()
+        {
+            eprintln!("{}", crate::ui::clean_lines(message));
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Exec(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let client = connect(opts).await?;
+    let positional = &args.args;
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = args.container.clone();
+    let tty = args.tty;
+    let command: Vec<String> = if !args.command_args.is_empty() {
+        args.command_args.clone()
+    } else {
+        positional[1..].to_vec()
+    };
+    if command.is_empty() {
+        bail!("error: You must specify a command to execute. Use \"--\" to separate.");
+    }
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let attached = client
+        .exec_command(&ns, &pod, container.as_deref(), &command, tty)
+        .await?;
+    let stdin_enabled = tty || args.stdin;
+    let code = run_attached(attached, stdin_enabled, tty).await?;
+    if code != 0 {
+        return Err(crate::util::ExitError(code).into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Attach(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let client = connect(opts).await?;
+    let positional = &args.args;
+    let target = positional
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
+    let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    let container = args.container.clone();
+    let container = default_container(&client, &ns, &pod, container).await?;
+    let attached = client.attach(&ns, &pod, container.as_deref()).await?;
+    let code = run_attached(attached, true, true).await?;
+    if code != 0 {
+        return Err(crate::util::ExitError(code).into());
+    }
+    Ok(())
+}

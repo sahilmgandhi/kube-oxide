@@ -148,12 +148,12 @@ impl App {
     /// Apply one watch event to the current rows. Returns false when the
     /// watch is broken (ERROR / gone) and the caller should relist.
     pub fn apply_watch_event(&mut self, event: &Value) -> bool {
-        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
+        let event = crate::types::WatchEvent::parse(event);
+        match event.type_.unwrap_or("") {
             "BOOKMARK" => true,
             "ERROR" => false,
             "ADDED" | "MODIFIED" => {
-                if let Some(obj) = event.get("object") {
+                if let Some(obj) = &event.object {
                     let key = object_key(obj);
                     if let Some(existing) = self.rows.iter_mut().find(|o| object_key(o) == key) {
                         *existing = obj.clone();
@@ -165,7 +165,7 @@ impl App {
                 true
             }
             "DELETED" => {
-                if let Some(obj) = event.get("object") {
+                if let Some(obj) = &event.object {
                     let key = object_key(obj);
                     self.rows.retain(|o| object_key(o) != key);
                     self.clamp_selection();
@@ -181,16 +181,24 @@ impl App {
             return 8080;
         };
         // Service port, else first container port, else 8080.
-        if let Some(port) = obj
-            .pointer("/spec/ports/0/port")
-            .and_then(Value::as_u64)
+        if let Some(port) = crate::types::Service::parse(obj)
+            .spec
+            .ports
+            .as_ref()
+            .and_then(|ports| ports.first())
+            .and_then(|p| p.port)
             .filter(|p| (1..=65535).contains(p))
         {
             return port as u16;
         }
-        if let Some(port) = obj
-            .pointer("/spec/containers/0/ports/0/containerPort")
-            .and_then(Value::as_u64)
+        if let Some(port) = crate::types::Pod::parse(obj)
+            .spec
+            .containers
+            .as_ref()
+            .and_then(|cs| cs.first())
+            .and_then(|c| c.ports.as_ref())
+            .and_then(|ports| ports.first())
+            .and_then(|p| p.container_port)
             .filter(|p| (1..=65535).contains(p))
         {
             return port as u16;

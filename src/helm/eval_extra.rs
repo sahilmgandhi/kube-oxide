@@ -5,10 +5,32 @@ use super::*;
 
 impl Renderer {
     pub(crate) fn eval_call_fns3(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        if let Some(value) = self.eval_call_fns3_a(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns3_b(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns3_c(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns3_d(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns3_e(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns3_f(call)? {
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn eval_call_fns3_a(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
             args,
-            eff_args,
+            eff_args: _,
             last,
             piped,
             ..
@@ -83,6 +105,23 @@ impl Renderer {
                     Err(e) => Ok(json!({"Error": e.to_string()})),
                 }
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns3_b(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            args,
+            eff_args: _,
+            last,
+            piped,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "fromYamlArray" | "mustFromYamlArray" => {
                 match crate::yaml::from_str::<Value>(&value_to_string(&last)) {
                     Ok(Value::Array(items)) => Ok(Value::Array(items)),
@@ -136,6 +175,23 @@ impl Renderer {
                 out.extend(list.as_array().cloned().unwrap_or_default());
                 Ok(Value::Array(out))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns3_c(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            args,
+            eff_args: _,
+            last,
+            piped,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "slice" | "mustSlice" => {
                 // Go builtin `slice item [low [high [max]]]` and
                 // the pipeline form `$list | slice 1 3` (piped
@@ -214,6 +270,23 @@ impl Renderer {
                     .map(|a| a.iter().all(truthy))
                     .unwrap_or_else(|| truthy(&last)),
             )),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns3_d(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            args,
+            eff_args,
+            last,
+            piped,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "any" => Ok(Value::Bool(
                 last.as_array()
                     .map(|a| a.iter().any(truthy))
@@ -292,6 +365,22 @@ impl Renderer {
             }
             "floor" => Ok(json!(to_f64_cast(&last).floor())),
             "ceil" => Ok(json!(to_f64_cast(&last).ceil())),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns3_e(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            args,
+            eff_args: _,
+            last,
+            ..
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "round" => {
                 let places = to_i64_cast(&arg(0)).clamp(-100, 100);
                 let factor = 10f64.powi(places as i32);
@@ -367,6 +456,22 @@ impl Renderer {
                     "Original": text,
                 }))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns3_f(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            args,
+            eff_args: _,
+            last,
+            ..
+        } = *call;
+        let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "base" | "osBase" => Ok(Value::String({
                 // Go path.Base: "/" -> "/", "" -> ".".
                 let path = value_to_string(&last);
@@ -409,17 +514,45 @@ impl Renderer {
     }
 
     pub(crate) fn eval_call_fns4(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        if let Some(value) = self.eval_call_fns4_a(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_b(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_c(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_d(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_e(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_f(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_g(call)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.eval_call_fns4_h(call)? {
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn eval_call_fns4_a(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
         let CallArgs {
             head,
-            parts,
+            parts: _,
             args,
-            eff_args,
+            eff_args: _,
             last,
-            piped,
-            ctx,
-            root,
+            piped: _,
+            ctx: _,
+            root: _,
         } = *call;
-        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
             "isAbs" | "osIsAbs" => Ok(Value::Bool(value_to_string(&last).starts_with('/'))),
@@ -490,6 +623,25 @@ impl Renderer {
                     "fragment": fragment, "userinfo": userinfo, "port": port,
                 }))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_b(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            piped: _,
+            ctx: _,
+            root: _,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "urlJoin" => {
                 let dict = last.clone();
                 let get = |k: &str| {
@@ -563,6 +715,25 @@ impl Renderer {
                 "2006-01-02",
                 &date_arg_string(&last),
             ))),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_c(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            piped: _,
+            ctx: _,
+            root: _,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "htmlDateInZone" => {
                 // htmlDateInZone date zone; the zone may be piped.
                 let date = date_arg_string(&eff_args.first().cloned().unwrap_or(last.clone()));
@@ -620,6 +791,25 @@ impl Renderer {
                 let ns = parse_go_duration_ns(&value_to_string(&last)).unwrap_or(0);
                 Ok(json!((ns / 1_000_000_000) as i64))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_d(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args: _,
+            last,
+            piped: _,
+            ctx: _,
+            root: _,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "durationRound" => {
                 let ns = match &last {
                     Value::Number(n) => n.as_i64().unwrap_or(0) as i128,
@@ -693,6 +883,25 @@ impl Renderer {
                 true,
                 Some(&value_to_string(&arg(2))),
             ),
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_e(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            piped: _,
+            ctx: _,
+            root: _,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "genSelfSignedCert" => gen_self_signed(
                 &value_to_string(&arg(0)),
                 &arg(1),
@@ -768,6 +977,25 @@ impl Renderer {
                 }
                 Ok(Value::Array(out))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_f(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args: _,
+            last,
+            piped,
+            ctx: _,
+            root: _,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "untilStep" => {
                 let operands: Vec<i64> = args.iter().chain(piped.iter()).map(to_i64_cast).collect();
                 let start = operands.first().copied().unwrap_or(0);
@@ -847,6 +1075,25 @@ impl Renderer {
                     other => bail!("error: len of type {}", go_type_name(other)),
                 }
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_g(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts,
+            args,
+            eff_args: _,
+            last,
+            piped,
+            ctx,
+            root,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             "eq" => {
                 // Go: eq arg1 arg2... (piped value is last);
                 // arg1 is compared against each candidate, and
@@ -921,6 +1168,25 @@ impl Renderer {
                     self.render_include(&name, &inner_ctx, ctx_expr, root)?,
                 ))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(result?))
+    }
+
+    pub(crate) fn eval_call_fns4_h(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
+        let CallArgs {
+            head,
+            parts: _,
+            args,
+            eff_args,
+            last,
+            piped: _,
+            ctx: _,
+            root,
+        } = *call;
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let last = last.clone();
+        let result: Result<Value> = match head {
             ".Capabilities.APIVersions.Has" => {
                 let want = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let found = root

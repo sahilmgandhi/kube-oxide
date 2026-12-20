@@ -351,38 +351,42 @@ pub(crate) async fn await_before_deadline<T>(
 /// ready==updated==desired false-greens stuck rolling updates
 /// (old pod available, new pod failing) in CI.
 pub(crate) fn rollout_waiting_reason(kind: &str, obj: &Value) -> Option<String> {
-    let field = |path: &str| obj.pointer(path).and_then(|v| v.as_i64()).unwrap_or(0);
-    let generation = field("/metadata/generation");
-    let observed = field("/status/observedGeneration");
+    let deployment = crate::types::Deployment::parse(obj);
+    let daemonset = crate::types::DaemonSet::parse(obj);
+    let generation = deployment.metadata.generation.unwrap_or(0);
+    let observed = if kind == "DaemonSet" {
+        daemonset.status.observed_generation
+    } else {
+        deployment.status.observed_generation
+    }
+    .unwrap_or(0);
     if generation > observed {
         return Some("deployment spec update not yet observed...".into());
     }
     let (desired, replicas, updated, ready, available) = if kind == "DaemonSet" {
+        let st = daemonset.status;
         (
-            field("/status/desiredNumberScheduled"),
-            field("/status/currentNumberScheduled"),
-            field("/status/updatedNumberScheduled"),
-            field("/status/numberReady"),
-            field("/status/numberAvailable"),
+            st.desired_number_scheduled.unwrap_or(0),
+            st.current_number_scheduled.unwrap_or(0),
+            st.updated_number_scheduled.unwrap_or(0),
+            st.number_ready.unwrap_or(0),
+            st.number_available.unwrap_or(0),
         )
     } else {
-        let desired = obj
-            .pointer("/spec/replicas")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let ready = field("/status/readyReplicas");
+        let desired = deployment.spec.replicas.unwrap_or(1);
+        let st = deployment.status;
+        let ready = st.ready_replicas.unwrap_or(0);
         // StatefulSet availableReplicas is newer than readyReplicas;
         // fall back to ready when the field is absent entirely.
-        let available =
-            if kind == "StatefulSet" && obj.pointer("/status/availableReplicas").is_none() {
-                ready
-            } else {
-                field("/status/availableReplicas")
-            };
+        let available = if kind == "StatefulSet" && st.available_replicas.is_none() {
+            ready
+        } else {
+            st.available_replicas.unwrap_or(0)
+        };
         (
             desired,
-            field("/status/replicas"),
-            field("/status/updatedReplicas"),
+            st.replicas.unwrap_or(0),
+            st.updated_replicas.unwrap_or(0),
             ready,
             available,
         )
@@ -423,184 +427,232 @@ pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
-        match sub {
-            "status" => {
-                // kubectl defaults --watch=true for rollout status;
-                // only an explicit --watch=false prints once (#60).
-                let watch = !opts.watch_set || opts.watch;
-                let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-                let mut last_reason: Option<String> = None;
-                loop {
-                    let obj = await_before_deadline(
-                        deadline,
-                        "error: timed out waiting for the condition",
-                        client.get(&def.gvr, ns.as_deref(), name),
-                    )
-                    .await?;
-                    match rollout_waiting_reason(&def.kind, &obj) {
-                        None => {
+        let ctx = RolloutCtx {
+            opts,
+            args,
+            client: &client,
+            def: &def,
+            ns: &ns,
+            sub,
+            name,
+            timeout,
+        };
+        if cmd_rollout_a(&ctx).await? || cmd_rollout_b(&ctx).await? || cmd_rollout_c(&ctx).await? {
+            continue;
+        }
+        bail!("error: unknown rollout subcommand \"{sub}\"");
+    }
+    Ok(())
+}
+
+/// One rollout target shared by the subcommand groups; each
+/// returns whether it handled `sub`.
+struct RolloutCtx<'a> {
+    opts: &'a GlobalOpts,
+    args: &'a super::typed::RolloutCommand,
+    client: &'a KubeClient,
+    def: &'a ResourceDef,
+    ns: &'a Option<String>,
+    sub: &'a str,
+    name: &'a str,
+    timeout: Option<std::time::Duration>,
+}
+
+async fn cmd_rollout_a(ctx: &RolloutCtx<'_>) -> Result<bool> {
+    let (opts, client, def, ns) = (ctx.opts, ctx.client, ctx.def, ctx.ns);
+    let (sub, name, timeout) = (ctx.sub, ctx.name, ctx.timeout);
+    match sub {
+        "status" => {
+            // kubectl defaults --watch=true for rollout status;
+            // only an explicit --watch=false prints once (#60).
+            let watch = !opts.watch_set || opts.watch;
+            let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
+            let mut last_reason: Option<String> = None;
+            loop {
+                let obj = await_before_deadline(
+                    deadline,
+                    "error: timed out waiting for the condition",
+                    client.get(&def.gvr, ns.as_deref(), name),
+                )
+                .await?;
+                match rollout_waiting_reason(&def.kind, &obj) {
+                    None => {
+                        println!(
+                            "{}/{} successfully rolled out",
+                            crate::ui::clean_text(&def.kind.to_lowercase()),
+                            crate::ui::clean_text(name)
+                        );
+                        break;
+                    }
+                    Some(reason) => {
+                        if last_reason.as_deref() != Some(&reason) {
                             println!(
-                                "{}/{} successfully rolled out",
-                                crate::ui::clean_text(&def.kind.to_lowercase()),
-                                crate::ui::clean_text(name)
+                                "Waiting for {}/{name} rollout to finish: {reason}",
+                                def.kind.to_lowercase()
                             );
+                            last_reason = Some(reason);
+                        }
+                        if !watch {
                             break;
                         }
-                        Some(reason) => {
-                            if last_reason.as_deref() != Some(&reason) {
-                                println!(
-                                    "Waiting for {}/{name} rollout to finish: {reason}",
-                                    def.kind.to_lowercase()
-                                );
-                                last_reason = Some(reason);
-                            }
-                            if !watch {
-                                break;
-                            }
-                            let sleep = match deadline {
-                                Some(deadline) => {
-                                    let remaining = deadline
-                                        .saturating_duration_since(std::time::Instant::now());
-                                    if remaining.is_zero() {
-                                        bail!("error: timed out waiting for the condition");
-                                    }
-                                    remaining.min(std::time::Duration::from_secs(2))
+                        let sleep = match deadline {
+                            Some(deadline) => {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if remaining.is_zero() {
+                                    bail!("error: timed out waiting for the condition");
                                 }
-                                None => std::time::Duration::from_secs(2),
-                            };
-                            tokio::time::sleep(sleep).await;
-                        }
+                                remaining.min(std::time::Duration::from_secs(2))
+                            }
+                            None => std::time::Duration::from_secs(2),
+                        };
+                        tokio::time::sleep(sleep).await;
                     }
                 }
             }
-            "history" => {
-                let rs_gvr = Gvr::new("apps", "v1", "replicasets");
-                let sets = client
-                    .list(&rs_gvr, ns.as_deref())
-                    .await
-                    .unwrap_or_default();
-                println!("REVISION  CHANGE-CAUSE");
-                let mut revisions: Vec<(i64, String)> = sets
-                    .iter()
-                    .filter(|rs| {
-                        rs.pointer("/metadata/ownerReferences")
-                            .and_then(|v| v.as_array())
-                            .map(|owners| {
-                                owners.iter().any(|o| {
-                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
-                                })
-                            })
-                            .unwrap_or(false)
-                    })
-                    .map(|rs| {
-                        (
-                            rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0),
-                            rs.pointer("/metadata/annotations/kubernetes.io~1change-cause")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("<none>")
-                                .to_string(),
-                        )
-                    })
-                    .collect();
-                revisions.sort();
-                for (rev, cause) in revisions {
-                    println!("{rev}         {}", crate::ui::clean_text(&cause));
-                }
-            }
-            "restart" => {
-                let now = crate::util::now_rfc3339();
-                let patched = merge_patch_maybe_dry(
-                    opts,
-                    &client,
-                    &def,
-                    ns.as_deref(),
-                    name,
-                    json!({"spec": {"template": {"metadata": {"annotations": {
-                        "kubectl.kubernetes.io/restartedAt": now
-                    }}}}}),
-                    None,
-                )
-                .await?;
-                result_line(&def, &patched, &dry_verb(opts, "restarted"), opts);
-            }
-            "pause" | "resume" => {
-                let patched = merge_patch_maybe_dry(
-                    opts,
-                    &client,
-                    &def,
-                    ns.as_deref(),
-                    name,
-                    json!({"spec": {"paused": sub == "pause"}}),
-                    None,
-                )
-                .await?;
-                result_line(
-                    &def,
-                    &patched,
-                    &dry_verb(opts, if sub == "pause" { "paused" } else { "resumed" }),
-                    opts,
-                );
-            }
-            "undo" => {
-                // Roll back to previous ReplicaSet template.
-                let rs_gvr = Gvr::new("apps", "v1", "replicasets");
-                let sets = client
-                    .list(&rs_gvr, ns.as_deref())
-                    .await
-                    .unwrap_or_default();
-                let mut owned: Vec<&Value> = sets
-                    .iter()
-                    .filter(|rs| {
-                        rs.pointer("/metadata/ownerReferences")
-                            .and_then(|v| v.as_array())
-                            .map(|owners| {
-                                owners.iter().any(|o| {
-                                    o.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
-                                })
-                            })
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                owned.sort_by_key(|rs| {
-                    rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0)
-                });
-                let target_rev = args.to_revision().and_then(|v| v.parse::<i64>().ok());
-                let target = match target_rev {
-                    Some(rev) => owned.iter().find(|rs| {
-                        rs.pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<i64>().ok())
-                            == Some(rev)
-                    }),
-                    None => owned.iter().rev().nth(1),
-                }
-                .ok_or_else(|| anyhow::anyhow!("error: no rollout history found"))?;
-                let template = target
-                    .pointer("/spec/template")
-                    .cloned()
-                    .unwrap_or(json!({}));
-                let patched = merge_patch_maybe_dry(
-                    opts,
-                    &client,
-                    &def,
-                    ns.as_deref(),
-                    name,
-                    json!({"spec": {"template": template}}),
-                    None,
-                )
-                .await?;
-                result_line(&def, &patched, &dry_verb(opts, "rolled back"), opts);
-            }
-            other => bail!("error: unknown rollout subcommand \"{other}\""),
         }
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
+}
+
+async fn cmd_rollout_b(ctx: &RolloutCtx<'_>) -> Result<bool> {
+    let (opts, client, def, ns) = (ctx.opts, ctx.client, ctx.def, ctx.ns);
+    let (sub, name) = (ctx.sub, ctx.name);
+    match sub {
+        "history" => {
+            let rs_gvr = Gvr::new("apps", "v1", "replicasets");
+            let sets = client
+                .list(&rs_gvr, ns.as_deref())
+                .await
+                .unwrap_or_default();
+            println!("REVISION  CHANGE-CAUSE");
+            let owned_by = |rs: &Value| {
+                crate::types::KubeObject::parse(rs)
+                    .metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .any(|o| o.name == Some(name))
+            };
+            let revision_of = |rs: &Value| {
+                crate::types::KubeObject::parse(rs)
+                    .metadata
+                    .annotation("deployment.kubernetes.io/revision")
+                    .and_then(|s| s.parse::<i64>().ok())
+            };
+            let mut revisions: Vec<(i64, String)> = sets
+                .iter()
+                .filter(|rs| owned_by(rs))
+                .map(|rs| {
+                    (
+                        revision_of(rs).unwrap_or(0),
+                        crate::types::KubeObject::parse(rs)
+                            .metadata
+                            .annotation("kubernetes.io/change-cause")
+                            .unwrap_or("<none>")
+                            .to_string(),
+                    )
+                })
+                .collect();
+            revisions.sort();
+            for (rev, cause) in revisions {
+                println!("{rev}         {}", crate::ui::clean_text(&cause));
+            }
+        }
+        "restart" => {
+            let now = crate::util::now_rfc3339();
+            let patched = merge_patch_maybe_dry(
+                opts,
+                client,
+                def,
+                ns.as_deref(),
+                name,
+                json!({"spec": {"template": {"metadata": {"annotations": {
+                    "kubectl.kubernetes.io/restartedAt": now
+                }}}}}),
+                None,
+            )
+            .await?;
+            result_line(def, &patched, &dry_verb(opts, "restarted"), opts);
+        }
+        "pause" | "resume" => {
+            let patched = merge_patch_maybe_dry(
+                opts,
+                client,
+                def,
+                ns.as_deref(),
+                name,
+                json!({"spec": {"paused": sub == "pause"}}),
+                None,
+            )
+            .await?;
+            result_line(
+                def,
+                &patched,
+                &dry_verb(opts, if sub == "pause" { "paused" } else { "resumed" }),
+                opts,
+            );
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+async fn cmd_rollout_c(ctx: &RolloutCtx<'_>) -> Result<bool> {
+    let (opts, args, client, def) = (ctx.opts, ctx.args, ctx.client, ctx.def);
+    let (ns, sub, name) = (ctx.ns, ctx.sub, ctx.name);
+    match sub {
+        "undo" => {
+            // Roll back to previous ReplicaSet template.
+            let rs_gvr = Gvr::new("apps", "v1", "replicasets");
+            let sets = client
+                .list(&rs_gvr, ns.as_deref())
+                .await
+                .unwrap_or_default();
+            let revision_of = |rs: &Value| {
+                crate::types::KubeObject::parse(rs)
+                    .metadata
+                    .annotation("deployment.kubernetes.io/revision")
+                    .and_then(|s| s.parse::<i64>().ok())
+            };
+            let mut owned: Vec<&Value> = sets
+                .iter()
+                .filter(|rs| {
+                    crate::types::KubeObject::parse(rs)
+                        .metadata
+                        .owner_references
+                        .iter()
+                        .flatten()
+                        .any(|o| o.name == Some(name))
+                })
+                .collect();
+            owned.sort_by_key(|rs| revision_of(rs).unwrap_or(0));
+            let target_rev = args.to_revision().and_then(|v| v.parse::<i64>().ok());
+            let target = match target_rev {
+                Some(rev) => owned.iter().find(|rs| revision_of(rs) == Some(rev)),
+                None => owned.iter().rev().nth(1),
+            }
+            .ok_or_else(|| anyhow::anyhow!("error: no rollout history found"))?;
+            let template = target
+                .pointer("/spec/template")
+                .cloned()
+                .unwrap_or(json!({}));
+            let patched = merge_patch_maybe_dry(
+                opts,
+                client,
+                def,
+                ns.as_deref(),
+                name,
+                json!({"spec": {"template": template}}),
+                None,
+            )
+            .await?;
+            result_line(def, &patched, &dry_verb(opts, "rolled back"), opts);
+        }
+        other => bail!("error: unknown rollout subcommand \"{other}\""),
+    }
+    Ok(true)
 }
 
 pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
@@ -639,7 +691,7 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                     {
                         for c in containers.iter_mut() {
                             if (container == "*"
-                                || c.get("name").and_then(|v| v.as_str()) == Some(container))
+                                || crate::types::Container::parse(c).name == Some(container))
                                 && let Some(obj) = c.as_object_mut()
                             {
                                 obj.insert("image".into(), Value::String(image.into()));
@@ -667,7 +719,7 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                             };
                             let env = container_obj.entry("env").or_insert_with(|| json!([]));
                             if let Some(arr) = env.as_array_mut() {
-                                arr.retain(|e| e.get("name").and_then(|v| v.as_str()) != Some(key));
+                                arr.retain(|e| crate::types::EnvVar::parse(e).name != Some(key));
                                 if let Some(value) = value {
                                     arr.push(json!({"name": key, "value": value}));
                                 }
@@ -756,11 +808,27 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     }
     for name in &names {
         let source = client.get(&def.gvr, ns.as_deref(), name).await?;
-        let selector = source
-            .pointer("/spec/template/metadata/labels")
-            .or_else(|| source.pointer("/metadata/labels"))
-            .cloned()
-            .unwrap_or(json!({}));
+        let deployment = crate::types::Deployment::parse(&source);
+        let template_labels = deployment
+            .spec
+            .template
+            .as_ref()
+            .and_then(|t| t.metadata.labels.as_ref());
+        let selector_map = template_labels.or(deployment.metadata.labels.as_ref());
+        let selector = match selector_map {
+            Some(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string(),
+                            v.map(|v| Value::String(v.to_string()))
+                                .unwrap_or(Value::Null),
+                        )
+                    })
+                    .collect(),
+            ),
+            None => json!({}),
+        };
         if selector.as_object().map(|m| m.is_empty()).unwrap_or(true) {
             bail!("error: couldn't find selector for {name}; refusing to expose all pods");
         }
@@ -923,15 +991,12 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                     Some((c, w)) => (c, w),
                     None => (cond, "True"),
                 };
-                obj.pointer("/status/conditions")
-                    .and_then(|v| v.as_array())
-                    .map(|conds| {
-                        conds.iter().any(|c| {
-                            c.get("type").and_then(|v| v.as_str()) == Some(cond)
-                                && c.get("status").and_then(|v| v.as_str()) == Some(want)
-                        })
-                    })
-                    .unwrap_or(false)
+                crate::types::StatusConditions::parse(&obj)
+                    .status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .any(|c| c.type_ == Some(cond) && c.status == Some(want))
             } else if let Some(expr) = condition.strip_prefix("jsonpath=") {
                 // --for=jsonpath='{.status.phase}'=Running
                 match expr.rsplit_once('=') {
@@ -1104,4 +1169,21 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
         result_line(&def, &replaced, "edited", opts);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_flag_defaults() {
+        let opts = GlobalOpts::default();
+        assert_eq!(parse_timeout_flag(&opts, None).unwrap(), None);
+        assert_eq!(
+            parse_timeout_flag(&opts, Some(5.0)).unwrap(),
+            Some(std::time::Duration::from_secs(5))
+        );
+        // Non-positive default means "no timeout", not an error.
+        assert_eq!(parse_timeout_flag(&opts, Some(0.0)).unwrap(), None);
+    }
 }

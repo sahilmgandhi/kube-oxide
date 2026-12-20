@@ -28,10 +28,7 @@ pub(crate) mod agent;
 pub(crate) mod app;
 pub(crate) mod cli;
 pub(crate) mod cli_shared;
-// `client`/`resource` stay public only for the integration tests
-// (tests/mock_apiserver.rs, tests/issue31_mock.rs); the binary
-// goes through `multicall`, the sole other public module (#90).
-pub mod client;
+pub(crate) mod client;
 pub(crate) mod config;
 pub(crate) mod crypto;
 pub(crate) mod demo;
@@ -41,10 +38,19 @@ pub(crate) mod helm;
 pub(crate) mod http_client;
 pub(crate) mod krew;
 pub(crate) mod kubectl;
+// The sole public module (#90): the binary entry point. Every
+// other module is crate-internal; the mock-apiserver tests
+// that used to need `client`/`resource` public now live
+// in-crate under `#[cfg(test)]` below.
 pub mod multicall;
-pub mod resource;
+pub(crate) mod resource;
 pub(crate) mod tui;
 pub(crate) mod types;
 pub(crate) mod ui;
 pub(crate) mod util;
 pub(crate) mod yaml;
+
+#[cfg(test)]
+mod issue31_mock_tests;
+#[cfg(test)]
+mod mock_apiserver_tests;

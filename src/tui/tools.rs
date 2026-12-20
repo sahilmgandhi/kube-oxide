@@ -26,14 +26,12 @@ pub(crate) async fn reload_logs(
                 .await
                 .ok()
                 .and_then(|pod| {
-                    pod.pointer("/spec/containers")
-                        .and_then(|v| v.as_array())
-                        .map(|cs| {
-                            cs.iter()
-                                .filter_map(|c| c.get("name").and_then(|v| v.as_str()))
-                                .map(|s| s.to_string())
-                                .collect::<Vec<_>>()
-                        })
+                    crate::types::Pod::parse(&pod).spec.containers.map(|cs| {
+                        cs.iter()
+                            .filter_map(|c| c.name)
+                            .map(|s| s.to_string())
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .filter(|cs| !cs.is_empty()),
             _ => None,
@@ -53,24 +51,15 @@ pub(crate) async fn reload_logs(
     };
     runtime.stop_logs();
     if runtime.demo {
-        let body = containers
-            .iter()
-            .map(|c| format!("[{c}] {}", demo::demo_logs(&name)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
-        app.show_logs(format!("Logs {ns}/{name}"), &body);
-        if let Mode::Logs {
-            timestamps: ts,
-            wrap: w,
-            since_seconds: ss,
-            ..
-        } = &mut app.mode
-        {
-            *ts = timestamps;
-            *w = wrap;
-            *ss = since_seconds;
-        }
+        reload_logs_demo(
+            app,
+            runtime,
+            &ns,
+            &name,
+            &containers,
+            timestamps,
+            since_seconds,
+        );
         return;
     }
     let Some(client) = &runtime.client else {
@@ -131,6 +120,35 @@ pub(crate) async fn reload_logs(
         *ss = since_seconds;
     }
     runtime.log_target = Some((ns, name, containers));
+}
+
+fn reload_logs_demo(
+    app: &mut App,
+    _runtime: &mut Runtime,
+    ns: &str,
+    name: &str,
+    containers: &[String],
+    timestamps: bool,
+    since_seconds: Option<u64>,
+) {
+    let body = containers
+        .iter()
+        .map(|c| format!("[{c}] {}", demo::demo_logs(name)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
+    app.show_logs(format!("Logs {ns}/{name}"), &body);
+    if let Mode::Logs {
+        timestamps: ts,
+        wrap: w,
+        since_seconds: ss,
+        ..
+    } = &mut app.mode
+    {
+        *ts = timestamps;
+        *w = wrap;
+        *ss = since_seconds;
+    }
 }
 
 /// Parse a benchmark target: `http://host[:port][/path]` (bare
@@ -343,7 +361,7 @@ pub(crate) async fn node_shell(
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Ok(current) = client.get(&pods_gvr, Some("default"), &pod_name).await
-            && current.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
+            && crate::types::Pod::parse(&current).status.phase == Some("Running")
         {
             running = true;
             break;
@@ -392,24 +410,26 @@ pub(crate) async fn config_mtime() -> Option<std::time::SystemTime> {
 pub(crate) async fn helm_release_for_row(
     app: &App,
     runtime: &Runtime,
-) -> Option<(String, String, serde_json::Value)> {
+) -> Option<(String, String, crate::types::HelmRelease)> {
     let row = app.selected_synthetic()?;
     let (ns, name) = (row.first()?.clone(), row.get(1)?.clone());
     let revision: Option<u64> = row.get(3).and_then(|r| r.parse().ok());
     let secrets = list_or_demo(runtime, "", "v1", "secrets", Some(&ns)).await;
     for secret in &secrets {
-        if secret.get("type").and_then(|v| v.as_str()) != Some("helm.sh/release.v1") {
+        let secret_typed = crate::types::Secret::parse(secret);
+        if secret_typed.type_ != Some("helm.sh/release.v1") {
             continue;
         }
-        if let Some(release) = secret
-            .pointer("/data/release")
-            .and_then(|v| v.as_str())
+        if let Some(release) = secret_typed
+            .data_value("release")
             .and_then(decode_helm_release)
-            && release.get("name").and_then(|v| v.as_str()) == Some(&name)
-            && revision
-                .is_none_or(|rev| release.get("version").and_then(|v| v.as_u64()) == Some(rev))
         {
-            return Some((ns, name, release));
+            let typed = crate::types::HelmRelease::parse(&release);
+            if typed.name.as_deref() == Some(name.as_str())
+                && revision.is_none_or(|rev| typed.version == Some(rev))
+            {
+                return Some((ns, name, typed));
+            }
         }
     }
     None
@@ -418,10 +438,8 @@ pub(crate) async fn helm_release_for_row(
 pub(crate) async fn helm_values(app: &mut App, runtime: &mut Runtime) {
     match helm_release_for_row(app, runtime).await {
         Some((ns, name, release)) => {
-            let values = release
-                .get("config")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
+            // config is arbitrary user values: Value by design.
+            let values = release.config.clone().unwrap_or(serde_json::json!({}));
             let yaml = crate::yaml::to_string(&values).unwrap_or_default();
             app.show_text(format!("Helm values {ns}/{name}"), &yaml);
         }
@@ -455,7 +473,7 @@ pub(crate) async fn helm_rollback(app: &mut App, runtime: &mut Runtime) {
     } else {
         0
     };
-    match crate::kubectl::helm_rollback_release(&client, &ns, &name, target, 300, false).await {
+    match crate::helm::cli::helm_rollback_release(&client, &ns, &name, target, 300, false).await {
         Ok(()) => {
             app.set_toast(format!("helm rollback {ns}/{name} done"));
             load(app, runtime).await;
