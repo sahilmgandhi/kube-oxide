@@ -778,11 +778,16 @@ pub struct PodSpec<'a> {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[serde(rename_all = "camelCase")]
 pub struct Container<'a> {
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub name: Option<&'a str>,
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub image: Option<&'a str>,
+    /// Native sidecars are initContainers with restartPolicy
+    /// Always; they count in READY like app containers.
+    #[serde(deserialize_with = "de_borrowed_opt_str")]
+    pub restart_policy: Option<&'a str>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -2139,7 +2144,7 @@ pub struct ChartDependency {
 
 /// One Helm release as stored (JSON) in its
 /// `sh.helm.release.v1.*` secret. Unknown fields from real Helm
-/// (`chart.templates`, `info.notes`, ...) ride in `extra` so a
+/// ride in `extra` so a
 /// read-modify-write (supersede, rollback) preserves them.
 /// `config`/`chart.values` are arbitrary user values: `Value`
 /// by design.
@@ -2213,6 +2218,16 @@ impl HelmRelease {
     }
     pub fn manifest(&self) -> &str {
         self.manifest.as_deref().unwrap_or("")
+    }
+    /// Release notes: upstream Helm stores them in
+    /// `info.notes`; older oxide releases used top-level
+    /// `notes`. Read either, prefer upstream's location.
+    pub fn notes(&self) -> &str {
+        self.info
+            .as_ref()
+            .and_then(|i| i.notes.as_deref())
+            .or(self.notes.as_deref())
+            .unwrap_or("")
     }
     pub fn hooks(&self) -> &[HelmHook] {
         self.hooks.as_deref().unwrap_or(&[])
@@ -2293,6 +2308,32 @@ pub struct HelmReleaseChart {
     /// Chart default values: arbitrary user data.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Value>,
+    /// Chart template files, upstream `chart.templates`
+    /// (`[{name, data}]`, data base64 of the raw template).
+    #[serde(
+        deserialize_with = "de_opt_spec_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub templates: Option<Vec<HelmChartFile>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// One chart file in a stored release (`chart.templates[]`).
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HelmChartFile {
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    /// Base64 of the raw file contents (Go `[]byte` JSON).
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub data: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -2971,7 +3012,32 @@ mod tests {
         release.set_status("superseded");
         let back = serde_json::to_value(&release).unwrap();
         assert_eq!(back["info"]["status"], "superseded");
+        // Upstream-format read: notes from info.notes,
+        // templates typed with base64 data.
+        assert_eq!(release.notes(), "hi");
+        let upstream = json!({"name":"rel","namespace":"ns","version":1,
+            "info":{"status":"deployed","notes":"upstream notes"},
+            "chart":{"metadata":{"name":"app","version":"1.0"},
+                     "templates":[{"name":"templates/cm.yaml","data":"a2luZDogQ29uZmlnTWFw"}]},
+            "manifest":"kind: ConfigMap\n"});
+        let release = HelmRelease::parse(&upstream);
+        assert_eq!(release.notes(), "upstream notes");
+        assert_eq!(release.manifest(), "kind: ConfigMap\n");
+        let templates = release.chart.as_ref().unwrap().templates.as_ref().unwrap();
+        assert_eq!(templates[0].name.as_deref(), Some("templates/cm.yaml"));
+        assert_eq!(
+            String::from_utf8(crate::helm::b64_decode(
+                templates[0].data.as_deref().unwrap()
+            ))
+            .unwrap(),
+            "kind: ConfigMap"
+        );
+        let back = serde_json::to_value(&release).unwrap();
+        assert_eq!(back["chart"]["templates"][0]["name"], "templates/cm.yaml");
+        assert_eq!(back["info"]["notes"], "upstream notes");
         // Unknown real-Helm fields survive the round-trip.
+        let release = HelmRelease::parse(&stored);
+        let back = serde_json::to_value(&release).unwrap();
         assert_eq!(back["info"]["notes"], "hi");
         assert_eq!(back["chart"]["templates"], json!([]));
         assert_eq!(back["config"], json!({"b": 2}));

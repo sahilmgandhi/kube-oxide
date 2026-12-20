@@ -412,3 +412,29 @@ pub(crate) fn describe_ingresses(_def: &ResourceDef, obj: &Value) -> Vec<String>
     }
     lines
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn def(resource: &str, kind: &str) -> ResourceDef {
+        ResourceDef {
+            gvr: crate::resource::Gvr::new("apps", "v1", resource),
+            kind: kind.into(),
+            namespaced: true,
+            aliases: &[],
+        }
+    }
+
+    #[test]
+    fn describe_deployment_smoke() {
+        let dep = json!({"metadata": {"name": "web", "namespace": "default"},
+            "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "web"}},
+                     "template": {"spec": {"containers": [{"name": "web", "image": "nginx:1.27"}]}}},
+            "status": {"readyReplicas": 3, "availableReplicas": 3}});
+        let lines = describe_deployments(&def("deployments", "Deployment"), &dep);
+        assert!(lines.iter().any(|l| l.contains("3")), "{lines:?}");
+        assert!(!lines.is_empty());
+    }
+}

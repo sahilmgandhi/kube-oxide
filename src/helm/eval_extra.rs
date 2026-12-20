@@ -331,16 +331,13 @@ impl Renderer {
                     String::new()
                 }
             })),
-            "md5sum" => Ok(Value::String(md5_hex(value_to_string(&last).as_bytes()))),
-            "sha512sum" => {
-                use sha2::Digest;
-                Ok(Value::String(
-                    sha2::Sha512::digest(value_to_string(&last).as_bytes())
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
-                ))
+            "md5sum" => {
+                crate::util::fips_gate("md5sum")?;
+                Ok(Value::String(md5_hex(value_to_string(&last).as_bytes())))
             }
+            "sha512sum" => Ok(Value::String(crate::util::sha512_hex(
+                value_to_string(&last).as_bytes(),
+            ))),
             "adler32sum" => {
                 let (mut a, mut b) = (1u32, 0u32);
                 for byte in value_to_string(&last).bytes() {
@@ -739,7 +736,24 @@ impl Renderer {
                 Ok(cert_dict(cert, key))
             }
             "derivePassword" => {
-                bail!("error: function not supported")
+                // derivePassword counter type password user site;
+                // the site may be piped (eff_args carries it last).
+                let field = |i: usize| eff_args.get(i).map(value_to_string).unwrap_or_default();
+                let counter: u32 = eff_args
+                    .first()
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| field(0).parse().ok())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("error: derivePassword: counter must be a positive integer")
+                    })?;
+                Ok(Value::String(derive_password(
+                    counter,
+                    &field(1),
+                    &field(2),
+                    &field(3),
+                    &field(4),
+                )?))
             }
             "until" => {
                 // Sprig until counts toward the bound: until -3

@@ -26,15 +26,18 @@ Known gaps are listed in the [README](../README.md).
 
 ## Benchmarks
 
-(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0)
-Measured on the pre-multicall per-tool builds; the single
-`kube-oxide` binary has not been re-measured yet, so treat
-these as indicative, not current.
+Re-measured 2026-12-20 on the single multicall `kube-oxide`
+release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
+uncommitted tree on 9626bdd), median of 9-25 runs against a
+localhost mock apiserver / synthetic fixtures. VM absolutes are
+not comparable to the old Apple M4 Max numbers; upstream
+binaries were run on the same VM (kubectl v1.32.2, helm
+v3.17.3, k9s v0.60.0), so ratios are the signal.
 
-| Command | Mean | RSS |
+| Command | Median | RSS |
 |---|---|---|
-| ctx (20 contexts) | 4.0 ms | 8.0 MiB |
-| kubecm merge (5 files) | 5.1 ms | 7.8 MiB |
-| capacity (5 nodes, 1k pods) | 13.5 ms | 28.6 MiB |
-| popeye -A (1k pods) | 14.0 ms | 28.7 MiB |
-| conform (1 Deployment) | offline, no cluster (#41) | — |
+| ctx (20 contexts) | 3.4 ms | 7.3 MiB |
+| kubecm merge (5 files) | 4.9 ms | — |
+| capacity (5 nodes, 1k pods, mock) | 42.6 ms | 24.6 MiB |
+| popeye -A (1k pods, mock) | 58.4 ms | 24.4 MiB |
+| conform (1 Deployment, offline) | 8.0 ms | 9.7 MiB |

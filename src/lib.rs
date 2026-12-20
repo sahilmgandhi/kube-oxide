@@ -27,6 +27,7 @@ compile_error!(
 pub(crate) mod agent;
 pub(crate) mod app;
 pub(crate) mod cli;
+pub(crate) mod cli_shared;
 // `client`/`resource` stay public only for the integration tests
 // (tests/mock_apiserver.rs, tests/issue31_mock.rs); the binary
 // goes through `multicall`, the sole other public module (#90).

@@ -75,11 +75,18 @@ pub(crate) async fn helm_load_chart_ref(
                 url.trim_start_matches('/')
             )
         };
+        let allow_http = helm_http_url_allowed(&full_url);
         if !full_url
             .get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+            && !allow_http
         {
-            bail!("Error: chart URL must be https");
+            bail!(
+                "Error: chart URL must be https (plain http is allowed only for \
+                 loopback repositories, or set {HELM_ALLOW_PRIVATE_REPOS_ENV}=1 \
+                 for a private http repository): {}",
+                crate::util::redact_url(&full_url)
+            );
         }
         // Validate the digest shape before fetching: an index
         // entry without one must not trigger a request at all.
@@ -101,12 +108,13 @@ pub(crate) async fn helm_load_chart_ref(
             &crate::http_client::Options {
                 max_bytes: 100 * 1024 * 1024,
                 timeout: std::time::Duration::from_secs(120),
-                allow_http: false,
+                allow_http,
                 // The chart URL comes from the repo index, which
                 // is server-controlled: refuse private/loopback
                 // targets (DNS rebinding / SSRF) unless the user
-                // opted in to private repositories.
-                block_private_dns: helm_block_private_dns(),
+                // opted in to private repositories, or the URL
+                // is plain-http loopback (local dev repo).
+                block_private_dns: helm_block_private_dns_for(&full_url),
             },
         )
         .await

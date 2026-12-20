@@ -588,7 +588,10 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
 async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &Value) {
     for line in describe_kubectl(def, obj) {
         for part in line.split('\n') {
-            println!("{}", crate::ui::clean_text(part));
+            println!(
+                "{}",
+                colorize_describe_line(&crate::ui::clean_text(part), color_enabled())
+            );
         }
     }
     if def.gvr.resource == "services" {
@@ -644,6 +647,22 @@ async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &Value) {
         );
     }
     if def.gvr.resource == "nodes" {
+        // Node lease (coordination.k8s.io) in kube-node-lease,
+        // named after the node, as kubectl describe shows.
+        let lease = client
+            .get(
+                &Gvr::new("coordination.k8s.io", "v1", "leases"),
+                Some("kube-node-lease"),
+                obj_name(obj),
+            )
+            .await
+            .ok();
+        for line in node_lease_lines(lease.as_ref()) {
+            println!(
+                "{}",
+                colorize_describe_line(&crate::ui::clean_text(&line), color_enabled())
+            );
+        }
         let pods = client
             .list_field_selector(
                 &Gvr::new("", "v1", "pods"),
@@ -731,22 +750,65 @@ async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &Value) {
             pct(mem_lim, mem_cap)
         );
     }
-    // Events for this object.
+    // Events for this object. Cluster-scoped objects (Node)
+    // have no namespace: listing `namespaces//events` 404s,
+    // and kubelet records Node events in `default`, so list
+    // across namespaces with name+kind fieldSelector, like
+    // kubectl.
     let events_gvr = Gvr::new("", "v1", "events");
+    let (events_ns, events_selector) = describe_events_query(def, obj);
     if let Ok(events) = client
-        .list_field_selector(
-            &events_gvr,
-            Some(obj_namespace(obj)),
-            &format!("involvedObject.name={}", obj_name(obj)),
-        )
+        .list_field_selector(&events_gvr, events_ns.as_deref(), &events_selector)
         .await
         && !events.is_empty()
     {
         for line in crate::describe::event_table_lines(&events, now_unix()) {
             // Event type/reason/from are cluster-controlled.
-            println!("{}", crate::ui::clean_text(&line));
+            println!(
+                "{}",
+                colorize_describe_line(&crate::ui::clean_text(&line), color_enabled())
+            );
         }
     }
+}
+
+/// Namespace + fieldSelector for describe's events section:
+/// namespaced objects scope to their namespace; cluster-scoped
+/// objects list across namespaces (never `namespaces//`).
+pub(crate) fn describe_events_query(def: &ResourceDef, obj: &Value) -> (Option<String>, String) {
+    let namespace = if def.namespaced && !obj_namespace(obj).is_empty() {
+        Some(obj_namespace(obj).to_string())
+    } else {
+        None
+    };
+    let selector = format!(
+        "involvedObject.name={},involvedObject.kind={}",
+        obj_name(obj),
+        def.kind
+    );
+    (namespace, selector)
+}
+
+/// `Lease:` section lines for describe node; empty when the
+/// lease could not be fetched.
+pub(crate) fn node_lease_lines(lease: Option<&Value>) -> Vec<String> {
+    let Some(lease) = lease else {
+        return Vec::new();
+    };
+    let field = |ptr: &str| {
+        lease
+            .pointer(ptr)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<unset>")
+            .to_string()
+    };
+    vec![
+        "Lease:".to_string(),
+        format!("  HolderIdentity:  {}", field("/spec/holderIdentity")),
+        format!("  AcquireTime:     {}", field("/spec/acquireTime")),
+        format!("  RenewTime:       {}", field("/spec/renewTime")),
+    ]
 }
 
 pub fn parse_type_names(rest: &[String]) -> (String, Vec<String>) {
@@ -1201,7 +1263,9 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
                             "MEMORY(bytes)".into(),
                         ],
                         rows.into_iter()
-                            .map(|(ns, pod, c, cpu, mem)| vec![ns, pod, c, cpu, mem])
+                            .map(|(ns, pod, c, cpu, mem)| {
+                                vec![ns, pod, c, top_cpu(&cpu), top_mem(&mem)]
+                            })
                             .collect(),
                     )
                 } else {
@@ -1213,7 +1277,7 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
                             "MEMORY(bytes)".into(),
                         ],
                         rows.into_iter()
-                            .map(|(_, pod, c, cpu, mem)| vec![pod, c, cpu, mem])
+                            .map(|(_, pod, c, cpu, mem)| vec![pod, c, top_cpu(&cpu), top_mem(&mem)])
                             .collect(),
                     )
                 };
@@ -1488,6 +1552,18 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
+/// A dotted explain candidate (`widgets.example.com` of
+/// `widgets.example.com.spec`) is real only when discovery
+/// resolved it: `resolve_def` guesses a def for unknown
+/// dotted names (kind = first segment, group = the rest),
+/// which must not shadow the shorter real candidate.
+pub(crate) fn explain_candidate_ok(def: &ResourceDef, parts: &[&str], take: usize) -> bool {
+    if def.kind == parts[0] || def.gvr.resource != parts[0] {
+        return false;
+    }
+    take == 1 || def.gvr.group == parts[1..take].join(".")
+}
+
 pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let positional = positionals(&opts.rest);
@@ -1507,7 +1583,9 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         } else {
             let mut found = None;
             for take in (1..=parts.len()).rev() {
-                if let Ok(def) = resolve_def(&client, &parts[..take].join(".")).await {
+                if let Ok(def) = resolve_def(&client, &parts[..take].join(".")).await
+                    && explain_candidate_ok(&def, &parts, take)
+                {
                     found = Some((def, parts[take..].to_vec()));
                     break;
                 }
@@ -1671,6 +1749,57 @@ mod tests {
             namespaced,
             aliases: &[],
         }
+    }
+
+    #[test]
+    fn describe_events_lease_and_explain_candidates() {
+        // Cluster-scoped Node: no namespace (never
+        // namespaces//), name+kind selector across namespaces.
+        let node_def = ResourceDef {
+            gvr: Gvr::new("", "v1", "nodes"),
+            kind: "Node".into(),
+            namespaced: false,
+            aliases: &[],
+        };
+        let node = json!({"metadata": {"name": "node-1"}});
+        let (ns, selector) = describe_events_query(&node_def, &node);
+        assert_eq!(ns, None);
+        assert_eq!(
+            selector,
+            "involvedObject.name=node-1,involvedObject.kind=Node"
+        );
+        // Namespaced object scopes to its namespace.
+        let pod = json!({"metadata": {"name": "web", "namespace": "prod"}});
+        let (ns, selector) = describe_events_query(&def(true), &pod);
+        assert_eq!(ns.as_deref(), Some("prod"));
+        assert_eq!(selector, "involvedObject.name=web,involvedObject.kind=Pod");
+        // Lease section.
+        let lease = json!({"spec": {"holderIdentity": "node-1",
+            "acquireTime": "2026-12-19T00:00:00Z",
+            "renewTime": "2026-12-19T01:00:00Z"}});
+        let lines = node_lease_lines(Some(&lease));
+        assert_eq!(lines[0], "Lease:");
+        assert!(lines[1].contains("HolderIdentity:  node-1"), "{lines:?}");
+        assert!(lines[3].contains("RenewTime:"), "{lines:?}");
+        assert!(node_lease_lines(None).is_empty());
+        // explain widgets.example.com.spec: the guessed
+        // full-length candidate is rejected, the real
+        // widgets.example.com candidate accepted.
+        let parts: Vec<&str> = "widgets.example.com.spec".split('.').collect();
+        let guessed = ResourceDef {
+            gvr: Gvr::new("example.com.spec", "v1", "widgets"),
+            kind: "widgets".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        assert!(!explain_candidate_ok(&guessed, &parts, 4));
+        let real = ResourceDef {
+            gvr: Gvr::new("example.com", "v1alpha1", "widgets"),
+            kind: "Widget".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        assert!(explain_candidate_ok(&real, &parts, 3));
     }
 
     #[test]

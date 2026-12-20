@@ -258,3 +258,34 @@ impl App {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use serde_json::json;
+
+    #[test]
+    fn mouse_scroll_and_click_select() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(
+            (0..5)
+                .map(|i| json!({"metadata": {"name": format!("p{i}"), "namespace": "default"}}))
+                .collect(),
+        );
+        let before = app.selected;
+        app.on_mouse(Some(true), None);
+        assert!(app.selected > before, "scroll down moves selection");
+        app.on_mouse(Some(false), None);
+        assert_eq!(app.selected, before);
+        app.on_mouse(None, Some(3));
+        assert_eq!(app.selected, 3);
+        // Click past the end clamps instead of panicking.
+        app.on_mouse(None, Some(999));
+        assert!(app.selected < 5);
+    }
+}

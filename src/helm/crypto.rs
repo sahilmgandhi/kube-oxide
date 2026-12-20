@@ -785,6 +785,7 @@ fn random_salt_chars(n: usize) -> Result<String> {
 /// A password over 72 bytes yields sprig's error string, not a
 /// template error, matching upstream.
 pub(crate) fn bcrypt_hash(password: &str) -> Result<String> {
+    crate::util::fips_gate("bcrypt")?;
     if password.len() > 72 {
         return Ok(
             "failed to encrypt string with bcrypt: crypto/bcrypt: password length exceeds 72 bytes"
@@ -799,11 +800,258 @@ pub(crate) fn bcrypt_hash(password: &str) -> Result<String> {
     Ok(parts.format_for_version(bcrypt::Version::TwoA))
 }
 
+/// HMAC-SHA256 (RFC 2104) over the in-tree SHA-256. In a FIPS
+/// build the digest comes from aws-lc-rs via `crate::util`.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&crate::util::sha256_digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let inner: Vec<u8> = key_block
+        .iter()
+        .map(|b| b ^ 0x36)
+        .chain(message.iter().copied())
+        .collect();
+    let outer: Vec<u8> = key_block
+        .iter()
+        .map(|b| b ^ 0x5c)
+        .chain(crate::util::sha256_digest(&inner))
+        .collect();
+    crate::util::sha256_digest(&outer)
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], dk_len: usize) -> Vec<u8> {
+    // scrypt only ever uses one PBKDF2 iteration.
+    let mut out = Vec::with_capacity(dk_len);
+    let mut block_index = 1u32;
+    while out.len() < dk_len {
+        let mut message = salt.to_vec();
+        message.extend_from_slice(&block_index.to_be_bytes());
+        out.extend_from_slice(&hmac_sha256(password, &message));
+        block_index += 1;
+    }
+    out.truncate(dk_len);
+    out
+}
+
+/// Salsa20/8 core (RFC 7914 section 8) on 16 words, in place.
+fn salsa20_8(x: &mut [u32; 16]) {
+    let original = *x;
+    fn quarter_round(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        x[b] ^= x[a].wrapping_add(x[d]).rotate_left(7);
+        x[c] ^= x[b].wrapping_add(x[a]).rotate_left(9);
+        x[d] ^= x[c].wrapping_add(x[b]).rotate_left(13);
+        x[a] ^= x[d].wrapping_add(x[c]).rotate_left(18);
+    }
+    for _ in 0..4 {
+        // Column rounds, then row rounds.
+        quarter_round(x, 0, 4, 8, 12);
+        quarter_round(x, 5, 9, 13, 1);
+        quarter_round(x, 10, 14, 2, 6);
+        quarter_round(x, 15, 3, 7, 11);
+        quarter_round(x, 0, 1, 2, 3);
+        quarter_round(x, 5, 6, 7, 4);
+        quarter_round(x, 10, 11, 8, 9);
+        quarter_round(x, 15, 12, 13, 14);
+    }
+    for (word, orig) in x.iter_mut().zip(original) {
+        *word = word.wrapping_add(orig);
+    }
+}
+
+/// scrypt BlockMix (RFC 7914 section 7) over `2r` 64-byte
+/// blocks as words, into a caller-owned scratch buffer: ROMix
+/// runs this 2N times per lane, so per-call allocation (or
+/// byte-wise work) would dominate derivePassword.
+fn block_mix(input: &[u32], output: &mut [u32], r: usize) {
+    let mut x: [u32; 16] = input[(2 * r - 1) * 16..2 * r * 16].try_into().unwrap();
+    for i in 0..2 * r {
+        for (j, word) in x.iter_mut().enumerate() {
+            *word ^= input[i * 16 + j];
+        }
+        salsa20_8(&mut x);
+        // Even blocks first, then odd blocks.
+        let slot = if i % 2 == 0 { i / 2 } else { r + i / 2 };
+        output[slot * 16..slot * 16 + 16].copy_from_slice(&x);
+    }
+}
+
+/// scrypt ROMix (RFC 7914 section 6).
+fn ro_mix(block: &mut [u8], n: usize, r: usize) {
+    let words = 32 * r;
+    let mut x: Vec<u32> = block
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let mut v = vec![0u32; n * words];
+    let mut y = vec![0u32; words];
+    for i in 0..n {
+        v[i * words..(i + 1) * words].copy_from_slice(&x);
+        block_mix(&x, &mut y, r);
+        std::mem::swap(&mut x, &mut y);
+    }
+    for _ in 0..n {
+        // Integerify: first 64 bits of the last 64-byte block, LE.
+        let lo = x[(2 * r - 1) * 16] as u64;
+        let hi = x[(2 * r - 1) * 16 + 1] as u64;
+        let index = ((hi << 32 | lo) % n as u64) as usize;
+        for (j, word) in x.iter_mut().enumerate() {
+            *word ^= v[index * words + j];
+        }
+        block_mix(&x, &mut y, r);
+        std::mem::swap(&mut x, &mut y);
+    }
+    for (chunk, word) in block.as_chunks_mut::<4>().0.iter_mut().zip(&x) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// scrypt KDF (RFC 7914), in-tree: no scrypt crate is in the
+/// lockfile and derivePassword is its only caller. Parameters
+/// are the caller's; Master Password uses N=32768, r=8, p=2.
+pub(crate) fn scrypt(
+    password: &[u8],
+    salt: &[u8],
+    n: usize,
+    r: usize,
+    p: usize,
+    dk_len: usize,
+) -> Vec<u8> {
+    let block_len = 128 * r;
+    let mut buffer = pbkdf2_hmac_sha256(password, salt, p * block_len);
+    for lane in 0..p {
+        ro_mix(&mut buffer[lane * block_len..(lane + 1) * block_len], n, r);
+    }
+    pbkdf2_hmac_sha256(password, &buffer, dk_len)
+}
+
+/// Sprig `derivePassword counter passwordType password user site`:
+/// the Master Password algorithm (lyndir/MasterPassword, as
+/// implemented by sprig). scrypt master key salted by user, then
+/// an HMAC-SHA256 site seed rendered through the type's templates.
+/// Verified against sprig's documented example:
+/// derivePassword 1 "long" "password" "user" "example.com"
+///   = "ZedaFaxcZaso9*"
+pub(crate) fn derive_password(
+    counter: u32,
+    password_type: &str,
+    password: &str,
+    user: &str,
+    site: &str,
+) -> Result<String> {
+    crate::util::fips_gate("derivePassword (scrypt)")?;
+    const SCOPE: &[u8] = b"com.lyndir.masterpassword";
+    let templates: &[&str] = match password_type {
+        "maximum" => &["anoxxxxxxxxxxxxxxxxx", "axxxxxxxxxxxxxxxxxno"],
+        "long" => &[
+            "CvcvnoCvcvCvcv",
+            "CvcvCvcvnoCvcv",
+            "CvcvCvcvCvcvno",
+            "CvccnoCvcvCvcv",
+            "CvccCvcvnoCvcv",
+            "CvccCvcvCvcvno",
+            "CvcvnoCvccCvcv",
+            "CvcvCvccnoCvcv",
+            "CvcvCvccCvcvno",
+            "CvcvnoCvcvCvcc",
+            "CvcvCvcvnoCvcc",
+            "CvcvCvcvCvccno",
+            "CvccnoCvccCvcv",
+            "CvccCvccnoCvcv",
+            "CvccCvccCvcvno",
+            "CvcvnoCvccCvcc",
+            "CvcvCvccnoCvcc",
+            "CvcvCvccCvccno",
+            "CvccnoCvcvCvcc",
+            "CvccCvcvnoCvcc",
+            "CvccCvcvCvccno",
+        ],
+        "medium" => &["CvcnoCvc", "CvcCvcno"],
+        "basic" => &["aaanaaan", "aannaaan", "aaannaaa"],
+        "short" => &["Cvcn"],
+        "pin" => &["nnnn"],
+        "name" => &["cvccvvcv"],
+        "phrase" => &[
+            "cvcc cvc cvccvcv cvc",
+            "cvc cvccvcvcv cvcv",
+            "cv cvccv cvc cvcvccv",
+        ],
+        other => bail!("error: derivePassword: unknown password type {other:?}"),
+    };
+    if counter == 0 {
+        bail!("error: derivePassword: counter must be at least 1");
+    }
+    let mut salt = SCOPE.to_vec();
+    salt.extend_from_slice(&(user.len() as u32).to_be_bytes());
+    salt.extend_from_slice(user.as_bytes());
+    let master_key = scrypt(password.as_bytes(), &salt, 32768, 8, 2, 64);
+    let mut seed_message = SCOPE.to_vec();
+    seed_message.extend_from_slice(&(site.len() as u32).to_be_bytes());
+    seed_message.extend_from_slice(site.as_bytes());
+    seed_message.extend_from_slice(&counter.to_be_bytes());
+    let seed = hmac_sha256(&master_key, &seed_message);
+    Ok(render_master_password(&seed, templates))
+}
+
+/// Render a Master Password site seed through a template set.
+fn render_master_password(seed: &[u8; 32], templates: &[&str]) -> String {
+    let template = templates[seed[0] as usize % templates.len()];
+    let class = |c: char| -> &'static str {
+        match c {
+            'V' => "AEIOU",
+            'C' => "BCDFGHJKLMNPQRSTVWXYZ",
+            'v' => "aeiou",
+            'c' => "bcdfghjklmnpqrstvwxyz",
+            'A' => "AEIOUBCDFGHJKLMNPQRSTVWXYZ",
+            'a' => "AEIOUaeiouBCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz",
+            'n' => "0123456789",
+            'o' => "@&%?,=[]_:-+*$#!'^~;()/.",
+            'x' => {
+                "AEIOUaeiouBCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789@&%?,=[]_:-+*$#!'^~;()/."
+            }
+            _ => " ",
+        }
+    };
+    template
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let chars = class(c).as_bytes();
+            chars[seed[i + 1] as usize % chars.len()] as char
+        })
+        .collect()
+}
+
+/// Template set for a password type (test helper surface).
+#[cfg(test)]
+fn master_password_templates(password_type: &str) -> &'static [&'static str] {
+    match password_type {
+        "maximum" => &["anoxxxxxxxxxxxxxxxxx", "axxxxxxxxxxxxxxxxxno"],
+        "medium" => &["CvcnoCvc", "CvcCvcno"],
+        "basic" => &["aaanaaan", "aannaaan", "aaannaaa"],
+        "short" => &["Cvcn"],
+        "pin" => &["nnnn"],
+        "name" => &["cvccvvcv"],
+        "phrase" => &[
+            "cvcc cvc cvccvcv cvc",
+            "cvc cvccvcvcv cvcv",
+            "cv cvccv cvc cvcvccv",
+        ],
+        _ => &["CvcvnoCvcvCvcv"],
+    }
+}
+
 /// Sprig `htpasswd username password [algorithm]`: bcrypt by
 /// default (upstream sprig/Helm behavior), `sha` for the Apache
 /// `{SHA}` form, and `apr1` for Apache MD5-crypt. An invalid
 /// username or algorithm yields sprig-style error strings.
 pub(crate) fn htpasswd_entry(username: &str, password: &str, algorithm: &str) -> Result<String> {
+    // bcrypt/sha1/apr1-md5: none has a FIPS-approved form.
+    crate::util::fips_gate("htpasswd")?;
     if username.contains(':') {
         return Ok(format!("invalid username: {username}"));
     }
@@ -1237,5 +1485,45 @@ mod tests {
             normalize_private_key_pem(&combined).unwrap(),
             normalize_private_key_pem(&key).unwrap()
         );
+    }
+    #[test]
+    fn scrypt_rfc7914_and_derive_password_vector() {
+        // RFC 7914 section 12: scrypt("", "", 16, 1, 1, 64).
+        let dk = scrypt(b"", b"", 16, 1, 1, 64);
+        let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442\
+             fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+        );
+        // Sprig's documented derivePassword example (#19).
+        assert_eq!(
+            derive_password(1, "long", "password", "user", "example.com").unwrap(),
+            "ZedaFaxcZaso9*"
+        );
+        // Determinism, counter sensitivity, and template classes.
+        for (kind, len) in [
+            ("maximum", 20),
+            ("long", 14),
+            ("medium", 8),
+            ("basic", 8),
+            ("short", 4),
+            ("pin", 4),
+            ("name", 8),
+            ("phrase", 18), // seed 7 picks the 18-char template
+        ] {
+            // Lengths/classes via a fixed seed: full scrypt per
+            // type would make this test minutes long in debug.
+            let a = render_master_password(&[7u8; 32], master_password_templates(kind));
+            assert_eq!(a.chars().count(), len, "{kind}: {a}");
+        }
+        let pin = derive_password(1, "pin", "password", "user", "example.com").unwrap();
+        assert!(pin.chars().all(|c| c.is_ascii_digit()), "{pin}");
+        assert_ne!(
+            derive_password(1, "long", "password", "user", "example.com").unwrap(),
+            derive_password(2, "long", "password", "user", "example.com").unwrap()
+        );
+        assert!(derive_password(1, "bogus", "p", "u", "s").is_err());
+        assert!(derive_password(0, "long", "p", "u", "s").is_err());
     }
 }

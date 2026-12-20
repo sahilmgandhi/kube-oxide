@@ -48,14 +48,18 @@ against a `--write` server, if you actually need them.
 
 ## Benchmarks
 
-(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0, demo)
-Measured on the pre-multicall per-tool builds; the single
-`kube-oxide` binary has not been re-measured yet, so treat
-these as indicative, not current.
+Re-measured 2026-12-20 on the single multicall `kube-oxide`
+release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
+uncommitted tree on 9626bdd), median of 9-25 runs against a
+localhost mock apiserver / synthetic fixtures. VM absolutes are
+not comparable to the old Apple M4 Max numbers; upstream
+binaries were run on the same VM (kubectl v1.32.2, helm
+v3.17.3, k9s v0.60.0), so ratios are the signal.
+Demo data (`--demo`), no cluster.
 
-| Command | Mean | RSS |
+| Command | Median | RSS |
 |---|---|---|
-| pulse -o json | 6.5 ms | 8.5 MiB |
-| list po -A -o json | 4.8 ms | 8.6 MiB |
-| sanitize -A -o json | 4.0 ms | 8.6 MiB |
-| mcp init+list+call | 4.7 ms | 8.8 MiB |
+| pulse -o json | 3.9 ms | 7.9 MiB |
+| list po -A -o json | 3.8 ms | 8.1 MiB |
+| sanitize -A -o json | 3.9 ms | 7.5 MiB |
+| mcp init+list+call | 4.3 ms | — |

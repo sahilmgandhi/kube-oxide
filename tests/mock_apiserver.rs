@@ -522,3 +522,55 @@ async fn discovery_disk_cache_avoids_second_fetch() {
     unsafe { std::env::remove_var("KUBE_OXIDE_CACHE_DIR") };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn websocket_requests_carry_user_agent() {
+    // exec/attach/port-forward upgrade requests are built
+    // inside kube-rs; the UA must ride the config headers
+    // layer (#37). The mock 404s every upgrade; we only
+    // assert the request shape it received.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"message\":\"pods \\\"web\\\" not found\",\"code\":404}";
+                let response = format!(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    let client = KubeClient::from_url(&format!("http://{addr}"), "default").unwrap();
+    let _ = client
+        .exec_command("default", "web", None, &["true".to_string()], false)
+        .await;
+    let _ = client.attach("default", "web", None).await;
+    let _ = client.portforward("default", "web", 8080).await;
+    let requests: Vec<String> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    for request in &requests {
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("user-agent: kube-oxide/"),
+            "missing UA: {request}"
+        );
+        assert_eq!(
+            lower.matches("user-agent:").count(),
+            1,
+            "duplicate UA: {request}"
+        );
+    }
+    assert!(requests[0].contains("/exec"), "{}", requests[0]);
+    assert!(requests[1].contains("/attach"), "{}", requests[1]);
+    assert!(requests[2].contains("/portforward"), "{}", requests[2]);
+}

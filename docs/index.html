@@ -7,6 +7,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kube-oxide — k9s, kubectl, helm, krew, in Rust</title>
 <meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
+<link rel="canonical" href="https://www.sahilmgandhi.com/kube-oxide/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="kube-oxide">
+<meta property="og:title" content="kube-oxide — k9s, kubectl, helm, krew, in Rust">
+<meta property="og:description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
+<meta property="og:url" content="https://www.sahilmgandhi.com/kube-oxide/">
+<meta property="og:image" content="https://www.sahilmgandhi.com/kube-oxide/images/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="kube-oxide: k9s, kubectl, helm, and krew rewritten in Rust, one binary">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="kube-oxide — k9s, kubectl, helm, krew, in Rust">
+<meta name="twitter:description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
+<meta name="twitter:image" content="https://www.sahilmgandhi.com/kube-oxide/images/social-preview.png">
+<meta name="twitter:image:alt" content="kube-oxide: k9s, kubectl, helm, and krew rewritten in Rust, one binary">
 <style>
 :root{color-scheme:dark only;--bg:#0d1117;--fg:#e6edf3;--muted:#8b949e;--accent:#39c5cf;--green:#3fb950;--card:#161b22;--border:#30363d}
 *{box-sizing:border-box}
@@ -64,17 +79,16 @@ names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
 </table>
 <table>
 <tr><th>Metric</th><th>kubectl</th><th>kubectl-oxide</th></tr>
-<tr><td>Startup</td><td>29.5 ms</td><td><strong>8.8 ms (3.4x)</strong></td></tr>
-<tr><td><code>get po -A</code> 10k pods</td><td>403.1 ms / 97.7 MiB</td><td><strong>45.8 ms / 43.0 MiB (8.8x, 2.3x less RAM)</strong></td></tr>
+<tr><td>Startup (<code>version --client</code>)</td><td>57.8 ms</td><td><strong>2.4 ms</strong></td></tr>
+<tr><td><code>get po -A</code> 10k pods (mock)</td><td>577.2 ms / 80.4 MiB</td><td><strong>127.9 ms / 19.1 MiB</strong></td></tr>
 </table>
 <table>
-<tr><th>Metric</th><th>helm v4.3.3</th><th>helm-oxide</th></tr>
-<tr><td>Startup</td><td>32.2 ms</td><td><strong>6.8 ms (4.7x)</strong></td></tr>
-<tr><td>template metrics-server</td><td>38.6 ms</td><td><strong>16.1 ms</strong></td></tr>
-<tr><td>template ingress-nginx</td><td>51.3 ms</td><td><strong>18.1 ms (2.8x)</strong></td></tr>
-<tr><td>template argo-cd</td><td>107.2 ms</td><td><strong>87.0 ms (1.23x)</strong></td></tr>
+<tr><th>Metric</th><th>helm v3.17.3</th><th>helm-oxide</th></tr>
+<tr><td>Startup (<code>version</code>)</td><td>48.8 ms</td><td><strong>2.6 ms</strong></td></tr>
+<tr><td>template ingress-nginx 4.12.1</td><td>70.8 ms</td><td><strong>22.1 ms</strong></td></tr>
+<tr><td>template argo-cd 10.20.12</td><td>390.7 ms</td><td><strong>373.8 ms</strong></td></tr>
 </table>
-<p>master (2648198), Apple M4 Max, macOS arm64, hyperfine 2.0, measured on the pre-multicall per-tool builds; the single kube-oxide binary has not been re-measured yet. EKS: get po -A 666.5 vs 680.2 ms; helm list -A 1.934 vs 1.982 s.</p>
+<p>Re-measured 2026-12-20 on the single multicall kube-oxide release binary (16.3 MB) in a Linux VM (shared vCPU, uncommitted tree on 9626bdd), median of 9-25 runs, localhost mock apiserver; upstream kubectl v1.32.2 / helm v3.17.3 on the same VM. VM absolutes are not comparable to bare-metal numbers; ratios are the signal.</p>
 
 <h2>Pods view</h2>
 <img src="images/pods.svg" alt="k9s-oxide pods view">

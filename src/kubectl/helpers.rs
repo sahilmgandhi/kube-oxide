@@ -13,6 +13,137 @@ pub(crate) fn set_color_enabled(enabled: bool) {
     COLOR_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_KEY: &str = "\x1b[1;36m";
+const ANSI_STRING: &str = "\x1b[32m";
+const ANSI_NUMBER: &str = "\x1b[33m";
+const ANSI_LITERAL: &str = "\x1b[35m";
+
+/// `--color=always` YAML: keys highlighted, text otherwise
+/// byte-identical (stripping ANSI yields the input). Disabled
+/// returns the input unchanged, so never/auto-piped stays plain.
+pub(crate) fn colorize_yaml(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        if body.trim() == "---" {
+            out.push_str(&format!("\x1b[2m{body}{ANSI_RESET}{newline}"));
+            continue;
+        }
+        let indent_len = body.len() - body.trim_start().len();
+        let (indent, rest) = body.split_at(indent_len);
+        let (marker, rest) = match rest.strip_prefix("- ") {
+            Some(rest) => ("- ", rest),
+            None => ("", rest),
+        };
+        match rest.split_once(':') {
+            Some((key, value))
+                if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c))
+                    && (value.is_empty() || value.starts_with(' ')) =>
+            {
+                out.push_str(&format!(
+                    "{indent}{marker}{ANSI_KEY}{key}{ANSI_RESET}:{value}{newline}"
+                ));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// `--color=always` JSON: keys, strings, numbers and literals
+/// highlighted with a string-aware scanner.
+pub(crate) fn colorize_json(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                match chars[i] {
+                    '\\' => i += 2,
+                    '"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let token: String = chars[start..i.min(chars.len())].iter().collect();
+            // A string followed by `:` is a key.
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let color = if j < chars.len() && chars[j] == ':' {
+                ANSI_KEY
+            } else {
+                ANSI_STRING
+            };
+            out.push_str(&format!("{color}{token}{ANSI_RESET}"));
+        } else if c == '-' || c.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || ".eE+-".contains(chars[i])) {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            out.push_str(&format!("{ANSI_NUMBER}{token}{ANSI_RESET}"));
+        } else if c.is_ascii_alphabetic() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            if matches!(token.as_str(), "true" | "false" | "null") {
+                out.push_str(&format!("{ANSI_LITERAL}{token}{ANSI_RESET}"));
+            } else {
+                out.push_str(&token);
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `--color=always` describe: the leading `Key:` of each line
+/// highlighted; other lines unchanged.
+pub(crate) fn colorize_describe_line(line: &str, enabled: bool) -> String {
+    if !enabled {
+        return line.to_string();
+    }
+    let indent_len = line.len() - line.trim_start().len();
+    let (indent, rest) = line.split_at(indent_len);
+    if let Some((key, value)) = rest.split_once(':')
+        && !key.is_empty()
+        && key.len() <= 40
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || " /()-".contains(c))
+        && key.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && (value.is_empty() || value.starts_with(' '))
+    {
+        return format!("{indent}{ANSI_KEY}{key}{ANSI_RESET}:{value}");
+    }
+    line.to_string()
+}
+
 pub(crate) fn color_enabled() -> bool {
     // no-color.org: empty NO_COLOR does not disable; explicit
     // --color=always (COLOR_ENABLED) wins over NO_COLOR (#75)
@@ -1029,14 +1160,20 @@ pub(crate) fn print_objects_mixed(
         Some("json") => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&mixed_document(opts, &objects, single))?
+                colorize_json(
+                    &serde_json::to_string_pretty(&mixed_document(opts, &objects, single))?,
+                    color_enabled()
+                )
             );
             Ok(())
         }
         Some("yaml") => {
             print!(
                 "{}",
-                crate::yaml::to_string(&mixed_document(opts, &objects, single))?
+                colorize_yaml(
+                    &crate::yaml::to_string(&mixed_document(opts, &objects, single))?,
+                    color_enabled()
+                )
             );
             Ok(())
         }
@@ -1090,6 +1227,21 @@ pub(crate) fn print_objects_mixed(
     }
 }
 
+/// Client-rendered kubectl table columns. The server Table
+/// is preferred when available; this fallback must match
+/// upstream, notably CRDs: `NAME CREATED AT` (the shared
+/// k9s columns keep GROUP/VERSIONS/SCOPE/AGE).
+pub(crate) fn kubectl_table_columns(def: &ResourceDef, all_ns: bool) -> Vec<String> {
+    if def.gvr.resource == "customresourcedefinitions" {
+        return vec!["NAME".into(), "CREATED AT".into()];
+    }
+    columns_for(def, all_ns)
+        .iter()
+        .filter(|c| **c != "CPU" && **c != "MEM")
+        .map(|c| c.to_string())
+        .collect()
+}
+
 pub(crate) fn print_objects(
     opts: &GlobalOpts,
     def: &ResourceDef,
@@ -1125,7 +1277,10 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            println!("{}", serde_json::to_string_pretty(&value)?);
+            println!(
+                "{}",
+                colorize_json(&serde_json::to_string_pretty(&value)?, color_enabled())
+            );
         }
         "yaml" => {
             let value = if single && objects.len() == 1 {
@@ -1133,7 +1288,10 @@ pub(crate) fn print_objects(
             } else {
                 list_value(objects)
             };
-            print!("{}", crate::yaml::to_string(&value)?);
+            print!(
+                "{}",
+                colorize_yaml(&crate::yaml::to_string(&value)?, color_enabled())
+            );
         }
         "name" => {
             for obj in objects {
@@ -1148,11 +1306,7 @@ pub(crate) fn print_objects(
         }
         "wide" | "" => {
             let all_ns = opts.all_namespaces && def.namespaced;
-            let mut cols: Vec<String> = columns_for(def, all_ns)
-                .iter()
-                .filter(|c| **c != "CPU" && **c != "MEM")
-                .map(|c| c.to_string())
-                .collect();
+            let mut cols: Vec<String> = kubectl_table_columns(def, all_ns);
             if output == "wide" {
                 match def.gvr.resource.as_str() {
                     "pods" => cols.extend([
@@ -1241,6 +1395,11 @@ pub(crate) fn print_objects(
                                     .join(","),
                                 _ => "<none>".into(),
                             },
+                            "CREATED AT" => obj
+                                .pointer("/metadata/creationTimestamp")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unknown>")
+                                .to_string(),
                             "NOMINATED NODE" => obj
                                 .pointer("/status/nominatedNodeName")
                                 .and_then(|v| v.as_str())
@@ -1453,6 +1612,55 @@ pub(crate) fn print_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn color_always_yaml_json_describe() {
+        let strip = |s: &str| {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                if c == '\x1b' {
+                    for c2 in chars.by_ref() {
+                        if c2 == 'm' {
+                            break;
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let yaml = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  labels:\n    app: web\n---\nkind: Service\n";
+        let colored = colorize_yaml(yaml, true);
+        assert!(colored.contains("\x1b["), "{colored:?}");
+        assert_eq!(strip(&colored), yaml);
+        assert_eq!(colorize_yaml(yaml, false), yaml);
+        let json = "{\n  \"kind\": \"Pod\",\n  \"replicas\": 3,\n  \"ready\": true,\n  \"note\": \"a: b \\\"q\\\"\"\n}";
+        let colored = colorize_json(json, true);
+        assert!(colored.contains("\x1b["), "{colored:?}");
+        assert_eq!(strip(&colored), json);
+        assert_eq!(colorize_json(json, false), json);
+        let line = "Name:         web-abc";
+        let colored = colorize_describe_line(line, true);
+        assert!(colored.contains("\x1b["), "{colored:?}");
+        assert_eq!(strip(&colored), line);
+        assert_eq!(colorize_describe_line(line, false), line);
+        assert!(colorize_describe_line("Events:", true).contains("\x1b["));
+    }
+
+    #[test]
+    fn kubectl_crd_columns_name_created_at() {
+        let def = ResourceDef {
+            gvr: Gvr::new("apiextensions.k8s.io", "v1", "customresourcedefinitions"),
+            kind: "CustomResourceDefinition".into(),
+            namespaced: false,
+            aliases: &[],
+        };
+        assert_eq!(kubectl_table_columns(&def, false), ["NAME", "CREATED AT"]);
+        // Shared k9s columns unchanged.
+        assert!(columns_for(&def, false).contains(&"GROUP"));
+    }
+
     #[test]
     fn adversarial_jsonpath_selector_sort() {
         let obj = json!({"items": [

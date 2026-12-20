@@ -336,6 +336,53 @@ pub(crate) fn helm_block_private_dns() -> bool {
     !helm_allow_private_repos_from(std::env::var(HELM_ALLOW_PRIVATE_REPOS_ENV).ok().as_deref())
 }
 
+/// Host part of a URL (no userinfo/port/brackets), lowercased.
+pub(crate) fn helm_url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+pub(crate) fn helm_host_is_loopback(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host
+            .split('.')
+            .collect::<Vec<_>>()
+            .first()
+            .is_some_and(|first| *first == "127")
+            && host.split('.').count() == 4
+            && host.split('.').all(|part| part.parse::<u8>().is_ok())
+}
+
+/// Plain-http chart downloads are allowed only to loopback
+/// (local dev repo, #20) or with the private-repo opt-in.
+/// Public http chart URLs stay rejected; https is unaffected.
+pub(crate) fn helm_http_url_allowed(url: &str) -> bool {
+    repo_url_allows_http(url)
+        && (helm_url_host(url).is_some_and(|host| helm_host_is_loopback(&host))
+            || !helm_block_private_dns())
+}
+
+/// Private-DNS vetting for a download URL: the opt-in, or an
+/// explicitly plain-http loopback URL (the local repo case),
+/// exempts the initial URL. Https loopback/private stays
+/// blocked by default; redirects leaving the origin are
+/// still vetted inside `http_client`.
+pub(crate) fn helm_block_private_dns_for(url: &str) -> bool {
+    helm_block_private_dns() && !helm_http_url_allowed(url)
+}
+
 /// Append the opt-in hint when a download was refused for
 /// resolving to an internal address, so a legitimate private
 /// repo is one env var away instead of a mystery failure.
@@ -385,7 +432,7 @@ pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) 
             max_bytes: 64 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(30),
             allow_http: repo_url_allows_http(url),
-            block_private_dns: helm_block_private_dns(),
+            block_private_dns: helm_block_private_dns_for(url),
         },
     )
     .await
@@ -503,17 +550,83 @@ mod tests {
         if !helm_block_private_dns() {
             return; // developer opted in via env; nothing to assert
         }
-        // Literal loopback and a name resolving to it are both
-        // refused before any connection, with the opt-in hint.
+        // Https loopback/private is refused before any
+        // connection, with the opt-in hint. Plain-http
+        // loopback is the local dev repo case (#20): it is
+        // attempted (connection refused here), not blocked.
         for url in [
             "https://127.0.0.1:1/index.yaml",
-            "http://127.0.0.1:1/index.yaml",
             "https://localhost:1/index.yaml",
         ] {
             let err = fetch_text(url).await.unwrap_err().to_string();
             assert!(err.contains("internal"), "{url}: {err}");
             assert!(err.contains(HELM_ALLOW_PRIVATE_REPOS_ENV), "{url}: {err}");
         }
+        let err = fetch_text("http://127.0.0.1:1/index.yaml")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("internal"), "{err}");
+    }
+
+    #[test]
+    fn http_loopback_policy() {
+        for url in [
+            "http://127.0.0.1:8080/index.yaml",
+            "http://127.5.0.9/charts/app.tgz",
+            "http://localhost:8080/index.yaml",
+            "http://dev.localhost/index.yaml",
+            "http://[::1]:8080/index.yaml",
+            "HTTP://LOCALHOST/index.yaml",
+        ] {
+            assert!(helm_http_url_allowed(url), "{url}");
+            assert!(!helm_block_private_dns_for(url), "{url}");
+        }
+        if helm_block_private_dns() {
+            for url in [
+                "http://charts.example.com/app.tgz",
+                "http://192.168.1.10/app.tgz",
+                "http://10.0.0.5/app.tgz",
+                "https://127.0.0.1/index.yaml",
+                "https://localhost/index.yaml",
+            ] {
+                assert!(!helm_http_url_allowed(url), "{url}");
+                assert!(helm_block_private_dns_for(url), "{url}");
+            }
+        }
+        assert_eq!(
+            helm_url_host("http://user:pass@127.0.0.1:8080/x").as_deref(),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_loopback_repo_index_fetch_works() {
+        // Local http repo (#20): index fetch over loopback
+        // plain http succeeds without the private opt-in.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "apiVersion: v1\nentries: {}\n";
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        let text = fetch_text(&format!("http://{addr}/index.yaml"))
+            .await
+            .unwrap();
+        assert!(text.contains("entries"), "{text}");
+        server.await.unwrap();
     }
 
     #[test]

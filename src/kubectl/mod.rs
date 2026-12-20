@@ -53,17 +53,6 @@ pub(crate) use kustomize::go_template;
 pub(crate) use opts::{GlobalOpts, parse_args_for};
 pub(crate) use write::{flag_value, positionals};
 
-#[cfg(unix)]
-unsafe fn libc_signal_pipe() {
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-    // SIGPIPE = 13, SIG_DFL = 0
-    unsafe { signal(13, 0) };
-}
-#[cfg(not(unix))]
-unsafe fn libc_signal_pipe() {}
-
 pub(crate) fn print_help() {
     print_help_for(&[]);
 }
@@ -252,7 +241,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
         },
         [cmd, sub] if cmd == "helm" => match sub.as_str() {
             "template" => {
-                "helm template [RELEASE] CHART [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
+                "helm template [RELEASE] CHART [--generate-name] [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
             }
             "lint" => "helm lint CHART [-f VALUES] [--set K=V]",
             "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
@@ -276,9 +265,32 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             "env" => "helm env",
             "dependency" | "dependencies" => "helm dependency list|update|build CHART",
             "test" => "helm test RELEASE [-n NS]",
+            "registry" => "helm registry login|logout HOST [-u USER] [-p PASSWORD] [--plain-http]",
+            "plugin" => "helm plugin list | install SOURCE | uninstall NAME... | update [NAME...]",
+            "verify" => "helm verify CHART.tgz [--keyring FILE]",
             "version" => "helm version",
             "completion" => "helm completion bash|zsh|fish",
             "help" => "helm help [subcommand]",
+            _ => return false,
+        },
+        [cmd, sub, nested] if cmd == "helm" => match (sub.as_str(), nested.as_str()) {
+            ("registry", "login") => {
+                "helm registry login HOST [-u USER] [-p PASSWORD] [--plain-http] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
+            }
+            ("registry", "logout") => "helm registry logout HOST",
+            ("plugin", "list") => "helm plugin list",
+            ("plugin", "install") => "helm plugin install SOURCE",
+            ("plugin", "uninstall") => "helm plugin uninstall NAME...",
+            ("plugin", "update") => "helm plugin update [NAME...]",
+            ("repo", "add") => "helm repo add NAME URL [--force-update] [--plain-http]",
+            ("repo", "list") => "helm repo list",
+            ("repo", "update") => "helm repo update [REPO...]",
+            ("repo", "remove") => "helm repo remove NAME...",
+            ("dependency", "list") => "helm dependency list [CHART]",
+            ("dependency", "update") => "helm dependency update [CHART]",
+            ("dependency", "build") => "helm dependency build [CHART]",
+            ("search", "repo") => "helm search repo [KEYWORD] [-o json|yaml]",
+            ("search", "hub") => "helm search hub [KEYWORD] [-o json|yaml]",
             _ => return false,
         },
         [cmd, sub] if cmd == "krew" => match sub.as_str() {
@@ -301,34 +313,28 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
     true
 }
 
-/// helm-oxide entry point (args without the leading "helm").
-pub async fn run_helm(args: Vec<String>) -> i32 {
-    let mut full = vec!["helm".to_string()];
-    full.extend(args);
-    run(full).await
-}
-
-/// krew-oxide entry point (args without the leading "krew").
-pub async fn run_krew(args: Vec<String>) -> i32 {
-    let mut full = vec!["krew".to_string()];
-    full.extend(args);
-    run(full).await
-}
-
 pub async fn run(args: Vec<String>) -> i32 {
     // Before anything can open a TLS connection; in a `fips` build
     // this installs the aws-lc-rs provider and asserts FIPS mode.
     // Covers kubectl/helm/krew (all route through here).
-    if let Err(e) = crate::crypto::install_crypto_provider() {
+    if let Err(e) = crate::cli_shared::install_runtime() {
         eprintln!("error: {e}");
         return 1;
     }
-    // Die quietly on broken pipe like kubectl (head, grep -q, ...).
-    unsafe {
-        libc_signal_pipe();
-    }
     let mut args = args;
     if args.first().map(|s| s.as_str()) == Some("alpha") {
+        // `alpha --help`, `alpha help`, `alpha events --help`
+        // print usage and exit 0, like every other command.
+        let rest: Vec<&str> = args[1..].iter().map(|s| s.as_str()).collect();
+        let help_topic: Option<Vec<String>> = match rest.as_slice() {
+            ["--help" | "-h" | "help"] => Some(vec!["alpha".into()]),
+            ["events" | "debug", "--help" | "-h"] => Some(vec![rest[0].into()]),
+            ["help", topic @ ("events" | "debug")] => Some(vec![topic.to_string()]),
+            _ => None,
+        };
+        if let Some(topic) = help_topic {
+            return if print_help_for(&topic) { 0 } else { 2 };
+        }
         args.remove(0);
         match args.first().map(|s| s.as_str()) {
             Some("events") | Some("debug") => {}
@@ -362,7 +368,7 @@ pub async fn run(args: Vec<String>) -> i32 {
         {
             let mut topic = vec![args[0].clone()];
             topic.extend_from_slice(&args[2..]);
-            return if print_help_for(&topic) {
+            return if print_help_for(&topic) || (topic.len() == 3 && print_help_for(&topic[..2])) {
                 0
             } else {
                 eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
@@ -376,14 +382,17 @@ pub async fn run(args: Vec<String>) -> i32 {
                     break;
                 }
                 topic.push(arg.clone());
-                if topic.len() == 2 {
+                // helm registry login / plugin list: 3 levels.
+                let max = if matches!(topic[0].as_str(), "helm" | "krew") {
+                    3
+                } else {
+                    1
+                };
+                if topic.len() == max {
                     break;
                 }
             }
-            if topic.len() == 2 && !matches!(topic[0].as_str(), "helm" | "krew") {
-                topic.truncate(1);
-            }
-            return if print_help_for(&topic) {
+            return if print_help_for(&topic) || (topic.len() == 3 && print_help_for(&topic[..2])) {
                 0
             } else {
                 eprintln!("error: unknown help topic \"{}\"", topic.join(" "));
@@ -646,38 +655,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     }
 }
 
-/// kube-rs errors Debug-print the Status struct; kubectl prints
-/// `Error from server (NotFound): <message>`.
-pub(crate) fn format_api_error(text: &str) -> String {
-    if !text.contains("ApiError") && !text.contains("Status {") {
-        return text.to_string();
-    }
-    let extract = |key: &str| -> Option<String> {
-        let start = text.find(&format!("{key}: \""))? + key.len() + 3;
-        let rest = &text[start..];
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return Some(out),
-                '\\' => {
-                    if let Some(n) = chars.next() {
-                        out.push(n);
-                    }
-                }
-                _ => out.push(c),
-            }
-        }
-        None
-    };
-    match (extract("reason"), extract("message")) {
-        (Some(reason), Some(message)) => {
-            format!("Error from server ({reason}): {message}")
-        }
-        (_, Some(message)) => format!("Error from server: {message}"),
-        _ => text.to_string(),
-    }
-}
+pub(crate) use crate::util::format_api_error;
 
 #[cfg(test)]
 mod tests {
@@ -697,6 +675,86 @@ mod tests {
         let names: Vec<&str> = docs.iter().map(obj_name).collect();
         assert!(names.contains(&"my-cfg-fbm84kfh86"), "{names:?}");
         assert!(names.contains(&"my-sec-h224c8cmk2"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helm_release_secret_upstream_shape_round_trip() {
+        // Oxide-written release: modifiedAt label, info.notes
+        // (+ top-level), chart.templates; decoding the secret
+        // payload round-trips notes/manifest like `get`.
+        let release = crate::types::HelmRelease {
+            name: Some("rel".into()),
+            namespace: Some("ns".into()),
+            version: Some(1),
+            info: Some(crate::types::HelmReleaseInfo {
+                status: Some("deployed".into()),
+                notes: Some("hello notes".into()),
+                ..Default::default()
+            }),
+            chart: Some(crate::types::HelmReleaseChart {
+                templates: Some(vec![crate::types::HelmChartFile {
+                    name: Some("templates/cm.yaml".into()),
+                    data: Some(crate::helm::b64_encode(b"kind: ConfigMap")),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            manifest: Some("kind: ConfigMap\n".into()),
+            notes: Some("hello notes".into()),
+            ..Default::default()
+        };
+        let secret = helm_release_secret(&release, 1_700_000_000).unwrap();
+        let labels = &secret["metadata"]["labels"];
+        assert_eq!(labels["modifiedAt"], "1700000000");
+        assert_eq!(labels["owner"], "helm");
+        assert_eq!(labels["name"], "rel");
+        assert_eq!(labels["status"], "deployed");
+        assert_eq!(labels["version"], "1");
+        let payload = String::from_utf8(crate::helm::b64_decode(
+            secret["data"]["release"].as_str().unwrap(),
+        ))
+        .unwrap();
+        let decoded = crate::helm::decode_release_payload(payload.trim()).unwrap();
+        assert_eq!(decoded["info"]["notes"], "hello notes");
+        assert_eq!(decoded["notes"], "hello notes");
+        assert_eq!(
+            decoded["chart"]["templates"][0]["name"],
+            "templates/cm.yaml"
+        );
+        let back = crate::types::HelmRelease::parse(&decoded);
+        assert_eq!(back.notes(), "hello notes");
+        assert_eq!(back.manifest(), "kind: ConfigMap\n");
+    }
+
+    #[test]
+    fn kustomize_labels_include_templates_by_default() {
+        // Upstream: labels pairs land on pod templates unless
+        // includeTemplates: false; selectors only when asked.
+        let dir = std::env::temp_dir().join(format!("kust-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("deploy.yaml"),
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web}\nspec:\n  selector: {matchLabels: {app: web}}\n  template:\n    metadata: {labels: {app: web}}\n    spec: {containers: [{name: web, image: nginx}]}\n",
+        )
+        .unwrap();
+        let build = |kust: &str| {
+            std::fs::write(dir.join("kustomization.yaml"), kust).unwrap();
+            kustomize_build(&dir).unwrap().remove(0)
+        };
+        let doc = build("resources: [deploy.yaml]\nlabels:\n- pairs: {env: staging}\n");
+        assert_eq!(doc.pointer("/metadata/labels/env").unwrap(), "staging");
+        assert_eq!(
+            doc.pointer("/spec/template/metadata/labels/env").unwrap(),
+            "staging",
+            "includeTemplates defaults true"
+        );
+        assert!(doc.pointer("/spec/selector/matchLabels/env").is_none());
+        let doc = build(
+            "resources: [deploy.yaml]\nlabels:\n- pairs: {env: staging}\n  includeTemplates: false\n",
+        );
+        assert!(doc.pointer("/spec/template/metadata/labels/env").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

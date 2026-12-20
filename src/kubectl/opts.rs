@@ -610,7 +610,12 @@ fn flag_spec(command: &str, rest: &[String]) -> Result<FlagSpec> {
         }
         "helm" => match sub {
             "template" => spec(
-                &["--plain-http", "--skip-tests", "--include-crds"],
+                &[
+                    "--plain-http",
+                    "--skip-tests",
+                    "--include-crds",
+                    "--generate-name",
+                ],
                 &[
                     "--values",
                     "--set",

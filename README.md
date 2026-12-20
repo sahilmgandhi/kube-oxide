@@ -34,7 +34,9 @@ template integers do not distinguish Go `int` literals from
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization
-is wired in release.sh but untested without a cert.
+is wired in release.sh but untested without a cert. Internally,
+helm/krew dispatch and flag parsing still live under the kubectl
+module (shared GlobalOpts); only their entry points are separate.
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 
@@ -126,6 +128,28 @@ mock apiserver. For a closer-to-real setup there are two scripts:
 
 `scripts/kind-test.sh` does the same against kind if you have
 Docker. See [AGENTS.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/AGENTS.md) for how work is organized here.
+
+For a real (disposable) cluster, two more scripts (#103); run
+them through the interpreter explicitly, since snapshot pushes
+strip executable bits:
+
+```sh
+# Read-only benchmark + parity vs upstream kubectl/helm.
+# --context is required; prod-looking names are refused
+# without --allow-prod-like. Report is sanitized (no names).
+python3 scripts/cluster-bench.py --context kind-test --runs 5
+
+# Mutating end-to-end checks (drain/PDB, cp, exec,
+# port-forward, server-side apply, rollout, Helm lifecycle
+# and cross-compat). Disposable contexts only
+# (kind-*/k3d-*/staging/test) unless you pass
+# --i-understand-disposable.
+bash scripts/cluster-e2e.sh --context kind-test --watch-seconds 30
+```
+
+Release integrity (checksums, cosign/attestation verification,
+macOS signing/notarization, FIPS builds) is documented in
+[SECURITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/SECURITY.md).
 
 ## License
 

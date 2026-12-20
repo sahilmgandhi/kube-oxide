@@ -107,7 +107,7 @@ macro_rules! def {
 
 /// Built-in registry, mirroring k9s `internal/client/gvrs.go` plus the
 /// common resources k9s reaches through discovery.
-pub fn registry() -> Vec<ResourceDef> {
+pub(crate) fn registry() -> Vec<ResourceDef> {
     vec![
         // Core
         def!("", "v1", "pods", "Pod", true, ["po", "pod"]),
@@ -556,7 +556,7 @@ pub enum Resolved {
 
 /// Resolve a command word against built-in aliases, user aliases
 /// (`aliases.yaml`), special views, and full GVR syntax.
-pub fn resolve(cmd: &str, user_aliases: &[(String, String)]) -> Option<Resolved> {
+pub(crate) fn resolve(cmd: &str, user_aliases: &[(String, String)]) -> Option<Resolved> {
     resolve_inner(cmd, user_aliases, &mut Vec::new())
 }
 
@@ -624,7 +624,7 @@ fn resolve_inner(
 }
 
 /// All command words, for `:` completion.
-pub fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
+pub(crate) fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     for def in registry() {
         words.push(def.gvr.resource.clone());
@@ -669,14 +669,14 @@ pub fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
 
 // ---------- object field helpers ----------
 
-pub fn obj_name(obj: &Value) -> &str {
+pub(crate) fn obj_name(obj: &Value) -> &str {
     crate::types::KubeObject::parse(obj)
         .metadata
         .name
         .unwrap_or("")
 }
 
-pub fn obj_namespace(obj: &Value) -> &str {
+pub(crate) fn obj_namespace(obj: &Value) -> &str {
     crate::types::KubeObject::parse(obj)
         .metadata
         .namespace
@@ -687,22 +687,22 @@ pub fn obj_namespace(obj: &Value) -> &str {
 /// (`message`/`involvedObject`/`count`/`lastTimestamp`) and
 /// `events.k8s.io/v1` (`note`/`regarding`/`deprecatedCount` or
 /// `series.count`/`deprecatedLastTimestamp`/`eventTime`) — #21.
-pub fn event_message(e: &Value) -> Option<&str> {
+pub(crate) fn event_message(e: &Value) -> Option<&str> {
     crate::types::Event::parse(e).and_then(|ev| ev.message())
 }
-pub fn event_object(e: &Value) -> (Option<&str>, Option<&str>) {
+pub(crate) fn event_object(e: &Value) -> (Option<&str>, Option<&str>) {
     crate::types::Event::parse(e).map_or((None, None), |ev| ev.object())
 }
-pub fn event_count(e: &Value) -> Option<u64> {
+pub(crate) fn event_count(e: &Value) -> Option<u64> {
     // Single-occurrence events.k8s.io/v1 events set neither
     // deprecatedCount nor series; they happened once (#52).
     Some(crate::types::Event::parse(e).map_or(1, |ev| ev.count()))
 }
-pub fn event_last_seen(e: &Value) -> Option<&str> {
+pub(crate) fn event_last_seen(e: &Value) -> Option<&str> {
     crate::types::Event::parse(e).and_then(|ev| ev.last_seen())
 }
 
-pub fn obj_age(obj: &Value, now_unix: i64) -> String {
+pub(crate) fn obj_age(obj: &Value, now_unix: i64) -> String {
     match crate::types::KubeObject::parse(obj)
         .metadata
         .creation_timestamp
@@ -718,7 +718,7 @@ pub fn obj_age(obj: &Value, now_unix: i64) -> String {
 /// Parse `2026-12-14T03:18:20Z` (fractional seconds and numeric
 /// UTC offsets tolerated) to unix time. Out-of-range fields from a
 /// malformed object return `None` instead of overflowing.
-pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
     let (date, time) = ts.split_once('T')?;
     let mut d = date.split('-');
     let year: i64 = d.next()?.parse().ok()?;
@@ -776,7 +776,7 @@ pub fn parse_rfc3339_unix(ts: &str) -> Option<i64> {
 }
 
 /// k9s-style compact age: `5s`, `3m`, `2h`, `4d`, `2y`.
-pub fn format_age(secs: i64) -> String {
+pub(crate) fn format_age(secs: i64) -> String {
     let secs = secs.max(0);
     if secs < 120 {
         format!("{secs}s")
@@ -800,7 +800,7 @@ pub fn format_age(secs: i64) -> String {
     }
 }
 
-pub fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -811,7 +811,7 @@ pub fn now_unix() -> i64 {
 
 /// Column headers for a resource view. `all_namespaces` adds NAMESPACE,
 /// matching k9s.
-pub fn columns_for(def: &ResourceDef, all_namespaces: bool) -> Vec<&'static str> {
+pub(crate) fn columns_for(def: &ResourceDef, all_namespaces: bool) -> Vec<&'static str> {
     let mut cols: Vec<&'static str> = Vec::new();
     if def.namespaced && all_namespaces {
         cols.push("NAMESPACE");
@@ -877,7 +877,12 @@ fn oi(v: Option<i64>) -> i64 {
 /// Each known kind parses its typed projection (#85); unknown
 /// kinds (CRDs) only get NAME/AGE from metadata — the generic
 /// engine stays `Value`-based for schemaless resources.
-pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -> Vec<String> {
+pub(crate) fn row_for(
+    def: &ResourceDef,
+    obj: &Value,
+    all_namespaces: bool,
+    now: i64,
+) -> Vec<String> {
     use crate::types as t;
     let mut row: Vec<String> = Vec::new();
     if def.namespaced && all_namespaces {
@@ -889,13 +894,32 @@ pub fn row_for(def: &ResourceDef, obj: &Value, all_namespaces: bool, now: i64) -
         "pods" => {
             let pod = t::Pod::parse(obj);
             let statuses = &pod.status.container_statuses;
+            // Native sidecars (initContainers with
+            // restartPolicy: Always) count in READY, like
+            // kubectl; plain init containers do not.
+            let sidecars: Vec<&str> = pod
+                .spec
+                .init_containers
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|c| c.restart_policy == Some("Always"))
+                .filter_map(|c| c.name)
+                .collect();
             let total = pod
                 .spec
                 .containers
                 .as_ref()
                 .map(|c| c.len())
-                .unwrap_or_else(|| statuses.len());
-            let ready = statuses.iter().filter(|c| c.ready).count();
+                .unwrap_or_else(|| statuses.len())
+                + sidecars.len();
+            let ready = statuses.iter().filter(|c| c.ready).count()
+                + pod
+                    .status
+                    .init_container_statuses
+                    .iter()
+                    .filter(|c| c.ready && c.name.is_some_and(|n| sidecars.contains(&n)))
+                    .count();
             // Saturating: malformed restartCounts near u64::MAX
             // must not overflow-panic the table renderer.
             let restarts: u64 = statuses
@@ -1136,7 +1160,7 @@ impl IfEmpty for String {
 
 /// Pod STATUS the way kubectl/k9s derive it: waiting/terminated reason wins
 /// over phase.
-pub fn pod_status(obj: &Value) -> String {
+pub(crate) fn pod_status(obj: &Value) -> String {
     let pod = crate::types::Pod::parse(obj);
     if pod.metadata.deletion_timestamp.is_some() {
         return "Terminating".into();
@@ -1157,7 +1181,11 @@ pub fn pod_status(obj: &Value) -> String {
     if let Some(reason) = pod.status.reason {
         return reason.to_string();
     }
-    os(pod.status.phase).if_empty("Unknown")
+    // kubectl/k9s display Succeeded pods as Completed.
+    match pod.status.phase {
+        Some("Succeeded") => "Completed".into(),
+        phase => os(phase).if_empty("Unknown"),
+    }
 }
 
 fn node_status(obj: &Value) -> String {
@@ -1211,7 +1239,7 @@ fn job_duration(obj: &Value, now: i64) -> String {
 
 /// Is this row in a "bad" state k9s would paint red/yellow?
 /// Returns 0 = ok, 1 = warn, 2 = error.
-pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
+pub(crate) fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
     use crate::types as t;
     match def.gvr.resource.as_str() {
         "pods" => match pod_status(obj).as_str() {
@@ -1274,7 +1302,7 @@ pub fn row_health(def: &ResourceDef, obj: &Value) -> u8 {
 /// `key=value` label match and `-l key=value`.
 /// Validate a filter expression; invalid `re:` regexes are an error
 /// instead of silently matching nothing (#23).
-pub fn validate_filter(filter: &str) -> Result<(), String> {
+pub(crate) fn validate_filter(filter: &str) -> Result<(), String> {
     let f = filter.trim().trim_start_matches('!').trim();
     if let Some(pattern) = f.strip_prefix("re:") {
         crate::util::cached_regex(pattern).map_err(|e| format!("invalid regex filter: {e}"))?;
@@ -1282,7 +1310,7 @@ pub fn validate_filter(filter: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn matches_filter(obj: &Value, filter: &str) -> bool {
+pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
     let f = filter.trim();
     if f.is_empty() {
         return true;
@@ -1359,7 +1387,7 @@ pub fn matches_filter(obj: &Value, filter: &str) -> bool {
 
 /// Percent-encode one URL path segment (names/namespaces/GVR parts
 /// must never inject extra segments or query strings).
-pub fn encode_segment(segment: &str) -> String {
+pub(crate) fn encode_segment(segment: &str) -> String {
     if segment == "." || segment == ".." {
         return segment.replace('.', "%2E");
     }
@@ -1659,6 +1687,28 @@ mod tests {
             ]
         );
         assert_eq!(row_health(&def, &pod), 2);
+        // Native sidecars count in READY; Succeeded shows as
+        // Completed (kubectl/k9s list parity).
+        let pod = json!({
+            "metadata": {"name": "job-1", "namespace": "prod",
+                         "creationTimestamp": "2026-12-14T00:00:00Z"},
+            "spec": {
+                "containers": [{"name": "main"}],
+                "initContainers": [
+                    {"name": "side", "restartPolicy": "Always"},
+                    {"name": "init", "restartPolicy": "Never"}
+                ]
+            },
+            "status": {"phase": "Succeeded",
+                "containerStatuses": [{"name": "main", "ready": true, "restartCount": 0}],
+                "initContainerStatuses": [
+                    {"name": "side", "ready": true, "restartCount": 0},
+                    {"name": "init", "ready": false, "restartCount": 0}
+                ]}
+        });
+        let row = row_for(&def, &pod, true, now);
+        assert_eq!(row[2], "2/2", "{row:?}");
+        assert_eq!(row[3], "Completed", "{row:?}");
     }
 
     #[test]

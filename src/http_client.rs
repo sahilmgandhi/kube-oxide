@@ -270,7 +270,11 @@ fn parse_url(url: &str, allow_http: bool) -> Result<Parsed> {
         .map_err(|_| anyhow::anyhow!("Error: refusing malformed URL: {redacted}"))?;
     let https = match uri.scheme_str() {
         Some("https") => true,
-        Some("http") if allow_http => false,
+        Some("http") if allow_http && crate::util::fips_http_allowed() => false,
+        Some("http") if allow_http => bail!(
+            "Error: refusing plain-HTTP URL in FIPS build \
+             (set KUBE_OXIDE_FIPS_ALLOW_HTTP=1 to allow): {redacted}"
+        ),
         Some("http") => bail!("Error: refusing non-HTTPS URL: {redacted}"),
         _ => bail!("Error: refusing URL without http(s) scheme: {redacted}"),
     };
@@ -609,9 +613,16 @@ fn proxy_for(parsed: &Parsed) -> Result<Option<Proxy>> {
     match raw {
         // A set-but-unparseable proxy must not silently fall back
         // to a direct connection the user did not ask for.
-        Some(raw) => parse_proxy(&raw)
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("Error: invalid proxy in environment")),
+        Some(raw) => {
+            let proxy = parse_proxy(&raw)
+                .ok_or_else(|| anyhow::anyhow!("Error: invalid proxy in environment"))?;
+            // A metadata/link-local proxy address is never a real
+            // proxy; connecting to it is the SSRF (#91 IPv6 IMDS).
+            if host_is_metadata(&proxy.host) {
+                bail!("Error: refusing proxy to metadata host: {}", proxy.host);
+            }
+            Ok(Some(proxy))
+        }
         None => Ok(None),
     }
 }
@@ -1246,6 +1257,10 @@ mod tests {
         assert!(parse_proxy("http://proxy.example:0").is_none());
         assert!(parse_proxy("http://pro xy.example:3128").is_none());
         assert_eq!(parse_proxy("http://[::1]").unwrap().port, 8080);
+        // Metadata proxy hosts are refused, IPv6 IMDS included (#91).
+        assert!(host_is_metadata("fd00:ec2::254"));
+        assert!(host_is_metadata("169.254.169.254"));
+        assert!(!host_is_metadata("proxy.example"));
     }
 
     #[test]

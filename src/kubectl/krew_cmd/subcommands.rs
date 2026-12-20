@@ -12,7 +12,16 @@ fn valid_index_url(url: &str, local: bool) -> bool {
         return false;
     }
     let lower = url.to_ascii_lowercase();
-    for scheme in ["https://", "file://", "ssh://"] {
+    // file:///path (empty authority) and file://localhost/path
+    // are the local index forms; a remote file host is not.
+    if let Some(rest) = lower.strip_prefix("file://") {
+        let (host, path) = match rest.split_once('/') {
+            Some((host, path)) => (host, path),
+            None => (rest, ""),
+        };
+        return (host.is_empty() || host == "localhost") && !path.is_empty();
+    }
+    for scheme in ["https://", "ssh://"] {
         if let Some(rest) = lower.strip_prefix(scheme) {
             let host = rest.split(['/', '?', '#']).next().unwrap_or("");
             let host = host.rsplit('@').next().unwrap_or("");
@@ -1100,6 +1109,41 @@ pub(crate) async fn krew_cmd_install(
     Ok(())
 }
 
+/// Receipt + bin link prove a same-version install: receipt
+/// version/source match the manifest and `bin/kubectl-<name>`
+/// resolves to a file inside `store/<name>/` (versioned or
+/// legacy layout). Anything broken falls through to reinstall.
+fn krew_already_installed(
+    root: &std::path::Path,
+    name: &str,
+    index_name: Option<&str>,
+    manifest: &crate::types::KrewPlugin,
+) -> bool {
+    if manifest.version().is_empty() {
+        return false;
+    }
+    let Some(receipt) = krew_receipt(root, name) else {
+        return false;
+    };
+    if receipt.version() != manifest.version() {
+        return false;
+    }
+    let want_index = index_name.unwrap_or("default");
+    if receipt.source_index().unwrap_or("default") != want_index {
+        return false;
+    }
+    let link = root
+        .join("bin")
+        .join(format!("kubectl-{}", name.replace('-', "_")));
+    let (Ok(target), Ok(store)) = (
+        link.canonicalize(),
+        root.join(format!("store/{name}")).canonicalize(),
+    ) else {
+        return false;
+    };
+    target.is_file() && target.starts_with(&store)
+}
+
 async fn krew_install_one(
     _opts: &GlobalOpts,
     raw: &str,
@@ -1123,6 +1167,15 @@ async fn krew_install_one(
         bail!("error: plugin \"{name}\" does not exist in the plugin index");
     };
     let manifest = &manifest_owned;
+    // Already installed at this version from this index with a
+    // working bin link: skip the download entirely (#24).
+    if krew_already_installed(root, &name, index_name.as_deref(), manifest) {
+        println!(
+            "Skipping plugin {name}, it is already installed at version {}.",
+            crate::ui::clean_text(manifest.version())
+        );
+        return Ok(());
+    }
     let platforms = &manifest.spec.platforms;
     let os = if cfg!(target_os = "macos") {
         "darwin"
@@ -1224,13 +1277,24 @@ fn krew_install_archive(
     archive_bytes: &[u8],
     manifest: &crate::types::KrewPlugin,
 ) -> Result<()> {
-    let final_store = root.join(format!("store/{name}"));
+    // Versioned store layout (#24): store/<name>/<version>-<sha>/
+    // where sha is the archive sha256. Receipts and the bin
+    // symlink are layout-independent; legacy store/<name>/<bin>
+    // installs keep working (already-installed check, uninstall)
+    // and are pruned as siblings after a successful reinstall.
+    let plugin_dir = root.join(format!("store/{name}"));
+    if let Ok(meta) = std::fs::symlink_metadata(&plugin_dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        bail!("error: plugin store {name} is not a directory");
+    }
+    let final_store = plugin_dir.join(krew_store_version_dir(manifest, archive_bytes));
     if let Ok(meta) = std::fs::symlink_metadata(&final_store)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         bail!("error: plugin store {name} is not a directory");
     }
-    std::fs::create_dir_all(root.join("store"))?;
+    std::fs::create_dir_all(&plugin_dir)?;
     // Extract into a fresh staging dir (never over a previous
     // install: stale files, planted symlinks, and a half-written
     // store on failure all came from extracting in place).
@@ -1449,7 +1513,49 @@ fn krew_install_archive(
         &receipts.join(format!("{name}.yaml")),
         crate::yaml::to_string(&receipt)?.as_bytes(),
     )?;
+    // Prune sibling entries (previous versions, legacy layout
+    // files) now that link + receipt point at the new store.
+    // Never follow symlinks while pruning.
+    if let Ok(entries) = std::fs::read_dir(&plugin_dir) {
+        for entry in entries.flatten() {
+            if entry.path() == final_store {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+                Ok(_) => {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+                Err(_) => {}
+            }
+        }
+    }
     Ok(())
+}
+
+/// `<version>-<archive sha256>` store directory name; the
+/// version is sanitized to one safe path segment.
+fn krew_store_version_dir(manifest: &crate::types::KrewPlugin, archive_bytes: &[u8]) -> String {
+    let version: String = manifest
+        .version()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let version = version.trim_matches(['.', '-']);
+    let version = if version.is_empty() {
+        "unknown"
+    } else {
+        version
+    };
+    format!("{version}-{}", sha256_hex(archive_bytes))
 }
 
 pub(crate) async fn krew_cmd_upgrade(
@@ -1520,6 +1626,17 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    /// Path inside the single versioned store dir for `name`.
+    fn store_file(root: &std::path::Path, name: &str, file: &str) -> std::path::PathBuf {
+        let dirs: Vec<_> = std::fs::read_dir(root.join(format!("store/{name}")))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+            .collect();
+        assert_eq!(dirs.len(), 1, "versioned store dirs: {dirs:?}");
+        dirs[0].path().join(file)
+    }
+
     #[test]
     fn install_archive_swaps_store_and_preserves_old_on_failure() {
         let root = crate::fsutil::private_temp_dir("krew-install-test").unwrap();
@@ -1543,16 +1660,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            std::fs::read(store_file(root.path(), "foo", "kubectl-foo")).unwrap(),
             b"v1"
         );
         // Upgrade: stale files from v1 must not survive.
         install("kubectl-foo", &plugin_tgz(&[("kubectl-foo", b"v2")])).unwrap();
         assert_eq!(
-            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            std::fs::read(store_file(root.path(), "foo", "kubectl-foo")).unwrap(),
             b"v2"
         );
-        assert!(!root.path().join("store/foo/stale.txt").exists());
+        assert!(!store_file(root.path(), "foo", "stale.txt").exists());
+        // Versioned layout: store/foo/<version>-<sha>/ only.
+        let version_dir = store_file(root.path(), "foo", "kubectl-foo");
+        let version_dir = version_dir
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(version_dir.starts_with("unknown-"), "{version_dir}");
+        assert_eq!(version_dir.len(), "unknown-".len() + 64);
         assert_eq!(
             std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
             b"v2"
@@ -1574,6 +1702,78 @@ mod tests {
             .filter(|name| name.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn already_installed_and_legacy_layout_migration() {
+        let root = crate::fsutil::private_temp_dir("krew-skip-test").unwrap();
+        let platform = crate::types::KrewPlatform::default();
+        let mut manifest = crate::types::KrewPlugin::default();
+        manifest.spec.version = Some("v1.2.3".into());
+        // Legacy layout install: store/foo/kubectl-foo + receipt
+        // + bin symlink, as pre-versioned oxide wrote it.
+        std::fs::create_dir_all(root.path().join("store/foo")).unwrap();
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        std::fs::create_dir_all(root.path().join("receipts")).unwrap();
+        std::fs::write(root.path().join("store/foo/kubectl-foo"), b"legacy").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            root.path().join("store/foo/kubectl-foo"),
+            root.path().join("bin/kubectl-foo"),
+        )
+        .unwrap();
+        let mut receipt = manifest.clone();
+        receipt.set_source_index("default");
+        std::fs::write(
+            root.path().join("receipts/foo.yaml"),
+            crate::yaml::to_string(&receipt).unwrap(),
+        )
+        .unwrap();
+        // Same version + working link: skip (no download).
+        assert!(krew_already_installed(root.path(), "foo", None, &manifest));
+        // Different version or index: reinstall.
+        let mut newer = manifest.clone();
+        newer.spec.version = Some("v1.2.4".into());
+        assert!(!krew_already_installed(root.path(), "foo", None, &newer));
+        assert!(!krew_already_installed(
+            root.path(),
+            "foo",
+            Some("other"),
+            &manifest
+        ));
+        // Reinstall migrates to versioned layout and prunes legacy.
+        krew_install_archive(
+            root.path(),
+            "foo",
+            None,
+            &platform,
+            "kubectl-foo",
+            "https://example.com/foo.tar.gz",
+            &plugin_tgz(&[("kubectl-foo", b"new")]),
+            &manifest,
+        )
+        .unwrap();
+        assert!(!root.path().join("store/foo/kubectl-foo").exists());
+        assert_eq!(
+            std::fs::read(store_file(root.path(), "foo", "kubectl-foo")).unwrap(),
+            b"new"
+        );
+        let dir_name = store_file(root.path(), "foo", "kubectl-foo")
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(dir_name.starts_with("v1.2.3-"), "{dir_name}");
+        assert_eq!(
+            std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+            b"new"
+        );
+        assert!(krew_already_installed(root.path(), "foo", None, &manifest));
+        // Broken link: not already-installed, reinstall repairs.
+        std::fs::remove_file(root.path().join("bin/kubectl-foo")).unwrap();
+        assert!(!krew_already_installed(root.path(), "foo", None, &manifest));
     }
 
     #[test]
@@ -2143,7 +2343,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            std::fs::read(root.path().join("store/foo/kubectl-foo")).unwrap(),
+            std::fs::read(store_file(root.path(), "foo", "kubectl-foo")).unwrap(),
             b"v2"
         );
         let staging: Vec<String> = std::fs::read_dir(root.path().join("store"))
@@ -2179,7 +2379,7 @@ mod tests {
             &bytes,
         )
         .unwrap();
-        let mode = std::fs::metadata(root.path().join("store/foo/helper"))
+        let mode = std::fs::metadata(store_file(root.path(), "foo", "helper"))
             .unwrap()
             .permissions()
             .mode();
@@ -2195,6 +2395,10 @@ mod tests {
         assert!(valid_index_url("https://github.com/org/index.git", false));
         assert!(valid_index_url("git@github.com:org/index.git", false));
         assert!(valid_index_url("/local/path", true));
+        assert!(valid_index_url("file:///tmp/index", false));
+        assert!(valid_index_url("file://localhost/tmp/index", false));
+        assert!(!valid_index_url("file://evil.example/tmp/index", false));
+        assert!(!valid_index_url("file://", false));
         assert!(!valid_index_url("ssh://-oProxyCommand=evil/repo", false));
         assert!(!valid_index_url("git@-oProxyCommand=evil:repo", false));
         assert!(!valid_index_url("https://exa mple.com/repo", false));
@@ -2227,7 +2431,7 @@ mod tests {
             &crate::types::KrewPlugin::default(),
         )
         .unwrap();
-        let mode = std::fs::metadata(root.path().join("store/foo/helper"))
+        let mode = std::fs::metadata(store_file(root.path(), "foo", "helper"))
             .unwrap()
             .permissions()
             .mode();

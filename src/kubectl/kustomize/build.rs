@@ -159,10 +159,13 @@ pub(crate) fn kustomize_apply_transforms(
                 .get("includeSelectors")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // Upstream kustomize: includeTemplates defaults to
+            // true (only an explicit false opts out);
+            // includeSelectors defaults to false.
             let include_templates = label_set
                 .get("includeTemplates")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+                .unwrap_or(true);
             if let Some(pairs) = label_set.get("pairs").and_then(|v| v.as_object()) {
                 for (k, v) in pairs {
                     doc["metadata"]["labels"][k] = v.clone();
@@ -619,4 +622,30 @@ pub(crate) fn kustomize_annotations_patches(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn replacements_copy_source_value_to_targets() {
+        let kust = json!({"replacements": [{
+            "source": {"value": "v2"},
+            "targets": [{"select": {"kind": "Deployment"},
+                         "fieldPaths": ["spec.template.spec.containers.0.image"]}]
+        }]});
+        let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"template": {"spec": {"containers": [{"name": "web", "image": "v1"}]}}}})];
+        kustomize_replacements(&kust, &mut docs).unwrap();
+        assert_eq!(
+            docs[0]
+                .pointer("/spec/template/spec/containers/0/image")
+                .unwrap(),
+            "v2"
+        );
+        // No replacements key: no-op.
+        kustomize_replacements(&json!({}), &mut docs).unwrap();
+    }
 }

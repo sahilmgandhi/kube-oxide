@@ -724,43 +724,33 @@ pub(crate) async fn start_forward(
 }
 
 pub(crate) fn container_rows(pod: &serde_json::Value) -> Vec<Vec<String>> {
-    let statuses = pod
-        .pointer("/status/containerStatuses")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let containers = pod
-        .pointer("/spec/containers")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // Typed Pod projection instead of pointer-walking Value (#84).
+    let pod = crate::types::Pod::parse(pod);
+    let containers = pod.spec.containers.as_deref().unwrap_or_default();
     containers
         .iter()
         .map(|c| {
-            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let image = c.get("image").and_then(|v| v.as_str()).unwrap_or("");
-            let status = statuses
+            let name = c.name.unwrap_or_default();
+            let status = pod
+                .status
+                .container_statuses
                 .iter()
-                .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name));
-            let ready = status
-                .and_then(|s| s.get("ready"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let restarts = status
-                .and_then(|s| s.get("restartCount"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let state = status
-                .and_then(|s| s.get("state"))
-                .and_then(|s| s.as_object())
-                .and_then(|s| s.keys().next().cloned())
-                .unwrap_or_else(|| "unknown".into());
+                .find(|s| s.name == Some(name));
+            let state = match status {
+                Some(s) if s.state.waiting.is_some() => "waiting",
+                Some(s) if s.state.terminated.is_some() => "terminated",
+                Some(s) if s.state.running.is_some() => "running",
+                _ => "unknown",
+            };
             vec![
                 name.to_string(),
-                image.to_string(),
-                if ready { "true".into() } else { "false".into() },
-                restarts.to_string(),
-                state,
+                c.image.unwrap_or_default().to_string(),
+                status.map(|s| s.ready).unwrap_or(false).to_string(),
+                status
+                    .and_then(|s| s.restart_count)
+                    .unwrap_or(0)
+                    .to_string(),
+                state.to_string(),
             ]
         })
         .collect()
@@ -865,4 +855,34 @@ pub(crate) async fn load_workloads(app: &mut App, runtime: &mut Runtime) {
         ],
         rows,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn container_rows_typed_projection() {
+        let pod = json!({
+            "spec": {"containers": [
+                {"name": "web", "image": "nginx:1.27"},
+                {"name": "side", "image": "proxy:2"}
+            ]},
+            "status": {"containerStatuses": [
+                {"name": "web", "ready": true, "restartCount": 2, "state": {"running": {}}},
+                {"name": "side", "ready": false, "restartCount": 0,
+                 "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+            ]}
+        });
+        assert_eq!(
+            container_rows(&pod),
+            vec![
+                vec!["web", "nginx:1.27", "true", "2", "running"],
+                vec!["side", "proxy:2", "false", "0", "waiting"],
+            ]
+        );
+        // No spec/status at all: empty, not a panic.
+        assert!(container_rows(&json!({})).is_empty());
+    }
 }

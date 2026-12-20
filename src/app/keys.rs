@@ -43,7 +43,7 @@ impl App {
             match self
                 .keybindings
                 .iter()
-                .find(|(from, _)| !from.is_empty() && from.eq_ignore_ascii_case(&pressed))
+                .find(|(from, _)| !from.is_empty() && key_binding_matches(from, &pressed))
             {
                 Some((_, to)) => parse_key_name(to).unwrap_or(key),
                 None => key,
@@ -635,5 +635,42 @@ impl App {
             _ => return None,
         }
         Some(Action::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn vim_navigation_keys() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(
+            (0..3)
+                .map(|i| json!({"metadata": {"name": format!("p{i}"), "namespace": "default"}}))
+                .collect(),
+        );
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected, 1);
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected, 0);
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(app.selected, 2);
     }
 }

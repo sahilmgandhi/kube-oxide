@@ -348,3 +348,29 @@ pub(crate) fn describe_leases(_def: &ResourceDef, obj: &Value) -> Vec<String> {
         24,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn def(resource: &str, kind: &str) -> ResourceDef {
+        ResourceDef {
+            gvr: crate::resource::Gvr::new("", "v1", resource),
+            kind: kind.into(),
+            namespaced: true,
+            aliases: &[],
+        }
+    }
+
+    #[test]
+    fn describe_configmap_and_namespace_smoke() {
+        let cm = json!({"metadata": {"name": "cfg", "namespace": "default"},
+                        "data": {"key": "value", "other": "x"}});
+        let lines = describe_configmaps_secrets(&def("configmaps", "ConfigMap"), &cm);
+        assert!(lines.iter().any(|l| l.contains("key")), "{lines:?}");
+        let ns = json!({"metadata": {"name": "prod"}, "status": {"phase": "Active"}});
+        let lines = describe_namespaces(&def("namespaces", "Namespace"), &ns);
+        assert!(lines.iter().any(|l| l.contains("Active")), "{lines:?}");
+    }
+}

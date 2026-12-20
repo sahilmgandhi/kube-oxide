@@ -51,21 +51,21 @@ URL itself, while redirects to a different origin stay vetted.
 
 ## Benchmarks
 
-(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0)
-Measured on the pre-multicall per-tool builds; the single
-`kube-oxide` binary has not been re-measured yet, so treat
-these as indicative, not current.
+Re-measured 2026-12-20 on the single multicall `kube-oxide`
+release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
+uncommitted tree on 9626bdd), median of 9-25 runs against a
+localhost mock apiserver / synthetic fixtures. VM absolutes are
+not comparable to the old Apple M4 Max numbers; upstream
+binaries were run on the same VM (kubectl v1.32.2, helm
+v3.17.3, k9s v0.60.0), so ratios are the signal.
+Chart versions: ingress-nginx 4.12.1, grafana 8.10.4,
+cert-manager v1.22.0, argo-cd 10.20.12 (pulled 2026-12-20;
+document counts matched upstream for all four).
 
-| Metric | helm v4.3.3 | helm-oxide |
+| Metric | helm v3.17.3 | helm-oxide |
 |---|---|---|
-| Startup | 32.2 ms | **6.8 ms (4.7x faster)** |
-| template metrics-server | 38.6 ms | **16.1 ms** |
-| template ingress-nginx | 51.3 ms | **18.1 ms (2.8x faster)** |
-| template argo-cd | 107.2 ms | **87.0 ms (1.23x faster)** |
-| `list -A` EKS (4 releases) | 1.982 s | **1.934 s** |
-
-Re-measured Dec 18, 2026 (Linux VM, interleaved median of 25,
-helm v3.17.3, ingress-nginx chart 4.12.1, grafana 8.10.4) after
-removing per-lookup/per-include deep clones of the root context:
-ingress-nginx **12.9 ms** vs helm 71.0 ms (was 286 ms median on
-the same VM before the fix), grafana **22.3 ms** vs 69.4 ms.
+| Startup (`version`) | 48.8 ms / 41.9 MiB | **2.6 ms / 8.8 MiB** |
+| template ingress-nginx | 70.8 ms | **22.1 ms** |
+| template grafana | 73.7 ms | **28.6 ms** |
+| template cert-manager | 92.6 ms | **34.6 ms** |
+| template argo-cd | 390.7 ms | **373.8 ms** |

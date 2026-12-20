@@ -203,3 +203,154 @@ async fn cordon_taint_and_csr_request_shapes() {
         "{seen:?}"
     );
 }
+
+#[tokio::test]
+async fn pagination_over_1000_objects_three_pages() {
+    // 2500 objects at limit=1000: three pages, continue tokens
+    // chained, no duplicates or drops at page boundaries.
+    let (url, seen) = mock(Arc::new(|_, path| {
+        let page = |start: usize, cont: Option<&str>| {
+            let items: Vec<String> = (start..start + 1000.min(2500 - start))
+                .map(|i| format!(r#"{{"metadata":{{"name":"cm-{i:04}"}}}}"#))
+                .collect();
+            let cont = cont
+                .map(|c| format!(r#","continue":"{c}""#))
+                .unwrap_or_default();
+            (
+                200,
+                format!(
+                    r#"{{"kind":"ConfigMapList","metadata":{{"resourceVersion":"7"{cont}}},"items":[{}]}}"#,
+                    items.join(",")
+                ),
+            )
+        };
+        if path.contains("continue=p3") {
+            page(2000, None)
+        } else if path.contains("continue=p2") {
+            page(1000, Some("p3"))
+        } else {
+            assert!(path.contains("limit=1000"), "{path}");
+            page(0, Some("p2"))
+        }
+    }));
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let (items, rv) = client
+        .list_with_rv(&Gvr::new("", "v1", "configmaps"), Some("default"))
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 2500);
+    assert_eq!(rv.as_deref(), Some("7"));
+    let names: std::collections::HashSet<&str> = items
+        .iter()
+        .map(|i| i["metadata"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2500);
+    assert!(names.contains("cm-0000") && names.contains("cm-2499"));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn watch_churn_events_then_relist() {
+    // ADDED/MODIFIED/DELETED churn + BOOKMARK in one stream,
+    // then a relist reflecting the post-churn state.
+    use futures::StreamExt;
+    let lists = Arc::new(AtomicUsize::new(0));
+    let lists2 = lists.clone();
+    let (url, _seen) = mock(Arc::new(move |_, path| {
+        if path.contains("watch=true") {
+            let ev = |t: &str, name: &str, rv: &str| {
+                format!(
+                    r#"{{"type":"{t}","object":{{"kind":"Pod","metadata":{{"name":"{name}","namespace":"default","resourceVersion":"{rv}"}}}}}}"#
+                )
+            };
+            (
+                200,
+                [
+                    ev("ADDED", "web-2", "42"),
+                    ev("MODIFIED", "web-1", "43"),
+                    ev("DELETED", "web-2", "44"),
+                    r#"{"type":"BOOKMARK","object":{"kind":"Pod","metadata":{"resourceVersion":"45"}}}"#
+                        .to_string(),
+                ]
+                .join("\n")
+                    + "\n",
+            )
+        } else if lists2.fetch_add(1, Ordering::SeqCst) == 0 {
+            (200, r#"{"kind":"PodList","metadata":{"resourceVersion":"41"},"items":[{"metadata":{"name":"web-1","namespace":"default"}}]}"#.into())
+        } else {
+            (200, r#"{"kind":"PodList","metadata":{"resourceVersion":"45"},"items":[{"metadata":{"name":"web-1","namespace":"default"}}]}"#.into())
+        }
+    }));
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let pods = Gvr::new("", "v1", "pods");
+    let (_items, rv) = client.list_with_rv(&pods, Some("default")).await.unwrap();
+    assert_eq!(rv.as_deref(), Some("41"));
+    let stream = client
+        .watch_stream(&pods, Some("default"), "41")
+        .await
+        .unwrap();
+    let lines: Vec<String> = stream.map(|l| l.unwrap()).collect().await;
+    let types: Vec<String> = lines
+        .iter()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(types, vec!["ADDED", "MODIFIED", "DELETED", "BOOKMARK"]);
+    let (items, rv) = client.list_with_rv(&pods, Some("default")).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(rv.as_deref(), Some("45"));
+}
+
+#[tokio::test]
+async fn crd_upgrade_apply_request_shape() {
+    // CRD version upgrade: server-side apply PATCH of the CRD
+    // with a new served/storage version, fieldManager set.
+    let (url, seen) = mock(Arc::new(|method, path| {
+        if method == "PATCH" && path.contains("customresourcedefinitions/widgets.example.com") {
+            (
+                200,
+                r#"{"kind":"CustomResourceDefinition","metadata":{"name":"widgets.example.com"},"spec":{"versions":[{"name":"v1","served":true,"storage":true}]}}"#
+                    .into(),
+            )
+        } else {
+            (200, r#"{"kind":"Status","status":"Success"}"#.into())
+        }
+    }));
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let crd = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com",
+            "names": {"kind": "Widget", "plural": "widgets"},
+            "scope": "Namespaced",
+            "versions": [
+                {"name": "v1beta1", "served": true, "storage": false,
+                 "schema": {"openAPIV3Schema": {"type": "object"}}},
+                {"name": "v1", "served": true, "storage": true,
+                 "schema": {"openAPIV3Schema": {"type": "object"}}}
+            ]
+        }
+    });
+    let out = client
+        .raw_request(
+            "PATCH",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.com?fieldManager=kubectl-oxide&force=true",
+            Some(crd),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["spec"]["versions"][0]["storage"], true);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].starts_with("PATCH /apis/apiextensions.k8s.io/v1/customresourcedefinitions/"),
+        "{seen:?}"
+    );
+    assert!(seen[0].contains("fieldManager=kubectl-oxide"), "{seen:?}");
+}

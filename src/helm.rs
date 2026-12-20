@@ -1010,9 +1010,11 @@ pub fn dependency_disabled(chart: &Chart, subchart_name: &str, values: &Value) -
     false
 }
 
-/// helm-oxide CLI entry point.
+/// helm-oxide CLI entry point. Dispatch/flag parsing still
+/// live under `crate::kubectl` (shared `GlobalOpts`); see
+/// `crate::cli_shared` for the remaining coupling (#85).
 pub async fn run(args: Vec<String>) -> i32 {
-    crate::kubectl::run_helm(args).await
+    crate::kubectl::run(crate::cli_shared::prefixed_args("helm", args)).await
 }
 
 #[cfg(test)]
@@ -1915,6 +1917,23 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
             "no"
         );
         assert_eq!(render(r#"{{ (dict).missing }}"#).unwrap(), "");
+        // and/or short-circuit (Go text/template): cert-manager
+        // v1.22 guards a nil $tlsConfig behind `or (not ...)`.
+        assert_eq!(
+            render(
+                r#"{{- $c := dict }}{{- $t := default $c.tlsConfig "" }}{{ if or (not $c.tlsConfig) (and (not $t.dynamic) (not $t.filesystem)) }}dyn{{ else }}fs{{ end }}"#
+            )
+            .unwrap(),
+            "dyn"
+        );
+        assert_eq!(
+            render(r#"{{ and false .Values.missing.deep }} {{ or true .Values.missing.deep }}"#)
+                .unwrap(),
+            "false true"
+        );
+        // Non-short-circuited arms still error on nil chains.
+        assert!(render(r#"{{ and true .Values.missing.deep }}"#).is_err());
+        assert!(render(r#"{{ or false .Values.missing.deep }}"#).is_err());
         // Field on a scalar errors; existing deep paths still work.
         assert!(render(r#"{{ .Values.d.a.deep }}"#).is_err());
         assert_eq!(render(r#"{{ .Values.d.a }}"#).unwrap(), "1");

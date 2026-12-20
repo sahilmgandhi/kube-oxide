@@ -20,14 +20,21 @@ Installed plugins are executables — only install ones you trust.
 
 ## Benchmarks
 
-(master 2648198, Apple M4 Max, macOS arm64, hyperfine 2.0, ~280-plugin index)
-Measured on the pre-multicall per-tool builds; the single
-`kube-oxide` binary has not been re-measured yet, so treat
-these as indicative, not current.
+Re-measured 2026-12-20 on the single multicall `kube-oxide`
+release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
+uncommitted tree on 9626bdd), median of 9-25 runs against a
+localhost mock apiserver / synthetic fixtures. VM absolutes are
+not comparable to the old Apple M4 Max numbers; upstream
+binaries were run on the same VM (kubectl v1.32.2, helm
+v3.17.3, k9s v0.60.0), so ratios are the signal.
+Synthetic 280-plugin index on disk.
 
-| Command | Mean | RSS |
+| Command | Mean (median) | RSS |
 |---|---|---|
-| version | 4.3 ms | 7.0 MiB |
-| list | 4.1 ms | 7.6 MiB |
-| search | 32.3 ms | 15.4 MiB |
-| info ctx | single-file read (#42) | — |
+| version | 2.5 ms | 8.9 MiB |
+| list | 2.6 ms | 7.2 MiB |
+| search (280 plugins) | 24.2 ms | 8.4 MiB |
+| info ctx (280-plugin index) | 3.0 ms | 7.8 MiB |
+
+`info` reads the single plugin manifest file; `search` parses
+every manifest in the index, which is why it is ~8x slower.

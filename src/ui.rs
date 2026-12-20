@@ -284,12 +284,19 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    // The logo only appears when the menu keeps room for
+    // `<ctrl-c> quit` (at 120 cols it used to truncate it).
+    let logo_width = if !app.logoless && area.width >= 140 {
+        33
+    } else {
+        0
+    };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Length(38),
             Constraint::Min(42),
-            Constraint::Length(33),
+            Constraint::Length(logo_width),
         ])
         .split(area);
 
@@ -353,10 +360,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(info), cols[0]);
 
     let menu = vec![
-        Line::from("<:> command   </> filter   <?> help   <ctrl-c> quit"),
-        Line::from("<d> describe  <y> yaml     <e> edit   <l> logs"),
-        Line::from("<s> scale     <0> all ns   <r> refresh"),
-        Line::from("<ctrl-d> delete            <esc> back"),
+        Line::from("<:> command  </> filter  <?> help  <ctrl-c> quit"),
+        Line::from("<d> describe <y> yaml    <e> edit  <l> logs"),
+        Line::from("<s> scale    <0> all ns  <r> refresh"),
+        Line::from("<ctrl-d> delete          <esc> back"),
     ];
     if area.width >= 95 {
         frame.render_widget(
@@ -365,7 +372,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    if !app.logoless && area.width >= 115 {
+    if logo_width > 0 {
         let logo = [
             "",
             "█▄▀ █▀█ █▀▀ ─ █▀█ ▀▄▀ █ █▀▄ █▀▀",
@@ -702,7 +709,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         } => {
             if title == "Help" && !*searching {
                 Line::from(Span::styled(
-                    "<esc/q> back <j/k> scroll </> search",
+                    "<esc/q> back <j/k> scroll </> search <n/N> next/prev",
                     Style::default().fg(dim()),
                 ))
             } else if *searching {
@@ -748,7 +755,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         _ => {
             if let Some(err) = &app.error {
                 Line::from(Span::styled(
-                    clean_text(&format!("💣 {err}")),
+                    clean_text(&format!("💣 {}", crate::util::format_api_error(err))),
                     Style::default().fg(Color::Red),
                 ))
             } else if app.loading {
@@ -1059,5 +1066,22 @@ mod tests {
             .join("");
         assert!(text.contains("web-abc"), "table should show pod name");
         assert!(text.contains("Pods(1)"), "title should show count: {text}");
+        // Header at 120 cols: ctrl-c quit fully visible.
+        assert!(text.contains("<ctrl-c> quit"), "header truncated: {text}");
+        // ? help footer: help shortcuts, not YAML shortcuts.
+        app.goto_special(crate::resource::SpecialView::Help);
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(text.contains("<n/N> next/prev"), "help footer: {text}");
+        assert!(!text.contains("managedFields"), "help footer: {text}");
+        assert!(!text.contains("<x> decode"), "help footer: {text}");
     }
 }

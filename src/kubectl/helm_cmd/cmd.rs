@@ -84,6 +84,14 @@ pub(crate) fn validate_helm_positionals(
     Ok(())
 }
 
+pub(crate) fn generated_release_name() -> String {
+    let suffix: String = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format!("{}", d.as_secs() % 100000))
+        .unwrap_or_default();
+    format!("release-{suffix}")
+}
+
 pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
     crate::helm::set_capabilities(
         opts.typed.helm().kube_version().map(|s| s.to_string()),
@@ -398,6 +406,8 @@ pub(crate) async fn helm_cmd_template(
     }
     let release_name = if args.len() > 1 {
         args[0].clone()
+    } else if opts.typed.helm().generate_name() {
+        generated_release_name()
     } else {
         "release-name".into()
     };
@@ -458,8 +468,8 @@ pub(crate) async fn helm_cmd_template(
             if path.ends_with("NOTES.txt") {
                 continue;
             }
-            for doc in rendered.split("\n---") {
-                let doc = doc.trim().trim_start_matches("---").trim();
+            for doc in split_manifest_docs(rendered) {
+                let doc = doc.trim();
                 if doc.is_empty() {
                     continue;
                 }
@@ -501,6 +511,10 @@ pub(crate) async fn helm_cmd_template(
                 .iter()
                 .any(|want| path == *want || path == format!("templates/{want}"))
         {
+            continue;
+        }
+        let rendered = normalize_manifest_separators(&rendered);
+        if rendered.trim().is_empty() {
             continue;
         }
         if let Some(dir) = &output_dir {
@@ -691,11 +705,7 @@ pub(crate) async fn helm_cmd_install(
 ) -> Result<()> {
     let namespace = namespace.to_string();
     let (release_name, chart_path) = if opts.typed.helm().generate_name() && args.len() == 1 {
-        let suffix: String = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| format!("{}", d.as_secs() % 100000))
-            .unwrap_or_default();
-        (format!("release-{suffix}"), args[0].clone())
+        (generated_release_name(), args[0].clone())
     } else if args.len() >= 2 {
         (args[0].clone(), args[1].clone())
     } else {
@@ -962,6 +972,9 @@ pub(crate) async fn helm_cmd_install(
             ),
             first_deployed: Some(crate::util::now_rfc3339()),
             last_deployed: Some(crate::util::now_rfc3339()),
+            // Upstream location; top-level `notes` below is
+            // kept for older oxide readers.
+            notes: Some(notes.clone()),
             ..Default::default()
         }),
         chart: Some(crate::types::HelmReleaseChart {
@@ -973,6 +986,17 @@ pub(crate) async fn helm_cmd_install(
                 ..Default::default()
             }),
             values: Some(chart.values.clone()),
+            templates: Some(
+                chart
+                    .templates
+                    .iter()
+                    .map(|(path, content)| crate::types::HelmChartFile {
+                        name: Some(path.clone()),
+                        data: Some(crate::helm::b64_encode(content.as_bytes())),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
             ..Default::default()
         }),
         config: Some(helm_user_values(opts).unwrap_or(json!({}))),
@@ -987,7 +1011,7 @@ pub(crate) async fn helm_cmd_install(
     println!("NAMESPACE: {namespace}");
     println!("STATUS: deployed");
     println!("REVISION: {revision}");
-    let notes = release.notes.as_deref().unwrap_or("");
+    let notes = release.notes();
     if !notes.trim().is_empty() {
         println!("NOTES:\n{notes}");
     }

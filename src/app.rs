@@ -756,6 +756,21 @@ mod tests {
     }
 
     #[test]
+    fn quit_keybinding_uppercase_letter_matches_shift() {
+        // `quit: Q` in keybindings.yaml: the event is Shift-Q.
+        for binding in ["Q", "Shift-Q"] {
+            let mut app = app_with_pods();
+            app.keybindings = vec![(binding.to_string(), "Ctrl-C".to_string())];
+            let action = app.on_key(key_mod(KeyCode::Char('Q'), KeyModifiers::SHIFT));
+            assert_eq!(action, Action::Quit, "binding {binding}");
+        }
+        // The binding itself does not match plain q (which
+        // quits only via the default table binding).
+        assert!(!key_binding_matches("Q", "q"));
+        assert!(key_binding_matches("Q", "Shift-Q"));
+    }
+
+    #[test]
     fn readonly_blocks_delete() {
         let mut app = app_with_pods();
         app.readonly = true;

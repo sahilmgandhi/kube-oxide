@@ -77,6 +77,27 @@ FIPS mode. `scripts/pre-release.sh` compile-checks this variant.
 Building the FIPS variant requires Go, CMake, and a C compiler
 (aws-lc-fips-sys builds AWS-LC from source); verified with
 `cargo check --no-default-features --features fips` on Linux.
+`Dockerfile.fips` packages the same build.
+
+Module/version pinning: `Cargo.lock` currently pins
+`aws-lc-rs` 1.20.0 and `aws-lc-fips-sys` 0.14.6. The CMVP
+certificate number and the exact validated module version /
+operational environment for the AWS-LC FIPS module bundled by
+that `aws-lc-fips-sys` release must be verified against the
+CMVP validated-modules list and the aws-lc-rs FIPS
+documentation for the pinned version before regulated use; do
+not assume a certificate number from this file. Re-verify on
+every `Cargo.lock` bump of either crate, and record the
+verified certificate/module version in your compliance
+evidence. Pre-release should run, at minimum:
+
+    cargo check --locked --no-default-features --features fips
+    cargo tree --locked --no-default-features --features fips \
+        | grep -E 'aws-lc|ring'
+    docker build -f Dockerfile.fips -t kube-oxide:fips .
+
+(These belong in `scripts/pre-release.sh`; until they are wired
+in there, run them by hand for a FIPS release.)
 
 ### What the `fips` feature does not cover
 
@@ -87,23 +108,36 @@ in a FIPS build, these paths bypass `rustls` and are **not**
 covered by the AWS-LC FIPS
 module; evaluate them separately for regulated use:
 
-- **Plain-HTTP downloads**: Helm chart-repo index fetches accept
-  plain `http://` repo URLs, and OCI pulls accept
-  `--plain-http` (and default to HTTP for localhost
-  registries); chart and plugin downloads themselves require
-  HTTPS. All other download TLS (repo indexes, charts, OCI
-  registries, Krew plugins) is in-process `rustls` on the same
+- **Plain-HTTP downloads are rejected in a FIPS build**:
+  plain `http://` Helm repo URLs, OCI `--plain-http`, and
+  localhost-registry HTTP all fail closed at the HTTP client
+  unless the operator explicitly sets
+  `KUBE_OXIDE_FIPS_ALLOW_HTTP=1` (an audited exception for a
+  local registry/repo, never a default). In default builds the
+  previous behavior stands: explicit `http://` repo URLs and
+  `--plain-http` are honored, chart/plugin downloads require
+  HTTPS. All download TLS is in-process `rustls` on the same
   provider as the Kubernetes client.
 - **System `git`** clones/pulls Krew plugin indexes (default
   and custom), so index-fetch TLS is `git`'s, not `rustls`'.
 - **Kubeconfig exec credential plugins** are external programs;
   any network or crypto they do (e.g. cloud auth) is theirs.
-- **Checksum/hash verification uses pure-Rust `sha2`**
-  (SHA-256/SHA-512), which is not a FIPS validated module:
-  Helm chart digests, OCI blob digests, Krew plugin sha256,
-  Helm template `sha256sum`-style functions, and kustomize
-  generated-name hash suffixes. The algorithms are approved;
-  the implementation is not validated.
+- **SHA-256/SHA-512 route through aws-lc-rs in a FIPS build**
+  (`util::sha256_digest`/`sha512_digest`): Helm chart digests,
+  OCI blob digests, Krew plugin sha256, template
+  `sha256sum`/`sha512sum`, and kustomize generated-name hash
+  suffixes all use the validated module there. Default builds
+  use pure-Rust `sha2` (approved algorithms, unvalidated
+  implementation).
+- **Non-approved Sprig functions fail closed in a FIPS build**:
+  `md5sum`, `sha1sum`, `bcrypt`, `htpasswd` (bcrypt/`{SHA}`/
+  apr1-MD5), and `derivePassword` (scrypt) return a clear
+  error instead of running non-validated crypto; a chart using
+  them needs a non-FIPS build. `encryptAES`/`decryptAES` are
+  not implemented in any build. Note `bcrypt` in particular:
+  there is no FIPS-approved password-hashing equivalent that
+  preserves Sprig output, so this is a deliberate parity break
+  in FIPS builds only.
 - **`aws-lc-sys` (non-FIPS) still appears in `Cargo.lock` and
   the dependency graph** of a FIPS build, because upstream
   `rustls`'s `aws-lc-rs` feature enables it alongside
@@ -120,15 +154,65 @@ build from source and validate against your compliance
 requirements (module version, operational environment) before
 use in regulated environments.
 
-## Signed macOS releases
+## Release signing, notarization, and verification
+
+### macOS signing + notarization
 
 `scripts/release.sh` codesigns the macOS binary when
 `APPLE_SIGNING_IDENTITY` is set (Developer ID Application
 certificate), with hardened runtime and timestamp; this path is
-wired but untested without a cert. Set
-`NOTARY_PROFILE` (a `notarytool` keychain profile) or
-`APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`
-(app-specific password) to also notarize. Bare binaries
-cannot be stapled, so Gatekeeper verifies notarization
-online on first run. Without these variables, macOS
-tarballs are unsigned.
+wired but untested without a cert (blocked on an Apple
+Developer ID certificate + notarization credentials; nothing
+in the repo can substitute for those). Set `NOTARY_PROFILE`
+(a `notarytool` keychain profile) or `APPLE_ID` +
+`APPLE_TEAM_ID` + `APPLE_APP_PASSWORD` (app-specific password)
+to also notarize. Bare binaries cannot be stapled, so
+Gatekeeper verifies notarization online on first run. Without
+these variables, macOS tarballs are unsigned.
+
+Fail-closed requirement for `scripts/release.sh` (specified
+here; the script change itself is tracked separately): a
+release that includes macOS artifacts must refuse to publish
+unsigned/unnotarized macOS binaries unless the releaser passes
+an explicit `--allow-unsigned` flag, and that flag must print
+a loud warning naming the unsigned artifacts. Signing or
+notarization failure (codesign error, `notarytool` status
+other than Accepted) must abort the release, never fall back
+to unsigned artifacts silently.
+
+### Checksums, cosign, and attestation verification
+
+Every release publishes `SHA256SUMS` (covering the tarballs
+and the SBOM). Verify a download before running it:
+
+    sha256sum --check --ignore-missing SHA256SUMS
+    # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
+
+When a release also publishes a cosign signature/bundle for
+`SHA256SUMS` (keyless, Sigstore), verify it before trusting
+the checksums; the identity/issuer must match this repo's
+release workflow, e.g.:
+
+    cosign verify-blob \
+      --bundle SHA256SUMS.cosign.bundle \
+      --certificate-identity-regexp \
+        'https://github.com/sahilmgandhi/kube-oxide/.*' \
+      --certificate-oidc-issuer \
+        https://token.actions.githubusercontent.com \
+      SHA256SUMS
+
+If build-provenance attestations are published for the
+artifacts, verify with the GitHub CLI:
+
+    gh attestation verify <artifact> \
+      --repo sahilmgandhi/kube-oxide
+
+`scripts/release.sh` produces these when the tools are present:
+`cosign sign-blob` over `SHA256SUMS` (bundle uploaded with the
+release) and, on `--publish`, `gh attestation create` for the
+tarballs/SHA256SUMS/SBOM. Missing tooling warns by default;
+`REQUIRE_ATTESTATION=1` makes incomplete provenance fail the
+release. Until cosign/attestation artifacts are actually
+attached to a release, `SHA256SUMS` over the GitHub release
+channel is the only integrity check; do not treat the commands
+above as evidence a given release is signed.

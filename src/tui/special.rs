@@ -646,3 +646,39 @@ pub(crate) async fn load_special_scans(app: &mut App, runtime: &mut Runtime, ns:
     ));
     app.status = "enter scans image with trivy/grype if installed".into();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn collect_refs_finds_workload_references() {
+        let obj = json!({"spec": {"template": {"spec": {
+            "serviceAccountName": "web-sa",
+            "containers": [{"envFrom": [{"configMap": {"name": "cfg"}}, {"secret": {"name": "sec"}}],
+                            "volumeMounts": []}],
+            "volumes": [{"persistentVolumeClaim": {"claimName": "data"}}]
+        }}}});
+        let mut rows = Vec::new();
+        collect_refs(&obj, &mut rows);
+        let flat: Vec<String> = rows.iter().map(|r| r.join("/")).collect();
+        assert!(flat.iter().any(|r| r.contains("ConfigMap/cfg")), "{flat:?}");
+        assert!(flat.iter().any(|r| r.contains("Secret/sec")), "{flat:?}");
+        assert!(
+            flat.iter().any(|r| r.contains("ServiceAccount/web-sa")),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|r| r.contains("PersistentVolumeClaim/data")),
+            "{flat:?}"
+        );
+    }
+
+    #[test]
+    fn decode_helm_release_rejects_garbage() {
+        assert!(decode_helm_release("not-base64!!").is_none());
+        assert!(decode_helm_release("aGVsbG8=").is_none()); // "hello", not gzip
+    }
+}

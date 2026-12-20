@@ -1277,17 +1277,15 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                     bail!("Error: git clone of plugin source failed ({status})");
                 }
                 install_plugin_from_dir(&clone_dir, &plugins_dir, true, true)?
-            } else if source.starts_with("https://")
-                || (source.starts_with("http://") && !helm_block_private_dns())
-            {
+            } else if source.starts_with("https://") || helm_http_url_allowed(&source) {
                 let response = crate::http_client::get_follow(
                     &source,
                     &[],
                     &crate::http_client::Options {
                         max_bytes: 100 * 1024 * 1024,
                         timeout: std::time::Duration::from_secs(120),
-                        allow_http: source.starts_with("http://"),
-                        block_private_dns: helm_block_private_dns(),
+                        allow_http: helm_http_url_allowed(&source),
+                        block_private_dns: helm_block_private_dns_for(&source),
                     },
                 )
                 .await
@@ -1306,7 +1304,7 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
                 install_plugin_from_archive(&response.body, &plugins_dir, true)?
             } else if source.starts_with("http://") {
                 bail!(
-                    "Error: plugin URL must be https (set {}=1 for a private http source)",
+                    "Error: plugin URL must be https (plain http is allowed only for loopback, or set {}=1 for a private http source)",
                     HELM_ALLOW_PRIVATE_REPOS_ENV
                 );
             } else {

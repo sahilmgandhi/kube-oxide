@@ -477,3 +477,28 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use serde_json::json;
+
+    #[test]
+    fn selection_clamps_and_scope_label() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("prod".into()));
+        assert_eq!(app.scope.label(), "prod");
+        assert_eq!(app.scope.as_option(), Some("prod"));
+        app.set_rows(vec![
+            json!({"metadata": {"name": "a", "namespace": "prod"}}),
+            json!({"metadata": {"name": "b", "namespace": "prod"}}),
+        ]);
+        app.selected = 99;
+        app.clamp_selection();
+        assert!(app.selected < 2, "selected={}", app.selected);
+    }
+}

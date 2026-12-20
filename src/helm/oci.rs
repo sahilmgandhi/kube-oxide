@@ -1121,11 +1121,7 @@ fn oci_verify_digest(body: &[u8], digest: &str) -> Result<()> {
         .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(|| anyhow::anyhow!("Error: unsupported OCI digest {digest}"))?
         .to_ascii_lowercase();
-    use sha2::Digest;
-    let actual: String = sha2::Sha256::digest(body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let actual = crate::util::sha256_hex(body);
     if actual != expected {
         bail!("Error: OCI digest verification failed for {digest}");
     }

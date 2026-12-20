@@ -113,6 +113,18 @@ pub fn key_name(key: KeyEvent) -> String {
     }
 }
 
+/// Does a configured binding name match a pressed key name?
+/// A bare uppercase letter (`quit: Q`) means Shift-Q, which
+/// is how `key_name` reports the event.
+pub fn key_binding_matches(binding: &str, pressed: &str) -> bool {
+    let mut chars = binding.chars();
+    if matches!((chars.next(), chars.next()), (Some(c), None) if c.is_ascii_uppercase()) {
+        // `Q` is Shift-Q only, never plain q.
+        return pressed.eq_ignore_ascii_case(&format!("Shift-{binding}"));
+    }
+    binding.eq_ignore_ascii_case(pressed)
+}
+
 /// `name` + `suffix` truncated to the 63-char DNS label limit
 /// for generated Job names (cronjob trigger / job rerun).
 pub fn suffixed_name(name: &str, suffix: &str) -> String {
@@ -355,4 +367,21 @@ pub fn parse_key_name(name: &str) -> Option<KeyEvent> {
         kind: KeyEventKind::Press,
         state: KeyEventState::NONE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn jsonpath_and_natural_sort() {
+        let obj = json!({"spec": {"containers": [{"name": "web"}]}, "metadata": {"labels": {"app": "x"}}});
+        assert_eq!(jsonpath_cell(&obj, ".spec.containers[0].name"), "web");
+        assert_eq!(jsonpath_cell(&obj, ".metadata.labels['app']"), "x");
+        assert_eq!(jsonpath_cell(&obj, ".missing.deep"), "");
+        assert_eq!(natural_cmp("2", "10"), std::cmp::Ordering::Less); // quantity-aware
+        assert_eq!(natural_cmp("500m", "1"), std::cmp::Ordering::Less);
+        assert_eq!(suffixed_name("web", "-abc"), "web-abc");
+    }
 }

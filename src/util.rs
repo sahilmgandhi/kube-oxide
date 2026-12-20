@@ -166,14 +166,90 @@ pub fn now_rfc3339() -> String {
     rfc3339_utc(crate::resource::now_unix())
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    use sha2::Digest;
+/// SHA-256 digest. FIPS builds route through aws-lc-rs (the
+/// validated module) instead of pure-Rust `sha2` (#100); every
+/// digest check (Helm/OCI/Krew/kustomize/template sha256sum)
+/// goes through here so the routing cannot be bypassed.
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    #[cfg(feature = "fips")]
+    {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 output is 32 bytes")
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        use sha2::Digest;
+        sha2::Sha256::digest(data).into()
+    }
+}
+
+/// SHA-512 digest, same FIPS routing as [`sha256_digest`].
+pub fn sha512_digest(data: &[u8]) -> [u8; 64] {
+    #[cfg(feature = "fips")]
+    {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA512, data)
+            .as_ref()
+            .try_into()
+            .expect("SHA-512 output is 64 bytes")
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        use sha2::Digest;
+        sha2::Sha512::digest(data).into()
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    let mut out = String::with_capacity(64);
-    for b in sha2::Sha256::digest(data) {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&sha256_digest(data))
+}
+
+pub fn sha512_hex(data: &[u8]) -> String {
+    hex_lower(&sha512_digest(data))
+}
+
+/// FIPS gate (#100): algorithms with no FIPS-approved form
+/// (md5, sha1, bcrypt, scrypt/derivePassword, encryptAES) fail
+/// closed in a `fips` build instead of silently running
+/// non-validated crypto. No-op in default builds.
+pub fn fips_gate(what: &str) -> anyhow::Result<()> {
+    #[cfg(feature = "fips")]
+    {
+        anyhow::bail!(
+            "error: {what} is not available in this FIPS build \
+             (no FIPS-approved algorithm); use a non-FIPS build for this chart"
+        )
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        let _ = what;
+        Ok(())
+    }
+}
+
+/// Plain HTTP under FIPS (#100): rejected unless the operator
+/// explicitly opts in with KUBE_OXIDE_FIPS_ALLOW_HTTP=1 (local
+/// registries/repos in a regulated environment are then an
+/// audited exception, not a default).
+pub fn fips_http_allowed() -> bool {
+    #[cfg(feature = "fips")]
+    {
+        std::env::var("KUBE_OXIDE_FIPS_ALLOW_HTTP").is_ok_and(|v| v == "1")
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        true
+    }
 }
 
 /// Kubeconfig file list: explicit flag, else $KUBECONFIG, else
@@ -315,6 +391,39 @@ pub fn strip_url_userinfo(url: &str) -> String {
         return format!("{scheme}://<host>");
     }
     format!("{scheme}://{host}{path}")
+}
+
+/// kube-rs errors Debug-print the Status struct; kubectl prints
+/// `Error from server (NotFound): <message>`.
+pub fn format_api_error(text: &str) -> String {
+    if !text.contains("ApiError") && !text.contains("Status {") {
+        return text.to_string();
+    }
+    let extract = |key: &str| -> Option<String> {
+        let start = text.find(&format!("{key}: \""))? + key.len() + 3;
+        let rest = &text[start..];
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        None
+    };
+    match (extract("reason"), extract("message")) {
+        (Some(reason), Some(message)) => {
+            format!("Error from server ({reason}): {message}")
+        }
+        (_, Some(message)) => format!("Error from server: {message}"),
+        _ => text.to_string(),
+    }
 }
 
 #[cfg(test)]

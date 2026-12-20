@@ -27,7 +27,8 @@ clap_complete = "4"
 crossterm = "0.29"
 flate2 = "1"
 tar = "0.4"
-sha2 = "0.10"
+# Default-build SHA-256/512; fips builds use aws-lc-rs instead.
+sha2 = { version = "0.10", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 futures = "0.3"
 http = "1"
@@ -52,15 +53,18 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-p
 time = { version = "0.3", default-features = false, features = ["std"] }
 # Sprig bcrypt/htpasswd password hashing (helm/crypto.rs).
 bcrypt = "0.17"
+# Direct aws-lc-rs for FIPS-routed SHA-256/512 (#100); only in
+# fips builds, same crate rustls already pulls in there.
+aws-lc-rs = { version = "1", optional = true, features = ["fips"] }
 
 [features]
 default = ["ring"]
-ring = ["kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+ring = ["dep:sha2", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:
 #   cargo build --no-default-features --features fips
-fips = ["kube/aws-lc-rs", "rustls/aws-lc-rs", "rustls/fips", "tokio-rustls/aws_lc_rs", "tokio-rustls/fips", "rcgen/aws_lc_rs", "rcgen/fips"]
+fips = ["dep:aws-lc-rs", "kube/aws-lc-rs", "rustls/aws-lc-rs", "rustls/fips", "tokio-rustls/aws_lc_rs", "tokio-rustls/fips", "rcgen/aws_lc_rs", "rcgen/fips"]
 
 [profile.release]
 lto = true

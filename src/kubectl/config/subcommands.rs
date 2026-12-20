@@ -63,7 +63,12 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
     }
 }
 
-/// Only `--raw` disables redaction; `--flatten`/`--minify` do not.
+/// Only `--raw` disables redaction; `--flatten`/`--minify` do
+/// not. Deliberate deviation from kubectl, which treats
+/// `--flatten` as implying `--raw` (#51): flattening inlines
+/// cert/key file contents, and printing them (plus tokens)
+/// to anyone capturing `config view --flatten` output is a
+/// credential leak. `--flatten --raw` is fully unredacted.
 pub(crate) fn config_view_redacts(opts: &GlobalOpts) -> bool {
     !opts.has("--raw")
 }
@@ -177,10 +182,9 @@ pub(crate) fn config_cmd_view(
         }
         flatten(&mut view, &dirs);
     }
-    // --flatten alone is not --raw: kubectl still redacts secrets
-    // (flattened cert/key data becomes DATA+OMITTED/REDACTED).
-    // Treating flatten as raw printed tokens and private keys to
-    // anyone capturing `config view --flatten` output.
+    // --flatten alone is not --raw (see config_view_redacts):
+    // flattened cert/key data becomes DATA+OMITTED/REDACTED
+    // unless --raw is also passed.
     if config_view_redacts(opts) {
         redact_kubeconfig(&mut view);
     }
@@ -521,6 +525,24 @@ mod redact_tests {
         assert!(config_view_redacts(&opts(&["view", "--flatten"])));
         assert!(config_view_redacts(&opts(&["view", "--minify"])));
         assert!(!config_view_redacts(&opts(&["view", "--flatten", "--raw"])));
+        // --flatten --raw output is valid YAML with correctly
+        // indented token/data lines that round-trip (#51).
+        let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QifQ.eyJpc3MiOiJrdWJlcm5ldGVzL3NlcnZpY2VhY2NvdW50In0.signature-part_123";
+        let view = json!({
+            "apiVersion": "v1", "kind": "Config",
+            "users": [{"name": "u", "user": {"token": token}}],
+            "clusters": [{"name": "c", "cluster": {
+                "server": "https://host:6443",
+                "certificate-authority-data": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"
+            }}]
+        });
+        let text = crate::yaml::to_string(&view).unwrap();
+        assert!(
+            text.lines().any(|l| l == format!("    token: {token}")),
+            "{text}"
+        );
+        let back: Value = crate::yaml::from_str(&text).unwrap();
+        assert_eq!(back["users"][0]["user"]["token"], token);
         // Query-string credentials and generic credential fields.
         let mut view = json!({
             "clusters": [{"name": "c", "cluster": {

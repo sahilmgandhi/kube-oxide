@@ -3,25 +3,32 @@
 
 use super::*;
 
+/// OSC 52 sequence for `text`, wrapped for the multiplexer:
+/// inside tmux/screen, DCS passthrough so the sequence reaches
+/// the outer terminal even when the multiplexer isn't configured
+/// to forward OSC 52 (set-clipboard). cmux/Rex speak OSC 52
+/// natively and need no wrapping.
+pub(crate) fn osc52_sequence(text: &str, in_tmux: bool, term: Option<&str>) -> String {
+    let encoded = crate::util::base64_encode(text.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else if term.map(|t| t.starts_with("screen")).unwrap_or(false) {
+        format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    }
+}
+
 /// OSC 52 clipboard copy (works over SSH, no external tools).
 pub(crate) fn copy_osc52(text: &str) {
     use std::io::Write;
-    let encoded = crate::util::base64_encode(text.as_bytes());
+    let seq = osc52_sequence(
+        text,
+        std::env::var_os("TMUX").is_some(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     let mut out = std::io::stdout();
-    // Inside tmux/screen, wrap in DCS passthrough so the sequence
-    // reaches the outer terminal even when the multiplexer isn't
-    // configured to forward OSC 52 (set-clipboard). cmux/Rex speak
-    // OSC 52 natively and need no wrapping.
-    if std::env::var_os("TMUX").is_some() {
-        let _ = write!(out, "\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\");
-    } else if std::env::var("TERM")
-        .map(|term| term.starts_with("screen"))
-        .unwrap_or(false)
-    {
-        let _ = write!(out, "\x1bP\x1b]52;c;{encoded}\x07\x1b\\");
-    } else {
-        let _ = write!(out, "\x1b]52;c;{encoded}\x07");
-    }
+    let _ = write!(out, "{seq}");
     let _ = out.flush();
 }
 
@@ -186,5 +193,39 @@ pub(crate) async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
         && let Mode::Text { lines, .. } = &mut app.mode
     {
         lines.extend(crate::describe::event_lines(&events));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc52_passthrough_wrapping() {
+        // "hi" base64 = aGk=
+        assert_eq!(
+            osc52_sequence("hi", false, Some("xterm-256color")),
+            "\x1b]52;c;aGk=\x07"
+        );
+        assert_eq!(
+            osc52_sequence("hi", true, Some("tmux-256color")),
+            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+        );
+        assert_eq!(
+            osc52_sequence("hi", false, Some("screen-256color")),
+            "\x1bP\x1b]52;c;aGk=\x07\x1b\\"
+        );
+        // tmux wins over screen TERM; missing TERM is plain.
+        assert!(osc52_sequence("hi", true, Some("screen")).starts_with("\x1bPtmux;"));
+        assert_eq!(osc52_sequence("hi", false, None), "\x1b]52;c;aGk=\x07");
+    }
+
+    #[test]
+    fn restart_patch_shape() {
+        let p = restart_patch();
+        assert!(
+            p.pointer("/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt")
+                .is_some()
+        );
     }
 }

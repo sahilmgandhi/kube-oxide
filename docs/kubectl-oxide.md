@@ -13,25 +13,27 @@ It is differential-tested against real kubectl on a real apiserver.
 
 ### kubectl benchmarks
 
-Master (2648198), Apple M4 Max, macOS arm64,
-hyperfine 2.0, against kubectl v1.32.2:
-Measured on the pre-multicall per-tool builds; the single
-`kube-oxide` binary has not been re-measured yet, so treat
-these as indicative, not current.
+Re-measured 2026-12-20 on the single multicall `kube-oxide`
+release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
+uncommitted tree on 9626bdd), median of 9-25 runs against a
+localhost mock apiserver / synthetic fixtures. VM absolutes are
+not comparable to the old Apple M4 Max numbers; upstream
+binaries were run on the same VM (kubectl v1.32.2, helm
+v3.17.3, k9s v0.60.0), so ratios are the signal.
 
-| Metric | kubectl | kubectl-oxide |
+| Metric | kubectl v1.32.2 | kubectl-oxide |
 |---|---|---|
-| Startup | 29.5 ms | **8.8 ms (3.4x faster)** |
-| `get po -A` 100 pods | 23.1 ms | **5.6 ms** |
-| `get po -A` 1k pods | 23.3 ms | **19.3 ms** |
-| `get po -A` 10k pods (localhost, as=Table + gzip) | 403.1 ms / 97.7 MiB | **45.8 ms / 43.0 MiB (8.8x faster, 2.3x less RAM)** |
-| `get po -A` EKS (61 pods) | 680.2 ms | **666.5 ms** |
-| `get -o json` 10k pods | 493.5 ms | **150.7 ms** |
-| `kustomize` 50 resources | 45.4 ms | **9.0 ms** |
+| Startup (`version --client`) | 57.8 ms / 42.4 MiB | **2.4 ms / 8.8 MiB** |
+| `get po -A` 100 pods (mock) | 68.6 ms | **7.2 ms** |
+| `get po -A` 1k pods (mock) | 103.1 ms | **16.7 ms** |
+| `get po -A` 10k pods (mock) | 577.2 ms / 80.4 MiB | **127.9 ms / 19.1 MiB** |
+| `get po -A -o json` 10k pods (mock) | 1943.5 ms / 180.3 MiB | **738.4 ms / 235.9 MiB** (faster, more RAM) |
+| `kustomize` 50 resources | 67.7 ms | **4.2 ms** |
 
 Most of the gap is startup: kubectl loads its full command tree,
 OpenAPI machinery, and plugin discovery before doing anything.
-The `get` number includes the apiserver round trip for both.
+The `get` numbers include the mock apiserver round trip for
+both; a real cluster adds network latency to both sides.
 
 Extra tools as subcommands: `stern` (multi-pod log tail),
 `tree` (ownership hierarchy), `capacity` (requests/limits per

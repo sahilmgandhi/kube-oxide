@@ -16,7 +16,7 @@ use crate::cli::Cli;
 use crate::resource::{Gvr, encode_segment};
 
 /// Consistent User-Agent for audit-log attribution across all tools.
-pub fn user_agent() -> String {
+pub(crate) fn user_agent() -> String {
     format!(
         "kube-oxide/{} ({}/{})",
         env!("CARGO_PKG_VERSION"),
@@ -25,19 +25,34 @@ pub fn user_agent() -> String {
     )
 }
 
+/// Put the User-Agent on the kube config so kube-rs adds it
+/// to every request through its service stack — including
+/// websocket upgrade requests for exec/attach/port-forward,
+/// which are built inside kube-rs and cannot take a manual
+/// per-request header (#37). Manual headers would duplicate
+/// (the layer extends), so this is the only place it is set.
+fn set_user_agent_header(config: &mut Config) {
+    config
+        .headers
+        .retain(|(name, _)| name != http::header::USER_AGENT);
+    if let Ok(value) = http::HeaderValue::from_str(&user_agent()) {
+        config.headers.push((http::header::USER_AGENT, value));
+    }
+}
+
 /// Accept header for server-side table printing (`meta.k8s.io/v1`
 /// Table, #54): the apiserver renders READY/STATUS/AGE/... itself,
 /// so plain `get` downloads a fraction of the full object list.
 /// Trailing `application/json` lets servers without Table support
 /// answer with the plain list instead of 406.
-pub const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,\
+pub(crate) const TABLE_ACCEPT: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,\
     application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
 
 /// Accept header for aggregated discovery (KEP-3352): every group in
 /// one `/apis` response instead of a round trip per group (#54).
 /// Trailing `application/json` lets older servers answer with the
 /// legacy APIGroupList, which we detect and fall back from.
-pub const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,\
+pub(crate) const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,\
      application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,\
      application/json";
 
@@ -50,11 +65,11 @@ const DISCOVERY_CACHE_TTL_SECS: u64 = 600;
 /// buffering it unbounded (the old `lines()` behavior) is an OOM
 /// waiting for a newline that may never come. Exceeding it ends
 /// the watch with an error, and callers relist.
-pub const MAX_WATCH_EVENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_WATCH_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Largest single log line kept for the TUI/agent surfaces
 /// (matches the caps those surfaces already applied after the
 /// fact; now enforced before the line is buffered whole).
-pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 /// Largest single log line kept for CLI `logs`/`stern` output:
 /// generous for structured JSON logs, still bounded.
 pub const MAX_CLI_LOG_LINE_BYTES: usize = 1024 * 1024;
@@ -273,7 +288,7 @@ pub struct ContextInfo {
 }
 
 /// List contexts from the kubeconfig file(s), for the contexts view.
-pub fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
+pub(crate) fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
     let mut out = Vec::new();
     for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
         let Ok(kc) = Kubeconfig::read_from(&path) else {
@@ -732,6 +747,7 @@ impl KubeClient {
         // Display/cache form only: never keep userinfo credentials.
         let cluster_url = normalize_cluster_url(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
+        set_user_agent_header(&mut config);
         let client = Client::try_from(config).context("building kubernetes client")?;
 
         let contexts = list_contexts(cli);
@@ -775,6 +791,7 @@ impl KubeClient {
         }
         let mut config = Config::new(uri);
         config.default_namespace = namespace.to_string();
+        set_user_agent_header(&mut config);
         let client = Client::try_from(config)?;
         Ok(Self {
             client,
@@ -808,7 +825,6 @@ impl KubeClient {
             .method(Method::PATCH)
             .uri(path)
             .header("accept", "application/json")
-            .header("user-agent", user_agent())
             .header("content-type", content_type)
             .body(body)?;
         let value: Value = self.client.request(req).await?;
@@ -831,8 +847,7 @@ impl KubeClient {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("accept", accept)
-            .header("user-agent", user_agent());
+            .header("accept", accept);
         let req = match body {
             Some(body) => {
                 builder = builder.header("content-type", "application/json");
@@ -854,7 +869,6 @@ impl KubeClient {
             .method(Method::GET)
             .uri(path)
             .header("accept", accept)
-            .header("user-agent", user_agent())
             .body(Vec::new())?;
         self.client
             .request_text(req)
@@ -899,13 +913,7 @@ impl KubeClient {
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = advance_continue(
-                &mut seen_cont,
-                doc.pointer("/metadata/continue")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-            )?;
+            cont = advance_continue(&mut seen_cont, ListPage::parse(&doc).cont())?;
             if cont.is_none() {
                 break;
             }
@@ -1013,21 +1021,12 @@ impl KubeClient {
             }
             let doc = self.request_json(Method::GET, &path, None).await?;
             if rv.is_none() {
-                rv = doc
-                    .pointer("/metadata/resourceVersion")
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_string());
+                rv = ListPage::parse(&doc).metadata.resource_version;
             }
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = advance_continue(
-                &mut seen_cont,
-                doc.pointer("/metadata/continue")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-            )?;
+            cont = advance_continue(&mut seen_cont, ListPage::parse(&doc).cont())?;
             if cont.is_none() {
                 break;
             }
@@ -1056,7 +1055,6 @@ impl KubeClient {
             .method(Method::GET)
             .uri(&path)
             .header("accept", "application/json")
-            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let stream = self
             .client
@@ -1091,13 +1089,7 @@ impl KubeClient {
             if let Some(page) = doc.get("items").and_then(Value::as_array) {
                 items.extend(page.iter().cloned());
             }
-            cont = advance_continue(
-                &mut seen_cont,
-                doc.pointer("/metadata/continue")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string()),
-            )?;
+            cont = advance_continue(&mut seen_cont, ListPage::parse(&doc).cont())?;
             if cont.is_none() {
                 break;
             }
@@ -1211,7 +1203,6 @@ impl KubeClient {
             .method(Method::PATCH)
             .uri(gvr.object_path(namespace, name))
             .header("accept", "application/json")
-            .header("user-agent", user_agent())
             .header("content-type", "application/merge-patch+json")
             .body(serde_json::to_vec(&patch)?)?;
         let value: Value = self.client.request(req).await?;
@@ -1305,7 +1296,6 @@ impl KubeClient {
             .method(Method::GET)
             .uri(&path)
             .header("accept", "application/json")
-            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let stream = self
             .client
@@ -1358,7 +1348,6 @@ impl KubeClient {
             .method(Method::GET)
             .uri(&path)
             .header("accept", "application/json")
-            .header("user-agent", user_agent())
             .body(Vec::new())?;
         let stream = self
             .client
@@ -1501,7 +1490,7 @@ impl KubeClient {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string(),
-                        format_cpu(crate::util::parse_cpu_millis(
+                        format_cpu_millis(crate::util::parse_cpu_millis(
                             c.pointer("/usage/cpu")
                                 .and_then(Value::as_str)
                                 .unwrap_or("0"),
@@ -1561,10 +1550,10 @@ impl KubeClient {
                         );
                     }
                 }
-                (format_cpu(cpu_m), format_memory(mem_b))
+                (format_cpu_millis(cpu_m), format_memory(mem_b))
             } else {
                 (
-                    format_cpu(crate::util::parse_cpu_millis(
+                    format_cpu_millis(crate::util::parse_cpu_millis(
                         item.pointer("/usage/cpu")
                             .and_then(Value::as_str)
                             .unwrap_or("0"),
@@ -1963,6 +1952,32 @@ fn table_cell_string(cell: &Value) -> String {
     }
 }
 
+/// Typed list-page metadata (continue token + resourceVersion)
+/// instead of pointer-walking the page Value (#84 hot path:
+/// every paginated list page).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ListPage {
+    metadata: ListPageMeta,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListPageMeta {
+    #[serde(rename = "continue")]
+    cont: Option<String>,
+    resource_version: Option<String>,
+}
+
+impl ListPage {
+    fn parse(doc: &Value) -> Self {
+        serde_json::from_value(doc.clone()).unwrap_or_default()
+    }
+    fn cont(&self) -> Option<String> {
+        self.metadata.cont.clone().filter(|s| !s.is_empty())
+    }
+}
+
 /// Parse one Table (or plain-list/object fallback) response page.
 /// Typed deserialization keeps only columns, cells, and row
 /// metadata — the memory win over full objects is the point (#54).
@@ -2014,7 +2029,7 @@ fn parse_table_page(text: &str) -> Result<(TableResult, Option<String>)> {
 // ---- discovery disk cache ----
 
 /// Fresh cached discovery without connecting / exec auth (#75).
-pub fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
+pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
     if std::env::var("KUBE_OXIDE_DISCOVERY_CACHE")
         .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(false)
@@ -2663,15 +2678,25 @@ mod table_discovery_tests {
     }
 }
 
-pub fn format_cpu(millis: f64) -> String {
-    if millis >= 1000.0 {
-        format!("{:.1}", millis / 1000.0)
+/// CPU quantity as kubectl prints it in describe/allocated
+/// resources: whole cores bare, anything else millicores
+/// (1001m, never the lossy unitless 1.0).
+pub(crate) fn format_cpu(millis: f64) -> String {
+    let rounded = millis.round() as i64;
+    if rounded >= 1000 && rounded % 1000 == 0 {
+        format!("{}", rounded / 1000)
     } else {
-        format!("{}m", millis.round() as i64)
+        format!("{rounded}m")
     }
 }
 
-pub fn format_memory(bytes: f64) -> String {
+/// CPU as `kubectl top` prints it: always millicores, so
+/// aggregation keeps full precision (1001m, not 1000m/1.0).
+pub(crate) fn format_cpu_millis(millis: f64) -> String {
+    format!("{}m", millis.round() as i64)
+}
+
+pub(crate) fn format_memory(bytes: f64) -> String {
     const MI: f64 = 1024.0 * 1024.0;
     const GI: f64 = MI * 1024.0;
     if bytes >= GI {
@@ -2690,12 +2715,41 @@ mod quantity_tests {
     use super::*;
 
     #[test]
+    fn user_agent_header_set_once() {
+        let mut config = Config::new("http://127.0.0.1:6443".parse().unwrap());
+        config.headers.push((
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("old-agent"),
+        ));
+        set_user_agent_header(&mut config);
+        let agents: Vec<&str> = config
+            .headers
+            .iter()
+            .filter(|(name, _)| *name == http::header::USER_AGENT)
+            .filter_map(|(_, value)| value.to_str().ok())
+            .collect();
+        assert_eq!(agents, [user_agent().as_str()]);
+        assert!(agents[0].starts_with("kube-oxide/"));
+    }
+
+    #[test]
     fn cpu_and_memory_quantities() {
         assert_eq!(crate::util::parse_cpu_millis("250m"), 250.0);
         assert_eq!(crate::util::parse_cpu_millis("2"), 2000.0);
         assert_eq!(crate::util::parse_cpu_millis("1500000n"), 1.5);
         assert_eq!(format_cpu(250.0), "250m");
-        assert_eq!(format_cpu(1500.0), "1.5");
+        assert_eq!(format_cpu(1500.0), "1500m");
+        assert_eq!(format_cpu(1001.0), "1001m");
+        assert_eq!(format_cpu(2000.0), "2");
+        // top aggregation: 1001m stays 1001m end to end.
+        assert_eq!(format_cpu_millis(1001.0), "1001m");
+        assert_eq!(format_cpu_millis(1000.0), "1000m");
+        assert_eq!(
+            format_cpu_millis(
+                crate::util::parse_cpu_millis("600m") + crate::util::parse_cpu_millis("401m")
+            ),
+            "1001m"
+        );
         assert_eq!(
             crate::util::parse_memory_bytes("128Mi"),
             128.0 * 1024.0 * 1024.0
@@ -2705,7 +2759,7 @@ mod quantity_tests {
     }
 }
 
-pub fn url_encode(text: &str) -> String {
+pub(crate) fn url_encode(text: &str) -> String {
     text.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -2718,7 +2772,7 @@ pub fn url_encode(text: &str) -> String {
 
 /// Go-style duration ("30s", "2m", "1m30s", "1h", "500ms") or bare
 /// seconds. Negative and malformed values are rejected.
-pub fn parse_duration_secs(text: &str) -> Option<f64> {
+pub(crate) fn parse_duration_secs(text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -2766,7 +2820,7 @@ pub fn parse_duration_secs(text: &str) -> Option<f64> {
 /// `Duration::from_secs_f64`).
 /// Upper bound for any user-supplied duration (#79): finite values
 /// like 1e19 fit in a `Duration` but overflow `Instant::now() + d`.
-pub const MAX_DURATION_SECS: f64 = 1_000_000_000.0; // ~31 years
+pub(crate) const MAX_DURATION_SECS: f64 = 1_000_000_000.0; // ~31 years
 
 fn valid_duration_secs(secs: f64) -> bool {
     secs.is_finite()
@@ -3069,7 +3123,7 @@ mod auth_tests {
 /// forwards the initial size and each actual change, ignores
 /// zero-sized reports (some terminals report 0x0 on startup).
 #[derive(Default)]
-pub struct ResizeTracker {
+pub(crate) struct ResizeTracker {
     last: (u16, u16),
 }
 

@@ -50,10 +50,12 @@ pub(crate) fn helm_latest(
         .cloned()
 }
 
-pub(crate) async fn helm_store_release(
-    client: &crate::client::KubeClient,
+/// The release Secret as upstream Helm writes it: labels
+/// owner/name/status/version plus `modifiedAt` (unix seconds).
+pub(crate) fn helm_release_secret(
     release: &crate::types::HelmRelease,
-) -> Result<()> {
+    modified_at: i64,
+) -> Result<Value> {
     let name = release.name();
     let namespace = release.namespace.as_deref().unwrap_or("default");
     let version = release.version.unwrap_or(1);
@@ -63,22 +65,33 @@ pub(crate) async fn helm_store_release(
         .and_then(|i| i.status.as_deref())
         .unwrap_or("deployed");
     let payload = crate::helm::release_payload(&serde_json::to_value(release)?);
-    let secret = json!({
+    Ok(json!({
         "apiVersion": "v1",
         "kind": "Secret",
         "metadata": {
             "name": format!("sh.helm.release.v1.{name}.v{version}"),
             "namespace": namespace,
             "labels": {
-                "owner": "helm",
+                "modifiedAt": modified_at.to_string(),
                 "name": name,
+                "owner": "helm",
                 "status": status,
                 "version": version.to_string(),
             }
         },
         "type": "helm.sh/release.v1",
         "data": {"release": crate::helm::b64_encode(payload.as_bytes())}
-    });
+    }))
+}
+
+pub(crate) async fn helm_store_release(
+    client: &crate::client::KubeClient,
+    release: &crate::types::HelmRelease,
+) -> Result<()> {
+    let name = release.name();
+    let namespace = release.namespace.as_deref().unwrap_or("default");
+    let version = release.version.unwrap_or(1);
+    let secret = helm_release_secret(release, crate::resource::now_unix())?;
     let def = resolve_def(client, "secrets").await?;
     let _ = client
         .delete(

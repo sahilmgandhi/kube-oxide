@@ -405,3 +405,17 @@ pub(crate) async fn print_info(cli: &Cli) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn print_agent_output_json_and_yaml() {
+        let v = json!({"name": "web", "replicas": 3});
+        assert!(print_agent_output(&v, "json").is_ok());
+        assert!(print_agent_output(&v, "yaml").is_ok());
+        assert!(print_agent_output(&v, "table").is_ok());
+    }
+}

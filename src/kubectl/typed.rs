@@ -1342,6 +1342,8 @@ macro_rules! helm_chart_args {
 }
 
 helm_chart_args!(HelmTemplateArgs, "helm-oxide template", |o| {
+    #[arg(long = "generate-name")]
+    generate_name: bool = b(o, &["--generate-name"]),
     #[arg(long = "skip-tests")]
     skip_tests: bool = b(o, &["--skip-tests"]),
     #[arg(long = "include-crds")]
@@ -1804,6 +1806,7 @@ impl HelmCommand {
         match self {
             Self::Install(a) => a.generate_name,
             Self::Upgrade(a) => a.generate_name,
+            Self::Template(a) => a.generate_name,
             _ => false,
         }
     }

@@ -255,10 +255,7 @@ pub(crate) async fn helm_cmd_get(
             };
             print!("{}", crate::yaml::to_string(&shown)?);
         }
-        "notes" => print!(
-            "{}",
-            crate::ui::clean_for_terminal(release.notes.as_deref().unwrap_or(""))
-        ),
+        "notes" => print!("{}", crate::ui::clean_for_terminal(release.notes())),
         "hooks" => {
             for hook in release.hooks() {
                 println!(
@@ -815,10 +812,11 @@ pub(crate) fn same_origin(a: &str, b: &str) -> bool {
 }
 
 async fn fetch_bytes_auth(url: &str, auth: Option<&(String, String)>) -> Result<Vec<u8>> {
-    let allow_http = url.starts_with("http://") && !helm_block_private_dns();
-    if url.starts_with("http://") && !allow_http {
+    let allow_http = helm_http_url_allowed(url);
+    if repo_url_allows_http(url) && !allow_http {
         bail!(
-            "Error: chart URL must be https: {} (set {}=1 for a private http repository)",
+            "Error: chart URL must be https: {} (plain http is allowed only for \
+             loopback repositories, or set {}=1 for a private http repository)",
             crate::util::redact_url(url),
             HELM_ALLOW_PRIVATE_REPOS_ENV
         );
@@ -840,7 +838,7 @@ async fn fetch_bytes_auth(url: &str, auth: Option<&(String, String)>) -> Result<
             max_bytes: 100 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(120),
             allow_http,
-            block_private_dns: helm_block_private_dns(),
+            block_private_dns: helm_block_private_dns_for(url),
         },
     )
     .await
@@ -926,7 +924,7 @@ fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
 
 /// Download `name` from a chart repository index, selecting the
 /// highest version satisfying the constraint (or the exact
-/// lock version). Digest from the index is verified when present.
+/// lock version). The index digest is required and verified.
 async fn download_repo_dependency(
     repo: &RepoSource,
     name: &str,
@@ -1028,17 +1026,25 @@ async fn download_repo_dependency(
             url.trim_start_matches('/')
         )
     };
+    // Fail closed before downloading (#63): an index entry
+    // without a valid sha256 digest must not fetch or save an
+    // unverified chart. No opt-in exists; the caller writes
+    // charts/ only after this returns Ok.
+    let digest = match entry.digest.as_deref() {
+        Some(digest) if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) => {
+            digest.to_ascii_lowercase()
+        }
+        Some(_) => bail!("Error: chart index entry for {name}-{version} has an invalid digest"),
+        None => bail!(
+            "Error: chart index entry for {name}-{version} has no sha256 digest; \
+             refusing to save an unverified chart"
+        ),
+    };
     // Repo credentials only go to the repo origin itself.
     let chart_auth = auth.filter(|_| same_origin(repo_url, &full_url));
     let bytes = fetch_bytes_auth(&full_url, chart_auth).await?;
-    match entry.digest.as_deref() {
-        Some(digest) if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) => {
-            if sha256_hex(&bytes) != digest.to_ascii_lowercase() {
-                bail!("Error: chart digest verification failed for {name}-{version}");
-            }
-        }
-        Some(_) => bail!("Error: chart index entry for {name}-{version} has an invalid digest"),
-        None => println!("Warning: no digest in index for {name}-{version}; skipping verification"),
+    if sha256_hex(&bytes) != digest {
+        bail!("Error: chart digest verification failed for {name}-{version}");
     }
     if dep_opts.verify {
         // Provenance sits beside the archive: <chart>.tgz.prov.
@@ -1676,6 +1682,68 @@ pub(crate) async fn helm_cmd_test(
 mod tests {
     use super::*;
     use crate::helm::{helmignore_ignored, parse_helmignore};
+
+    #[tokio::test]
+    async fn dependency_missing_digest_fails_closed_before_download() {
+        // Local http repo index without a digest: dependency
+        // download must error and never fetch the chart (#63),
+        // so no file can be saved.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_paths = paths.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                server_paths.lock().unwrap().push(path.clone());
+                let body = if path.ends_with("/index.yaml") {
+                    "apiVersion: v1\nentries:\n  sub:\n    - name: sub\n      version: 1.0.0\n      urls: [sub-1.0.0.tgz]\n".to_string()
+                } else {
+                    "chart-bytes".to_string()
+                };
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let repo = RepoSource {
+            url: format!("http://{addr}"),
+            auth: None,
+            name: None,
+        };
+        let dep_opts = DepOpts {
+            username: None,
+            password: None,
+            skip_refresh: false,
+            verify: false,
+            keyring: None,
+        };
+        let err = download_repo_dependency(
+            &repo,
+            "sub",
+            "1.0.0",
+            None,
+            &dep_opts,
+            std::path::Path::new("/nonexistent-cache"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no sha256 digest"), "{err}");
+        let seen = paths.lock().unwrap().clone();
+        assert_eq!(seen, ["/index.yaml"], "chart must not be fetched");
+        server.abort();
+    }
 
     #[test]
     fn dependency_opts_and_origin_scoping() {

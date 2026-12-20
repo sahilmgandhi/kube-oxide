@@ -81,6 +81,36 @@ impl Renderer {
             }
             return Ok(Value::String(rendered));
         }
+        // Go text/template `and`/`or` short-circuit: later args
+        // are not evaluated once the result is decided. Charts
+        // rely on it as a nil guard, e.g. cert-manager v1.22
+        // `or (not $config.tlsConfig) (and (not $tlsConfig.dynamic)
+        // ...)` where $tlsConfig is nil exactly when the first
+        // arm is true; eager evaluation errored on the nil chain.
+        // The piped value (final argument) is already evaluated
+        // by the pipeline, as in Go.
+        if matches!(head, "and" | "or") {
+            if parts.len() < 2 && piped.is_none() {
+                bail!("error: missing argument for {head}");
+            }
+            let mut last = Value::Null;
+            for part in &parts[1..] {
+                last = self.eval_atom(part, ctx, root)?;
+                if head == "and" && !truthy(&last) {
+                    return Ok(last);
+                }
+                if head == "or" && truthy(&last) {
+                    return Ok(last);
+                }
+            }
+            if let Some(piped_value) = piped {
+                // Piped value is the final argument; reaching it
+                // means no earlier arg decided, so it is the
+                // result either way (first empty/non-empty or last).
+                return Ok(piped_value);
+            }
+            return Ok(last);
+        }
         let args: Vec<Value> = parts[1..]
             .iter()
             .map(|a| self.eval_atom(a, ctx, root))
@@ -558,15 +588,9 @@ impl Renderer {
                 }))
             }
             "fail" => bail!("error: {}", value_to_string(&last)),
-            "sha256sum" => {
-                use sha2::Digest;
-                Ok(Value::String(
-                    sha2::Sha256::digest(value_to_string(&last).as_bytes())
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
-                ))
-            }
+            "sha256sum" => Ok(Value::String(crate::util::sha256_hex(
+                value_to_string(&last).as_bytes(),
+            ))),
             "merge" | "mustMerge" | "mustMergeOverwrite" | "mergeOverwrite" => {
                 if eff_args.is_empty() || !eff_args.iter().all(Value::is_object) {
                     bail!("error: {head} requires dict arguments");
@@ -1028,7 +1052,10 @@ impl Renderer {
                     .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
                     .unwrap_or_default(),
             )),
-            "sha1sum" => Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes()))),
+            "sha1sum" => {
+                crate::util::fips_gate("sha1sum")?;
+                Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes())))
+            }
             "urlquery" => Ok(Value::String(
                 value_to_string(&last)
                     .bytes()

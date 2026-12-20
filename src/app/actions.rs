@@ -601,3 +601,79 @@ impl App {
         Action::None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn delete_requires_confirm_then_dispatches() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "deployments")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(vec![
+            json!({"metadata": {"name": "web", "namespace": "default"},
+                                  "spec": {"replicas": 3}}),
+        ]);
+        // Ctrl-D opens confirm; 'n' cancels without dispatch.
+        let ctrl_d = KeyEvent {
+            code: KeyCode::Char('d'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(app.on_key(ctrl_d), Action::None);
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmAction { .. } | Mode::ConfirmDelete { .. }
+        ));
+        assert_eq!(app.on_key(key(KeyCode::Char('n'))), Action::None);
+        // Again, confirm with 'y' dispatches the delete.
+        app.on_key(ctrl_d);
+        let action = app.on_key(key(KeyCode::Char('y')));
+        assert!(
+            matches!(
+                action,
+                Action::DeleteSelected | Action::BulkDelete | Action::Mutate(_)
+            ),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn scale_prompt_dispatches_typed_replicas() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "deployments")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(vec![
+            json!({"metadata": {"name": "web", "namespace": "default"},
+                                  "spec": {"replicas": 3}}),
+        ]);
+        app.mode = Mode::Scale {
+            input: String::new(),
+            current: "3".into(),
+            target: None,
+        };
+        app.on_key(key(KeyCode::Char('5')));
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::ScaleSelected(5)
+        ));
+    }
+}

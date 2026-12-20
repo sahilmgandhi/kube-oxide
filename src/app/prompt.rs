@@ -70,7 +70,7 @@ impl App {
         }
         if let Some(view) = self.custom_view().cloned() {
             for (jump_key, target) in &view.jumps {
-                if !jump_key.is_empty() && jump_key.eq_ignore_ascii_case(&pressed) {
+                if !jump_key.is_empty() && key_binding_matches(jump_key, &pressed) {
                     let name = self
                         .target_obj()
                         .as_ref()
@@ -86,7 +86,7 @@ impl App {
         }
         for (idx, plugin) in self.plugins.iter().enumerate() {
             if !plugin.shortcut.is_empty()
-                && plugin.shortcut.eq_ignore_ascii_case(&pressed)
+                && key_binding_matches(&plugin.shortcut, &pressed)
                 && (plugin.scopes.is_empty()
                     || plugin.scopes.iter().any(|s| {
                         s == &self.def.gvr.resource
@@ -111,7 +111,7 @@ impl App {
             }
         }
         for hotkey in self.hotkeys.clone() {
-            if !hotkey.key.is_empty() && hotkey.key.eq_ignore_ascii_case(&pressed) {
+            if !hotkey.key.is_empty() && key_binding_matches(&hotkey.key, &pressed) {
                 return Some(self.goto_command(&hotkey.command));
             }
         }
@@ -447,5 +447,40 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::registry;
+    use crossterm::event::{KeyEventKind, KeyEventState};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn command_prompt_typing_and_escape() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.on_key(key(KeyCode::Char(':')));
+        for c in "svc".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        match &app.mode {
+            Mode::Command { input } => assert_eq!(input, "svc"),
+            other => panic!("expected command mode, got {other:?}"),
+        }
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Table));
     }
 }

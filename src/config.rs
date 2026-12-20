@@ -519,7 +519,7 @@ k9s:
         assert_eq!(views[0].column_exprs[0].as_deref(), Some(".metadata.name"));
         assert_eq!(
             parse_keybindings("quit: Q\n"),
-            vec![("Q".to_string(), "Ctrl-C".to_string())]
+            vec![("Shift-Q".to_string(), "Ctrl-C".to_string())]
         );
         let mut cfg = AppConfig::default();
         cfg.apply_yaml("k9s:\n  noExitOnCtrlC: true\n");
@@ -1230,6 +1230,14 @@ pub fn parse_keybindings(text: &str) -> Vec<(String, String)> {
 }
 
 fn normalize_key_name(key: &str) -> String {
+    // A bare uppercase letter (`quit: Q`) is Shift-Q: key
+    // events name it that way, so the binding must too.
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && c.is_ascii_uppercase()
+    {
+        return format!("Shift-{c}");
+    }
     let lower = key.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("ctrl-") {
         format!("Ctrl-{}", rest.to_uppercase())

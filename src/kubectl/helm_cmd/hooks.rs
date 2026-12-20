@@ -265,13 +265,27 @@ pub(crate) fn split_manifest_docs(rendered: &str) -> Vec<String> {
     let mut current: Vec<String> = Vec::new();
     for line in rendered.lines() {
         let trimmed = line.trim_end();
-        if trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---#") {
+        // A separator glued to the next document
+        // (`---apiVersion: v1`, from `---\n{{- /* c */ -}}\n`
+        // trim markers eating both newlines, or `---# comment`)
+        // is still a separator: upstream Helm re-emits each
+        // manifest, so the glued form never reaches kubectl.
+        let glued = trimmed.strip_prefix("---").filter(|rest| {
+            rest.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "#{['\"".contains(c))
+        });
+        if trimmed == "---" || trimmed.starts_with("--- ") || glued.is_some() {
             if !current.is_empty() {
                 docs.push(current.join("\n"));
                 current = Vec::new();
             }
-            if let Some(rest) = trimmed.strip_prefix("---#") {
-                current.push(format!("#{rest}"));
+            if let Some(rest) = glued {
+                if let Some(comment) = rest.strip_prefix('#') {
+                    current.push(format!("#{comment}"));
+                } else {
+                    current.push(rest.to_string());
+                }
             } else if let Some(rest) = trimmed.strip_prefix("--- ")
                 && !rest.trim().is_empty()
             {
@@ -287,6 +301,19 @@ pub(crate) fn split_manifest_docs(rendered: &str) -> Vec<String> {
     docs
 }
 
+/// Rendered manifest with document separators normalized to
+/// `---` on its own line, so `helm template` output is valid
+/// multi-doc YAML that `kubectl apply -f -` accepts. Empty
+/// documents are dropped, like upstream Helm.
+pub(crate) fn normalize_manifest_separators(rendered: &str) -> String {
+    let docs: Vec<String> = split_manifest_docs(rendered)
+        .into_iter()
+        .map(|doc| doc.trim_matches('\n').to_string())
+        .filter(|doc| !doc.trim().is_empty())
+        .collect();
+    docs.join("\n---\n")
+}
+
 /// Job hook outcome from live status (#73): only the `Failed`
 /// condition means failure — `status.failed >= 1` with
 /// `backoffLimit > 0` may still be retried by the controller.
@@ -297,8 +324,8 @@ pub(crate) fn job_hook_outcome(live: &Value) -> Option<bool> {
 pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value> {
     let mut objects = Vec::new();
     for (_, rendered) in manifests {
-        for doc in rendered.split("\n---") {
-            let doc = doc.trim().trim_start_matches("---").trim();
+        for doc in split_manifest_docs(rendered) {
+            let doc = doc.trim();
             if doc.is_empty() {
                 continue;
             }
@@ -318,6 +345,28 @@ pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glued_separator_splits_and_normalizes() {
+        // `---\n{{- /* comment */ -}}\napiVersion:` renders
+        // glued; both docs must survive and output must be
+        // valid multi-doc YAML for `apply -f -`.
+        let rendered = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: one}\n---apiVersion: v1\nkind: ConfigMap\nmetadata: {name: two}\n";
+        let docs = split_manifest_docs(rendered);
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert!(docs[1].starts_with("apiVersion: v1"), "{docs:?}");
+        let normalized = normalize_manifest_separators(rendered);
+        assert!(!normalized.contains("---apiVersion"), "{normalized}");
+        let parsed: Vec<Value> = crate::yaml::from_str_multiple(&normalized).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1]["metadata"]["name"], "two");
+        let objects = helm_apply_manifests(&[("templates/cm.yaml".into(), rendered.into())]);
+        assert_eq!(objects.len(), 2);
+        // `---# comment` form too.
+        let docs = split_manifest_docs("kind: A\n---# note\nkind: B\n");
+        assert_eq!(docs.len(), 2, "{docs:?}");
+        assert!(docs[1].contains("# note") && docs[1].contains("kind: B"));
+    }
 
     #[test]
     fn source_comment_flattens_injection() {
