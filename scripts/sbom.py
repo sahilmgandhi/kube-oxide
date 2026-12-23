@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Emit a CycloneDX 1.5 SBOM from Cargo.lock (no extra tooling).
 
-Licenses for dependencies are not recorded in Cargo.lock, so only the
-root package's license (from Cargo.toml) is emitted; use cargo-deny /
-cargo-cyclonedx if per-dependency licenses are required.
+Per-dependency licenses come from `cargo metadata --offline`
+(falling back to the local registry cache's Cargo.toml files),
+since Cargo.lock does not record them (#56).
 """
 import datetime
 import json
+import os
 import pathlib
+import subprocess
 import tomllib
 import uuid
 
@@ -23,6 +25,45 @@ def bom_ref(pkg):
 
 def is_root(pkg):
     return pkg["name"] == manifest["name"] and "source" not in pkg
+
+
+def dependency_licenses():
+    """(name, version) -> SPDX license expression, best effort."""
+    licenses = {}
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--offline", "--locked",
+             "--format-version", "1"],
+            cwd=ROOT, capture_output=True, text=True, timeout=120,
+        )
+        if out.returncode == 0:
+            for pkg in json.loads(out.stdout).get("packages", []):
+                if pkg.get("license"):
+                    licenses[(pkg["name"], pkg["version"])] = pkg["license"]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    # cargo metadata only resolves the current platform/features;
+    # fill gaps from the registry cache.
+    cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", "~/.cargo")).expanduser()
+    for manifest_path in cargo_home.glob("registry/src/*/*/Cargo.toml"):
+        try:
+            pkg = tomllib.loads(manifest_path.read_text())["package"]
+        except (OSError, KeyError, tomllib.TOMLDecodeError):
+            continue
+        if pkg.get("license"):
+            licenses.setdefault((pkg["name"], pkg["version"]), pkg["license"])
+    return licenses
+
+
+LICENSES = dependency_licenses()
+
+
+def license_entry(expression):
+    # CycloneDX: a bare SPDX id goes in license.id; compound
+    # expressions (OR/AND/WITH/parens) go in expression.
+    if all(c.isalnum() or c in "-.+" for c in expression):
+        return [{"license": {"id": expression}}]
+    return [{"expression": expression}]
 
 
 root_pkg = next((p for p in pkgs if is_root(p)), None)
@@ -48,6 +89,9 @@ for pkg in pkgs:
     # path/workspace deps get no purl: pkg:cargo/ would be invalid for them.
     if pkg.get("checksum"):
         comp["hashes"] = [{"alg": "SHA-256", "content": pkg["checksum"]}]
+    expression = LICENSES.get((pkg["name"], pkg["version"]))
+    if expression:
+        comp["licenses"] = license_entry(expression)
     components.append(comp)
 
 # Cargo.lock dependency specs: "name", "name version", or
