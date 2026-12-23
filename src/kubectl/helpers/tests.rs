@@ -268,3 +268,24 @@ fn qualified_name_and_jsonpath_as_json_values() {
         "main sidecar "
     );
 }
+
+#[test]
+fn find_discovered_shortname_and_singular() {
+    // #17: `get wdg` must resolve from discovery shortNames
+    // even when CRD objects cannot be listed.
+    let discovered = vec![crate::client::DiscoveredResource {
+        gvr: Gvr::new("example.com", "v1", "widgets"),
+        namespaced: true,
+        kind: "Widget".into(),
+        shortnames: vec!["wdg".into()],
+        verbs: vec!["get".into(), "list".into()],
+        categories: vec![],
+        singular_name: "widget".into(),
+    }];
+    for name in ["wdg", "widget", "widgets", "widgets.example.com", "Widget"] {
+        let def = find_discovered(name, &discovered).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(def.gvr.resource, "widgets");
+        assert_eq!(def.kind, "Widget");
+    }
+    assert!(find_discovered("nope", &discovered).is_none());
+}

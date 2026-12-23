@@ -72,10 +72,11 @@ pub(crate) async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &V
     // kubectl.
     let events_gvr = Gvr::new("", "v1", "events");
     let (events_ns, events_selector) = describe_events_query(def, obj);
+    // kubectl always prints the section (`Events: <none>`
+    // when empty, #17); only a failed list omits it.
     if let Ok(events) = client
         .list_field_selector(&events_gvr, events_ns.as_deref(), &events_selector)
         .await
-        && !events.is_empty()
     {
         for line in crate::describe::event_table_lines(&events, now_unix()) {
             // Event type/reason/from are cluster-controlled.

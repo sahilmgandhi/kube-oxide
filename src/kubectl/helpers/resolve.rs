@@ -33,6 +33,36 @@ pub(crate) fn pick_discovered(
         })
 }
 
+/// Match a user-typed name against discovery: plural, kind,
+/// `plural.group`, shortNames (`wdg`), or singular name (#17).
+/// Discovery carries shortNames, so this works even when the
+/// caller cannot list CRD objects.
+pub(crate) fn find_discovered(
+    resource: &str,
+    discovered: &[crate::client::DiscoveredResource],
+) -> Option<ResourceDef> {
+    discovered
+        .iter()
+        .filter(|r| r.verbs.iter().any(|v| v == "list"))
+        .find(|r| {
+            let qualified = resource
+                .split_once('.')
+                .map(|(plural, group)| plural == r.gvr.resource && group == r.gvr.group)
+                .unwrap_or(false);
+            r.gvr.resource == resource
+                || r.kind.eq_ignore_ascii_case(resource)
+                || qualified
+                || r.shortnames.iter().any(|s| s == resource)
+                || r.singular_name == resource
+        })
+        .map(|r| ResourceDef {
+            kind: r.kind.clone(),
+            namespaced: r.namespaced,
+            aliases: &[],
+            gvr: r.gvr.clone(),
+        })
+}
+
 pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<ResourceDef> {
     if resource.is_empty() {
         bail!("error: You must specify the type of resource.");
@@ -55,24 +85,12 @@ pub(crate) async fn resolve_def(client: &KubeClient, resource: &str) -> Result<R
         }
         _ => {
             // Discovery fallback for CRDs and full names.
-            let discovered = client.discover().await.unwrap_or_default();
-            for (gvr, namespaced, kind) in &discovered {
-                let (gvr, namespaced, kind) = (gvr.clone(), *namespaced, kind.clone());
-                // `widgets.example.com` = plural.group
-                let qualified = resource
-                    .split_once('.')
-                    .map(|(plural, group)| plural == gvr.resource && group == gvr.group)
-                    .unwrap_or(false);
-                if gvr.resource == resource || kind.eq_ignore_ascii_case(resource) || qualified {
-                    return Ok(ResourceDef {
-                        kind,
-                        namespaced,
-                        aliases: &[],
-                        gvr,
-                    });
-                }
+            let discovered = client.discover_resources().await.unwrap_or_default();
+            if let Some(def) = find_discovered(resource, &discovered) {
+                return Ok(def);
             }
-            // CRD shortNames / singular names aren't in discovery.
+            // CRD objects as a last resort (shortNames for a
+            // version discovery did not serve).
             let crd_gvr = Gvr::new("apiextensions.k8s.io", "v1", "customresourcedefinitions");
             if let Ok(crds) = client.list(&crd_gvr, None).await {
                 for crd in &crds {
