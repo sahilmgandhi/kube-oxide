@@ -207,15 +207,15 @@ and the SBOM). Verify a download before running it:
 
 When a release also publishes a cosign signature/bundle for
 `SHA256SUMS` (keyless, Sigstore), verify it before trusting
-the checksums; the identity/issuer must match this repo's
-release workflow, e.g.:
+the checksums. Releases are cut from the maintainer's laptop,
+so the signing identity is the maintainer's OIDC identity,
+not a CI workflow; pin the exact identity/issuer the release
+notes name, e.g.:
 
     cosign verify-blob \
       --bundle SHA256SUMS.cosign.bundle \
-      --certificate-identity-regexp \
-        'https://github.com/sahilmgandhi/kube-oxide/.*' \
-      --certificate-oidc-issuer \
-        https://token.actions.githubusercontent.com \
+      --certificate-identity <maintainer-oidc-identity> \
+      --certificate-oidc-issuer <oidc-issuer> \
       SHA256SUMS
 
 If build-provenance attestations are published for the
@@ -224,12 +224,14 @@ artifacts, verify with the GitHub CLI:
     gh attestation verify <artifact> \
       --repo sahilmgandhi/kube-oxide
 
-`scripts/release.sh` produces these when the tools are present:
-`cosign sign-blob` over `SHA256SUMS` (bundle uploaded with the
-release) and, on `--publish`, `gh attestation create` for the
-tarballs/SHA256SUMS/SBOM. Missing tooling warns by default;
-`REQUIRE_ATTESTATION=1` makes incomplete provenance fail the
-release. Until cosign/attestation artifacts are actually
+`scripts/release.sh` produces a keyless `cosign sign-blob`
+bundle over `SHA256SUMS` when cosign is present, and uploads
+it with the release. Missing cosign warns by default;
+`REQUIRE_ATTESTATION=1` makes a missing bundle fail the
+release. GitHub build-provenance attestations are not
+produced: they can only be minted by a CI workflow (`gh` has
+no `attestation create` command) and this repo runs no GitHub
+Actions. Until a cosign bundle is actually
 attached to a release, `SHA256SUMS` over the GitHub release
 channel is the only integrity check; do not treat the commands
 above as evidence a given release is signed.

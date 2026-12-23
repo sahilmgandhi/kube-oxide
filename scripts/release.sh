@@ -107,6 +107,21 @@ fi
 (cd dist && { ls -- *.tar.gz sbom.cdx.json | while read -r f; do
     if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
   done; } > SHA256SUMS)
+# Provenance (#39): keyless cosign bundle over SHA256SUMS when
+# cosign is present. GitHub build-provenance attestations can
+# only be minted by a CI workflow (gh has no `attestation
+# create`), and this repo runs no GitHub Actions, so none are
+# produced here. REQUIRE_ATTESTATION=1 fails the release when
+# the cosign bundle cannot be produced.
+if command -v cosign >/dev/null 2>&1; then
+  cosign sign-blob --yes \
+    --bundle dist/SHA256SUMS.cosign.bundle dist/SHA256SUMS
+elif [ "${REQUIRE_ATTESTATION:-}" = 1 ]; then
+  echo "ERROR: REQUIRE_ATTESTATION=1 but cosign not found; no provenance bundle" >&2
+  exit 1
+else
+  echo "WARNING: cosign not found; SHA256SUMS will ship without a cosign bundle" >&2
+fi
 ls -la dist
 
 if [ "$PUBLISH" = 1 ]; then
@@ -142,7 +157,11 @@ PYEOF
     git add "$FORMULA" && git commit -m "chore: homebrew ${VERSION}"
     git push origin HEAD
   fi
-  gh release create "v${VERSION}" dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json \
+  release_assets=(dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json)
+  if [ -f dist/SHA256SUMS.cosign.bundle ]; then
+    release_assets+=(dist/SHA256SUMS.cosign.bundle)
+  fi
+  gh release create "v${VERSION}" "${release_assets[@]}" \
     --title "v${VERSION}" \
     --notes "kube-oxide v${VERSION}: k9s, kubectl, Helm, and Krew in Rust. cargo install kube-oxide"
 fi
