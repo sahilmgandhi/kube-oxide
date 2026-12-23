@@ -30,8 +30,12 @@ running() { # running <name>: PID file exists and process is alive
   local pidfile="$WORK/pids/$1.pid"
   [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
 }
-if [ ! -f "$CERTS/ca.crt" ]; then
-  cd "$CERTS"
+certs_ok=1
+for f in ca.crt ca.key apiserver.crt apiserver.key sa.key sa.pub admin.crt admin.key; do
+  [ -f "$CERTS/$f" ] || certs_ok=0
+done
+if [ "$certs_ok" != 1 ]; then
+  ( cd "$CERTS"
   openssl genrsa -out ca.key 2048 2>/dev/null
   printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n' > ca-ext.cnf
   openssl req -new -key ca.key -subj "/CN=kubernetes-ca" -out ca.csr 2>/dev/null
@@ -46,6 +50,7 @@ if [ ! -f "$CERTS/ca.crt" ]; then
   openssl req -new -key admin.key -subj "/CN=admin/O=system:masters" -out admin.csr 2>/dev/null
   printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n' > client-ext.cnf
   openssl x509 -req -in admin.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -out admin.crt -extfile client-ext.cnf 2>/dev/null
+  )
 fi
 cat > "$WORK/kubeconfig" <<KCFG
 apiVersion: v1
@@ -74,9 +79,8 @@ if ! curl -s http://127.0.0.1:2379/health | grep -q true; then
   done
 fi
 if curl -sk https://127.0.0.1:6443/healthz | grep -q ok; then
-  echo "apiserver already up. KUBECONFIG=$WORK/kubeconfig cargo run --bin kube-oxide -- k9s -A"
-  exit 0
-fi
+  echo "apiserver already up"
+else
 nohup "$BIN/kube-apiserver" \
   --etcd-servers=http://127.0.0.1:2379 \
   --bind-address=127.0.0.1 --secure-port=6443 \
@@ -97,6 +101,7 @@ done
 if [ "$ready" != 1 ]; then
   echo "apiserver did not become ready; see $WORK/apiserver.log" >&2
   exit 1
+fi
 fi
 if ! running cm; then
   nohup "$BIN/kube-controller-manager" \

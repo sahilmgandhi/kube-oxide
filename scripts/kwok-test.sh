@@ -25,6 +25,9 @@ BIN="${K8S_BIN:-$HOME/tools/k8s}"
 KUBECTL="${KUBECTL:-$HOME/tools/kubectl}"
 KWOK="${KWOK_BIN:-$HOME/tools/kwok}"
 KWOK_VERSION="${KWOK_VERSION:-v0.8.0}"
+# Pinned commit for v0.8.0 (mutable tags can move, #57); stage
+# files below are sha256-verified after download/cache hit.
+KWOK_REF="${KWOK_REF:-156033d7df7ea0e09cea82b715fe566ea68aeeb4}"
 export KUBECONFIG="$WORK/kubeconfig"
 mkdir -p "$WORK/pids"
 if [ "${1:-}" = "--stop" ]; then
@@ -41,7 +44,7 @@ fi
 bash "$(dirname "$0")/envtest.sh"
 mkdir -p "$WORK/kwok-stages"
 cd "$WORK/kwok-stages"
-base="https://raw.githubusercontent.com/kubernetes-sigs/kwok/$KWOK_VERSION/kustomize/stage"
+base="https://raw.githubusercontent.com/kubernetes-sigs/kwok/$KWOK_REF/kustomize/stage"
 for u in pod/fast/pod-ready.yaml pod/fast/pod-complete.yaml \
          pod/fast/pod-delete.yaml node/fast/node-initialize.yaml \
          node/heartbeat-with-lease/node-heartbeat-with-lease.yaml; do
@@ -50,6 +53,16 @@ for u in pod/fast/pod-ready.yaml pod/fast/pod-complete.yaml \
   f="$(basename "$u")"
   [ -f "$f" ] || { curl -fsSL -o "$f.tmp" "$base/$u" && mv "$f.tmp" "$f"; }
 done
+# Verify pinned stage files (skip when KWOK_REF is overridden).
+if [ "$KWOK_REF" = "156033d7df7ea0e09cea82b715fe566ea68aeeb4" ]; then
+  sha256sum -c - <<'SUMS'
+4d04a22c1b9dc6adcd4da90b32ce85687ba0058e15ca1eebcfa7cd64201d4148  pod-ready.yaml
+86b800597419abbd7d8c43b0dfc4782643cfcfcfc8ac617f1e79e4e3a68533b2  pod-complete.yaml
+a83bc287bfc7a4f1e3748e01761186128a4042e38b304195e984111ce5626cef  pod-delete.yaml
+bb38f752d90248528b579a0ae8f0f660ff3428457eb5c1ebe6345c3246cc7ee5  node-initialize.yaml
+9becfc93321222915bd1ec8ab103fe769afe4b23e1386bf40553deb02e332c9c  node-heartbeat-with-lease.yaml
+SUMS
+fi
 # CRI-format fake logs (timestamp stream tag message).
 printf '2026-12-14T07:00:00.000000000Z stdout F web server listening on :80\n2026-12-14T07:00:01.000000000Z stdout F GET / 200 12ms\n' \
   > "$WORK/fake-pod.log"
