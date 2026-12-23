@@ -37,13 +37,24 @@ pub(crate) fn mixed_document(opts: &GlobalOpts, objects: &[Value], single: bool)
 
 /// `kind/name` lines for mixed kinds (`-o name`): each object's
 /// own kind, never the first type's.
+/// `deployment.apps` / `clusterrole.rbac.authorization.k8s.io` /
+/// core `pod`: kubectl `-o name` qualifies non-core kinds with
+/// their API group (#120).
+pub(crate) fn qualified_kind(def: &ResourceDef) -> String {
+    if def.gvr.group.is_empty() {
+        def.kind.to_lowercase()
+    } else {
+        format!("{}.{}", def.kind.to_lowercase(), def.gvr.group)
+    }
+}
+
 pub(crate) fn mixed_name_lines(items: &[(ResourceDef, Value)]) -> Vec<String> {
     items
         .iter()
         .map(|(def, obj)| {
             format!(
                 "{}/{}",
-                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(&qualified_kind(def)),
                 crate::ui::clean_text(obj_name(obj))
             )
         })
@@ -147,7 +158,7 @@ pub(crate) fn print_objects_mixed(
                             .map(str::to_string)
                         {
                             obj["metadata"]["name"] =
-                                Value::String(format!("{}/{name}", def.kind.to_lowercase()));
+                                Value::String(format!("{}/{name}", qualified_kind(def)));
                         }
                     }
                 }
@@ -204,6 +215,34 @@ pub(crate) fn print_objects(
             .collect();
         &stripped
     };
+    // Server list items omit kind/apiVersion; kubectl fills them
+    // from the mapping so `-o yaml | apply -f -` round-trips (#120).
+    let filled: Vec<Value>;
+    let objects: &[Value] = if objects
+        .iter()
+        .any(|o| o.get("kind").is_none() || o.get("apiVersion").is_none())
+    {
+        filled = objects
+            .iter()
+            .map(|obj| {
+                let mut obj = obj.clone();
+                if obj.get("kind").is_none() {
+                    obj["kind"] = Value::String(def.kind.clone());
+                }
+                if obj.get("apiVersion").is_none() {
+                    obj["apiVersion"] = Value::String(if def.gvr.group.is_empty() {
+                        def.gvr.version.clone()
+                    } else {
+                        format!("{}/{}", def.gvr.group, def.gvr.version)
+                    });
+                }
+                obj
+            })
+            .collect();
+        &filled
+    } else {
+        objects
+    };
     if print_objects_a(opts, def, objects, single, output)? {
         return Ok(());
     }
@@ -252,7 +291,7 @@ fn print_objects_a(
                 // not "ingresse".
                 println!(
                     "{}/{}",
-                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&qualified_kind(def)),
                     crate::ui::clean_text(obj_name(obj))
                 );
             }
@@ -297,6 +336,8 @@ fn print_objects_b(
             }
             let now = now_unix();
             let full_cols = columns_for(def, all_ns);
+            // --show-kind prefixes NAME with kind.group/ (#122).
+            let show_kind = opts.has("--show-kind");
             let mut rows: Vec<Vec<String>> = objects
                 .iter()
                 .map(|obj| {
@@ -308,6 +349,13 @@ fn print_objects_b(
                     row
                 })
                 .collect();
+            if show_kind && let Some(idx) = cols.iter().position(|c| c == "NAME") {
+                for row in &mut rows {
+                    if let Some(cell) = row.get_mut(idx) {
+                        *cell = format!("{}/{cell}", qualified_kind(def));
+                    }
+                }
+            }
             print_objects_pod_rows(def, objects, &cols, &mut rows, now);
             if objects.is_empty() && !opts.no_headers {
                 let ns_msg = if opts.all_namespaces {
@@ -323,25 +371,44 @@ fn print_objects_b(
             }
             print_table(&cols, &rows, opts.no_headers);
         }
-        other if other.starts_with("jsonpath=") => {
-            let expr = &other["jsonpath=".len()..];
+        other if other.starts_with("jsonpath=") || other.starts_with("jsonpath-file=") => {
+            let expr = if let Some(path) = other.strip_prefix("jsonpath-file=") {
+                std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading jsonpath file {path}: {e}"))?
+            } else {
+                other["jsonpath=".len()..].to_string()
+            };
+            let expr = expr.trim();
             let value = if single && objects.len() == 1 {
                 objects[0].clone()
             } else {
                 list_value(objects)
             };
             let parts = jsonpath(expr, &value);
-            // Range output already carries its own separators/newlines.
-            if parts.iter().any(|p| p.contains('\n')) {
+            // Range output already carries its own separators
+            // ({" "} / {"\n"}); joining with a space doubles them.
+            if expr.contains("{range") || parts.iter().any(|p| p.contains('\n')) {
                 print!("{}", crate::ui::clean_for_terminal(&parts.join("")));
             } else {
                 print!("{}", crate::ui::clean_for_terminal(&parts.join(" ")));
             }
         }
-        other if other.starts_with("jsonpath-as-json=") => {
-            let expr = &other["jsonpath-as-json=".len()..];
-            let value = list_value(objects);
-            println!("{}", json!(jsonpath(expr, &value)));
+        other
+            if other.starts_with("jsonpath-as-json=")
+                || other.starts_with("jsonpath-as-json-file=") =>
+        {
+            let expr = if let Some(path) = other.strip_prefix("jsonpath-as-json-file=") {
+                std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading jsonpath file {path}: {e}"))?
+            } else {
+                other["jsonpath-as-json=".len()..].to_string()
+            };
+            let value = if single && objects.len() == 1 {
+                objects[0].clone()
+            } else {
+                list_value(objects)
+            };
+            println!("{}", json!(jsonpath_values(expr.trim(), &value)));
         }
         _ => return Ok(false),
     }

@@ -391,7 +391,9 @@ pub(crate) fn format_go_date(layout: &str, date: &str) -> String {
         // ".999" drops them (and the dot when zero).
         if rest.starts_with(".000") || rest.starts_with(".999") {
             let kind = rest.as_bytes()[1];
-            let count = rest[1..].chars().take_while(|c| *c as u8 == kind).count();
+            // Count bytes, not chars cast to u8: 'İ' as u8 == b'0'
+            // made `.000İ` slice inside the char and panic (#111).
+            let count = rest[1..].bytes().take_while(|b| *b == kind).count();
             let digits = format!("{:09}", parts.nanos);
             let frac: String = digits.chars().cycle().take(count).collect();
             if kind == b'0' {

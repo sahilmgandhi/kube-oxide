@@ -46,7 +46,7 @@ pub(crate) async fn resolve_pod(
                 _ => None,
             },
         };
-        let sel = selector_map
+        let mut sel = selector_map
             .map(|m| {
                 m.iter()
                     .map(|(k, v)| format!("{k}={}", v.unwrap_or("")))
@@ -54,6 +54,11 @@ pub(crate) async fn resolve_pod(
                     .join(",")
             })
             .unwrap_or_default();
+        if sel.is_empty() && def.gvr.resource == "jobs" {
+            // Job pods carry job-name=<job> even when the Job
+            // has no explicit selector.
+            sel = format!("job-name={name}");
+        }
         let pods = client
             .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
             .await
@@ -61,15 +66,20 @@ pub(crate) async fn resolve_pod(
         if sel.is_empty() {
             bail!("error: {target} has no selector; specify a pod directly");
         }
-        let pod = pods
+        // Prefer Running, but a completed Job's Succeeded pod
+        // still has logs (#118): fall back to any live pod.
+        let matching: Vec<&Value> = pods
             .iter()
-            .find(|p| {
+            .filter(|p| {
                 let pod = crate::types::Pod::parse(p);
                 let labels = labels_value(&pod.metadata);
-                selector_matches(&sel, &labels)
-                    && pod.metadata.deletion_timestamp.is_none()
-                    && pod.status.phase == Some("Running")
+                selector_matches(&sel, &labels) && pod.metadata.deletion_timestamp.is_none()
             })
+            .collect();
+        let pod = matching
+            .iter()
+            .find(|p| crate::types::Pod::parse(p).status.phase == Some("Running"))
+            .or_else(|| matching.first())
             .ok_or_else(|| anyhow::anyhow!("error: no pods found for {target}"))?;
         return Ok((ns, obj_name(pod).to_string()));
     }
@@ -132,7 +142,32 @@ pub(crate) async fn default_container(
     Ok(names.into_iter().next())
 }
 
+/// All containers for `--all-containers`: init containers
+/// first, then regular, then ephemeral (#118).
 pub(crate) fn pod_container_names(pod: &Value) -> Vec<String> {
+    let parsed = crate::types::Pod::parse(pod);
+    let mut names: Vec<String> = parsed
+        .spec
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(parsed.spec.containers.iter().flatten())
+        .filter_map(|c| c.name.map(String::from))
+        .collect();
+    if let Some(ephemeral) = pod
+        .pointer("/spec/ephemeralContainers")
+        .and_then(|v| v.as_array())
+    {
+        names.extend(
+            ephemeral
+                .iter()
+                .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from)),
+        );
+    }
+    names
+}
+
+pub(crate) fn pod_main_container_names(pod: &Value) -> Vec<String> {
     crate::types::Pod::parse(pod)
         .spec
         .containers
@@ -162,6 +197,93 @@ pub(crate) fn parse_logs_since(since: Option<&str>) -> Result<Option<u64>> {
     }
 }
 
+pub(crate) fn parse_logs_limit_bytes(v: Option<&str>) -> Result<Option<u64>> {
+    match v {
+        None => Ok(None),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --limit-bytes value \"{v}\"")),
+    }
+}
+
+pub(crate) fn validate_since_time(v: Option<&str>) -> Result<Option<String>> {
+    match v {
+        None => Ok(None),
+        Some(v)
+            if v.len() >= 20
+                && v.as_bytes().get(4) == Some(&b'-')
+                && v.as_bytes().get(10) == Some(&b'T') =>
+        {
+            Ok(Some(v.to_string()))
+        }
+        Some(v) => bail!("error: invalid --since-time value \"{v}\" (want RFC3339)"),
+    }
+}
+
+/// Follow several pod/container streams concurrently, prefixing
+/// lines when asked. Sequential following would block forever
+/// on the first container (#118).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn follow_logs_multi(
+    client: &KubeClient,
+    ns: &str,
+    targets: Vec<(String, String)>,
+    tail: u32,
+    timestamps: bool,
+    since: Option<u64>,
+    since_time: Option<String>,
+    limit_bytes: Option<u64>,
+    prefix: bool,
+) -> Result<()> {
+    use futures::StreamExt;
+    let mut tasks = Vec::new();
+    for (pod, container) in targets {
+        let stream = client
+            .pod_logs_stream_full(
+                ns,
+                &pod,
+                Some(&container),
+                tail,
+                timestamps,
+                since,
+                crate::client::MAX_CLI_LOG_LINE_BYTES,
+                since_time.as_deref(),
+                limit_bytes,
+            )
+            .await?;
+        tasks.push(tokio::spawn(async move {
+            let mut lines = stream;
+            while let Some(line) = lines.next().await {
+                match line {
+                    Ok(line) => {
+                        if prefix {
+                            println!(
+                                "[pod/{}/{}] {}",
+                                crate::ui::clean_text(&pod),
+                                crate::ui::clean_text(&container),
+                                crate::ui::clean_for_terminal(&line)
+                            );
+                        } else {
+                            println!("{}", crate::ui::clean_for_terminal(&line));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: logs {pod}/{container}: {e}");
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Logs(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -182,8 +304,31 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     let follow = args.follow;
     let timestamps = args.timestamps;
     let since = parse_logs_since(args.since.as_deref())?;
+    let since_time = validate_since_time(args.since_time.as_deref())?;
+    let limit_bytes = parse_logs_limit_bytes(args.limit_bytes.as_deref())?;
     let all_containers = args.all_containers;
     let prefix = args.prefix;
+    if all_containers && follow {
+        let pod_obj = client
+            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .await?;
+        let targets = pod_container_names(&pod_obj)
+            .into_iter()
+            .map(|c| (pod.clone(), c))
+            .collect();
+        return follow_logs_multi(
+            &client,
+            &ns,
+            targets,
+            tail,
+            timestamps,
+            since,
+            since_time,
+            limit_bytes,
+            prefix,
+        )
+        .await;
+    }
     if all_containers {
         let pod_obj = client
             .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
@@ -191,7 +336,17 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         let containers: Vec<String> = pod_container_names(&pod_obj);
         for c in containers {
             let text = client
-                .pod_logs_ts(&ns, &pod, Some(&c), tail, previous, since, timestamps)
+                .pod_logs_full(
+                    &ns,
+                    &pod,
+                    Some(&c),
+                    tail,
+                    previous,
+                    since,
+                    timestamps,
+                    since_time.as_deref(),
+                    limit_bytes,
+                )
                 .await?;
             for line in text.lines() {
                 if prefix {
@@ -212,7 +367,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         let container = default_container(&client, &ns, &pod, container.clone()).await?;
         use futures::StreamExt;
         let stream = client
-            .pod_logs_stream(
+            .pod_logs_stream_full(
                 &ns,
                 &pod,
                 container.as_deref(),
@@ -220,18 +375,29 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
                 timestamps,
                 since,
                 crate::client::MAX_CLI_LOG_LINE_BYTES,
+                since_time.as_deref(),
+                limit_bytes,
             )
             .await?;
         let mut lines = stream;
         while let Some(line) = lines.next().await {
             let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
-            println!("{}", crate::ui::clean_for_terminal(&line));
+            if prefix {
+                println!(
+                    "[pod/{}/{}] {}",
+                    crate::ui::clean_text(&pod),
+                    crate::ui::clean_text(container.as_deref().unwrap_or("")),
+                    crate::ui::clean_for_terminal(&line)
+                );
+            } else {
+                println!("{}", crate::ui::clean_for_terminal(&line));
+            }
         }
         return Ok(());
     }
     let container = default_container(&client, &ns, &pod, container).await?;
     let text = client
-        .pod_logs_ts(
+        .pod_logs_full(
             &ns,
             &pod,
             container.as_deref(),
@@ -239,11 +405,24 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
             previous,
             since,
             timestamps,
+            since_time.as_deref(),
+            limit_bytes,
         )
         .await?;
-    print!("{}", crate::ui::clean_for_terminal(&text));
-    if !text.ends_with('\n') && !text.is_empty() {
-        println!();
+    if prefix {
+        for line in text.lines() {
+            println!(
+                "[pod/{}/{}] {}",
+                crate::ui::clean_text(&pod),
+                crate::ui::clean_text(container.as_deref().unwrap_or("")),
+                crate::ui::clean_for_terminal(line)
+            );
+        }
+    } else {
+        print!("{}", crate::ui::clean_for_terminal(&text));
+        if !text.ends_with('\n') && !text.is_empty() {
+            println!();
+        }
     }
     Ok(())
 }
@@ -276,6 +455,38 @@ async fn cmd_logs_selector(
         let previous = args.previous;
         let timestamps = args.timestamps;
         let since = parse_logs_since(args.since.as_deref())?;
+        let since_time = validate_since_time(args.since_time.as_deref())?;
+        let limit_bytes = parse_logs_limit_bytes(args.limit_bytes.as_deref())?;
+        if args.follow {
+            let mut targets = Vec::new();
+            for pod in &pods {
+                let labels = labels_value(&crate::types::Pod::parse(pod).metadata);
+                if !selector_matches(selector, &labels) {
+                    continue;
+                }
+                let name = obj_name(pod).to_string();
+                let containers = if all_containers {
+                    pod_container_names(pod)
+                } else if let Some(c) = container {
+                    vec![c.clone()]
+                } else {
+                    pod_main_container_names(pod).into_iter().take(1).collect()
+                };
+                targets.extend(containers.into_iter().map(|c| (name.clone(), c)));
+            }
+            return follow_logs_multi(
+                client,
+                &ns,
+                targets,
+                tail,
+                timestamps,
+                since,
+                since_time,
+                limit_bytes,
+                prefix,
+            )
+            .await;
+        }
         for pod in pods {
             let labels = labels_value(&crate::types::Pod::parse(&pod).metadata);
             if !selector_matches(selector, &labels) {
@@ -287,11 +498,21 @@ async fn cmd_logs_selector(
             } else if let Some(c) = &container {
                 vec![c.clone()]
             } else {
-                pod_container_names(&pod).into_iter().take(1).collect()
+                pod_main_container_names(&pod).into_iter().take(1).collect()
             };
             for c in containers {
                 let text = client
-                    .pod_logs_ts(&ns, &name, Some(&c), tail, previous, since, timestamps)
+                    .pod_logs_full(
+                        &ns,
+                        &name,
+                        Some(&c),
+                        tail,
+                        previous,
+                        since,
+                        timestamps,
+                        since_time.as_deref(),
+                        limit_bytes,
+                    )
                     .await
                     .unwrap_or_default();
                 for line in text.lines() {
@@ -443,6 +664,25 @@ pub(crate) async fn run_attached(
     Ok(0)
 }
 
+/// Upstream kubectl: `-t` with non-terminal stdin prints
+/// "Unable to use a TTY..." and forces tty=false. Sending
+/// tty=true anyway lets the immediate stdin EOF shut down the
+/// remote PTY master and race container stdout (#106).
+pub(crate) fn effective_tty(requested: bool, stdin_is_terminal: bool) -> bool {
+    requested && stdin_is_terminal
+}
+
+fn tty_or_warn(requested: bool) -> bool {
+    let tty = effective_tty(
+        requested,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    );
+    if requested && !tty {
+        eprintln!("Unable to use a TTY - input is not a terminal or the right kind of file");
+    }
+    tty
+}
+
 pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Exec(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -455,7 +695,7 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
     let container = args.container.clone();
-    let tty = args.tty;
+    let tty = tty_or_warn(args.tty);
     let command: Vec<String> = if !args.command_args.is_empty() {
         args.command_args.clone()
     } else {
@@ -466,7 +706,14 @@ pub(crate) async fn cmd_exec(opts: &GlobalOpts) -> Result<()> {
     }
     let container = default_container(&client, &ns, &pod, container).await?;
     let attached = client
-        .exec_command(&ns, &pod, container.as_deref(), &command, tty)
+        .exec_command_io(
+            &ns,
+            &pod,
+            container.as_deref(),
+            &command,
+            tty,
+            tty || args.stdin,
+        )
         .await?;
     let stdin_enabled = tty || args.stdin;
     let code = run_attached(attached, stdin_enabled, tty).await?;
@@ -489,10 +736,30 @@ pub(crate) async fn cmd_attach(opts: &GlobalOpts) -> Result<()> {
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
     let container = args.container.clone();
     let container = default_container(&client, &ns, &pod, container).await?;
-    let attached = client.attach(&ns, &pod, container.as_deref()).await?;
-    let code = run_attached(attached, true, true).await?;
+    // Honor -i/-t exactly: forcing tty on a non-TTY container
+    // hangs and never delivers stdin (#118); a requested TTY
+    // on non-terminal stdin is downgraded like exec (#106).
+    let tty = tty_or_warn(args.tty);
+    let attached = client
+        .attach_with(&ns, &pod, container.as_deref(), args.stdin || tty, tty)
+        .await?;
+    let code = run_attached(attached, args.stdin || tty, tty).await?;
     if code != 0 {
         return Err(crate::util::ExitError(code).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tty_tests {
+    use super::effective_tty;
+
+    #[test]
+    fn tty_requires_terminal_stdin() {
+        // #106: exec -it in a pipe must not send tty=true.
+        assert!(!effective_tty(true, false));
+        assert!(effective_tty(true, true));
+        assert!(!effective_tty(false, true));
+        assert!(!effective_tty(false, false));
+    }
 }

@@ -66,6 +66,9 @@ pub struct Chart {
     pub readme: String,
     pub values_schema: Option<Value>,
     pub values: Value,
+    /// Verbatim values.yaml text (comments preserved for
+    /// `helm show values`, #117).
+    pub values_yaml: String,
     pub templates: Vec<(String, String)>, // path, content
     pub crds: Vec<String>,
     files: Vec<(String, String)>,

@@ -28,9 +28,14 @@ pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     {
         std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
-    #[cfg(not(feature = "fips"))]
+    #[cfg(all(feature = "ring", not(feature = "fips")))]
     {
         std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    }
+    #[cfg(not(any(feature = "ring", feature = "fips")))]
+    {
+        // lib.rs compile_error! is the real diagnostic (#112).
+        unreachable!("no TLS crypto provider feature enabled")
     }
 }
 

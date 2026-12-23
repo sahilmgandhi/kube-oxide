@@ -57,6 +57,10 @@ typed_args!(KrewListArgs, "krew-oxide list", NoCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(KrewInstallArgs, "krew-oxide install", NoCommonArgs, |o| {
+    #[arg(long)]
+    manifest: Option<String> = v(o, &["--manifest"]),
+    #[arg(long)]
+    archive: Option<String> = v(o, &["--archive"]),
     plugins: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(KrewUninstallArgs, "krew-oxide uninstall", NoCommonArgs, |o| {

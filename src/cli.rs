@@ -180,7 +180,7 @@ pub enum Sub {
         /// Resource: alias (po), name, kind, or GVR (apps/v1/deployments)
         resource: String,
         /// Filter: substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         filter: Option<String>,
         /// Include full objects
         #[arg(long)]
@@ -273,5 +273,12 @@ mod tests {
         assert!(Cli::try_parse_from(["k9s-oxide", "list", "pods", "-o", "xml"]).is_err());
         assert!(Cli::try_parse_from(["k9s-oxide", "list", "pods", "-o", "yaml"]).is_ok());
         assert!(Cli::try_parse_from(["k9s-oxide", "--readonly", "--write", "mcp"]).is_err());
+        // #124: --filter '-l app=single' must not be a clap error.
+        let c = Cli::try_parse_from(["k9s-oxide", "list", "pods", "--filter", "-l app=single"])
+            .unwrap();
+        assert!(matches!(
+            c.subcommand,
+            Some(Sub::List { filter: Some(ref f), .. }) if f == "-l app=single"
+        ));
     }
 }

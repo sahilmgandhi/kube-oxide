@@ -234,20 +234,12 @@ pub(crate) fn oci_host_is_nonstandard_numeric(host: &str) -> bool {
 /// `plain_http`, so a server-supplied realm/redirect cannot reach
 /// IMDS from a local-registry session (#80).
 pub(crate) fn oci_host_is_metadata(host: &str) -> bool {
-    if matches!(
-        host,
-        "metadata.google.internal" | "metadata" | "instance-data"
-    ) {
-        return true;
-    }
-    match oci_host_ip(host) {
-        Some(std::net::IpAddr::V4(v4)) => v4.is_link_local(), // 169.254.0.0/16
-        Some(std::net::IpAddr::V6(v6)) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
-                || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
-        }
-        None => false,
-    }
+    // Shared classifier with the HTTP layer (names incl.
+    // metadata.goog, link-local, fd00:ec2::254, Alibaba
+    // 100.100.100.200); oci_host_ip additionally decodes
+    // inet_aton forms the shared host parser rejects (#109).
+    crate::http_client::host_is_metadata(host)
+        || oci_host_ip(host).is_some_and(crate::http_client::ip_is_metadata)
 }
 
 /// Loopback / link-local / cloud-metadata hosts that must never be

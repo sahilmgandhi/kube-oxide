@@ -430,8 +430,15 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let label = if app.sort_col == keep.get(i).copied() {
-                    format!("{c}{}", if app.sort_reverse { "↓" } else { "↑" })
+                let label = if app.effective_sort().map(|(col, _)| col) == keep.get(i).copied() {
+                    format!(
+                        "{c}{}",
+                        if app.effective_sort().is_some_and(|(_, rev)| rev) {
+                            "↓"
+                        } else {
+                            "↑"
+                        }
+                    )
                 } else {
                     c.clone()
                 };
@@ -516,13 +523,16 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
                     obj_name(obj).to_string()
                 };
                 if let Some((cpu, mem)) = app.metrics.get(&key) {
-                    let cols = app.columns();
-                    if let Some(idx) = cols.iter().position(|c| c == "CPU")
+                    // `cells` is the FULL row here; index it by
+                    // full columns, not the custom view's (#123:
+                    // CPU/MEM landed in READY/STATUS).
+                    let cols = columns_for(&app.def, app.all_namespaces());
+                    if let Some(idx) = cols.iter().position(|c| *c == "CPU")
                         && let Some(cell) = cells.get_mut(idx)
                     {
                         *cell = cpu.clone();
                     }
-                    if let Some(idx) = cols.iter().position(|c| c == "MEM")
+                    if let Some(idx) = cols.iter().position(|c| *c == "MEM")
                         && let Some(cell) = cells.get_mut(idx)
                     {
                         *cell = mem.clone();
@@ -538,8 +548,30 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
             // JSONPath columns (`NAME:.metadata.name`) read the object.
             let full = columns_for(&app.def, app.all_namespaces());
             let wanted = app.columns();
-            if wanted.len() != full.len() || wanted.iter().any(|c| !full.contains(&c.as_str())) {
+            // Reorder whenever the wanted order differs (a
+            // same-length reorder was skipped, #123) or a
+            // JSONPath override exists.
+            let has_expr = app
+                .custom_view()
+                .is_some_and(|v| v.column_exprs.iter().any(|e| e.is_some()));
+            if has_expr
+                || wanted.len() != full.len()
+                || wanted.iter().zip(full.iter()).any(|(w, f)| w != f)
+            {
                 let view = app.custom_view().cloned();
+                // Read-only: evaluate JSONPath columns against a
+                // redacted clone, never the raw object — a column
+                // like `.metadata.annotations` (or any path the
+                // token blacklist did not name) must not reveal
+                // Secret annotations / last-applied plaintext
+                // (#110).
+                let redacted_obj = if app.readonly && has_expr {
+                    let mut clone = obj.clone();
+                    crate::agent::redact_secrets_known(&mut clone, Some(&app.def.kind));
+                    Some(clone)
+                } else {
+                    None
+                };
                 cells = wanted
                     .iter()
                     .map(|col| {
@@ -547,24 +579,10 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
                             && let Some(i) = view.columns.iter().position(|c| c == col)
                             && let Some(Some(expr)) = view.column_exprs.get(i)
                         {
-                            // A views.yaml JSONPath column
-                            // (.data.token) must not reveal
-                            // Secret values in read-only mode.
-                            // Tokenise so bracket notation
-                            // (['data'], ["stringData"]) is
-                            // caught too, while .metadata
-                            // (token "metadata") is not.
-                            if app.readonly
-                                && expr
-                                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                                    .any(|t| {
-                                        matches!(t, "data" | "stringData" | "binaryData")
-                                            || t.contains("last-applied")
-                                    })
-                            {
-                                return "<redacted>".to_string();
-                            }
-                            return crate::app::jsonpath_cell(obj, expr);
+                            return crate::app::jsonpath_cell(
+                                redacted_obj.as_ref().unwrap_or(obj),
+                                expr,
+                            );
                         }
                         full.iter()
                             .position(|c| c == col)
@@ -670,11 +688,22 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(clean_text(input)),
             Span::styled("▌", Style::default().fg(accent())),
         ]),
-        Mode::Filter { input } => Line::from(vec![
-            Span::styled("/", Style::default().fg(accent())),
-            Span::raw(clean_text(input)),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
+        Mode::Filter { input } => {
+            // Invalid regex must be visible in the prompt, not
+            // swallowed until Esc (#123).
+            let mut spans = vec![
+                Span::styled("/", Style::default().fg(accent())),
+                Span::raw(clean_text(input)),
+                Span::styled("▌", Style::default().fg(accent())),
+            ];
+            if let Some(err) = &app.error {
+                spans.push(Span::styled(
+                    clean_text(&format!("  💣 {err}")),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            Line::from(spans)
+        }
         Mode::Scale { input, current, .. } => Line::from(vec![
             Span::styled(
                 if current.is_empty() {
@@ -1040,6 +1069,79 @@ mod tests {
             clean_text(evil),
             "web\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}abc"
         );
+    }
+
+    #[test]
+    fn custom_view_cpu_mem_reorder_sort_and_filter_error() {
+        // #123 exact repros: [NAME, CPU, MEM, READY, STATUS]
+        // put metrics in READY/STATUS; same-length reorder was
+        // skipped; sortColumn ignored; filter error invisible.
+        let render = |app: &App| -> String {
+            let backend = TestBackend::new(160, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("default".into()));
+        app.views = crate::config::parse_views(
+            "views:\n  v1/pods:\n    columns: [NAME, CPU, MEM, READY, STATUS]\n    sortColumn: NAME:desc\n",
+        );
+        app.set_rows(vec![
+            json!({"metadata": {"name": "a-pod", "namespace": "default"},
+                   "status": {"phase": "Running", "containerStatuses": [{"name": "c", "ready": true, "restartCount": 0}]}}),
+            json!({"metadata": {"name": "b-pod", "namespace": "default"},
+                   "status": {"phase": "Running", "containerStatuses": [{"name": "c", "ready": true, "restartCount": 0}]}}),
+        ]);
+        app.metrics
+            .insert("default/a-pod".into(), ("111m".into(), "222Mi".into()));
+        app.metrics
+            .insert("default/b-pod".into(), ("333m".into(), "444Mi".into()));
+        // sortColumn NAME:desc
+        let names: Vec<&str> = app
+            .visible_indices()
+            .iter()
+            .map(|&i| obj_name(&app.rows[i]))
+            .collect();
+        assert_eq!(names, vec!["b-pod", "a-pod"]);
+        let text = render(&app);
+        // CPU/MEM values present, READY/STATUS not overwritten.
+        for want in ["111m", "222Mi", "1/1", "Running"] {
+            assert!(text.contains(want), "missing {want}: {text}");
+        }
+        // Same-length reorder on secrets: [AGE, DATA, NAME].
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "secrets")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("default".into()));
+        app.views =
+            crate::config::parse_views("views:\n  v1/secrets:\n    columns: [AGE, DATA, NAME]\n");
+        app.set_rows(vec![
+            json!({"metadata": {"name": "mysecret", "namespace": "default",
+            "creationTimestamp": "2026-12-14T00:00:00Z"}, "data": {"k": "dg=="}}),
+        ]);
+        let text = render(&app);
+        let row_start = text.find("mysecret").unwrap();
+        // DATA=1 cell precedes NAME in the row; header AGE first.
+        assert!(text[..row_start].contains("AGE"), "{text}");
+        // Filter error visible while prompt is open.
+        app.mode = Mode::Filter {
+            input: "re:[".into(),
+        };
+        app.error = Some("invalid regex: unclosed".into());
+        let text = render(&app);
+        assert!(text.contains("invalid regex"), "{text}");
     }
 
     #[test]

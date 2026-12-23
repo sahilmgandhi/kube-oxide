@@ -21,6 +21,7 @@ impl App {
             error: None,
             readonly: false,
             no_exit_on_ctrl_c: false,
+            node_shell: true,
             demo: false,
             context_name: String::new(),
             cluster_url: String::new(),
@@ -135,6 +136,25 @@ impl App {
         all
     }
 
+    /// Effective sort: explicit S/R choice, else the custom
+    /// view's `sortColumn: NAME:asc|desc` (#123).
+    pub fn effective_sort(&self) -> Option<(usize, bool)> {
+        if let Some(col) = self.sort_col {
+            return Some((col, self.sort_reverse));
+        }
+        let sort = self.custom_view()?.sort_column.as_deref()?;
+        let (name, reverse) = match sort.rsplit_once(':') {
+            Some((name, dir)) if dir.eq_ignore_ascii_case("desc") => (name, true),
+            Some((name, dir)) if dir.eq_ignore_ascii_case("asc") => (name, false),
+            _ => (sort, false),
+        };
+        let name = name.trim().to_uppercase();
+        self.columns()
+            .iter()
+            .position(|c| *c == name)
+            .map(|col| (col, reverse))
+    }
+
     /// Indices into `rows` after filter + sort, in display order.
     pub fn visible_indices(&self) -> Vec<usize> {
         let mut idx: Vec<usize> = self
@@ -144,7 +164,7 @@ impl App {
             .filter(|(_, obj)| matches_filter(obj, &self.filter))
             .map(|(i, _)| i)
             .collect();
-        if let Some(col) = self.sort_col {
+        if let Some((col, sort_reverse)) = self.effective_sort() {
             let now = now_unix();
             let all_ns = self.all_namespaces();
             // `col` indexes the displayed (possibly custom-view)
@@ -164,7 +184,29 @@ impl App {
             });
             let cell = |obj: &Value| -> String {
                 if let Some(expr) = &expr {
+                    // Readonly: sort by the redacted value, not
+                    // the raw Secret cell (#110).
+                    if self.readonly {
+                        let mut redacted = obj.clone();
+                        crate::agent::redact_secrets_known(&mut redacted, Some(&self.def.kind));
+                        return jsonpath_cell(&redacted, expr);
+                    }
                     return jsonpath_cell(obj, expr);
+                }
+                // CPU/MEM live in metrics, not row_for.
+                if matches!(col_name.as_deref(), Some("CPU" | "MEM")) {
+                    let key = if self.def.gvr.resource == "pods" {
+                        format!("{}/{}", obj_namespace(obj), obj_name(obj))
+                    } else {
+                        obj_name(obj).to_string()
+                    };
+                    if let Some((cpu, mem)) = self.metrics.get(&key) {
+                        return if col_name.as_deref() == Some("CPU") {
+                            cpu.clone()
+                        } else {
+                            mem.clone()
+                        };
+                    }
                 }
                 let row = row_for(&self.def, obj, all_ns, now);
                 full_idx
@@ -175,11 +217,7 @@ impl App {
                 let va = cell(&self.rows[a]);
                 let vb = cell(&self.rows[b]);
                 let ord = natural_cmp(&va, &vb);
-                if self.sort_reverse {
-                    ord.reverse()
-                } else {
-                    ord
-                }
+                if sort_reverse { ord.reverse() } else { ord }
             });
         } else {
             idx.sort_by(|&a, &b| {

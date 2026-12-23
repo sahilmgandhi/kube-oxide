@@ -14,6 +14,16 @@ pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
         .clone()
         .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))?;
     let ctx = contexts.iter().find(|c| c.name == ctx_name)?;
+    // --cluster/--user override the context's identity for the
+    // cache key/server lookup (#121).
+    let cluster_name = cli.cluster.clone().unwrap_or_else(|| ctx.cluster.clone());
+    let cache_context = match &cli.user {
+        Some(user) => format!("{ctx_name}\u{1f}user={user}\u{1f}cluster={cluster_name}"),
+        None if cli.cluster.is_some() => {
+            format!("{ctx_name}\u{1f}cluster={cluster_name}")
+        }
+        None => ctx_name.clone(),
+    };
     // cluster server from kubeconfig files (no exec)
     // First definition wins, like the merged kubeconfig connect()
     // uses; taking the last file's server would key the cache to a
@@ -22,7 +32,7 @@ pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
     'outer: for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
         if let Ok(kc) = Kubeconfig::read_from(&path) {
             for cl in &kc.clusters {
-                if cl.name == ctx.cluster {
+                if cl.name == cluster_name {
                     server = cl.cluster.as_ref().and_then(|c| c.server.clone());
                     break 'outer;
                 }
@@ -30,8 +40,8 @@ pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
         }
     }
     let server = server?;
-    let path = discovery_cache_path(&server, &ctx_name)?;
-    let (fetched_at, resources) = read_discovery_cache(&path, &server, &ctx_name)?;
+    let path = discovery_cache_path(&server, &cache_context)?;
+    let (fetched_at, resources) = read_discovery_cache(&path, &server, &cache_context)?;
     discovery_cache_fresh(fetched_at, now_unix_secs()).then_some(resources)
 }
 

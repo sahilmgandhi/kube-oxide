@@ -30,7 +30,21 @@ pub(crate) fn parse_field_path(field: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
+    // `metadata.annotations.[replaced.host]`: a bracketed segment
+    // with dots and no `=` is one literal key, not "[replaced.host]"
+    // (#119). `[name=web]` list selectors keep their brackets.
+    out.into_iter()
+        .map(|seg| {
+            if let Some(inner) = seg.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                && inner.contains('.')
+                && !inner.contains('=')
+            {
+                inner.to_string()
+            } else {
+                seg
+            }
+        })
+        .collect()
 }
 
 fn selector_match(segment: &str) -> Option<(&str, &str)> {
@@ -212,6 +226,7 @@ pub(crate) fn kustomize_build_inner(
         &mut docs,
         &component_annotations,
     )?;
+    kustomize_replicas_vars_sort(&kust, &mut docs);
     visited.remove(&canonical);
     Ok(docs)
 }
@@ -465,7 +480,9 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
     {
         container["ports"] = json!([{"containerPort": port}]);
     }
-    if matches!(kind, "job" | "cronjob" | "cj") && !args.command_args.is_empty() {
+    if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
+        && !args.command_args.is_empty()
+    {
         container["command"] = json!(args.command_args);
     }
     // create job NAME --from=cronjob/CJ: copy the CronJob's jobTemplate.
@@ -527,9 +544,22 @@ async fn create_job_from_cronjob(
             .pointer("/spec/jobTemplate/spec")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("error: cronjob {cj_name} has no jobTemplate"))?;
+        let mut metadata = json!({
+            "name": name,
+            "annotations": {"cronjob.kubernetes.io/instantiate": "manual"}
+        });
+        // ownerReferences to the CronJob, like kubectl (#121).
+        let mut owner = json!({
+            "apiVersion": "batch/v1", "kind": "CronJob", "name": cj_name,
+            "controller": true, "blockOwnerDeletion": true
+        });
+        if let Some(uid) = cj.pointer("/metadata/uid").and_then(|v| v.as_str()) {
+            owner["uid"] = json!(uid);
+        }
+        metadata["ownerReferences"] = json!([owner]);
         let obj = json!({
             "apiVersion": "batch/v1", "kind": "Job",
-            "metadata": {"name": name, "annotations": {"cronjob.kubernetes.io/instantiate": "manual"}},
+            "metadata": metadata,
             "spec": spec
         });
         let job_def = resolve_def(client, "jobs").await?;
@@ -609,7 +639,12 @@ fn create_workload_manifest(spec: WorkloadSpec<'_>) -> (&'static str, Value) {
         _ => {
             let mut ports: Vec<Value> = Vec::new();
             for (p, target) in tcp_ports {
-                ports.push(json!({"port": p, "targetPort": target, "protocol": "TCP"}));
+                // Multi-port Services require a name per port
+                // (#121); kubectl names them "<port>-<target>".
+                ports.push(json!({
+                    "name": format!("{p}-{target}"),
+                    "port": p, "targetPort": target, "protocol": "TCP"
+                }));
             }
             if ports.is_empty() && svc_subtype != "externalname" {
                 ports.push(json!({"port": port, "targetPort": port}));

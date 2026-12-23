@@ -41,6 +41,20 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
             "deployment" | "deploy" | "job" | "cronjob" | "cj" | "service" | "svc" => {
                 return cmd_create_workload(opts, kind).await;
             }
+            "ingress"
+            | "ing"
+            | "role"
+            | "clusterrole"
+            | "rolebinding"
+            | "clusterrolebinding"
+            | "quota"
+            | "resourcequota"
+            | "priorityclass"
+            | "pc"
+            | "pdb"
+            | "poddisruptionbudget" => {
+                return cmd_create_simple_generator(opts, kind).await;
+            }
             "token" => {
                 let sa = opts.rest.get(1).cloned().unwrap_or_default();
                 if sa.is_empty() {
@@ -49,9 +63,19 @@ pub(crate) async fn cmd_create(opts: &GlobalOpts) -> Result<()> {
                 let duration = parse_token_duration(args.duration.as_deref())?;
                 let client = connect(opts).await?;
                 let ns = effective_namespace(opts, &client);
+                let mut spec = json!({"expirationSeconds": duration});
+                if !args.audience.is_empty() {
+                    // --audience is repeatable and comma-splittable.
+                    let audiences: Vec<String> = args
+                        .audience
+                        .iter()
+                        .flat_map(|a| a.split(',').map(str::to_string).collect::<Vec<_>>())
+                        .collect();
+                    spec["audiences"] = json!(audiences);
+                }
                 let body = json!({
                     "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
-                    "spec": {"expirationSeconds": duration}
+                    "spec": spec
                 });
                 let resp = client
                     .raw_request(
@@ -132,6 +156,7 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
         bail!("error: You must specify a name.");
     }
     let mut data = serde_json::Map::new();
+    let mut binary_data = serde_json::Map::new();
     for source in &args.sources {
         match source {
             super::typed::CreateSource::Literal(lit) => {
@@ -145,33 +170,85 @@ pub(crate) async fn cmd_create_generator(opts: &GlobalOpts, kind: &str) -> Resul
                 }
             }
             super::typed::CreateSource::File(file) => {
-                let (key, path) = match file.split_once('=') {
-                    Some((k, p)) => (k.to_string(), p.to_string()),
-                    None => (
-                        std::path::Path::new(file)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        file.clone(),
-                    ),
+                // --from-file=[key=]path; path may be a directory
+                // (each regular file becomes a key) and content
+                // may be binary (ConfigMap binaryData / Secret
+                // base64). Reads are capped + FIFO-safe (#121).
+                const MAX: u64 = 16 * 1024 * 1024;
+                let read_capped = |path: &std::path::Path| -> Result<Vec<u8>> {
+                    crate::fsutil::read_bytes_capped(path, MAX).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "error: cannot read {} (missing, not a regular file, or over {MAX} bytes)",
+                            path.display()
+                        )
+                    })
                 };
-                data.insert(key, Value::String(std::fs::read_to_string(path)?));
+                let mut insert_bytes = |key: String, bytes: Vec<u8>| {
+                    match String::from_utf8(bytes.clone()) {
+                        Ok(text) if kind != "secret" => {
+                            binary_data.remove(&key);
+                            data.insert(key, Value::String(text));
+                        }
+                        _ => {
+                            // Binary values (and Secret values,
+                            // whose string form is base64-encoded
+                            // later) ride in binary_data
+                            // pre-encoded and are merged in the
+                            // manifest builder.
+                            data.remove(&key);
+                            binary_data.insert(key, Value::String(base64_encode(&bytes)));
+                        }
+                    }
+                };
+                match file.split_once('=') {
+                    Some((k, p)) => {
+                        insert_bytes(k.to_string(), read_capped(std::path::Path::new(p))?);
+                    }
+                    None => {
+                        let path = std::path::Path::new(file);
+                        if path.is_dir() {
+                            let mut entries: Vec<_> = std::fs::read_dir(path)?.flatten().collect();
+                            entries.sort_by_key(|e| e.file_name());
+                            for entry in entries {
+                                let is_file =
+                                    entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+                                if is_file {
+                                    insert_bytes(
+                                        entry.file_name().to_string_lossy().into_owned(),
+                                        read_capped(&entry.path())?,
+                                    );
+                                }
+                            }
+                        } else {
+                            let key = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            insert_bytes(key, read_capped(path)?);
+                        }
+                    }
+                }
             }
             super::typed::CreateSource::EnvFile(file) => {
-                for line in std::fs::read_to_string(file)?.lines() {
+                let text =
+                    crate::fsutil::read_text_capped(std::path::Path::new(file), 16 * 1024 * 1024)
+                        .ok_or_else(|| anyhow::anyhow!("error: cannot read env file {file}"))?;
+                for line in text.lines() {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
                         continue;
                     }
                     if let Some((k, v)) = line.split_once('=') {
-                        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-                        data.insert(k.trim().into(), Value::String(v.into()));
+                        // Literal quotes are part of the value
+                        // (B='quoted' stays 'quoted', #121).
+                        data.insert(k.trim().into(), Value::String(v.trim().into()));
                     }
                 }
             }
         }
     }
-    let (resource, obj) = create_generator_manifest(kind, &subtype, &name, data, args)?;
+    let (resource, obj) =
+        create_generator_manifest(kind, &subtype, &name, data, binary_data, args)?;
     let client = connect_optional_client_dry(opts).await?;
     let def = resolve_def_optional(client.as_ref(), resource).await?;
     let ns = scope_ns_optional(opts, client.as_ref(), &def);
@@ -195,13 +272,18 @@ fn create_generator_manifest(
     subtype: &str,
     name: &str,
     data: serde_json::Map<String, Value>,
+    binary_data: serde_json::Map<String, Value>,
     args: &super::typed::CreateArgs,
 ) -> Result<(&'static str, Value)> {
     let (resource, obj) = match kind {
-        "configmap" | "cm" => (
-            "configmaps",
-            json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data}),
-        ),
+        "configmap" | "cm" => {
+            let mut obj =
+                json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":name},"data":data});
+            if !binary_data.is_empty() {
+                obj["binaryData"] = Value::Object(binary_data);
+            }
+            ("configmaps", obj)
+        }
         "secret" => {
             let (secret_type, raw): (&str, serde_json::Map<String, Value>) = match subtype {
                 "tls" => {
@@ -216,11 +298,27 @@ fn create_generator_manifest(
                     let mut raw = serde_json::Map::new();
                     raw.insert(
                         "tls.crt".into(),
-                        Value::String(std::fs::read_to_string(cert)?),
+                        Value::String(
+                            crate::fsutil::read_text_capped(
+                                std::path::Path::new(&cert),
+                                16 * 1024 * 1024,
+                            )
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("error: cannot read --cert file {cert}")
+                            })?,
+                        ),
                     );
                     raw.insert(
                         "tls.key".into(),
-                        Value::String(std::fs::read_to_string(key)?),
+                        Value::String(
+                            crate::fsutil::read_text_capped(
+                                std::path::Path::new(&key),
+                                16 * 1024 * 1024,
+                            )
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("error: cannot read --key file {key}")
+                            })?,
+                        ),
                     );
                     ("kubernetes.io/tls", raw)
                 }
@@ -240,9 +338,9 @@ fn create_generator_manifest(
                     );
                     ("kubernetes.io/dockerconfigjson", raw)
                 }
-                _ => ("Opaque", data),
+                _ => (args.secret_type.as_deref().unwrap_or("Opaque"), data),
             };
-            let encoded: serde_json::Map<String, Value> = raw
+            let mut encoded: serde_json::Map<String, Value> = raw
                 .into_iter()
                 .map(|(k, v)| {
                     (
@@ -251,6 +349,10 @@ fn create_generator_manifest(
                     )
                 })
                 .collect();
+            // Binary --from-file values arrive pre-encoded.
+            for (k, v) in binary_data {
+                encoded.insert(k, v);
+            }
             (
                 "secrets",
                 json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":name},"type":secret_type,"data":encoded}),
@@ -262,6 +364,284 @@ fn create_generator_manifest(
         ),
     };
     Ok((resource, obj))
+}
+
+/// `create ingress|role|clusterrole|rolebinding|
+/// clusterrolebinding|quota|priorityclass|pdb` generators (#122).
+pub(crate) async fn cmd_create_simple_generator(opts: &GlobalOpts, kind: &str) -> Result<()> {
+    let super::typed::TypedCommand::Create(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let name = opts.rest.get(1).cloned().unwrap_or_default();
+    if name.is_empty() {
+        bail!("error: You must specify a name.");
+    }
+    let split_csv = |values: &[String]| -> Vec<String> {
+        values
+            .iter()
+            .flat_map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let (resource, obj): (&str, Value) = match kind {
+        "ingress" | "ing" => {
+            // --rule=host/path=svc:port[,tls][,tls=secret]
+            let mut rules = Vec::new();
+            let mut tls = Vec::new();
+            for rule in &args.rule {
+                let mut parts = rule.split(',');
+                let main = parts.next().unwrap_or("");
+                let (host_path, svc_port) = main
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("error: invalid --rule \"{rule}\""))?;
+                let (host, path) = match host_path.split_once('/') {
+                    Some((h, p)) => (h.to_string(), format!("/{p}")),
+                    None => (host_path.to_string(), "/".to_string()),
+                };
+                let (svc, port) = svc_port
+                    .rsplit_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("error: invalid --rule \"{rule}\""))?;
+                let port_value = match port.parse::<i64>() {
+                    Ok(n) => json!({"number": n}),
+                    Err(_) => json!({"name": port}),
+                };
+                let mut rule_obj = json!({
+                    "http": {"paths": [{
+                        "path": path, "pathType": "ImplementationSpecific",
+                        "backend": {"service": {"name": svc, "port": port_value}}
+                    }]}
+                });
+                if !host.is_empty() && host != "*" {
+                    rule_obj["host"] = json!(host);
+                }
+                rules.push(rule_obj);
+                for extra in parts {
+                    if extra == "tls" {
+                        tls.push(json!({"hosts": [host]}));
+                    } else if let Some(secret) = extra.strip_prefix("tls=") {
+                        tls.push(json!({"hosts": [host], "secretName": secret}));
+                    }
+                }
+            }
+            let mut spec = json!({"rules": rules});
+            if let Some(class) = &args.class {
+                spec["ingressClassName"] = json!(class);
+            }
+            if !tls.is_empty() {
+                spec["tls"] = json!(tls);
+            }
+            let mut obj = json!({
+                "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+                "metadata": {"name": name}, "spec": spec
+            });
+            for ann in &args.annotation {
+                if let Some((k, v)) = ann.split_once('=') {
+                    obj["metadata"]["annotations"][k] = json!(v);
+                }
+            }
+            ("ingresses", obj)
+        }
+        "role" | "clusterrole" => {
+            let verbs = split_csv(&args.verb);
+            let resources = split_csv(&args.resource);
+            if verbs.is_empty() || resources.is_empty() {
+                bail!("error: --verb and --resource are required");
+            }
+            // resource may be group/resource (apps/deployments)
+            // or bare (pods = core).
+            let mut api_groups: Vec<String> = Vec::new();
+            let mut resource_names_only: Vec<String> = Vec::new();
+            for r in &resources {
+                match r.split_once('/') {
+                    Some((group, res)) => {
+                        if !api_groups.iter().any(|g| g == group) {
+                            api_groups.push(group.to_string());
+                        }
+                        resource_names_only.push(res.to_string());
+                    }
+                    None => {
+                        if !api_groups.iter().any(|g| g.is_empty()) {
+                            api_groups.push(String::new());
+                        }
+                        resource_names_only.push(r.clone());
+                    }
+                }
+            }
+            let mut rule = json!({
+                "apiGroups": api_groups, "resources": resource_names_only, "verbs": verbs
+            });
+            let names = split_csv(&args.resource_name);
+            if !names.is_empty() {
+                rule["resourceNames"] = json!(names);
+            }
+            let (api, kind_name, resource) = if kind == "role" {
+                ("rbac.authorization.k8s.io/v1", "Role", "roles")
+            } else {
+                (
+                    "rbac.authorization.k8s.io/v1",
+                    "ClusterRole",
+                    "clusterroles",
+                )
+            };
+            (
+                resource,
+                json!({"apiVersion": api, "kind": kind_name,
+                       "metadata": {"name": name}, "rules": [rule]}),
+            )
+        }
+        "rolebinding" | "clusterrolebinding" => {
+            let (role_kind, role_name) = match (&args.role, &args.clusterrole) {
+                (Some(r), None) if kind == "rolebinding" => ("Role", r.clone()),
+                (None, Some(r)) => ("ClusterRole", r.clone()),
+                _ => bail!(
+                    "error: exactly one of --role/--clusterrole is required{}",
+                    if kind == "clusterrolebinding" {
+                        " (--clusterrole only)"
+                    } else {
+                        ""
+                    }
+                ),
+            };
+            let mut subjects = Vec::new();
+            // --user is the binding subject here (global kubeconfig
+            // --user is shadowed, like kubectl); it is cleared
+            // before connecting below.
+            if let Some(user) = &opts.user {
+                for u in split_csv(std::slice::from_ref(user)) {
+                    subjects.push(json!({"kind": "User", "name": u,
+                        "apiGroup": "rbac.authorization.k8s.io"}));
+                }
+            }
+            for group in split_csv(&args.group) {
+                subjects.push(json!({"kind": "Group", "name": group,
+                    "apiGroup": "rbac.authorization.k8s.io"}));
+            }
+            for sa in split_csv(&args.serviceaccount) {
+                let (sa_ns, sa_name) = match sa.split_once(':') {
+                    Some((ns, n)) => (Some(ns.to_string()), n.to_string()),
+                    None => (opts.namespace.clone(), sa),
+                };
+                let mut subject = json!({"kind": "ServiceAccount", "name": sa_name});
+                if let Some(ns) = sa_ns {
+                    subject["namespace"] = json!(ns);
+                }
+                subjects.push(subject);
+            }
+            if subjects.is_empty() {
+                bail!("error: at least one subject (--user/--group/--serviceaccount) is required");
+            }
+            let (kind_name, resource) = if kind == "rolebinding" {
+                ("RoleBinding", "rolebindings")
+            } else {
+                ("ClusterRoleBinding", "clusterrolebindings")
+            };
+            (
+                resource,
+                json!({
+                    "apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind_name,
+                    "metadata": {"name": name},
+                    "roleRef": {"apiGroup": "rbac.authorization.k8s.io",
+                                "kind": role_kind, "name": role_name},
+                    "subjects": subjects
+                }),
+            )
+        }
+        "quota" | "resourcequota" => {
+            let mut hard = serde_json::Map::new();
+            for pair in split_csv(&args.hard) {
+                let (k, v) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("error: invalid --hard \"{pair}\""))?;
+                hard.insert(k.to_string(), json!(v));
+            }
+            if hard.is_empty() {
+                bail!("error: --hard is required");
+            }
+            (
+                "resourcequotas",
+                json!({"apiVersion": "v1", "kind": "ResourceQuota",
+                       "metadata": {"name": name}, "spec": {"hard": hard}}),
+            )
+        }
+        "priorityclass" | "pc" => {
+            let value: i64 = args
+                .value
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("error: --value is required"))?
+                .parse()
+                .map_err(|_| anyhow::anyhow!("error: invalid --value"))?;
+            let mut obj = json!({
+                "apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+                "metadata": {"name": name}, "value": value,
+                "globalDefault": args.global_default
+            });
+            if let Some(desc) = &args.description {
+                obj["description"] = json!(desc);
+            }
+            if let Some(policy) = &args.preemption_policy {
+                obj["preemptionPolicy"] = json!(policy);
+            }
+            ("priorityclasses", obj)
+        }
+        _ => {
+            // pdb
+            let selector = opts
+                .selector
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("error: --selector is required"))?;
+            let mut match_labels = serde_json::Map::new();
+            for term in selector.split(',') {
+                if let Some((k, v)) = term.trim().split_once('=') {
+                    match_labels.insert(k.trim().to_string(), json!(v.trim()));
+                }
+            }
+            let mut spec = json!({"selector": {"matchLabels": match_labels}});
+            let int_or_string = |v: &str| match v.parse::<i64>() {
+                Ok(n) => json!(n),
+                Err(_) => json!(v),
+            };
+            match (&args.min_available, &args.max_unavailable) {
+                (Some(v), None) => spec["minAvailable"] = int_or_string(v),
+                (None, Some(v)) => spec["maxUnavailable"] = int_or_string(v),
+                _ => bail!("error: exactly one of --min-available/--max-unavailable is required"),
+            }
+            (
+                "poddisruptionbudgets",
+                json!({"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+                       "metadata": {"name": name}, "spec": spec}),
+            )
+        }
+    };
+    // For bindings, --user named a subject, not the kubeconfig
+    // user; do not connect as that identity.
+    let mut connect_opts;
+    let opts = if matches!(kind, "rolebinding" | "clusterrolebinding") {
+        connect_opts = opts.clone();
+        connect_opts.user = None;
+        &connect_opts
+    } else {
+        opts
+    };
+    let client = connect_optional_client_dry(opts).await?;
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
+    result_line(
+        &def,
+        &created,
+        if opts.dry_run.is_some() {
+            "created (dry run)"
+        } else {
+            "created"
+        },
+        opts,
+    );
+    Ok(())
 }
 
 fn require_client(client: &Option<KubeClient>) -> Result<&KubeClient> {
@@ -371,7 +751,13 @@ async fn apply_one(
         return Ok(());
     }
     let client = require_client(client)?;
-    let existing = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
+    // Only NotFound means "create"; a 403/500 must surface, not
+    // be swallowed into a create that fails confusingly (#121).
+    let existing = match client.get(&def.gvr, ns.as_deref(), &name).await {
+        Ok(obj) => Some(obj),
+        Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => None,
+        Err(e) => return Err(e),
+    };
     if server_side {
         let force = if args.force_conflicts {
             "&force=true"
@@ -404,6 +790,36 @@ async fn apply_one(
             },
             opts,
         );
+        return Ok(());
+    }
+    if args.force && existing.is_some() {
+        // apply --force: delete and recreate (immutable-field
+        // changes), surfacing delete errors (#122).
+        client.delete(&def.gvr, ns.as_deref(), &name).await?;
+        // Wait briefly for the name to free up.
+        for _ in 0..60 {
+            match client.get(&def.gvr, ns.as_deref(), &name).await {
+                Ok(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                Err(_) => break,
+            }
+        }
+        let mut obj = obj;
+        if !obj.get("metadata").map(|m| m.is_object()).unwrap_or(false) {
+            obj["metadata"] = json!({});
+        }
+        if !obj
+            .pointer("/metadata/annotations")
+            .map(|a| a.is_object())
+            .unwrap_or(false)
+        {
+            obj["metadata"]["annotations"] = json!({});
+        }
+        obj["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
+            Value::String(serde_json::to_string(&obj)?);
+        let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
+        result_line(def, &created, "created", opts);
         return Ok(());
     }
     apply_one_client(opts, def, ns.as_deref(), &name, obj, existing, client).await
@@ -626,17 +1042,28 @@ pub(crate) async fn cmd_replace(opts: &GlobalOpts) -> Result<()> {
         // a dry delete+create would either persist nothing to create
         // against or fail AlreadyExists on the live object.
         if force && !is_server_dry(opts) {
-            let _ = client.delete(&def.gvr, ns.as_deref(), &name).await;
+            // Surface RBAC/delete failures instead of masking
+            // them as AlreadyExists on the create (#121).
+            match client.delete(&def.gvr, ns.as_deref(), &name).await {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => {}
+                Err(e) => return Err(e),
+            }
             let created = client.create(&def.gvr, ns.as_deref(), obj).await?;
             result_line(&def, &created, "replaced", opts);
             continue;
         }
-        if let Ok(existing) = client.get(&def.gvr, ns.as_deref(), &name).await
-            && let Some(rv) = crate::types::KubeObject::parse(&existing)
-                .metadata
-                .resource_version
-        {
-            obj["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+        match client.get(&def.gvr, ns.as_deref(), &name).await {
+            Ok(existing) => {
+                if let Some(rv) = crate::types::KubeObject::parse(&existing)
+                    .metadata
+                    .resource_version
+                {
+                    obj["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+                }
+            }
+            Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => {}
+            Err(e) => return Err(e),
         }
         let replaced = replace_maybe_dry(opts, client, &def, ns.as_deref(), &name, obj).await?;
         result_line(&def, &replaced, &dry_verb(opts, "replaced"), opts);

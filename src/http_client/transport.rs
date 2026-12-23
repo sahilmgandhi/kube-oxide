@@ -43,35 +43,91 @@ pub(crate) async fn vet_private_dns_via(
     Ok(addrs)
 }
 
+/// Resolve `host` and refuse answers matching `refuse`, so the
+/// address connected to is the address that was vetted (no
+/// second, unchecked resolution at connect time, #109).
+async fn resolve_vetted(
+    host: &str,
+    port: u16,
+    refuse: fn(IpAddr) -> bool,
+    what: &str,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: resolving {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("Error: resolving {host}: no addresses");
+    }
+    if addrs.iter().any(|a| refuse(a.ip())) {
+        bail!("Error: refusing {host}: resolves to a {what} address");
+    }
+    Ok(addrs)
+}
+
+async fn connect_pinned(addrs: &[std::net::SocketAddr], host: &str) -> Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    bail!(
+        "Error: connecting to {host}: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    )
+}
+
+/// Connect to the proxy itself: its hostname must not resolve
+/// to a metadata address either (private LAN proxies are fine).
+async fn connect_proxy(proxy: &Proxy) -> Result<TcpStream> {
+    let addrs = resolve_vetted(&proxy.host, proxy.port, ip_is_metadata, "metadata").await?;
+    connect_pinned(&addrs, &proxy.host).await
+}
+
 pub(crate) async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<TcpStream> {
     if opts.block_private_dns {
         // Resolve ourselves so a public name cannot rebind to an
         // internal address (and a literal internal address is
         // refused, not exempted); connect to a vetted address.
         let addrs = vet_private_dns(parsed).await?;
-        let mut last_err = None;
-        for addr in addrs {
-            match TcpStream::connect(addr).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        bail!(
-            "Error: connecting to {}: {}",
-            parsed.host,
-            last_err.map(|e| e.to_string()).unwrap_or_default()
-        );
+        return connect_pinned(&addrs, &parsed.host).await;
     }
-    TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .await
-        .map_err(|e| anyhow::anyhow!("Error: connecting to {}: {e}", parsed.host))
+    // Private/loopback initial origins are the caller's explicit
+    // choice here, but a DNS name must never resolve to a cloud
+    // metadata address (#109): resolve, refuse metadata
+    // answers, and connect to the vetted address.
+    let addrs = resolve_vetted(&parsed.host, parsed.port, ip_is_metadata, "metadata").await?;
+    connect_pinned(&addrs, &parsed.host).await
 }
 
-pub(crate) async fn connect_proxy_tunnel(proxy: &Proxy, parsed: &Parsed) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .map_err(|e| anyhow::anyhow!("Error: connecting to proxy {}: {e}", proxy.host))?;
-    let target = format!("{}:{}", parsed.authority_host(), parsed.port);
+pub(crate) async fn connect_proxy_tunnel(
+    proxy: &Proxy,
+    parsed: &Parsed,
+    pinned: Option<&[std::net::SocketAddr]>,
+) -> Result<TcpStream> {
+    // In block-private-DNS mode the caller vetted the target's
+    // addresses locally; CONNECT to a vetted IP so the proxy
+    // cannot re-resolve the name to an internal address
+    // (rebinding, #109). TLS SNI / Host still use the name.
+    let targets: Vec<String> = match pinned {
+        Some(addrs) => addrs.iter().map(|a| a.to_string()).collect(),
+        None => vec![format!("{}:{}", parsed.authority_host(), parsed.port)],
+    };
+    let mut last_err = None;
+    for target in &targets {
+        match connect_proxy_tunnel_to(proxy, target).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Error: proxy CONNECT failed")))
+}
+
+async fn connect_proxy_tunnel_to(proxy: &Proxy, target: &str) -> Result<TcpStream> {
+    let mut stream = connect_proxy(proxy).await?;
+    let target = target.to_string();
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth) = &proxy.basic_auth {
         request.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
@@ -154,22 +210,26 @@ pub(crate) async fn get_inner(
         }
     }
     let proxy = proxy_for(&parsed)?;
-    if opts.block_private_dns && proxy.is_some() {
-        // The proxy would resolve remotely; vet locally first so
-        // it cannot be steered to internal addresses.
-        vet_private_dns_via(&parsed, true).await?;
-    }
+    let vetted = if opts.block_private_dns && proxy.is_some() {
+        // Vet locally and pin: CONNECT goes to a vetted IP, so
+        // the proxy cannot re-resolve the name internally.
+        Some(vet_private_dns_via(&parsed, true).await?)
+    } else {
+        None
+    };
     if let Some(scheme) = proxy.as_ref().and_then(|p| p.unsupported.as_ref()) {
         bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
     }
-    // Plain HTTP through a proxy uses absolute-form; everything
-    // else is origin-form over a direct or CONNECT-tunneled stream.
-    let absolute_form = proxy.is_some() && !parsed.https;
+    // Plain HTTP through a proxy uses absolute-form, except in
+    // block-private-DNS mode where absolute-form would let the
+    // proxy resolve (and rebind) the name: there it tunnels via
+    // CONNECT to the vetted IP and uses origin-form (#109).
+    let absolute_form = proxy.is_some() && !parsed.https && vetted.is_none();
     let stream = match &proxy {
-        Some(proxy) if parsed.https => connect_proxy_tunnel(proxy, &parsed).await?,
-        Some(proxy) => TcpStream::connect((proxy.host.as_str(), proxy.port))
-            .await
-            .map_err(|e| anyhow::anyhow!("Error: connecting to proxy {}: {e}", proxy.host))?,
+        Some(proxy) if parsed.https || vetted.is_some() => {
+            connect_proxy_tunnel(proxy, &parsed, vetted.as_deref()).await?
+        }
+        Some(proxy) => connect_proxy(proxy).await?,
         None => connect_direct(&parsed, opts).await?,
     };
 

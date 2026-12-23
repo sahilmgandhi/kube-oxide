@@ -6,14 +6,108 @@ pub(crate) async fn krew_cmd_install(
     root: &std::path::Path,
     index_dir: &std::path::Path,
 ) -> Result<()> {
+    // --manifest/--archive local install (#125).
+    let flag = |name: &str| -> Option<String> {
+        let mut result = None;
+        let mut iter = opts.rest.iter().take_while(|a| a.as_str() != "--");
+        while let Some(arg) = iter.next() {
+            if arg == name {
+                result = iter.next().cloned();
+            } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
+                result = Some(value.to_string());
+            }
+        }
+        result
+    };
+    let manifest_path = flag("--manifest");
+    let archive_path = flag("--archive");
+    if archive_path.is_some() && manifest_path.is_none() {
+        bail!("error: --archive requires --manifest");
+    }
+    if let Some(manifest_path) = manifest_path {
+        if !args.is_empty() {
+            bail!("error: --manifest cannot be combined with plugin names");
+        }
+        let text =
+            crate::fsutil::read_text_capped(std::path::Path::new(&manifest_path), 4 * 1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("error: reading manifest {manifest_path}"))?;
+        let manifest: crate::types::KrewPlugin = crate::types::from_yaml_lenient(&text)
+            .map_err(|e| anyhow::anyhow!("error: parsing manifest {manifest_path}: {e}"))?;
+        let name = manifest.metadata.name.clone().unwrap_or_default();
+        if !valid_name(&name) {
+            bail!("error: manifest has no valid metadata.name");
+        }
+        return krew_install_manifest(root, &name, None, &manifest, archive_path.as_deref()).await;
+    }
     if args.is_empty() {
-        bail!("error: usage: krew install <plugin>...");
+        bail!("error: usage: krew install <plugin>... | --manifest=FILE [--archive=FILE]");
     }
     // Upstream installs every named plugin, not just the first.
     for raw in args {
         krew_install_one(opts, raw, root, index_dir).await?;
     }
     Ok(())
+}
+
+/// Platform identity for selector matching: KREW_OS/KREW_ARCH
+/// overrides win over the build target (#125).
+pub(crate) fn krew_os_arch() -> (String, String) {
+    krew_os_arch_from(
+        std::env::var("KREW_OS").ok(),
+        std::env::var("KREW_ARCH").ok(),
+    )
+}
+
+pub(crate) fn krew_os_arch_from(
+    env_os: Option<String>,
+    env_arch: Option<String>,
+) -> (String, String) {
+    let os = env_os
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "darwin".into()
+            } else if cfg!(target_os = "windows") {
+                "windows".into()
+            } else {
+                "linux".into()
+            }
+        });
+    let arch = env_arch
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_arch = "aarch64") {
+                "arm64".into()
+            } else if cfg!(target_arch = "arm") {
+                "arm".into()
+            } else if cfg!(target_arch = "x86") {
+                "386".into()
+            } else if cfg!(target_arch = "riscv64") {
+                "riscv64".into()
+            } else if cfg!(target_arch = "powerpc64") {
+                "ppc64le".into()
+            } else if cfg!(target_arch = "s390x") {
+                "s390x".into()
+            } else {
+                "amd64".into()
+            }
+        });
+    (os, arch)
+}
+
+pub(crate) fn print_krew_caveats(manifest: &crate::types::KrewPlugin) {
+    if let Some(caveats) = manifest
+        .spec
+        .caveats
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        println!("CAVEATS:");
+        println!("{}", crate::ui::clean_lines(caveats));
+    }
 }
 
 /// Receipt + bin link prove a same-version install: receipt
@@ -70,103 +164,100 @@ pub(crate) async fn krew_install_one(
     {
         bail!("error: invalid plugin name");
     }
-    let Some(manifest_owned) = krew_plugin_in_index(root, index_name.as_deref(), &name) else {
+    let Some(manifest) = krew_plugin_in_index(root, index_name.as_deref(), &name) else {
         bail!("error: plugin \"{name}\" does not exist in the plugin index");
     };
-    let manifest = &manifest_owned;
-    // Already installed at this version from this index with a
-    // working bin link: skip the download entirely (#24).
-    if krew_already_installed(root, &name, index_name.as_deref(), manifest) {
+    krew_install_manifest(root, &name, index_name.as_deref(), &manifest, None).await
+}
+
+/// Install from a manifest: download the platform archive, or
+/// use a local --archive file when given (#125).
+pub(crate) async fn krew_install_manifest(
+    root: &std::path::Path,
+    name: &str,
+    index_name: Option<&str>,
+    manifest: &crate::types::KrewPlugin,
+    archive_path: Option<&str>,
+) -> Result<()> {
+    if archive_path.is_none() && krew_already_installed(root, name, index_name, manifest) {
         println!(
             "Skipping plugin {name}, it is already installed at version {}.",
             crate::ui::clean_text(manifest.version())
         );
+        print_krew_caveats(manifest);
         return Ok(());
     }
-    let platforms = &manifest.spec.platforms;
-    let os = if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else if cfg!(target_arch = "arm") {
-        "arm"
-    } else if cfg!(target_arch = "x86") {
-        "386"
-    } else if cfg!(target_arch = "riscv64") {
-        "riscv64"
-    } else if cfg!(target_arch = "powerpc64") {
-        "ppc64le"
-    } else if cfg!(target_arch = "s390x") {
-        "s390x"
-    } else {
-        "amd64"
-    };
-    let platform = platforms
+    let (os, arch) = krew_os_arch();
+    let Some(platform) = manifest
+        .spec
+        .platforms
         .iter()
-        .find(|p| krew_platform_matches(p, os, arch));
-    let Some(platform) = platform else {
+        .find(|p| krew_platform_matches(p, &os, &arch))
+    else {
         bail!("error: plugin \"{name}\" does not offer installation for {os}/{arch}");
     };
     let uri = platform.uri.as_deref().unwrap_or("");
     let sha = platform.sha256.as_deref().unwrap_or("");
-    let bin = platform.bin.as_deref().unwrap_or(&name).to_string();
-    if !uri
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        bail!("error: plugin URI must be https");
-    }
-    // Validate the checksum shape before fetching: a manifest
-    // without one must not trigger a request at all.
-    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("error: plugin \"{name}\" has no valid sha256 checksum");
-    }
+    let bin = platform.bin.as_deref().unwrap_or(name).to_string();
     println!("Installing plugin: {name}");
-    // In-process download (#83); checksum verified
-    // below before extracting from the buffer.
-    let response = crate::http_client::get_follow(
-        uri,
-        &[],
-        &crate::http_client::Options {
-            max_bytes: 512 * 1024 * 1024,
-            timeout: std::time::Duration::from_secs(120),
-            allow_http: false,
-            // The URI comes from the index, not the user: a
-            // manifest must not steer the download at the LAN.
-            block_private_dns: true,
-        },
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("error: downloading plugin failed: {e}"))?;
-    if response.status != 200 {
-        bail!(
-            "error: downloading plugin failed (HTTP {})",
-            response.status
-        );
-    }
-    let archive_bytes = response.body;
-    let actual = sha256_hex(&archive_bytes);
-    if actual != sha.to_lowercase() {
-        bail!("error: checksum verification failed for plugin \"{name}\"");
-    }
+    let (archive_bytes, archive_uri) = if let Some(path) = archive_path {
+        let bytes = crate::fsutil::read_bytes_capped(std::path::Path::new(path), 512 * 1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("error: reading archive {path}"))?;
+        // A manifest checksum, when present, still binds the
+        // local archive.
+        if !sha.is_empty() && sha256_hex(&bytes) != sha.to_lowercase() {
+            bail!("error: checksum verification failed for plugin \"{name}\"");
+        }
+        (bytes, path.to_string())
+    } else {
+        if !uri
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        {
+            bail!("error: plugin URI must be https");
+        }
+        if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("error: plugin \"{name}\" has no valid sha256 checksum");
+        }
+        let response = crate::http_client::get_follow(
+            uri,
+            &[],
+            &crate::http_client::Options {
+                max_bytes: 512 * 1024 * 1024,
+                timeout: std::time::Duration::from_secs(120),
+                allow_http: false,
+                block_private_dns: true,
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("error: downloading plugin failed: {e}"))?;
+        if response.status != 200 {
+            bail!(
+                "error: downloading plugin failed (HTTP {})",
+                response.status
+            );
+        }
+        if sha256_hex(&response.body) != sha.to_lowercase() {
+            bail!("error: checksum verification failed for plugin \"{name}\"");
+        }
+        (response.body, uri.to_string())
+    };
     krew_install_archive(
         root,
-        &name,
-        index_name.as_deref(),
+        name,
+        index_name,
         platform,
         &bin,
-        uri,
+        &archive_uri,
         &archive_bytes,
         manifest,
     )?;
     println!("Installed plugin: {name}");
-    println!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
-    println!("These plugins are not audited for security by the Krew maintainers.");
+    if archive_path.is_none() {
+        println!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
+        println!("These plugins are not audited for security by the Krew maintainers.");
+    }
+    print_krew_caveats(manifest);
     Ok(())
 }
 
@@ -313,8 +404,22 @@ fn krew_unpack_archive(store: &std::path::Path, uri: &str, archive_bytes: &[u8])
         // tar parser before per-entry accounting runs, so a
         // gzip bomb there must not expand unbounded. Slack
         // covers headers/padding around the extracted cap.
-        let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(archive_bytes));
-        let limited = std::io::Read::take(gz, 512 * 1024 * 1024 + 128 * 1024 * 1024);
+        let lower = uri_path.to_ascii_lowercase();
+        let reader: Box<dyn std::io::Read> =
+            if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+                // .tar.xz (#125): no xz decoder in-tree; stream
+                // through the system xz with capped output. The
+                // archive bytes are checksum-verified already
+                // (or user-supplied via --archive).
+                Box::new(std::io::Cursor::new(xz_decompress_capped(archive_bytes)?))
+            } else if lower.ends_with(".tar") {
+                Box::new(std::io::Cursor::new(archive_bytes.to_vec()))
+            } else {
+                Box::new(flate2::read::GzDecoder::new(std::io::Cursor::new(
+                    archive_bytes,
+                )))
+            };
+        let limited = std::io::Read::take(reader, 512 * 1024 * 1024 + 128 * 1024 * 1024);
         let mut tar = tar::Archive::new(limited);
         // Never group/other-writable, whatever the umask.
         tar.set_mask(0o022);
@@ -357,6 +462,43 @@ fn krew_unpack_archive(store: &std::path::Path, uri: &str, archive_bytes: &[u8])
         }
     }
     Ok(())
+}
+
+fn xz_decompress_capped(archive_bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new("xz")
+        .args(["-dc", "--no-warn"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("error: .tar.xz plugin archive needs `xz` on PATH: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let input = archive_bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let cap = 512 * 1024 * 1024 + 128 * 1024 * 1024;
+    let mut out = Vec::new();
+    let read_result = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(cap + 1)
+        .read_to_end(&mut out);
+    if out.len() as u64 > cap {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let _ = writer.join();
+    read_result?;
+    if out.len() as u64 > cap {
+        bail!("error: plugin archive too large");
+    }
+    if !status.success() {
+        bail!("error: decompressing .tar.xz plugin archive failed");
+    }
+    Ok(out)
 }
 
 fn krew_apply_file_mappings(

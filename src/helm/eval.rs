@@ -47,6 +47,11 @@ impl Renderer {
             ctx,
             root,
         };
+        // Method calls with arguments: `$v.Compare $other`,
+        // `$files.Get "x"`, `(semver "1.0.0").SetPrerelease "a"`.
+        if let Some(value) = self.eval_method_call(head, &args, ctx, root)? {
+            return Ok(value);
+        }
         let mut result = None;
         if result.is_none() {
             result = self.eval_call_fns1(&call)?;
@@ -117,6 +122,7 @@ impl Renderer {
                 | "keys"
                 | "squote"
                 | "dateInZone"
+                | "date_in_zone"
                 | "htmlDateInZone"
                 | "htpasswd"
                 | "lookup"
@@ -559,13 +565,12 @@ impl Renderer {
                 };
                 Ok(Value::String(printf(format, &eff_args[1..])))
             }
-            "toYaml" | "mustToYaml" => Ok(Value::String(
-                crate::yaml::to_string(&last)
-                    .unwrap_or_default()
-                    .trim_end()
-                    .to_string(),
-            )),
-            "toJson" | "mustToJson" => Ok(Value::String(last.to_string())),
+            "toYaml" | "mustToYaml" => Ok(Value::String(to_yaml_helm(&last))),
+            "toJson" | "mustToJson" => Ok(Value::String(if sentinel_bytes(&last).is_some() {
+                Value::String(value_to_string(&last)).to_string()
+            } else {
+                last.to_string()
+            })),
             "nindent" | "indent" => {
                 let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
                 let source = value_to_string(&last);
@@ -583,7 +588,7 @@ impl Renderer {
                     format!("{pad}{indented}")
                 }))
             }
-            "b64enc" => Ok(Value::String(b64_encode(value_to_string(&last).as_bytes()))),
+            "b64enc" => Ok(Value::String(b64_encode(&value_bytes(&last)))),
             _ => return Ok(None),
         };
         Ok(Some(result?))
@@ -705,27 +710,55 @@ impl Renderer {
                 }))
             }
             "fail" => bail!("error: {}", value_to_string(&last)),
-            "sha256sum" => Ok(Value::String(crate::util::sha256_hex(
-                value_to_string(&last).as_bytes(),
-            ))),
+            "sha256sum" => Ok(Value::String(crate::util::sha256_hex(&value_bytes(&last)))),
             "merge" | "mustMerge" | "mustMergeOverwrite" | "mergeOverwrite" => {
                 if eff_args.is_empty() || !eff_args.iter().all(Value::is_object) {
                     bail!("error: {head} requires dict arguments");
                 }
-                if head.contains("Overwrite") {
-                    let mut out = eff_args[0].clone();
-                    for overlay in &eff_args[1..] {
-                        out = merge_values(&out, overlay);
+                // Sprig merge: destination wins, except a zero
+                // destination value ("" / 0 / false / null / empty)
+                // is filled from the source (#116:
+                // merge (dict "a" "") (dict "a" "b") is {"a":"b"}).
+                // mergeOverwrite: sources win, later over earlier.
+                fn is_zero(value: &Value) -> bool {
+                    match value {
+                        Value::Null => true,
+                        Value::Bool(b) => !*b,
+                        Value::Number(n) => n.as_f64() == Some(0.0),
+                        Value::String(s) => s.is_empty(),
+                        Value::Array(a) => a.is_empty(),
+                        Value::Object(o) => o.is_empty(),
                     }
-                    Ok(out)
-                } else {
-                    // Sprig merge: destination (first) wins.
-                    let mut out = json!({});
-                    for overlay in eff_args[1..].iter().rev() {
-                        out = merge_values(&out, overlay);
-                    }
-                    Ok(merge_values(&out, &eff_args[0]))
                 }
+                fn merge_into(dest: &Value, src: &Value, overwrite: bool) -> Value {
+                    match (dest, src) {
+                        (Value::Object(a), Value::Object(b)) => {
+                            let mut out = a.clone();
+                            for (key, src_value) in b {
+                                let merged = match out.get(key) {
+                                    Some(existing)
+                                        if existing.is_object() && src_value.is_object() =>
+                                    {
+                                        merge_into(existing, src_value, overwrite)
+                                    }
+                                    Some(existing) if !overwrite && !is_zero(existing) => {
+                                        existing.clone()
+                                    }
+                                    _ => src_value.clone(),
+                                };
+                                out.insert(key.clone(), merged);
+                            }
+                            Value::Object(out)
+                        }
+                        _ => src.clone(),
+                    }
+                }
+                let overwrite = head.contains("Overwrite");
+                let mut out = eff_args[0].clone();
+                for src in &eff_args[1..] {
+                    out = merge_into(&out, src, overwrite);
+                }
+                Ok(out)
             }
             "deepCopy" | "mustDeepCopy" => Ok(last.clone()),
             "kindIs" => Ok(Value::Bool(match value_to_string(&arg(0)).as_str() {
@@ -740,14 +773,18 @@ impl Renderer {
                 _ => false,
             })),
             "kindOf" => Ok(Value::String(
-                match &last {
-                    Value::Object(_) => "map",
-                    Value::Array(_) => "slice",
-                    Value::String(_) => "string",
-                    Value::Bool(_) => "bool",
-                    Value::Number(n) if n.is_f64() => "float64",
-                    Value::Number(_) => "int64",
-                    Value::Null => "invalid",
+                if sentinel_bytes(&last).is_some() {
+                    "string"
+                } else {
+                    match &last {
+                        Value::Object(_) => "map",
+                        Value::Array(_) => "slice",
+                        Value::String(_) => "string",
+                        Value::Bool(_) => "bool",
+                        Value::Number(n) if n.is_f64() => "float64",
+                        Value::Number(_) => "int",
+                        Value::Null => "invalid",
+                    }
                 }
                 .into(),
             )),
@@ -858,13 +895,7 @@ impl Renderer {
                 } else {
                     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
                 };
-                let bytes = random_bytes(n)?;
-                Ok(Value::String(
-                    bytes
-                        .iter()
-                        .map(|b| charset[*b as usize % charset.len()] as char)
-                        .collect(),
-                ))
+                Ok(Value::String(random_string(charset, n)?))
             }
             _ => return Ok(None),
         };
@@ -953,6 +984,13 @@ impl Renderer {
                     Err(e) => Ok(json!({"Error": e.to_string()})),
                 }
             }
+            "fromToml" | "mustFromToml" => match parse_toml(&value_to_string(&last)) {
+                Ok(value) => Ok(value),
+                Err(e) if head.starts_with("must") => {
+                    bail!("error: mustFromToml: {e}")
+                }
+                Err(e) => Ok(json!({"Error": e})),
+            },
             // Piped value is the last argument (#72):
             // `{{ .Values.foo | print | quote }}`.
             "print" => Ok(Value::String(go_sprint(eff_args, false))),
@@ -986,6 +1024,140 @@ impl Renderer {
             _ => return Ok(None),
         };
         Ok(Some(result?))
+    }
+}
+
+impl Renderer {
+    /// `$v.Compare $other`, `$files.Get "name"`,
+    /// `(semver "1.2.3").SetPrerelease "alpha"` (#114/#116).
+    pub(crate) fn eval_method_call(
+        &self,
+        head: &str,
+        args: &[Value],
+        ctx: &Value,
+        root: &Value,
+    ) -> Result<Option<Value>> {
+        let Some((receiver_expr, method)) = head.rsplit_once('.') else {
+            return Ok(None);
+        };
+        if !matches!(
+            method,
+            "Compare"
+                | "SetPrerelease"
+                | "SetMetadata"
+                | "Get"
+                | "GetBytes"
+                | "Glob"
+                | "Lines"
+                | "AsConfig"
+                | "AsSecrets"
+        ) || receiver_expr.is_empty()
+        {
+            return Ok(None);
+        }
+        // Receiver is a variable/dot path or a parenthesized expr.
+        let receiver = if receiver_expr.starts_with('(') {
+            match self.eval(receiver_expr, ctx, root) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            }
+        } else if receiver_expr.starts_with('.') || receiver_expr.starts_with('$') {
+            check_defined_var(receiver_expr)?;
+            match lookup(receiver_expr, ctx, root) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let arg0 = args.first().cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "Compare" => {
+                let Some((a, a_pre)) = semver_parts_of(&receiver)
+                    .map(|(x, y, z, pre, _)| ((x, y, z), pre))
+                    .or_else(|| {
+                        receiver.as_str().map(|text| {
+                            let (x, y, z, pre, _) = parse_semver_parts(text);
+                            ((x, y, z), pre)
+                        })
+                    })
+                else {
+                    return Ok(None);
+                };
+                let Some((b, b_pre)) = semver_parts_of(&arg0)
+                    .map(|(x, y, z, pre, _)| ((x, y, z), pre))
+                    .or_else(|| {
+                        arg0.as_str().map(|text| {
+                            let (x, y, z, pre, _) = parse_semver_parts(text);
+                            ((x, y, z), pre)
+                        })
+                    })
+                else {
+                    bail!("error: Compare requires a semver argument");
+                };
+                json!(match semver_cmp(a, &a_pre, b, &b_pre) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            "SetPrerelease" | "SetMetadata" => {
+                let Some((major, minor, patch, pre, meta)) = semver_parts_of(&receiver) else {
+                    return Ok(None);
+                };
+                let text = value_to_string(&arg0);
+                if method == "SetPrerelease" {
+                    semver_value(major, minor, patch, &text, &meta)
+                } else {
+                    semver_value(major, minor, patch, &pre, &text)
+                }
+            }
+            "Get" | "GetBytes" => {
+                let Some(files) = receiver.as_object() else {
+                    return Ok(None);
+                };
+                files
+                    .get(&value_to_string(&arg0))
+                    .cloned()
+                    .unwrap_or(Value::String(String::new()))
+            }
+            "Glob" => {
+                let Some(files) = receiver.as_object() else {
+                    return Ok(None);
+                };
+                let pattern = value_to_string(&arg0);
+                Value::Object(
+                    files
+                        .iter()
+                        .filter(|(path, _)| glob_match_path(&pattern, path))
+                        .map(|(path, content)| (path.clone(), content.clone()))
+                        .collect(),
+                )
+            }
+            "Lines" => {
+                let Some(files) = receiver.as_object() else {
+                    return Ok(None);
+                };
+                let content = files
+                    .get(&value_to_string(&arg0))
+                    .map(value_to_string)
+                    .unwrap_or_default();
+                Value::Array(
+                    content
+                        .lines()
+                        .map(|line| Value::String(line.to_string()))
+                        .collect(),
+                )
+            }
+            "AsConfig" | "AsSecrets" => {
+                let Some(files) = receiver.as_object() else {
+                    return Ok(None);
+                };
+                Value::String(files_as_yaml(files, method == "AsSecrets"))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
     }
 }
 
@@ -1040,11 +1212,11 @@ mod tests {
         assert_eq!(r(r#"{{ dir "a/../b" }}"#), ".");
         assert_eq!(
             r(r#"{{ urlParse "http://h?q=1" | toJson }}"#),
-            r#"{"fragment":"","host":"h","hostname":"h","opaque":"","path":"","port":"","query":"q=1","scheme":"http","userinfo":""}"#
+            r#"{"fragment":"","host":"h","hostname":"h","opaque":"","path":"","query":"q=1","scheme":"http","userinfo":""}"#
         );
         assert_eq!(
             r(r#"{{ urlParse "foo/bar?x=1" | toJson }}"#),
-            r#"{"fragment":"","host":"","hostname":"","opaque":"","path":"foo/bar","port":"","query":"x=1","scheme":"","userinfo":""}"#
+            r#"{"fragment":"","host":"","hostname":"","opaque":"","path":"foo/bar","query":"x=1","scheme":"","userinfo":""}"#
         );
         assert_eq!(
             r(r#"{{ dict "scheme" "https" "host" "h" "userinfo" "u:p" "path" "/x" | urlJoin }}"#),

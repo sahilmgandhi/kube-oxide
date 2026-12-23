@@ -259,7 +259,12 @@ pub struct PolicyRule<'a> {
     pub resources: Option<Vec<&'a str>>,
     #[serde(borrow, deserialize_with = "de_borrowed_opt_str_vec")]
     pub resource_names: Option<Vec<&'a str>>,
-    #[serde(borrow, deserialize_with = "de_borrowed_opt_str_vec")]
+    #[serde(
+        borrow,
+        rename = "nonResourceURLs",
+        alias = "nonResourceUrls",
+        deserialize_with = "de_borrowed_opt_str_vec"
+    )]
     pub non_resource_urls: Option<Vec<&'a str>>,
 }
 

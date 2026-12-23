@@ -122,6 +122,17 @@ impl OciClient {
             };
             // Registries also emit relative Location headers.
             let location = crate::http_client::resolve_redirect(&current, &location)?;
+            // An HTTPS hop must never downgrade to HTTP, even
+            // when the registry session allows plain HTTP for
+            // its initial local-registry requests (#109).
+            if current.to_ascii_lowercase().starts_with("https://")
+                && location.to_ascii_lowercase().starts_with("http://")
+            {
+                bail!(
+                    "Error: refusing OCI https->http redirect downgrade: {}",
+                    crate::util::redact_url(&location)
+                );
+            }
             oci_validate_url(&location, self.plain_http)?;
             // Plain-http local registries may redirect within
             // themselves, never to another internal host/port

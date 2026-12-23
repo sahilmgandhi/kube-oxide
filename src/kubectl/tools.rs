@@ -458,6 +458,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     let (mut t_pods, mut t_cpu_req, mut t_cpu_lim, mut t_mem_req, mut t_mem_lim) =
         (0usize, 0.0, 0.0, 0.0, 0.0);
     let (mut t_cpu_cap, mut t_mem_cap) = (0.0, 0.0);
+    let (mut t_cpu_util, mut t_mem_util) = (0.0, 0.0);
     let util = if args.util {
         client.metrics("nodes", None).await
     } else {
@@ -496,12 +497,29 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         t_mem_lim += mem_lim;
         t_cpu_cap += cpu_cap;
         t_mem_cap += mem_cap;
-        json_rows.push(json!({
+        let mut json_row = json!({
             "node": name, "pods": pod_count,
             "cpuRequestsMillis": cpu_req, "cpuLimitsMillis": cpu_lim,
             "memoryRequestsBytes": mem_req, "memoryLimitsBytes": mem_lim,
             "cpuAllocatableMillis": cpu_cap, "memoryAllocatableBytes": mem_cap,
-        }));
+        });
+        if args.util {
+            match util.get(name) {
+                Some((cpu, mem)) => {
+                    let cpu_util = crate::util::parse_cpu_millis(cpu);
+                    let mem_util = crate::util::parse_memory_bytes(mem);
+                    t_cpu_util += cpu_util;
+                    t_mem_util += mem_util;
+                    json_row["cpuUtilMillis"] = json!(cpu_util);
+                    json_row["memoryUtilBytes"] = json!(mem_util);
+                }
+                None => {
+                    json_row["cpuUtilMillis"] = Value::Null;
+                    json_row["memoryUtilBytes"] = Value::Null;
+                }
+            }
+        }
+        json_rows.push(json_row);
         let mut row = vec![
             name.to_string(),
             pod_count.to_string(),
@@ -539,7 +557,8 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         json_rows,
         &pods,
         (
-            t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap,
+            t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap, t_cpu_util,
+            t_mem_util,
         ),
     )?;
     Ok(())
@@ -551,9 +570,19 @@ fn capacity_output(
     mut rows: Vec<Vec<String>>,
     mut json_rows: Vec<Value>,
     pods: &[Value],
-    totals: (usize, f64, f64, f64, f64, f64, f64),
+    totals: (usize, f64, f64, f64, f64, f64, f64, f64, f64),
 ) -> Result<()> {
-    let (t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap) = totals;
+    let (
+        t_pods,
+        t_cpu_req,
+        t_cpu_lim,
+        t_mem_req,
+        t_mem_lim,
+        t_cpu_cap,
+        t_mem_cap,
+        t_cpu_util,
+        t_mem_util,
+    ) = totals;
     let pct = |used: f64, cap: f64| {
         if cap > 0.0 {
             format!("{:.0}%", used / cap * 100.0)
@@ -561,12 +590,17 @@ fn capacity_output(
             "-".into()
         }
     };
-    json_rows.push(json!({
+    let mut total_json = json!({
         "node": "*", "pods": t_pods,
         "cpuRequestsMillis": t_cpu_req, "cpuLimitsMillis": t_cpu_lim,
         "memoryRequestsBytes": t_mem_req, "memoryLimitsBytes": t_mem_lim,
         "cpuAllocatableMillis": t_cpu_cap, "memoryAllocatableBytes": t_mem_cap,
-    }));
+    });
+    if args.util {
+        total_json["cpuUtilMillis"] = json!(t_cpu_util);
+        total_json["memoryUtilBytes"] = json!(t_mem_util);
+    }
+    json_rows.push(total_json);
     if opts.output.as_deref() == Some("json") {
         println!("{}", serde_json::to_string_pretty(&json_rows)?);
         return Ok(());
@@ -588,8 +622,12 @@ fn capacity_output(
         ),
     ];
     if args.util {
-        total_row.push("-".into());
-        total_row.push("-".into());
+        total_row.push(format!("{:.0}m/{}", t_cpu_util, pct(t_cpu_util, t_cpu_cap)));
+        total_row.push(format!(
+            "{:.0}Mi/{}",
+            t_mem_util / 1048576.0,
+            pct(t_mem_util, t_mem_cap)
+        ));
     }
     rows.push(total_row);
     let mut headers: Vec<String> = [

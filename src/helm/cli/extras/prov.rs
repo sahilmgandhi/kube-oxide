@@ -74,6 +74,54 @@ pub(crate) fn find_in_path(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Parse `gpg --status-fd` lines for proof of a valid
+/// signature: requires `[GNUPG:] VALIDSIG <fingerprint>` and a
+/// non-empty signer from `GOODSIG`, and rejects bad/error/
+/// revoked-key signatures. The fingerprint comes from VALIDSIG,
+/// not the spoofable human-readable stderr text (#108).
+pub(crate) fn parse_gpg_status(stderr: &str) -> Option<(String, String)> {
+    let mut signer = String::new();
+    let mut fingerprint = String::new();
+    for line in stderr.lines() {
+        let Some(status) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        let mut parts = status.splitn(3, ' ');
+        match parts.next() {
+            Some("VALIDSIG") => {
+                fingerprint = parts.next().unwrap_or_default().to_string();
+            }
+            Some("GOODSIG") => {
+                let _keyid = parts.next();
+                signer = parts.next().unwrap_or_default().trim().to_string();
+            }
+            Some("BADSIG" | "ERRSIG" | "REVKEYSIG") => return None,
+            _ => {}
+        }
+    }
+    if signer.is_empty() {
+        // Fall back to the human-readable line for the signer
+        // name only; VALIDSIG above is the actual proof.
+        signer = stderr
+            .lines()
+            .find_map(|line| line.split("Good signature from ").nth(1))
+            .map(|rest| {
+                rest.trim()
+                    .trim_end_matches("[unknown]")
+                    .trim()
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .unwrap_or_default();
+    }
+    let fingerprint_ok =
+        fingerprint.len() >= 16 && fingerprint.chars().all(|c| c.is_ascii_hexdigit());
+    if signer.is_empty() || !fingerprint_ok {
+        return None;
+    }
+    Some((signer, fingerprint))
+}
+
 /// GPG-check the clear-signed provenance with the system `gpg`
 /// (there is no OpenPGP implementation in-tree) and return
 /// (signer, fingerprint, verified body). The body comes from
@@ -90,9 +138,17 @@ pub(crate) fn gpg_verify_prov(
         );
     };
     let mut command = std::process::Command::new(gpg);
-    command
-        .env_remove("KUBE_OXIDE_TOKEN")
-        .args(["--batch", "--yes", "--trust-model", "always"]);
+    command.env_remove("KUBE_OXIDE_TOKEN").args([
+        "--batch",
+        "--yes",
+        "--trust-model",
+        "always",
+        // Machine-readable status on stderr (stdout is the
+        // verified body): a successful --decrypt alone does not
+        // prove a signature — an unsigned literal packet also
+        // decrypts fine (#108).
+        "--status-fd=2",
+    ]);
     if let Some(keyring) = keyring {
         command
             .arg("--no-default-keyring")
@@ -117,26 +173,11 @@ pub(crate) fn gpg_verify_prov(
             crate::ui::clean_text(&detail)
         );
     }
-    let signer = stderr
-        .lines()
-        .find_map(|line| line.split("Good signature from ").nth(1))
-        .map(|rest| {
-            rest.trim()
-                .trim_end_matches("[unknown]")
-                .trim()
-                .trim_matches('"')
-                .to_string()
-        })
-        .unwrap_or_default();
-    let fingerprint = stderr
-        .lines()
-        .find_map(|line| {
-            line.split("using ")
-                .nth(1)
-                .and_then(|rest| rest.split_whitespace().last())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_default();
+    let (signer, fingerprint) = parse_gpg_status(&stderr).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Error: GPG signature verification failed: no valid signature              (missing VALIDSIG status)"
+        )
+    })?;
     let body = String::from_utf8(output.stdout)
         .map_err(|_| anyhow::anyhow!("Error: GPG-verified provenance body is not UTF-8"))?;
     Ok((signer, fingerprint, body))

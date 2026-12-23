@@ -3,7 +3,7 @@ use super::*;
 /// Value of `--name value` / `--name=value` in raw argv, for
 /// flags the typed layer does not model yet (see module note).
 pub(crate) fn rest_flag(rest: &[String], names: &[&str]) -> Option<String> {
-    let mut iter = rest.iter();
+    let mut iter = rest.iter().take_while(|a| a.as_str() != "--");
     while let Some(arg) = iter.next() {
         if names.contains(&arg.as_str()) {
             return iter.next().cloned();
@@ -29,7 +29,7 @@ pub(crate) fn rest_flag(rest: &[String], names: &[&str]) -> Option<String> {
 /// Last occurrence wins, like pflag.
 pub(crate) fn rest_bool_flag(rest: &[String], names: &[&str]) -> bool {
     let mut value = false;
-    for arg in rest {
+    for arg in rest.iter().take_while(|a| a.as_str() != "--") {
         if names.contains(&arg.as_str()) {
             value = true;
         } else if let Some((flag, inline)) = arg.split_once('=')

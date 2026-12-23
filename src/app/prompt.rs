@@ -94,9 +94,13 @@ impl App {
                             || (s == "containers" && self.special == Some(SpecialView::Containers))
                     }))
             {
-                if plugin.confirm {
+                if plugin.confirm || plugin.dangerous {
                     self.mode = Mode::ConfirmPlugin {
-                        label: format!("run plugin {}?", plugin.name),
+                        label: if plugin.dangerous {
+                            format!("run DANGEROUS plugin {}?", plugin.name)
+                        } else {
+                            format!("run plugin {}?", plugin.name)
+                        },
                         idx,
                         target: self.target_key().unwrap_or_default(),
                         plugin: (
@@ -349,7 +353,7 @@ impl App {
             } = &mut self.mode
             {
                 *managed = !*managed;
-                let obj = display_obj(source, self.readonly, *managed);
+                let obj = display_obj_kind(source, self.readonly, *managed, Some(&self.def.kind));
                 let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();
                 self.status = if *managed {
@@ -380,7 +384,7 @@ impl App {
                 let obj = if *decoded {
                     decode_secret_data(source)
                 } else {
-                    display_obj(source, self.readonly, false)
+                    display_obj_kind(source, self.readonly, false, Some(&self.def.kind))
                 };
                 let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
                 *lines = yaml.lines().map(|l| l.to_string()).collect();

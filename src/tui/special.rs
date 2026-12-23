@@ -208,19 +208,20 @@ pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&
     ));
 }
 
-/// Helm release secret: base64(gzip(base64(json))).
+/// Helm release secret `data.release` as served by the API:
+/// base64(base64(gzip(json))) — the outer layer is the Secret's
+/// own base64, the inner payload is Helm's. Reuse the helm
+/// decoder for the inner payload (#123); fall back to treating
+/// the value itself as the payload for demo/legacy fixtures
+/// stored as base64(gzip(json)).
 pub(crate) fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
-    use std::io::Read;
-    let gz = crate::util::base64_decode(encoded)?;
-    let decoder = flate2::read::GzDecoder::new(&gz[..]);
-    // Cap decompression: a crafted helm secret must not gzip-bomb us.
-    let mut inner = String::new();
-    decoder
-        .take(16 * 1024 * 1024)
-        .read_to_string(&mut inner)
-        .ok()?;
-    let json_bytes = crate::util::base64_decode(inner.trim())?;
-    serde_json::from_slice(&json_bytes).ok()
+    if let Some(payload) = crate::util::base64_decode(encoded.trim())
+        && let Ok(payload) = String::from_utf8(payload)
+        && let Some(release) = crate::helm::decode_release_payload(payload.trim())
+    {
+        return Some(release);
+    }
+    crate::helm::decode_release_payload(encoded.trim())
 }
 
 pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
@@ -263,7 +264,11 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
                 })
                 .unwrap_or(false);
             let labeled = !name.is_empty() && obj_name(&item).starts_with(&name);
-            if owned || labeled {
+            // The root itself matches the prefix test (a Pod is
+            // not its own child, #124).
+            let is_root =
+                child_kind == kind && obj_name(&item) == name && obj_namespace(&item) == ns;
+            if (owned || labeled) && !is_root {
                 lines.push(format!(
                     "  └─ {child_kind} {}/{}",
                     obj_namespace(&item),
@@ -638,6 +643,18 @@ mod tests {
                 .any(|r| r.contains("PersistentVolumeClaim/data")),
             "{flat:?}"
         );
+    }
+
+    #[test]
+    fn decode_helm_release_real_helm_v3_secret() {
+        // base64(base64(gzip(json))) as a real Helm v3 Secret
+        // serves it (#123); the demo fixture is the same shape.
+        let encoded = "SDRzSUFBQUFBQUFDQTFXTlFRNUFNQlJFcnlLelJrSjNidlBwRnhMYXB2MklTTyt1YXNOeTNudkpYREMwTXJvQ0IvY29DK3pzdzJ4TklpcXRSd1pIUXk0MGo3UXQ4bFN6R1cxQ0Y0S1FiT0cxYnJFbmE4VGtoNG04NUdCbElVMUNlWHkrcWpmNVBhS3AyMW9oeG5nRExZMjZiSmNBQUFBPQ==";
+        let release = decode_helm_release(encoded).expect("real helm payload decodes");
+        assert_eq!(release["name"], "web");
+        assert_eq!(release["version"], 3);
+        assert_eq!(release["info"]["status"], "deployed");
+        assert_eq!(release["chart"]["metadata"]["name"], "web-chart");
     }
 
     #[test]

@@ -232,7 +232,13 @@ pub(crate) fn format_verb(
     if let Some(r) = format_verb_d(verb, arg, flags, precision) {
         return r;
     }
-    unreachable!("format_verb dispatch")
+    // %T is the Go type name; every other unsupported verb
+    // (including %p on a scalar) is Go's bad-verb form, never a
+    // panic (#111: `printf "%T" 42`, `printf "%z" 42`).
+    match verb {
+        'T' => go_type_name(arg).to_string(),
+        _ => bad_verb(verb, arg),
+    }
 }
 
 fn format_verb_a(verb: char, arg: &Value, flags: &str, precision: Option<usize>) -> Option<String> {

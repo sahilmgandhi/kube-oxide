@@ -4,7 +4,7 @@
 use super::*;
 
 pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
-    let cfg = load_config_async().await;
+    let cfg = load_config_async(cli).await;
     let client = if cli.demo {
         None
     } else {
@@ -27,6 +27,13 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         .map(|c| c.default_namespace.clone())
         .filter(|ns| !ns.is_empty())
         .unwrap_or_else(|| "default".to_string());
+    // Namespace precedence (#124): -n, then config
+    // defaultNamespace/namespace.active, then the kubeconfig
+    // context namespace. -A means all namespaces.
+    let configured_ns = cli
+        .namespace
+        .clone()
+        .or_else(|| cfg.default_namespace.clone());
     let agent = crate::agent::Agent {
         client,
         demo: cli.demo,
@@ -36,13 +43,19 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         // CLI --show-secrets is explicit; MCP additionally needs
         // --write, and read-only always redacts (#45).
         show_secrets: cli.show_secrets && !readonly && (!is_mcp || cli.write),
+        default_namespace: if cli.all_namespaces {
+            None
+        } else {
+            configured_ns.clone()
+        },
     };
+    let default_ns_owned = configured_ns.clone().unwrap_or_else(|| context_ns.clone());
     let ns = if cli.all_namespaces {
         None
     } else {
-        cli.namespace.as_deref()
+        Some(default_ns_owned.as_str())
     };
-    let default_ns = cli.namespace.as_deref().unwrap_or(&context_ns);
+    let default_ns = default_ns_owned.as_str();
     let object_ns = if cli.all_namespaces {
         None
     } else {
@@ -488,7 +501,7 @@ fn print_table_findings(value: &serde_json::Value) -> bool {
 }
 
 pub(crate) async fn print_info(cli: &Cli) {
-    let cfg = load_config_async().await;
+    let cfg = load_config_async(cli).await;
     println!("k9s-oxide {}", env!("CARGO_PKG_VERSION"));
     println!(
         "Config:  {}",

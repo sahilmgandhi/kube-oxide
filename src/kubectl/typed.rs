@@ -342,7 +342,7 @@ fn b(o: &GlobalOpts, aliases: &[&str]) -> bool {
 /// --namespaced distinguishes unset=all from =true/=false).
 fn ob(o: &GlobalOpts, name: &str) -> Option<bool> {
     let mut result = None;
-    for a in &o.rest {
+    for a in o.rest.iter().take_while(|a| a.as_str() != "--") {
         if a == name {
             result = Some(true);
         } else if let Some(v) = a.strip_prefix(&format!("{name}=")) {
@@ -358,7 +358,7 @@ fn v(o: &GlobalOpts, aliases: &[&str]) -> Option<String> {
     // pflag semantics: the last occurrence in argv order wins,
     // regardless of which alias spelled it.
     let mut result = None;
-    let mut iter = o.rest.iter();
+    let mut iter = o.rest.iter().take_while(|a| a.as_str() != "--");
     while let Some(arg) = iter.next() {
         if aliases.contains(&arg.as_str()) {
             if let Some(value) = iter.next() {

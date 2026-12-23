@@ -78,6 +78,20 @@ impl Renderer {
     }
 
     pub fn new_with_values(chart: &Chart, values: &Value) -> Self {
+        Self::new_with_values_shared(chart, values, None)
+    }
+
+    /// Renderer sharing the parent chart's template namespace:
+    /// Helm parses parent, sibling, and subchart templates into
+    /// one namespace, so a subchart may `include` a parent define
+    /// (kyverno's crds subchart calling `kyverno.labels.common`,
+    /// #113). Shared defines win collisions, matching the parent
+    /// renderer's own view.
+    pub fn new_with_values_shared(
+        chart: &Chart,
+        values: &Value,
+        shared: Option<SharedTemplates>,
+    ) -> Self {
         let mut files = BTreeMap::new();
         Self::collect_files(chart, values, &mut files, 0);
         // Parse each unique template body once: collect_files keys
@@ -111,6 +125,14 @@ impl Renderer {
             let nodes = &parsed_files[path];
             collect_defines(nodes, &mut defines);
         }
+        if let Some((shared_defines, shared_files)) = shared {
+            for (name, body) in shared_defines {
+                defines.insert(name, body);
+            }
+            for (path, nodes) in shared_files {
+                parsed_files.entry(path).or_insert(nodes);
+            }
+        }
         Self {
             defines: std::cell::RefCell::new(defines),
             parsed_files,
@@ -118,6 +140,12 @@ impl Renderer {
             root_override: Default::default(),
             missing_no_value: false,
         }
+    }
+
+    /// The shared template namespace to hand to subchart
+    /// renderers (see `new_with_values_shared`).
+    pub(crate) fn shared_templates(&self) -> SharedTemplates {
+        (self.defines.borrow().clone(), self.parsed_files.clone())
     }
 
     /// Renderer for kubectl `-o go-template`: same engine, but a
@@ -156,13 +184,13 @@ impl Renderer {
                 if let Ok(subchart) = load_chart(&subdir) {
                     // Disabled subcharts contribute no defines either:
                     // their _helpers.tpl must not shadow the parent's.
-                    if dependency_disabled(chart, &subchart.name, values) {
+                    // Aliased dependencies key values by alias (#114).
+                    let key = subchart_key(chart, &subchart, &subdir);
+                    if dependency_disabled(chart, &key, values) {
                         continue;
                     }
-                    let sub_values = merge_values(
-                        &subchart.values,
-                        values.get(&subchart.name).unwrap_or(&json!({})),
-                    );
+                    let sub_values =
+                        merge_values(&subchart.values, values.get(&key).unwrap_or(&json!({})));
                     Self::collect_files(&subchart, &sub_values, files, depth + 1);
                 }
             }
@@ -258,6 +286,17 @@ impl Renderer {
         } else {
             Rc::new(ctx.clone())
         };
+        // `.Template.Name` is per template file; the reused root
+        // (for $.Values mutations) must not pin the first file's
+        // name for every later file (#114). It rides in a
+        // thread-local override instead of Rc::make_mut on the
+        // shared root, which deep-cloned every value per file
+        // (#107 perf).
+        let saved_template = if top {
+            set_template_override(ctx.get("Template").cloned())
+        } else {
+            None
+        };
         let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(Rc::clone(&effective)));
         // variables are scoped to one template file; save/restore for tpl
         let (saved, mark) = begin_frame();
@@ -295,10 +334,19 @@ impl Renderer {
             end_frame(saved, mark);
         }
         ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        if top {
+            set_template_override(saved_template);
+        }
         FLOW.with(|f| f.set(saved_flow));
         RANGE_DEPTH.with(|d| d.set(saved_range_depth));
         RENDER_DEPTH.with(|d| d.set(d.get() - 1));
         result?;
+        // Helm's final manifest pass replaces every "<no value>"
+        // (including literal ones) with ""; include/tpl strings
+        // keep it so checksums match upstream (#107).
+        if top && !self.missing_no_value && out.contains("<no value>") {
+            out = out.replace("<no value>", "");
+        }
         Ok(out)
     }
 
@@ -387,11 +435,13 @@ impl Renderer {
             }
         }
         let value = self.eval(action, ctx, root)?;
-        // Helm strips Go's "<no value>" for missing
-        // keys; maps/slices print Go-style map[k:v]/[a b].
+        // Go renders nil as "<no value>"; Helm strips it only
+        // from the final top-level manifest, so an `include`
+        // (or tpl) string being hashed still contains it
+        // (#107). Maps/slices print Go-style map[k:v]/[a b].
         let rendered = match &value {
             Value::Array(_) | Value::Object(_) => go_value_string(&value),
-            Value::Null if self.missing_no_value => "<no value>".into(),
+            Value::Null => "<no value>".into(),
             other => value_to_string(other),
         };
         budget_charge((rendered.len() / 64) as u64)?;
@@ -656,7 +706,7 @@ impl Renderer {
                 None => expr.trim(),
             };
             let (abs, synthetic) = ctx_for(inner_expr, &value);
-            CTX_PATH.with(|c| c.borrow_mut().push(abs));
+            CTX_PATH.with(|c| c.borrow_mut().push(abs.clone()));
             let result = self.render_nodes(body, &value, root, out);
             CTX_PATH.with(|c| {
                 c.borrow_mut().pop();
@@ -763,6 +813,11 @@ impl Renderer {
                     }
                     return Ok(cur);
                 }
+                if !fields.is_empty() {
+                    // Method call with arguments:
+                    // `(semver "1.2.3").Compare (semver "1.2.4")`.
+                    return self.eval_call(expr, ctx, root, None);
+                }
                 bail!("error: unexpected {rest:?} after parenthesized pipeline");
             }
         }
@@ -821,8 +876,41 @@ impl Renderer {
         let saved_range_depth = RANGE_DEPTH.with(|d| d.replace(0));
         let (saved, mark) = begin_frame();
         let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
-        CTX_PATH.with(|c| c.borrow_mut().push(abs));
-        let result = self.render_nodes(&body, inner_ctx, root, &mut out);
+        CTX_PATH.with(|c| c.borrow_mut().push(abs.clone()));
+        // Go rebinds `$` to the argument inside a named template
+        // (#113: Bitnami common passes a dict and reads
+        // `$.context.Values`; keeping the caller's root broke it).
+        // `$` resolves through ROOT_OVERRIDE, so swap it (and the
+        // per-file .Template override) for the include, unless the
+        // argument already is the root (include "."), where
+        // mutations must keep landing in the shared root.
+        let _ = root;
+        let saved_root = ROOT_OVERRIDE.with(|r| r.borrow().clone());
+        let rebind = saved_root.as_deref() != Some(inner_ctx);
+        let saved_template = if rebind {
+            ROOT_OVERRIDE.with(|r| {
+                *r.borrow_mut() = Some(Rc::new(inner_ctx.clone()));
+            });
+            push_root_alias(abs.as_deref());
+            Some(set_template_override(inner_ctx.get("Template").cloned()))
+        } else {
+            None
+        };
+        let result = self.render_nodes(&body, inner_ctx, inner_ctx, &mut out);
+        if rebind {
+            pop_root_alias(abs.as_deref());
+            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
+            ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+            set_template_override(saved_template.flatten());
+            // Propagate `$` mutations back to the caller's
+            // storage when the argument has a canonical path.
+            if let (Some(mutated), Some(path)) = (mutated, &abs)
+                && synthetic.is_none()
+                && mutated.as_ref() != inner_ctx
+            {
+                write_path(path, (*mutated).clone());
+            }
+        }
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
         });

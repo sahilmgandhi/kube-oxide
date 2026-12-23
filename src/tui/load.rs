@@ -367,7 +367,7 @@ pub(crate) async fn edit_selected(
     }
     // Honor a readOnly lockdown flipped in config while the
     // editor was open (hot-reload only runs in the event loop).
-    let cfg = load_config_async().await;
+    let cfg = load_config_async(&runtime.cli).await;
     let readonly_now = if runtime.cli.write {
         false
     } else if runtime.cli.readonly {
@@ -449,7 +449,16 @@ pub(crate) async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option
     let Some(client) = runtime.client.clone() else {
         return;
     };
-    let key = format!("{}|{}", app.def.gvr.to_string_k9s(), app.scope.label());
+    // Context/cluster in the key: cycling contexts on the same
+    // resource+namespace must not keep the old cluster's watch
+    // alive (#123).
+    let key = format!(
+        "{}|{}|{}|{}",
+        app.context_name,
+        app.cluster_url,
+        app.def.gvr.to_string_k9s(),
+        app.scope.label()
+    );
     if runtime.watch_key == key && runtime.watch_rx.is_some() {
         return;
     }
@@ -618,7 +627,11 @@ pub(crate) async fn start_forward(
     let Some(client) = runtime.client.clone() else {
         return;
     };
-    if !start_forward_service(app, &client, &ns, &mut pod, &mut remote, local, &obj).await {
+    // Only Services resolve through a selector to a backing pod;
+    // a Pod forwards to itself (#123).
+    if app.def.gvr.resource == "services"
+        && !start_forward_service(app, &client, &ns, &mut pod, &mut remote, local, &obj).await
+    {
         return;
     }
     if runtime.forwards.iter().any(|f| f.local == local) {

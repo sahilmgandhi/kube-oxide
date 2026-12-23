@@ -69,8 +69,67 @@ pub struct K9sConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub ui: Option<K9sUi>,
+    /// k9s v0.60 schema: `namespace: {active, favorites}`.
+    #[serde(
+        deserialize_with = "de_opt_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub namespace: Option<K9sNamespace>,
+    /// k9s v0.60 schema: `view: {active}`.
+    #[serde(
+        deserialize_with = "de_opt_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub view: Option<K9sView>,
+    /// k9s v0.60 schema: `featureGates: {nodeShell}`.
+    #[serde(
+        deserialize_with = "de_opt_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub feature_gates: Option<K9sFeatureGates>,
     /// Unimplemented k9s knobs (thresholds, logger, ...) are kept
     /// verbatim so a round-trip would not drop them.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct K9sNamespace {
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active: Option<String>,
+    #[serde(
+        deserialize_with = "de_opt_string_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub favorites: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct K9sView {
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct K9sFeatureGates {
+    #[serde(
+        deserialize_with = "de_opt_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub node_shell: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -170,6 +229,8 @@ pub struct K9sPluginSpec {
     pub background: bool,
     #[serde(deserialize_with = "de_bool_default")]
     pub confirm: bool,
+    #[serde(deserialize_with = "de_bool_default")]
+    pub dangerous: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

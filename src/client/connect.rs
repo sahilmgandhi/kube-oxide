@@ -52,7 +52,10 @@ impl KubeClient {
                     })?
                     .trim()
                     .to_string(),
-            ),
+            )
+            .filter(|token| !token.is_empty())
+            .map(Some)
+            .ok_or_else(|| anyhow!("reading --token-file: file contains no token"))?,
             (None, None) => std::env::var("KUBE_OXIDE_TOKEN").ok(),
         };
         if let Some(token) = token {
@@ -80,7 +83,14 @@ impl KubeClient {
         if let Some(path) = &cli.client_key {
             config.auth_info.client_key = Some(path.clone());
         }
-        resolve_exec_auth_once(&mut config)?;
+        // Exec plugin runs (and sleeps polling) on a blocking
+        // thread, not a Tokio worker (#121).
+        let mut config = tokio::task::spawn_blocking(move || {
+            resolve_exec_auth_once(&mut config)?;
+            Ok::<_, anyhow::Error>(config)
+        })
+        .await
+        .map_err(|e| anyhow!("exec credential plugin task failed: {e}"))??;
         // Display/cache form only: never keep userinfo credentials.
         let cluster_url = normalize_cluster_url(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
@@ -148,7 +158,23 @@ impl KubeClient {
     }
 
     /// Build a client against an explicit URL (tests, mock apiserver).
+    // Used by tests/mock servers; production uses from_url_with_auth.
+    #[allow(dead_code)]
     pub fn from_url(url: &str, namespace: &str) -> Result<Self> {
+        Self::from_url_with_auth(url, namespace, None, false, None, &[])
+    }
+
+    /// `--server` + `--token`/`--insecure-skip-tls-verify`/`--as`
+    /// (kubeconfig-less auth, #121): the flags must take effect,
+    /// not be rejected or dropped.
+    pub fn from_url_with_auth(
+        url: &str,
+        namespace: &str,
+        token: Option<&str>,
+        insecure: bool,
+        impersonate: Option<&str>,
+        impersonate_groups: &[String],
+    ) -> Result<Self> {
         // Never echo the URL in errors: it may carry userinfo or a
         // query-string token. Credentials belong in --token /
         // kubeconfig, not in a --server URL that ends up in logs.
@@ -172,6 +198,16 @@ impl KubeClient {
         }
         let mut config = Config::new(uri);
         config.default_namespace = namespace.to_string();
+        config.accept_invalid_certs = insecure;
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            config.auth_info.token = Some(token.to_string().into());
+        }
+        if let Some(user) = impersonate {
+            config.auth_info.impersonate = Some(user.to_string());
+        }
+        if !impersonate_groups.is_empty() {
+            config.auth_info.impersonate_groups = Some(impersonate_groups.to_vec());
+        }
         set_user_agent_header(&mut config);
         let client = Client::try_from(config)?;
         Ok(Self {

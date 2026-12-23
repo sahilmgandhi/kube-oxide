@@ -160,6 +160,7 @@ pub(crate) fn scope_ns_optional(
             .namespace
             .clone()
             .filter(|s| !s.is_empty())
+            .or_else(|| dry_run_context_namespace(opts))
             .unwrap_or_else(|| "default".into()),
     })
 }

@@ -415,3 +415,70 @@ fn prov_parse_and_digest() {
     assert!(parse_prov("not a prov").is_err());
     assert!(parse_prov("-----BEGIN PGP SIGNED MESSAGE-----\n\nname: x\n").is_err());
 }
+
+#[test]
+fn gpg_status_requires_validsig() {
+    // #108: unsigned literal packets decrypt successfully but
+    // emit no VALIDSIG; that must not count as verified.
+    let valid = "[GNUPG:] GOODSIG ABC123 Test Signer <t@example.com>\n\
+                 [GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-22 0\n";
+    let (signer, fingerprint) = parse_gpg_status(valid).unwrap();
+    assert_eq!(signer, "Test Signer <t@example.com>");
+    assert_eq!(fingerprint, "0123456789ABCDEF0123456789ABCDEF01234567");
+    // No status lines at all (unsigned literal packet).
+    assert!(parse_gpg_status("gpg: armor header\n").is_none());
+    // Human-readable text alone is not proof.
+    assert!(parse_gpg_status("Good signature from \"Mallory\"\n").is_none());
+    // Bad signature status rejects even with VALIDSIG present.
+    assert!(parse_gpg_status(&format!("{valid}[GNUPG:] BADSIG ABC123 Mallory\n")).is_none());
+    // Empty signer rejects.
+    assert!(
+        parse_gpg_status(
+            "[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-22 0\n"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn gpg_unsigned_literal_packet_rejected() {
+    // Exact #108 repro with real gpg when available: an
+    // unsigned --store literal packet wrapped in dummy signed-
+    // message markers must fail verification.
+    let Some(gpg) = find_in_path("gpg") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("kube-oxide-prov-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let digest = sha256_hex(b"chart-bytes");
+    let body = format!(
+        "apiVersion: v2\nname: demo\nversion: 1.0.0\n...\nfiles:\n  demo-1.0.0.tgz: sha256:{digest}\n"
+    );
+    let payload = dir.join("payload.txt");
+    std::fs::write(&payload, &body).unwrap();
+    let stored = std::process::Command::new(&gpg)
+        .env("GNUPGHOME", &dir)
+        .args(["--batch", "--yes", "--armor", "--store", "--output", "-"])
+        .arg(&payload)
+        .output()
+        .unwrap();
+    assert!(stored.status.success());
+    let armor = String::from_utf8(stored.stdout).unwrap();
+    // Rewrap the literal packet body as a fake signature block.
+    let inner: String = armor
+        .lines()
+        .skip_while(|l| !l.is_empty())
+        .skip(1)
+        .take_while(|l| !l.starts_with("-----END"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prov = format!(
+        "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{body}\
+         -----BEGIN PGP SIGNATURE-----\n\n{inner}\n-----END PGP SIGNATURE-----\n"
+    );
+    let prov_path = dir.join("demo-1.0.0.tgz.prov");
+    std::fs::write(&prov_path, &prov).unwrap();
+    let result = gpg_verify_prov(&prov_path, None);
+    assert!(result.is_err(), "unsigned packet verified: {result:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

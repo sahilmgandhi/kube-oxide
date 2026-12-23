@@ -104,32 +104,102 @@ pub(crate) async fn watch_objects(
 ) -> Result<()> {
     let ns = scope_ns(opts, client, def);
     let (_, rv) = client.list_with_rv(&def.gvr, ns).await?;
-    let stream = client
-        .watch_stream(&def.gvr, ns, rv.as_deref().unwrap_or("0"))
-        .await?;
-    use futures::StreamExt;
-    let mut lines = stream;
+    let mut rv = rv.unwrap_or_else(|| "0".into());
     let mut first = true;
-    while let Some(item) = lines.next().await {
-        // Oversized watch event / broken stream: fail loudly
-        // instead of silently exiting as if the watch ended.
-        let line = item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
-        let Ok(event_value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some(obj) = t::WatchEvent::parse(&event_value).object {
-            let objects = filter_objects(opts, vec![obj]);
-            if !objects.is_empty() {
-                // Header once: with --watch the initial table had it;
-                // with --watch-only the first event carries it.
-                let mut event_opts = opts.clone();
-                if !(first && opts.watch_only) {
-                    event_opts.no_headers = true;
+    let mut failures = 0u32;
+    // Reconnect on stream end / 410 Gone (relist), skip
+    // BOOKMARKs, surface ERRORs, and print each event as a
+    // single object — never wrapped in a List (#120).
+    loop {
+        let stream = match client.watch_stream(&def.gvr, ns, &rv).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                failures += 1;
+                if failures > 5 {
+                    return Err(e);
                 }
-                first = false;
-                print_objects(&event_opts, def, &objects, false)?;
+                tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(failures)))
+                    .await;
+                // A stale resourceVersion is the usual cause.
+                if let Ok((_, fresh)) = client.list_with_rv(&def.gvr, ns).await {
+                    rv = fresh.unwrap_or_else(|| "0".into());
+                }
+                continue;
+            }
+        };
+        use futures::StreamExt;
+        let mut lines = stream;
+        let mut relist = false;
+        while let Some(item) = lines.next().await {
+            let line =
+                item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
+            let Ok(event_value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let event = t::WatchEvent::parse(&event_value);
+            match event.type_ {
+                Some("BOOKMARK") => {
+                    if let Some(new_rv) = event
+                        .object
+                        .as_ref()
+                        .and_then(|o| o.pointer("/metadata/resourceVersion"))
+                        .and_then(|v| v.as_str())
+                    {
+                        rv = new_rv.to_string();
+                    }
+                    continue;
+                }
+                Some("ERROR") => {
+                    let message = event.error_message().unwrap_or("watch error");
+                    let code = event
+                        .object
+                        .as_ref()
+                        .and_then(|o| o.get("code"))
+                        .and_then(|v| v.as_i64());
+                    if code == Some(410) || message.contains("too old resource version") {
+                        relist = true;
+                        break;
+                    }
+                    bail!(
+                        "error: watch {}: {}",
+                        def.gvr.resource,
+                        crate::ui::clean_text(message)
+                    );
+                }
+                _ => {}
+            }
+            failures = 0;
+            if let Some(obj) = event.object {
+                if let Some(new_rv) = obj
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(|v| v.as_str())
+                {
+                    rv = new_rv.to_string();
+                }
+                let objects = filter_objects(opts, vec![obj]);
+                if !objects.is_empty() {
+                    let mut event_opts = opts.clone();
+                    if !(first && opts.watch_only) {
+                        event_opts.no_headers = true;
+                    }
+                    first = false;
+                    // Single object per event: -o json/yaml is
+                    // the object, not kind: List.
+                    print_objects(&event_opts, def, &objects, true)?;
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
+        // Stream ended (server timeout) or 410: reconnect.
+        failures += 1;
+        if failures > 20 {
+            bail!("error: watch {}: too many reconnects", def.gvr.resource);
+        }
+        if relist {
+            let (_, fresh) = client.list_with_rv(&def.gvr, ns).await?;
+            rv = fresh.unwrap_or_else(|| "0".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    Ok(())
 }

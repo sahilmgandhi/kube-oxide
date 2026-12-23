@@ -151,17 +151,13 @@ impl Renderer {
                             || want.starts_with("[]") && last.is_array()))
                     || want == "map" && last.is_object()
                     || want == "slice" && last.is_array()
-                    // See typeOf: int literals/len are "int" in
-                    // Helm but indistinguishable from int64 here.
-                    || want == "int" && got == "int64"
+                    // int/int64 are indistinguishable in Value;
+                    // accept either spelling for an integer.
+                    || (want == "int" || want == "int64") && got == "int"
             })),
-            // Integers report int64: chart values and Sprig
-            // arithmetic are int64 in Helm, and Value cannot
-            // distinguish them from Go template int literals /
-            // len results (which Helm calls "int"). Reporting
-            // "int" instead would break the common
-            // `typeIs "int64" .Values.x` chart check, so the
-            // literal/len case stays a documented deviation.
+            // Integers report "int" (template literals and YAML
+            // values in Helm); typeIs accepts "int64" too since
+            // Value cannot distinguish Sprig int64 results.
             "typeOf" => Ok(Value::String(go_type_name(&last).into())),
             "prepend" | "mustPrepend" => {
                 let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
@@ -376,17 +372,81 @@ impl Renderer {
             args,
             eff_args: _,
             last,
+            piped,
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
             "round" => {
-                let places = to_i64_cast(&arg(0)).clamp(-100, 100);
-                let factor = 10f64.powi(places as i32);
-                Ok(json!((to_f64_cast(&last) * factor).round() / factor))
+                // Sprig: round value places [roundOn]; the value
+                // may be piped (`123.555 | round 2`). Arguments
+                // were swapped: round 123.555555 3 returned 3 (#116).
+                let (value, places, round_on) = if piped.is_some() {
+                    (
+                        to_f64_cast(&last),
+                        to_i64_cast(&arg(0)),
+                        if args.len() > 1 {
+                            to_f64_cast(&arg(1))
+                        } else {
+                            0.5
+                        },
+                    )
+                } else {
+                    (
+                        to_f64_cast(&arg(0)),
+                        to_i64_cast(&arg(1)),
+                        if args.len() > 2 {
+                            to_f64_cast(&arg(2))
+                        } else {
+                            0.5
+                        },
+                    )
+                };
+                let places = places.clamp(-100, 100);
+                let pow = 10f64.powi(places as i32);
+                let digit = pow * value;
+                let (_, div) = (digit.trunc(), digit.fract().abs());
+                let rounded = if div >= round_on {
+                    digit.ceil()
+                } else {
+                    digit.floor()
+                };
+                // Negative values: Go math.Ceil/Floor on the
+                // signed digit with div = modf fraction (signed);
+                // mirror by sign.
+                let rounded = if value < 0.0 {
+                    let d = pow * value;
+                    if d.fract() <= -round_on {
+                        d.floor()
+                    } else {
+                        d.ceil()
+                    }
+                } else {
+                    rounded
+                };
+                Ok(json!(rounded / pow))
             }
             "atoi" => Ok(json!(value_to_string(&last).parse::<i64>().unwrap_or(0))),
+            // Sprig toDecimal: unix-permission octal string to
+            // int64 (toDecimal "0777" is 511).
+            "toDecimal" => Ok({
+                let text = value_to_string(&last);
+                let text = text.trim();
+                let (sign, digits) = match text.strip_prefix('-') {
+                    Some(rest) => (-1i64, rest),
+                    None => (1i64, text.strip_prefix('+').unwrap_or(text)),
+                };
+                let digits = digits
+                    .strip_prefix("0o")
+                    .or_else(|| digits.strip_prefix("0O"))
+                    .unwrap_or(digits);
+                json!(
+                    i64::from_str_radix(&digits.replace('_', ""), 8)
+                        .map(|n| sign * n)
+                        .unwrap_or(0)
+                )
+            }),
             "fromJsonArray" | "mustFromJsonArray" => {
                 match serde_json::from_str::<Value>(&value_to_string(&last)) {
                     Ok(Value::Array(items)) => Ok(Value::Array(items)),
@@ -407,7 +467,7 @@ impl Renderer {
                 }
             }
             "b32enc" => Ok(Value::String(b32_encode(value_to_string(&last).as_bytes()))),
-            "b32dec" => Ok(Value::String({
+            "b32dec" => Ok({
                 // Sprig returns "" on invalid base32.
                 let text = value_to_string(&last);
                 let valid = text.len().is_multiple_of(8)
@@ -415,11 +475,11 @@ impl Renderer {
                         .bytes()
                         .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b) || b == b'=');
                 if valid {
-                    String::from_utf8_lossy(&b32_decode(&text)).to_string()
+                    bytes_value(b32_decode(&text))
                 } else {
-                    String::new()
+                    Value::String(String::new())
                 }
-            })),
+            }),
             "md5sum" => {
                 crate::util::fips_gate("md5sum")?;
                 Ok(Value::String(md5_hex(value_to_string(&last).as_bytes())))
@@ -437,10 +497,8 @@ impl Renderer {
             }
             "randAscii" => {
                 let n = to_i64_cast(&last).clamp(0, 1024) as usize;
-                let bytes = random_bytes(n)?;
-                Ok(Value::String(
-                    bytes.iter().map(|b| (b'!' + b % 94) as char).collect(),
-                ))
+                let charset: Vec<u8> = (b'!'..=b'~').collect();
+                Ok(Value::String(random_string(&charset, n)?))
             }
             "randBytes" => {
                 let n = to_i64_cast(&last).clamp(0, 1024) as usize;
@@ -600,7 +658,7 @@ impl Renderer {
                     Some((user, host)) => (user.to_string(), host.to_string()),
                     None => (String::new(), authority.clone()),
                 };
-                let (hostname, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+                let (hostname, _port) = if let Some(stripped) = hostport.strip_prefix('[') {
                     match stripped.split_once("]:") {
                         Some((h, p)) => (h.to_string(), p.to_string()),
                         None => (stripped.trim_end_matches(']').to_string(), String::new()),
@@ -620,7 +678,9 @@ impl Renderer {
                 Ok(json!({
                     "scheme": scheme, "host": hostport, "hostname": hostname,
                     "path": path, "query": query, "opaque": opaque,
-                    "fragment": fragment, "userinfo": userinfo, "port": port,
+                    // Sprig urlParse has no "port" key (#116);
+                    // hostname/host carry it.
+                    "fragment": fragment, "userinfo": userinfo,
                 }))
             }
             _ => return Ok(None),
@@ -690,18 +750,18 @@ impl Renderer {
                 )?))
             }
             "getHostByName" => {
-                // Real DNS (sprig semantics), not an echo of the
-                // hostname: charts use this where an IP is
-                // required, and echoing silently produced invalid
-                // manifests offline. Unresolvable -> "" (sprig
-                // panics on empty results; empty is checkable).
-                Ok(Value::String(get_host_by_name(&value_to_string(&last))))
+                // Helm disables getHostByName (returns "") so
+                // rendering is deterministic and untrusted charts
+                // cannot exfiltrate via DNS (#114). Live lookups
+                // here returned 127.0.0.1 for localhost.
+                let _ = &last;
+                Ok(Value::String(String::new()))
             }
             "date" => Ok(Value::String(format_go_date(
                 &value_to_string(&arg(0)),
                 &date_arg_string(&last),
             ))),
-            "dateInZone" => {
+            "dateInZone" | "date_in_zone" => {
                 // dateInZone fmt date zone; the zone may be piped.
                 let fmt = value_to_string(&arg(0));
                 let date = date_arg_string(&eff_args.get(1).cloned().unwrap_or(last.clone()));
@@ -1069,6 +1129,9 @@ impl Renderer {
                     bail!("error: len requires exactly one argument");
                 }
                 match &last {
+                    _ if sentinel_bytes(&last).is_some() => {
+                        Ok(json!(sentinel_bytes(&last).unwrap().len()))
+                    }
                     Value::Array(a) => Ok(json!(a.len())),
                     Value::Object(o) => Ok(json!(o.len())),
                     Value::String(s) => Ok(json!(s.len())),
@@ -1248,68 +1311,6 @@ impl Renderer {
     }
 }
 
-/// Resolve a hostname to one IP string (IPv4 preferred), or ""
-/// when it does not resolve. IP literals pass through. Names
-/// are validated as DNS labels first so a template value cannot
-/// smuggle a `host:port`/userinfo form into the resolver.
-pub(crate) fn get_host_by_name(name: &str) -> String {
-    use std::net::ToSocketAddrs;
-    let name = name.trim().trim_end_matches('.');
-    if name.is_empty() || name.len() > 253 {
-        return String::new();
-    }
-    if let Ok(ip) = name.parse::<std::net::IpAddr>() {
-        return ip.to_string();
-    }
-    let valid = name.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    });
-    if !valid {
-        return String::new();
-    }
-    // The system resolver has no timeout: run it on a side
-    // thread with a deadline and a concurrency cap so a chart
-    // ranging over unresolvable names cannot pile up blocked
-    // threads or stall the render indefinitely.
-    static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 16 {
-        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        return String::new();
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let owned = name.to_string();
-    let spawned = std::thread::Builder::new()
-        .name("helm-dns".into())
-        .spawn(move || {
-            let result = match (owned.as_str(), 0).to_socket_addrs() {
-                Ok(addrs) => {
-                    let addrs: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
-                    addrs
-                        .iter()
-                        .find(|ip| ip.is_ipv4())
-                        .or_else(|| addrs.first())
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_default()
-                }
-                Err(_) => String::new(),
-            };
-            let _ = tx.send(result);
-            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
-    if spawned.is_err() {
-        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        return String::new();
-    }
-    rx.recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,30 +1322,26 @@ mod tests {
         assert_eq!(renderer.render("{{ squote \"x\" }}", &ctx).unwrap(), "'x'");
         assert_eq!(renderer.render("{{ atoi \"42\" }}", &ctx).unwrap(), "42");
         assert_eq!(renderer.render("{{ mod 7 3 }}", &ctx).unwrap(), "1");
-        // getHostByName: literals pass through, localhost
-        // resolves to an IP, garbage resolves to "".
-        assert_eq!(get_host_by_name("127.0.0.1"), "127.0.0.1");
-        assert_eq!(get_host_by_name("::1"), "::1");
-        assert!(
-            get_host_by_name("localhost")
-                .parse::<std::net::IpAddr>()
-                .is_ok()
-        );
-        assert_eq!(get_host_by_name("bad host!"), "");
-        assert_eq!(get_host_by_name(""), "");
-        assert_eq!(
-            renderer
-                .render("{{ getHostByName \"127.0.0.1\" }}", &ctx)
-                .unwrap(),
-            "127.0.0.1"
-        );
+        // getHostByName: Helm disables DNS in templates; always "".
+        for name in ["127.0.0.1", "localhost", "example.com"] {
+            assert_eq!(
+                renderer
+                    .render(&format!("{{{{ getHostByName \"{name}\" }}}}"), &ctx)
+                    .unwrap(),
+                ""
+            );
+        }
         // bcrypt/htpasswd/dateInZone through the template surface.
-        let hash = renderer.render("{{ bcrypt \"pw\" }}", &ctx).unwrap();
-        assert!(hash.starts_with("$2a$10$") && hash.len() == 60, "{hash}");
-        let entry = renderer
-            .render("{{ htpasswd \"alice\" \"pw\" \"apr1\" }}", &ctx)
-            .unwrap();
-        assert!(entry.starts_with("alice:$apr1$"), "{entry}");
+        // bcrypt/apr1 fail closed in FIPS builds (#112).
+        #[cfg(not(feature = "fips"))]
+        {
+            let hash = renderer.render("{{ bcrypt \"pw\" }}", &ctx).unwrap();
+            assert!(hash.starts_with("$2a$10$") && hash.len() == 60, "{hash}");
+            let entry = renderer
+                .render("{{ htpasswd \"alice\" \"pw\" \"apr1\" }}", &ctx)
+                .unwrap();
+            assert!(entry.starts_with("alice:$apr1$"), "{entry}");
+        }
         if std::path::Path::new("/usr/share/zoneinfo/America/New_York").exists()
             || std::path::Path::new("/var/db/timezone/zoneinfo/America/New_York").exists()
         {

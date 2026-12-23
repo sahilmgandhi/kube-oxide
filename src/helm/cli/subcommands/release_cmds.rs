@@ -37,6 +37,15 @@ pub(crate) async fn helm_cmd_uninstall(
         )
         .await?;
     }
+    let propagation = match opts.typed.helm().cascade().as_deref() {
+        None | Some("background") => "Background",
+        Some("foreground") => "Foreground",
+        Some("orphan") => "Orphan",
+        Some(other) => {
+            bail!("Error: invalid --cascade value \"{other}\" (background|foreground|orphan)")
+        }
+    };
+    let mut deleted: Vec<(crate::resource::Gvr, Option<String>, String)> = Vec::new();
     for object in objects.iter().rev() {
         if resource_policy_keep(object) {
             continue;
@@ -44,13 +53,41 @@ pub(crate) async fn helm_cmd_uninstall(
         if let Ok(def) = def_for_object(&client, object).await {
             let name = obj_name(object);
             let obj_ns = object_namespace(object, def.namespaced, &release_namespace);
-            let _ = client.delete(&def.gvr, obj_ns.as_deref(), name).await;
+            let _ = client
+                .delete_with_policy(&def.gvr, obj_ns.as_deref(), name, propagation)
+                .await;
+            deleted.push((def.gvr.clone(), obj_ns, name.to_string()));
+        }
+    }
+    if opts.typed.helm().wait() {
+        // --wait: block until deleted objects are gone.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(hook_timeout.max(1));
+        loop {
+            let mut remaining = 0;
+            for (gvr, obj_ns, name) in &deleted {
+                if client.get(gvr, obj_ns.as_deref(), name).await.is_ok() {
+                    remaining += 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("Error: timed out waiting for {remaining} resource(s) to be deleted");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     }
     if opts.typed.helm().keep_history() {
         let mut kept = latest.clone();
         kept.set_status("uninstalled");
-        kept.set_info_description("Uninstallation complete".into());
+        kept.set_info_description(
+            opts.typed
+                .helm()
+                .description()
+                .unwrap_or_else(|| "Uninstallation complete".into()),
+        );
         helm_store_release(&client, &kept).await?;
     } else {
         let def = resolve_def(&client, "secrets").await?;
@@ -96,18 +133,25 @@ pub(crate) async fn helm_cmd_list(
         },
     )
     .await?;
-    let mut names: Vec<String> = releases.iter().filter_map(|r| r.name.clone()).collect();
-    names.sort();
-    names.dedup();
-    if opts.typed.helm().short() {
-        for name in &names {
-            println!("{name}");
-        }
-        return Ok(());
-    }
+    // Key by (namespace, name): `list -A` deduplicating by name
+    // alone dropped same-named releases in other namespaces (#115).
+    let mut keys: Vec<(String, String)> = releases
+        .iter()
+        .filter_map(|r| r.name.clone().map(|name| (r.namespace().to_string(), name)))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let list_args = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::List(a) => Some(a.clone()),
+        _ => None,
+    };
     let mut rows = Vec::new();
-    for name in names {
-        if let Some(release) = helm_latest(&releases, &name) {
+    for (release_ns, name) in keys {
+        if let Some(release) = releases
+            .iter()
+            .filter(|r| r.name() == name && r.namespace() == release_ns)
+            .max_by_key(|r| r.version())
+        {
             let meta = release.chart_metadata();
             rows.push(vec![
                 name,
@@ -123,6 +167,64 @@ pub(crate) async fn helm_cmd_list(
                 meta.map(|m| m.app_version()).unwrap_or("").to_string(),
             ]);
         }
+    }
+    if let Some(a) = &list_args {
+        // Status selection: default deployed only; -a all;
+        // explicit status flags select those statuses.
+        let wanted: Vec<&str> = [
+            (a.pending, "pending-install"),
+            (a.pending, "pending-upgrade"),
+            (a.pending, "pending-rollback"),
+            (a.failed, "failed"),
+            (a.deployed, "deployed"),
+            (a.superseded, "superseded"),
+            (a.uninstalled, "uninstalled"),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, status)| *status)
+        .collect();
+        if !a.all {
+            if wanted.is_empty() {
+                rows.retain(|row| row[4] == "deployed");
+            } else {
+                rows.retain(|row| wanted.contains(&row[4].as_str()));
+            }
+        }
+        if let Some(filter) = &a.filter {
+            let regex = crate::util::cached_regex(filter)
+                .map_err(|e| anyhow::anyhow!("Error: invalid --filter regex: {e}"))?;
+            rows.retain(|row| regex.is_match(&row[0]));
+        }
+        if a.date {
+            rows.sort_by(|x, y| x[3].cmp(&y[3]));
+        }
+        if a.reverse {
+            rows.reverse();
+        }
+        let offset: usize = match &a.offset {
+            Some(v) => v
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Error: invalid --offset value \"{v}\""))?,
+            None => 0,
+        };
+        if offset > 0 {
+            rows = rows.into_iter().skip(offset).collect();
+        }
+        if let Some(max) = &a.max {
+            let max: usize = max
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Error: invalid --max value \"{max}\""))?;
+            if max > 0 {
+                rows.truncate(max);
+            }
+        }
+    }
+    if opts.typed.helm().short() {
+        for row in &rows {
+            println!("{}", row[0]);
+        }
+        return Ok(());
     }
     if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
         let items: Vec<Value> = rows
@@ -163,9 +265,32 @@ pub(crate) async fn helm_cmd_history(
     let release_name = args.first().cloned().unwrap_or_default();
     let client = connect(opts).await?;
     let releases = helm_releases(&client, Some(&namespace)).await?;
-    let rows: Vec<Vec<String>> = releases
+    if !releases.iter().any(|r| r.name() == release_name) {
+        bail!("Error: release: not found");
+    }
+    let history_max: Option<usize> = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::History(a) => match &a.max {
+            Some(v) => Some(
+                v.parse()
+                    .map_err(|_| anyhow::anyhow!("Error: invalid --max value \"{v}\""))?,
+            ),
+            None => None,
+        },
+        _ => None,
+    };
+    let mut history: Vec<_> = releases
         .iter()
         .filter(|r| r.name() == release_name)
+        .collect();
+    history.sort_by_key(|r| r.version());
+    if let Some(max) = history_max
+        && max > 0
+        && history.len() > max
+    {
+        history = history.split_off(history.len() - max);
+    }
+    let rows: Vec<Vec<String>> = history
+        .iter()
         .map(|r| {
             let meta = r.chart_metadata();
             vec![
@@ -182,6 +307,19 @@ pub(crate) async fn helm_cmd_history(
             ]
         })
         .collect();
+    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "revision": row[0].parse::<u64>().unwrap_or(0),
+                    "updated": row[1], "status": row[2], "chart": row[3],
+                    "app_version": row[4], "description": row[5],
+                })
+            })
+            .collect();
+        return print_helm_items(opts, items);
+    }
     print_table(
         &[
             "REVISION".into(),
@@ -207,9 +345,42 @@ pub(crate) async fn helm_cmd_status(
     let release_name = args.first().cloned().unwrap_or_default();
     let client = connect(opts).await?;
     let releases = helm_releases(&client, Some(&namespace)).await?;
-    let Some(release) = helm_latest(&releases, &release_name) else {
+    let release = match opts.typed.helm().revision() {
+        Some(rev) => {
+            let rev: u64 = rev
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Error: invalid --revision value \"{rev}\""))?;
+            releases
+                .iter()
+                .find(|r| r.name() == release_name && r.version() == rev)
+                .cloned()
+        }
+        None => helm_latest(&releases, &release_name),
+    };
+    let Some(release) = release else {
         bail!("Error: release: not found");
     };
+    let (show_desc, show_resources) = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Status(a) => (a.show_desc, a.show_resources),
+        _ => (false, false),
+    };
+    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        let mut item = json!({
+            "name": release_name,
+            "info": {
+                "status": release.status(),
+                "description": release.description(),
+                "notes": release.notes(),
+                "last_deployed": release.last_deployed(),
+            },
+            "namespace": namespace,
+            "version": release.version(),
+        });
+        if show_resources {
+            item["manifest"] = json!(release.manifest());
+        }
+        return print_helm_items(opts, vec![item]);
+    }
     println!("NAME: {release_name}");
     println!("LAST DEPLOYED: {}", release.last_deployed());
     println!("NAMESPACE: {namespace}");
@@ -218,6 +389,26 @@ pub(crate) async fn helm_cmd_status(
         "REVISION: {}",
         release.version.map(|v| v.to_string()).unwrap_or_default()
     );
+    if show_desc || !release.description().is_empty() {
+        println!(
+            "DESCRIPTION: {}",
+            crate::ui::clean_text(release.description())
+        );
+    }
+    if show_resources {
+        println!("RESOURCES:");
+        print!("{}", crate::ui::clean_for_terminal(release.manifest()));
+        if !release.manifest().ends_with('\n') {
+            println!();
+        }
+    }
+    if !release.notes().is_empty() {
+        println!("NOTES:");
+        print!("{}", crate::ui::clean_for_terminal(release.notes()));
+        if !release.notes().ends_with('\n') {
+            println!();
+        }
+    }
     Ok(())
 }
 
@@ -232,7 +423,19 @@ pub(crate) async fn helm_cmd_get(
     let release_name = args.get(1).cloned().unwrap_or_default();
     let client = connect(opts).await?;
     let releases = helm_releases(&client, Some(&namespace)).await?;
-    let Some(release) = helm_latest(&releases, &release_name) else {
+    let release = match opts.typed.helm().revision() {
+        Some(rev) => {
+            let rev: u64 = rev
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Error: invalid --revision value \"{rev}\""))?;
+            releases
+                .iter()
+                .find(|r| r.name() == release_name && r.version() == rev)
+                .cloned()
+        }
+        None => helm_latest(&releases, &release_name),
+    };
+    let Some(release) = release else {
         bail!("Error: release: not found");
     };
     match what.as_str() {
@@ -249,7 +452,11 @@ pub(crate) async fn helm_cmd_get(
             } else {
                 config
             };
-            print!("{}", crate::yaml::to_string(&shown)?);
+            if opts.output.as_deref() == Some("json") {
+                println!("{}", serde_json::to_string_pretty(&shown)?);
+            } else {
+                print!("{}", crate::yaml::to_string(&shown)?);
+            }
         }
         "notes" => print!("{}", crate::ui::clean_for_terminal(release.notes())),
         "hooks" => {
@@ -275,7 +482,11 @@ pub(crate) async fn helm_cmd_get(
                 "chartVersion": meta.and_then(|m| m.version.clone()),
                 "appVersion": meta.and_then(|m| m.app_version.clone()),
             });
-            print!("{}", crate::yaml::to_string(&metadata)?);
+            if opts.output.as_deref() == Some("json") {
+                println!("{}", serde_json::to_string_pretty(&metadata)?);
+            } else {
+                print!("{}", crate::yaml::to_string(&metadata)?);
+            }
         }
         "all" => {
             print!("{}", crate::yaml::to_string(&release)?);
@@ -300,6 +511,17 @@ pub(crate) fn append_chart_dir<W: std::io::Write>(
     chart_name: &str,
     src: &std::path::Path,
     exclude: Option<&std::path::Path>,
+) -> Result<()> {
+    append_chart_dir_overrides(tar, chart_name, src, exclude, None, None)
+}
+
+pub(crate) fn append_chart_dir_overrides<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    chart_name: &str,
+    src: &std::path::Path,
+    exclude: Option<&std::path::Path>,
+    version_override: Option<&str>,
+    app_version_override: Option<&str>,
 ) -> Result<()> {
     let exclude = exclude.and_then(|p| std::fs::canonicalize(p).ok());
     let ignore = HelmIgnore::load(src)?;
@@ -393,6 +615,24 @@ pub(crate) fn append_chart_dir<W: std::io::Write>(
     let mut files = included_files;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     for (rel, path, _) in files {
+        if rel == "Chart.yaml" && (version_override.is_some() || app_version_override.is_some()) {
+            // package --version/--app-version rewrite Chart.yaml.
+            let text = std::fs::read_to_string(path)?;
+            let mut meta: Value = crate::yaml::from_str(&text)?;
+            if let Some(version) = version_override {
+                meta["version"] = json!(version);
+            }
+            if let Some(app_version) = app_version_override {
+                meta["appVersion"] = json!(app_version);
+            }
+            let bytes = crate::yaml::to_string(&meta)?.into_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("{chart_name}/{rel}"), bytes.as_slice())?;
+            continue;
+        }
         let mut file = std::fs::File::open(path)?;
         tar.append_file(format!("{chart_name}/{rel}"), &mut file)?;
     }
@@ -406,7 +646,30 @@ pub(crate) async fn helm_cmd_package(
     _namespace: &str,
 ) -> Result<()> {
     let chart_path = args.first().cloned().unwrap_or_default();
-    let chart = helm_load_chart_ref(&chart_path, opts).await?;
+    let (version_override, app_version_override, dependency_update) = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Package(a) => (
+            a.version.clone(),
+            a.app_version.clone(),
+            a.dependency_update,
+        ),
+        _ => (None, None, false),
+    };
+    if dependency_update {
+        let chart_dir = std::path::PathBuf::from(&chart_path);
+        if !chart_dir.is_dir() {
+            bail!("Error: --dependency-update requires a local chart directory");
+        }
+        let dep_opts = parse_dependency_opts(&[])?;
+        let mut visited = std::collections::HashSet::new();
+        dependency_update_inner(&chart_dir, false, 0, &mut visited, &dep_opts).await?;
+    }
+    let mut chart = helm_load_chart_ref(&chart_path, opts).await?;
+    if let Some(version) = &version_override {
+        chart.version = version.clone();
+    }
+    if let Some(app_version) = &app_version_override {
+        chart.app_version = app_version.clone();
+    }
     if !valid_name(&chart.name)
         || chart.version.is_empty()
         || chart.version.contains(['/', '\\'])
@@ -425,11 +688,13 @@ pub(crate) async fn helm_cmd_package(
     let file = crate::fsutil::create_file_no_follow(std::path::Path::new(&out))?;
     let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
-    append_chart_dir(
+    append_chart_dir_overrides(
         &mut tar,
         &chart.name,
         std::path::Path::new(&chart_path),
         Some(std::path::Path::new(&out)),
+        version_override.as_deref(),
+        app_version_override.as_deref(),
     )?;
     tar.finish()?;
     println!("Successfully packaged chart and saved it to: {out}");
@@ -442,41 +707,56 @@ pub(crate) async fn helm_cmd_create(
     args: &[String],
     _namespace: &str,
 ) -> Result<()> {
-    let name = args.first().cloned().unwrap_or_default();
-    if !valid_name(&name) {
+    // `helm create sub/mychart` creates the chart at that path
+    // with the basename as the chart name (#115).
+    let raw = args.first().cloned().unwrap_or_default();
+    let trimmed = raw.trim_end_matches('/');
+    let path = std::path::Path::new(trimmed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if trimmed.is_empty()
+        || !valid_name(&name)
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         bail!("error: helm create NAME");
     }
-    // A pre-planted symlink at ./<name> (or a symlinked file
+    let dir = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    // A pre-planted symlink at ./<dir> (or a symlinked file
     // inside an existing directory) must not redirect these
     // writes outside the new chart directory.
     let base = std::path::Path::new(".");
-    crate::fsutil::ensure_contained_dir(base, &format!("{name}/templates/tests"))?;
-    crate::fsutil::ensure_contained_dir(base, &format!("{name}/charts"))?;
+    crate::fsutil::ensure_contained_dir(base, &format!("{dir}/templates/tests"))?;
+    crate::fsutil::ensure_contained_dir(base, &format!("{dir}/charts"))?;
     crate::fsutil::write_contained(
         base,
-        &format!("{name}/Chart.yaml"),
+        &format!("{dir}/Chart.yaml"),
         format!(
             "apiVersion: v2\nname: {name}\ndescription: A Helm chart for Kubernetes\ntype: application\nversion: 0.1.0\nappVersion: \"1.16.0\"\n"
         )
         .as_bytes(),
     )?;
-    crate::fsutil::write_contained(base, &format!("{name}/values.yaml"), b"replicaCount: 1\n")?;
+    crate::fsutil::write_contained(base, &format!("{dir}/values.yaml"), b"replicaCount: 1\n")?;
     crate::fsutil::write_contained(
         base,
-        &format!("{name}/templates/configmap.yaml"),
+        &format!("{dir}/templates/configmap.yaml"),
         b"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-config\ndata:\n  replicaCount: {{ .Values.replicaCount | quote }}\n",
     )?;
     crate::fsutil::write_contained(
         base,
-        &format!("{name}/templates/NOTES.txt"),
+        &format!("{dir}/templates/NOTES.txt"),
         b"Thank you for installing {{ .Chart.Name }}.\n",
     )?;
     crate::fsutil::write_contained(
         base,
-        &format!("{name}/.helmignore"),
+        &format!("{dir}/.helmignore"),
         b".DS_Store\n.git/\n*.swp\n",
     )?;
-    println!("Creating {name}");
+    println!("Creating {dir}");
     Ok(())
 }
 
@@ -488,11 +768,16 @@ pub(crate) async fn helm_cmd_pull(
 ) -> Result<()> {
     let chart_ref = args.first().cloned().unwrap_or_default();
     let chart = helm_load_chart_ref(&chart_ref, opts).await?;
-    let dest = opts
-        .typed
-        .helm()
-        .destination()
-        .unwrap_or_else(|| ".".into());
+    let untardir = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Pull(a) => a.untardir.clone(),
+        _ => None,
+    };
+    let dest = untardir.clone().unwrap_or_else(|| {
+        opts.typed
+            .helm()
+            .destination()
+            .unwrap_or_else(|| ".".into())
+    });
     // Chart name/version are chart-controlled; they become file
     // paths below, so validate like `helm package` does.
     if !valid_name(&chart.name)
@@ -503,31 +788,15 @@ pub(crate) async fn helm_cmd_pull(
         bail!("error: invalid chart name or version");
     }
     std::fs::create_dir_all(&dest)?;
-    if opts.typed.helm().untar() {
-        // Template paths and the chart name are chart-controlled,
-        // and the destination may contain pre-planted symlinks:
-        // write contained, refusing symlinked components.
+    if opts.typed.helm().untar() || untardir.is_some() {
+        // Extract the whole chart directory verbatim (crds/,
+        // charts/, values.schema.json, .helmignore, README, and
+        // every other file), not just Chart.yaml/values/templates
+        // (#115: traefik lost all 26 CRDs). Chart-controlled paths
+        // and pre-planted destination symlinks are refused by the
+        // contained writes; source symlinks are not followed.
         let dest_path = std::path::Path::new(&dest);
-        crate::fsutil::ensure_contained_dir(dest_path, &format!("{}/templates", chart.name))?;
-        crate::fsutil::write_contained(
-            dest_path,
-            &format!("{}/Chart.yaml", chart.name),
-            chart.chart_yaml.as_bytes(),
-        )?;
-        crate::fsutil::write_contained(
-            dest_path,
-            &format!("{}/values.yaml", chart.name),
-            crate::yaml::to_string(&chart.values)
-                .unwrap_or_default()
-                .as_bytes(),
-        )?;
-        for (path, content) in &chart.templates {
-            crate::fsutil::write_contained(
-                dest_path,
-                &format!("{}/{path}", chart.name),
-                content.as_bytes(),
-            )?;
-        }
+        copy_chart_dir(dest_path, &chart.name, &chart.dir)?;
         println!("Untarred chart to {dest}");
     } else {
         let filename = format!("{}-{}.tgz", chart.name, chart.version);
@@ -545,4 +814,97 @@ pub(crate) async fn helm_cmd_pull(
         println!("Downloaded chart to {out}");
     }
     Ok(())
+}
+
+/// Copy a chart directory tree into `dest/<chart_name>/`
+/// verbatim (binary files included), skipping symlinks, special
+/// files, and `.git`, with entry/size caps.
+pub(crate) fn copy_chart_dir(
+    dest: &std::path::Path,
+    chart_name: &str,
+    src: &std::path::Path,
+) -> Result<()> {
+    crate::fsutil::ensure_contained_dir(dest, chart_name)?;
+    let mut entries = 0usize;
+    let mut total = 0u64;
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(src.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut children: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            entries += 1;
+            if entries > 100_000 {
+                bail!("error: chart has too many files to untar");
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                crate::fsutil::ensure_contained_dir(dest, &format!("{chart_name}/{rel}"))?;
+                stack.push((path, rel));
+            } else if file_type.is_file() {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                total = total.saturating_add(size);
+                if total > 512 * 1024 * 1024 {
+                    bail!("error: chart too large to untar");
+                }
+                let bytes = std::fs::read(&path)?;
+                crate::fsutil::write_contained(dest, &format!("{chart_name}/{rel}"), &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_untar_copy_preserves_whole_chart_tree() {
+        // #115: pull --untar dropped crds/, charts/, schema,
+        // .helmignore, README and binary files.
+        let src = crate::fsutil::private_temp_dir("kube-oxide-pull-src").unwrap();
+        let dest = crate::fsutil::private_temp_dir("kube-oxide-pull-dest").unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = src.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write("Chart.yaml", b"name: app\n");
+        write("templates/cm.yaml", b"kind: ConfigMap\n");
+        write("crds/crd.yaml", b"kind: CustomResourceDefinition\n");
+        write("charts/sub-1.0.0.tgz", &[0x1f, 0x8b, 0x00, 0xff]);
+        write("values.schema.json", b"{}\n");
+        write(".helmignore", b"*.key\n");
+        write("README.md", b"# app\n");
+        copy_chart_dir(dest.path(), "app", src.path()).unwrap();
+        for rel in [
+            "Chart.yaml",
+            "templates/cm.yaml",
+            "crds/crd.yaml",
+            "values.schema.json",
+            ".helmignore",
+            "README.md",
+        ] {
+            assert!(dest.path().join("app").join(rel).is_file(), "{rel}");
+        }
+        assert_eq!(
+            std::fs::read(dest.path().join("app/charts/sub-1.0.0.tgz")).unwrap(),
+            vec![0x1f, 0x8b, 0x00, 0xff]
+        );
+    }
 }

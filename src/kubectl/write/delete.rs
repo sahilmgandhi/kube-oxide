@@ -221,7 +221,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     // Validate before connecting/deleting anything: an invalid
     // -o must never delete first and fail at print time.
     let needs_object = delete_output_needs_object(opts.output.as_deref())?;
-    let grace = parse_delete_grace(args.grace_period.as_deref(), args.force)?;
+    let grace = parse_delete_grace(args.grace_period.as_deref(), args.force || args.now)?;
     let propagation_policy = delete_propagation_policy(args.cascade.as_deref())?;
     let wait_timeout = delete_wait_timeout(args.timeout.as_deref())?;
     // --wait defaults true upstream; dry runs never wait.

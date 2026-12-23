@@ -178,10 +178,15 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
             .try_into()
             .expect("SHA-256 output is 32 bytes")
     }
-    #[cfg(not(feature = "fips"))]
+    #[cfg(all(feature = "ring", not(feature = "fips")))]
     {
         use sha2::Digest;
         sha2::Sha256::digest(data).into()
+    }
+    #[cfg(not(any(feature = "ring", feature = "fips")))]
+    {
+        let _ = data;
+        unreachable!("no TLS crypto provider feature enabled")
     }
 }
 
@@ -194,10 +199,15 @@ pub fn sha512_digest(data: &[u8]) -> [u8; 64] {
             .try_into()
             .expect("SHA-512 output is 64 bytes")
     }
-    #[cfg(not(feature = "fips"))]
+    #[cfg(all(feature = "ring", not(feature = "fips")))]
     {
         use sha2::Digest;
         sha2::Sha512::digest(data).into()
+    }
+    #[cfg(not(any(feature = "ring", feature = "fips")))]
+    {
+        let _ = data;
+        unreachable!("no TLS crypto provider feature enabled")
     }
 }
 
@@ -261,7 +271,9 @@ pub fn kubeconfig_paths(explicit: Option<&str>) -> Vec<String> {
     };
     match raw {
         Some(list) => list
-            .split(':')
+            // Windows KUBECONFIG lists are ';'-separated (drive
+            // letters contain ':').
+            .split(if cfg!(windows) { ';' } else { ':' })
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
@@ -409,7 +421,14 @@ pub fn format_api_error(text: &str) -> String {
                 '"' => return Some(out),
                 '\\' => {
                     if let Some(n) = chars.next() {
-                        out.push(n);
+                        // Debug-escaped string: \n is a newline, not 'n' (#121).
+                        out.push(match n {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            '0' => '\0',
+                            other => other,
+                        });
                     }
                 }
                 _ => out.push(c),
@@ -459,6 +478,15 @@ mod tests {
         assert_eq!(absolute_home(Some("relative".into())), None);
         assert_eq!(absolute_home(Some("".into())), None);
         assert_eq!(absolute_home(None), None);
+    }
+
+    #[test]
+    fn format_api_error_decodes_escapes() {
+        let text = r#"ApiError(Status { reason: "Conflict", message: "using v1:\n- .data.k1\nconflicts\t\"x\"" })"#;
+        assert_eq!(
+            format_api_error(text),
+            "Error from server (Conflict): using v1:\n- .data.k1\nconflicts\t\"x\""
+        );
     }
 
     #[test]

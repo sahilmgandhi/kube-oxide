@@ -110,9 +110,9 @@ fn validate_args_a(command: &str, opts: &GlobalOpts) -> Result<bool> {
         }
         "explain" => exact(1, "explain TYPE[.FIELD...]")?,
         "completion" => {
-            exact(1, "completion bash|zsh|fish")?;
-            if !matches!(sub, "bash" | "zsh" | "fish") {
-                bail!("error: unknown shell \"{sub}\" (bash|zsh|fish)");
+            exact(1, "completion bash|zsh|fish|powershell")?;
+            if !matches!(sub, "bash" | "zsh" | "fish" | "powershell") {
+                bail!("error: unknown shell \"{sub}\" (bash|zsh|fish|powershell)");
             }
         }
         _ => return Ok(false),
@@ -155,7 +155,12 @@ fn validate_args_b(command: &str, opts: &GlobalOpts) -> Result<bool> {
                     return Err(unexpected(&pos[1]));
                 }
             }
-            _ => bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami)"),
+            "reconcile" => {
+                if pos.len() > 1 {
+                    return Err(unexpected(&pos[1]));
+                }
+            }
+            _ => bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami|reconcile)"),
         },
         "certificate" => {
             if pos.len() < 2 {

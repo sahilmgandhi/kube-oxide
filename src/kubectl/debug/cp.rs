@@ -677,8 +677,19 @@ pub(crate) fn extract_cp_tar(
             );
         }
         // Regular file ('0'/NUL) and directory ('5') only; sparse
-        // files could expand far beyond the archive size.
+        // files could expand far beyond the archive size. A
+        // nested symlink/non-regular member is skipped with a
+        // warning like `kubectl cp`, not an abort of the whole
+        // directory copy (#118); the requested top-level member
+        // itself being a symlink is still refused.
         if !matches!(entry.header().entry_type().as_byte(), b'0' | 0 | b'5') {
+            if path.components().count() > 1 {
+                eprintln!(
+                    "warning: skipping non-regular tar member {}",
+                    crate::ui::clean_text(&path.display().to_string())
+                );
+                continue;
+            }
             bail!(
                 "error: refusing non-regular tar member {}",
                 crate::ui::clean_text(&path.display().to_string())
@@ -737,7 +748,7 @@ pub(crate) fn cp_upload_script(remote_dir: &str, base: &str, dest_name: &str) ->
     // an existing remote file named `base` is not clobbered by
     // the extract-then-mv (#98).
     format!(
-        "mkdir -p -- {dir} && tmp=$(mktemp -d {dir}/.kube-oxide-cp.XXXXXX) && trap 'rm -rf -- \"$tmp\"' EXIT && tar xf - -C \"$tmp\" && mv -- \"$tmp\"/{base} {dir}/{dest}",
+        "mkdir -p -- {dir} && tmp=$(mktemp -d -- {dir}/.kube-oxide-cp.XXXXXX) && trap 'rm -rf -- \"$tmp\"' EXIT && tar xf - -C \"$tmp\" && mv -- \"$tmp\"/{base} {dir}/{dest}",
         base = shell_quote(base),
         dest = shell_quote(dest_name),
     )

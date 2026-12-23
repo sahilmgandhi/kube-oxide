@@ -60,10 +60,11 @@ impl Renderer {
                     None => bail!("error: {head} overflow"),
                 }
             }
-            "addf" | "subf" | "mulf" | "divf" => {
+            "addf" | "add1f" | "subf" | "mulf" | "divf" => {
                 let operands: Vec<f64> = args.iter().chain(piped.iter()).map(to_f64_cast).collect();
                 let result = match head {
                     "addf" => operands.iter().sum(),
+                    "add1f" => operands.first().copied().unwrap_or(0.0) + 1.0,
                     "subf" => operands
                         .split_first()
                         .map(|(first, rest)| first - rest.iter().sum::<f64>())
@@ -85,9 +86,23 @@ impl Renderer {
                 };
                 Ok(json!(result.unwrap_or(0)))
             }
+            "maxf" | "minf" => {
+                let operands: Vec<f64> = args.iter().chain(piped.iter()).map(to_f64_cast).collect();
+                let result = operands
+                    .iter()
+                    .copied()
+                    .reduce(|a, b| if head == "minf" { a.min(b) } else { a.max(b) });
+                Ok(json!(result.unwrap_or(0.0)))
+            }
             "int" | "int64" => Ok(json!(to_i64_cast(&last))),
             "float64" => Ok(json!(to_f64_cast(&last))),
-            "toString" => Ok(Value::String(value_to_string(&last))),
+            // Sprig toString of nil is "<nil>" (charts test
+            // `eq (toString .Values.x) "<nil>"` for unset, #113).
+            "toString" => Ok(Value::String(if last.is_null() {
+                "<nil>".into()
+            } else {
+                value_to_string(&last)
+            })),
             "ternary" => Ok(if truthy(&last) { arg(0) } else { arg(1) }),
             "empty" => Ok(Value::Bool(!truthy(&last))),
             "coalesce" => Ok(args
@@ -289,11 +304,11 @@ impl Renderer {
                 }
                 Ok(if found { cur } else { default.clone() })
             }
-            "b64dec" => Ok(Value::String(
-                strict_b64_decode(&value_to_string(&last))
-                    .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-                    .unwrap_or_default(),
-            )),
+            // Binary-safe: non-UTF-8 bytes ride the sentinel so
+            // len/b64enc round-trip (#116).
+            "b64dec" => Ok(strict_b64_decode(&value_to_string(&last))
+                .map(bytes_value)
+                .unwrap_or_else(|| Value::String(String::new()))),
             "sha1sum" => {
                 crate::util::fips_gate("sha1sum")?;
                 Ok(Value::String(sha1_hex(value_to_string(&last).as_bytes())))
@@ -345,21 +360,43 @@ impl Renderer {
                 }))
             }
             "abbrevboth" => {
-                // abbrevboth left right string: "123...890".
+                // abbrevboth leftOffset maxWidth string (goutils
+                // AbbreviateFull): abbrevboth 5 10 "1234 5678 9123"
+                // is "...5678...", a middle window (#116).
                 let left = to_i64_cast(&arg(0)).max(0) as usize;
                 let right = to_i64_cast(&arg(1)).max(0) as usize;
                 let text = value_to_string(&last);
                 let chars: Vec<char> = text.chars().collect();
+                let abbrev = |s: &[char], width: usize| -> String {
+                    if s.len() <= width {
+                        s.iter().collect()
+                    } else {
+                        format!(
+                            "{}...",
+                            s[..width.saturating_sub(3)].iter().collect::<String>()
+                        )
+                    }
+                };
                 Ok(Value::String(
-                    if chars.len() <= right || right <= left + 3 {
+                    if right < 4 || (left > 0 && right < 7) || chars.len() <= right {
                         text
                     } else {
-                        let tail = right - left - 3;
-                        format!(
-                            "{}...{}",
-                            chars[..left].iter().collect::<String>(),
-                            chars[chars.len() - tail..].iter().collect::<String>()
-                        )
+                        let mut offset = left.min(chars.len());
+                        if chars.len() - offset < right - 3 {
+                            offset = chars.len() - (right - 3);
+                        }
+                        if offset <= 4 {
+                            abbrev(&chars, right)
+                        } else if offset + right - 3 < chars.len() {
+                            format!("...{}", abbrev(&chars[offset..], right - 3))
+                        } else {
+                            format!(
+                                "...{}",
+                                chars[chars.len() - (right - 3)..]
+                                    .iter()
+                                    .collect::<String>()
+                            )
+                        }
                     },
                 ))
             }

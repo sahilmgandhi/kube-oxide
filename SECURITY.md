@@ -79,6 +79,14 @@ Building the FIPS variant requires Go, CMake, and a C compiler
 `cargo check --no-default-features --features fips` on Linux.
 `Dockerfile.fips` packages the same build.
 
+On macOS the AWS-LC FIPS module is a shared library
+(`libaws_lc_fips_*_crypto.dylib`) with an `@rpath` install
+name. The binary embeds rpaths for the dylib next to the
+executable, in `../lib`, and in `deps/` (the cargo build tree),
+so a macOS FIPS deployment must ship that dylib in one of
+those locations; a bare binary copied elsewhere will not
+start.
+
 Module/version pinning: `Cargo.lock` currently pins
 `aws-lc-rs` 1.20.0 and `aws-lc-fips-sys` 0.14.6. The CMVP
 certificate number and the exact validated module version /
@@ -138,6 +146,15 @@ module; evaluate them separately for regulated use:
   there is no FIPS-approved password-hashing equivalent that
   preserves Sprig output, so this is a deliberate parity break
   in FIPS builds only.
+- **Other non-validated crypto crates in the graph**: `sha1`
+  appears in a FIPS build's dependency graph (via
+  `tungstenite`/`kube-client`, for the WebSocket handshake
+  accept key — not a security boundary, but not FIPS-validated
+  either). `bcrypt`/`blowfish` are *not* compiled into FIPS
+  builds (the dependency is tied to the `ring` feature; the
+  Sprig functions fail closed). Audit with `cargo tree
+  --no-default-features --features fips` if your policy
+  forbids their presence.
 - **`aws-lc-sys` (non-FIPS) still appears in `Cargo.lock` and
   the dependency graph** of a FIPS build, because upstream
   `rustls`'s `aws-lc-rs` feature enables it alongside

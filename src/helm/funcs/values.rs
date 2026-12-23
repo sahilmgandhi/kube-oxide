@@ -48,6 +48,9 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
 /// (`eq .Values.foo nil`, a common chart idiom) yields false for
 /// a set value instead of erroring on the nil operand's kind.
 pub(crate) fn eq_checked(a: &Value, b: &Value) -> Result<bool> {
+    if sentinel_bytes(a).is_some() || sentinel_bytes(b).is_some() {
+        return Ok(value_bytes(a) == value_bytes(b));
+    }
     match (a, b) {
         (Value::Null, Value::Null) => Ok(true),
         (Value::Null, _) | (_, Value::Null) => Ok(false),
@@ -86,6 +89,9 @@ pub(crate) fn compare_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering>
 }
 
 pub fn truthy(value: &Value) -> bool {
+    if let Some(bytes) = sentinel_bytes(value) {
+        return !bytes.is_empty();
+    }
     match value {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -142,7 +148,86 @@ pub fn re2_to_rust(pat: &str) -> String {
     }
     out
 }
+/// Go strings are byte strings; `b64dec` of binary data cannot
+/// live in a JSON string without corrupting it (len grew via
+/// U+FFFD, #116). Non-UTF-8 results ride in a sentinel object
+/// that the string-facing helpers below unwrap.
+pub(crate) const BYTES_SENTINEL: &str = "__kube_oxide_bytes_b64__";
+
+pub(crate) fn bytes_value(bytes: Vec<u8>) -> Value {
+    match String::from_utf8(bytes) {
+        Ok(text) => Value::String(text),
+        Err(e) => json!({ BYTES_SENTINEL: b64_encode(e.as_bytes()) }),
+    }
+}
+
+pub(crate) fn sentinel_bytes(value: &Value) -> Option<Vec<u8>> {
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    map.get(BYTES_SENTINEL)
+        .and_then(Value::as_str)
+        .map(b64_decode)
+}
+
+pub(crate) fn value_bytes(value: &Value) -> Vec<u8> {
+    if let Some(bytes) = sentinel_bytes(value) {
+        return bytes;
+    }
+    value_to_string(value).into_bytes()
+}
+
+/// Masterminds semver value shape (from the `semver` function).
+pub(crate) fn semver_parts_of(value: &Value) -> Option<(u64, u64, u64, String, String)> {
+    let map = value.as_object()?;
+    if map.len() != 6 {
+        return None;
+    }
+    if !map.get("Original").is_some_and(Value::is_string) {
+        return None;
+    }
+    Some((
+        map.get("Major")?.as_u64()?,
+        map.get("Minor")?.as_u64()?,
+        map.get("Patch")?.as_u64()?,
+        map.get("Prerelease")?.as_str()?.to_string(),
+        map.get("Metadata")?.as_str()?.to_string(),
+    ))
+}
+
+pub(crate) fn semver_value(major: u64, minor: u64, patch: u64, pre: &str, meta: &str) -> Value {
+    let mut original = format!("{major}.{minor}.{patch}");
+    if !pre.is_empty() {
+        original.push('-');
+        original.push_str(pre);
+    }
+    if !meta.is_empty() {
+        original.push('+');
+        original.push_str(meta);
+    }
+    json!({
+        "Major": major, "Minor": minor, "Patch": patch,
+        "Prerelease": pre, "Metadata": meta, "Original": original,
+    })
+}
+
+pub(crate) fn semver_string(value: &Value) -> Option<String> {
+    let (major, minor, patch, pre, _) = semver_parts_of(value)?;
+    Some(if pre.is_empty() {
+        format!("{major}.{minor}.{patch}")
+    } else {
+        format!("{major}.{minor}.{patch}-{pre}")
+    })
+}
+
 pub fn value_to_string(value: &Value) -> String {
+    if let Some(bytes) = sentinel_bytes(value) {
+        return String::from_utf8_lossy(&bytes).to_string();
+    }
+    if let Some(text) = semver_string(value) {
+        return text;
+    }
     match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
@@ -161,6 +246,12 @@ pub fn value_to_string(value: &Value) -> String {
 /// Go `%v` formatting: map[k:v] with sorted keys, [a b] slices,
 /// <nil>, and %g floats.
 pub(crate) fn go_value_string(value: &Value) -> String {
+    if let Some(bytes) = sentinel_bytes(value) {
+        return String::from_utf8_lossy(&bytes).to_string();
+    }
+    if let Some(text) = semver_string(value) {
+        return text;
+    }
     match value {
         Value::Null => "<nil>".into(),
         Value::String(s) => s.clone(),
@@ -188,6 +279,9 @@ pub(crate) fn go_value_string(value: &Value) -> String {
 }
 
 pub(crate) fn go_type_name(value: &Value) -> &'static str {
+    if sentinel_bytes(value).is_some() {
+        return "string";
+    }
     match value {
         Value::Null => "<nil>",
         Value::Bool(_) => "bool",
@@ -195,7 +289,10 @@ pub(crate) fn go_type_name(value: &Value) -> &'static str {
         Value::Array(_) => "[]interface {}",
         Value::Object(_) => "map[string]interface {}",
         Value::Number(n) if n.is_f64() => "float64",
-        Value::Number(_) => "int64",
+        // Template literals and YAML values are Go `int`;
+        // Value cannot tell them from Sprig int64 results, and
+        // `typeOf 42`/`%T` must read "int" (#111/#116).
+        Value::Number(_) => "int",
     }
 }
 
@@ -389,8 +486,570 @@ pub(crate) fn to_toml(value: &Value) -> String {
         Value::Object(map) => {
             let mut out = String::new();
             table(map, "", &mut out);
-            out.trim_end().to_string()
+            // Sprig toToml ends with a newline (#116).
+            if out.is_empty() {
+                out.push('\n');
+            }
+            out
         }
         other => scalar(other),
     }
+}
+
+/// Helm `toYaml` (sigs.k8s.io/yaml over gopkg.in/yaml.v2):
+/// strings containing double quotes are single-quoted, so
+/// `tpl (toYaml .)` round-trips `{{ include "x" . }}` instead of
+/// producing `""x""` (#113). Sequences under a mapping key are
+/// indentless, like yaml.v2. No trailing newline (Helm trims it).
+pub(crate) fn to_yaml_helm(value: &Value) -> String {
+    fn scalar(value: &Value) -> String {
+        match value {
+            Value::Null => "null".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => match n.as_f64() {
+                Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
+                    format!("{}", f as i64)
+                }
+                _ => n.to_string(),
+            },
+            Value::String(s) => yaml_string(s),
+            Value::Object(_) if sentinel_bytes(value).is_some() => {
+                yaml_string(&value_to_string(value))
+            }
+            Value::Array(items) if items.is_empty() => "[]".into(),
+            Value::Object(map) if map.is_empty() => "{}".into(),
+            other => yaml_string(&value_to_string(other)),
+        }
+    }
+    fn yaml_string(s: &str) -> String {
+        if s.is_empty() {
+            return "\"\"".into();
+        }
+        let needs_quote = s != s.trim()
+            || s.chars().any(|c| c.is_control())
+            || s.contains('"')
+            || s.contains(": ")
+            || s.contains(" #")
+            || s.ends_with(':')
+            || s.starts_with([
+                '!', '&', '*', '|', '>', '%', '@', '`', '#', ',', '[', ']', '{', '}', '\'', '"',
+            ])
+            || (s.starts_with('-') && (s.len() == 1 || s[1..].starts_with(' ')))
+            || ((s.starts_with('?') || s.starts_with(':'))
+                && (s.len() == 1 || s[1..].starts_with(' ')))
+            || matches!(
+                s.to_ascii_lowercase().as_str(),
+                "null"
+                    | "~"
+                    | "true"
+                    | "false"
+                    | "yes"
+                    | "no"
+                    | "on"
+                    | "off"
+                    | ".inf"
+                    | "-.inf"
+                    | "+.inf"
+                    | ".nan"
+            )
+            || numeric_like(s)
+            || date_like(s);
+        if needs_quote {
+            // Single-quoted style: only `'` needs escaping (by
+            // doubling); double quotes stay literal for tpl.
+            if s.chars().any(|c| c.is_control() && c != '\n') {
+                return format!("{:?}", s);
+            }
+            return format!("'{}'", s.replace('\'', "''"));
+        }
+        s.to_string()
+    }
+    fn numeric_like(s: &str) -> bool {
+        let body = s.strip_prefix(['-', '+']).unwrap_or(s);
+        if body.is_empty() || !body.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+        }
+        // Integers, floats, exponents, underscores, sexagesimal-ish
+        // colon numbers: quote anything a YAML parser might read
+        // back as a number. Versions like 1.16.0 stay plain.
+        body.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '_' | '+' | '-' | ':'))
+            && s.parse::<f64>().is_ok()
+    }
+    fn date_like(s: &str) -> bool {
+        // 2026-01-02 (yaml.v2 timestamp) must stay a string.
+        let b = s.as_bytes();
+        b.len() >= 10
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[..4].iter().all(|c| c.is_ascii_digit())
+            && b[5..7].iter().all(|c| c.is_ascii_digit())
+            && b[8..10].iter().all(|c| c.is_ascii_digit())
+    }
+    fn block_scalar(s: &str, indent: usize) -> Option<String> {
+        if !s.contains('\n')
+            || s.chars().any(|c| c.is_control() && c != '\n')
+            || s.lines().any(|l| l != l.trim_end())
+        {
+            return None;
+        }
+        let header = if s.ends_with("\n\n") {
+            "|+"
+        } else if s.ends_with('\n') {
+            "|"
+        } else {
+            "|-"
+        };
+        let pad = " ".repeat(indent);
+        let mut out = header.to_string();
+        for line in s.trim_end_matches('\n').split('\n') {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(&pad);
+                out.push_str(line);
+            }
+        }
+        if header == "|+" {
+            // Extra trailing newlines become blank lines.
+            for _ in 0..s.len() - s.trim_end_matches('\n').len() - 1 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+    fn emit(value: &Value, indent: usize, out: &mut String) {
+        match value {
+            Value::Object(map) if !map.is_empty() => {
+                for (key, item) in map {
+                    out.push_str(&" ".repeat(indent));
+                    out.push_str(&yaml_string(key));
+                    out.push(':');
+                    emit_value(item, indent, out);
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                for item in items {
+                    match item {
+                        Value::Object(map) if !map.is_empty() => {
+                            // "- key: value", later keys at indent+2.
+                            let mut inner = String::new();
+                            emit(item, indent + 2, &mut inner);
+                            out.push_str(&" ".repeat(indent));
+                            out.push_str("- ");
+                            out.push_str(inner[indent + 2..].trim_start_matches(' '));
+                            // trim_start above only removed the
+                            // first line's indent (no newline yet).
+                        }
+                        Value::Array(inner_items) if !inner_items.is_empty() => {
+                            let mut inner = String::new();
+                            emit(item, indent + 2, &mut inner);
+                            out.push_str(&" ".repeat(indent));
+                            out.push_str("- ");
+                            out.push_str(&inner[indent + 2..]);
+                        }
+                        Value::String(text) if text.contains('\n') => {
+                            out.push_str(&" ".repeat(indent));
+                            out.push('-');
+                            emit_value(item, indent, out);
+                        }
+                        other => {
+                            out.push_str(&" ".repeat(indent));
+                            out.push_str("- ");
+                            out.push_str(&scalar(other));
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+            other => {
+                out.push_str(&" ".repeat(indent));
+                out.push_str(&scalar(other));
+                out.push('\n');
+            }
+        }
+    }
+    /// Value after `key:` at column `indent` (or after `-`).
+    fn emit_value(item: &Value, indent: usize, out: &mut String) {
+        match item {
+            Value::Object(map) if !map.is_empty() => {
+                out.push('\n');
+                emit(item, indent + 2, out);
+            }
+            Value::Array(items) if !items.is_empty() => {
+                // yaml.v2 sequences are indentless under a key.
+                out.push('\n');
+                emit(item, indent, out);
+            }
+            Value::String(s) if s.contains('\n') => match block_scalar(s, indent + 2) {
+                Some(block) => {
+                    out.push(' ');
+                    out.push_str(&block);
+                    out.push('\n');
+                }
+                None => {
+                    out.push(' ');
+                    out.push_str(&format!("{:?}", s));
+                    out.push('\n');
+                }
+            },
+            other => {
+                out.push(' ');
+                out.push_str(&scalar(other));
+                out.push('\n');
+            }
+        }
+    }
+    let mut out = String::new();
+    emit(value, 0, &mut out);
+    out.trim_end_matches('\n').to_string()
+}
+
+/// Minimal TOML parser for Sprig `fromToml` (#116): tables,
+/// array tables, dotted/quoted keys, strings (basic/literal,
+/// multiline), integers, floats, booleans, arrays, inline
+/// tables, and datetimes (kept as strings).
+pub(crate) fn parse_toml(text: &str) -> std::result::Result<Value, String> {
+    struct Parser {
+        chars: Vec<char>,
+        pos: usize,
+    }
+    impl Parser {
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+        fn bump(&mut self) -> Option<char> {
+            let c = self.peek();
+            if c.is_some() {
+                self.pos += 1;
+            }
+            c
+        }
+        fn skip_ws_comments(&mut self, newlines: bool) {
+            loop {
+                match self.peek() {
+                    Some(c) if c == ' ' || c == '\t' || c == '\r' => {
+                        self.pos += 1;
+                    }
+                    Some('\n') if newlines => {
+                        self.pos += 1;
+                    }
+                    Some('#') => {
+                        while let Some(c) = self.peek() {
+                            if c == '\n' {
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        fn expect(&mut self, want: char) -> std::result::Result<(), String> {
+            self.skip_ws_comments(false);
+            if self.bump() == Some(want) {
+                Ok(())
+            } else {
+                Err(format!("expected {want:?} in TOML"))
+            }
+        }
+        fn key(&mut self) -> std::result::Result<Vec<String>, String> {
+            let mut parts = Vec::new();
+            loop {
+                self.skip_ws_comments(false);
+                let part = match self.peek() {
+                    Some('"') | Some('\'') => match self.string()? {
+                        Value::String(s) => s,
+                        _ => unreachable!(),
+                    },
+                    _ => {
+                        let start = self.pos;
+                        while self
+                            .peek()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            self.pos += 1;
+                        }
+                        if self.pos == start {
+                            return Err("expected a key in TOML".into());
+                        }
+                        self.chars[start..self.pos].iter().collect()
+                    }
+                };
+                parts.push(part);
+                self.skip_ws_comments(false);
+                if self.peek() == Some('.') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            Ok(parts)
+        }
+        fn string(&mut self) -> std::result::Result<Value, String> {
+            let quote = self.bump().ok_or("unterminated TOML string")?;
+            let multiline = self.chars[self.pos..].starts_with(&[quote, quote]);
+            if multiline {
+                self.pos += 2;
+                if self.peek() == Some('\n') {
+                    self.pos += 1;
+                }
+            }
+            let mut out = String::new();
+            loop {
+                let Some(c) = self.bump() else {
+                    return Err("unterminated TOML string".into());
+                };
+                if c == quote {
+                    if multiline {
+                        if self.chars[self.pos..].starts_with(&[quote, quote]) {
+                            self.pos += 2;
+                            break;
+                        }
+                        out.push(c);
+                    } else {
+                        break;
+                    }
+                } else if c == '\\' && quote == '"' {
+                    match self.bump() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('r') => out.push('\r'),
+                        Some('\\') => out.push('\\'),
+                        Some('"') => out.push('"'),
+                        Some('u') => {
+                            let hex: String = (0..4).filter_map(|_| self.bump()).collect();
+                            let code = u32::from_str_radix(&hex, 16)
+                                .map_err(|_| "bad TOML unicode escape".to_string())?;
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        Some('\n') if multiline => {
+                            // Line-ending backslash trims whitespace.
+                            self.skip_ws_comments(true);
+                        }
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => return Err("unterminated TOML string".into()),
+                    }
+                } else if c == '\n' && !multiline {
+                    return Err("unterminated TOML string".into());
+                } else {
+                    out.push(c);
+                }
+            }
+            Ok(Value::String(out))
+        }
+        fn value(&mut self) -> std::result::Result<Value, String> {
+            self.skip_ws_comments(false);
+            match self.peek() {
+                Some('"') | Some('\'') => self.string(),
+                Some('[') => {
+                    self.pos += 1;
+                    let mut items = Vec::new();
+                    loop {
+                        self.skip_ws_comments(true);
+                        if self.peek() == Some(']') {
+                            self.pos += 1;
+                            break;
+                        }
+                        items.push(self.value()?);
+                        self.skip_ws_comments(true);
+                        if self.peek() == Some(',') {
+                            self.pos += 1;
+                        } else if self.peek() == Some(']') {
+                            self.pos += 1;
+                            break;
+                        } else {
+                            return Err("expected ',' or ']' in TOML array".into());
+                        }
+                    }
+                    Ok(Value::Array(items))
+                }
+                Some('{') => {
+                    self.pos += 1;
+                    let mut map = serde_json::Map::new();
+                    loop {
+                        self.skip_ws_comments(true);
+                        if self.peek() == Some('}') {
+                            self.pos += 1;
+                            break;
+                        }
+                        let keys = self.key()?;
+                        self.expect('=')?;
+                        let val = self.value()?;
+                        insert_path(&mut map, &keys, val);
+                        self.skip_ws_comments(true);
+                        if self.peek() == Some(',') {
+                            self.pos += 1;
+                        } else if self.peek() == Some('}') {
+                            self.pos += 1;
+                            break;
+                        } else {
+                            return Err("expected ',' or '}' in TOML inline table".into());
+                        }
+                    }
+                    Ok(Value::Object(map))
+                }
+                Some(_) => {
+                    let start = self.pos;
+                    while self
+                        .peek()
+                        .is_some_and(|c| !matches!(c, ',' | ']' | '}' | '#' | '\n'))
+                    {
+                        self.pos += 1;
+                    }
+                    let token: String = self.chars[start..self.pos]
+                        .iter()
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    parse_toml_scalar(&token)
+                }
+                None => Err("expected a value in TOML".into()),
+            }
+        }
+    }
+    fn insert_path(map: &mut serde_json::Map<String, Value>, keys: &[String], val: Value) {
+        if keys.len() == 1 {
+            map.insert(keys[0].clone(), val);
+            return;
+        }
+        let entry = map
+            .entry(keys[0].clone())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        insert_path(entry.as_object_mut().unwrap(), &keys[1..], val);
+    }
+    fn parse_toml_scalar(token: &str) -> std::result::Result<Value, String> {
+        match token {
+            "true" => return Ok(Value::Bool(true)),
+            "false" => return Ok(Value::Bool(false)),
+            "inf" | "+inf" => return Ok(json!(f64::INFINITY)),
+            "-inf" => return Ok(json!(f64::NEG_INFINITY)),
+            "nan" | "+nan" | "-nan" => return Ok(Value::Null),
+            _ => {}
+        }
+        let cleaned = token.replace('_', "");
+        for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+            if let Some(digits) = cleaned.strip_prefix(prefix) {
+                return i64::from_str_radix(digits, radix)
+                    .map(|n| json!(n))
+                    .map_err(|_| format!("invalid TOML integer {token:?}"));
+            }
+        }
+        if let Ok(n) = cleaned.parse::<i64>() {
+            return Ok(json!(n));
+        }
+        if cleaned
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '+' || c == '-')
+            && cleaned
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+            && let Ok(f) = cleaned.parse::<f64>()
+        {
+            return Ok(json!(f));
+        }
+        // Datetimes and anything else stay strings, as Go's
+        // map[string]interface{} decode would type them time.Time;
+        // charts compare/print them textually.
+        if token.is_empty() {
+            return Err("expected a value in TOML".into());
+        }
+        Ok(Value::String(token.to_string()))
+    }
+
+    let mut parser = Parser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
+    let mut root = serde_json::Map::new();
+    let mut table_path: Vec<String> = Vec::new();
+    loop {
+        parser.skip_ws_comments(true);
+        let Some(c) = parser.peek() else { break };
+        if c == '[' {
+            let array_table = parser.chars[parser.pos..].starts_with(&['[', '[']);
+            parser.pos += if array_table { 2 } else { 1 };
+            table_path = parser.key()?;
+            if array_table {
+                parser.expect(']')?;
+                parser.expect(']')?;
+                // Append a fresh object at the array-table path.
+                fn append_table(map: &mut serde_json::Map<String, Value>, keys: &[String]) {
+                    if keys.len() == 1 {
+                        let entry = map
+                            .entry(keys[0].clone())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if !entry.is_array() {
+                            *entry = Value::Array(Vec::new());
+                        }
+                        entry
+                            .as_array_mut()
+                            .unwrap()
+                            .push(Value::Object(serde_json::Map::new()));
+                        return;
+                    }
+                    let entry = map
+                        .entry(keys[0].clone())
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if !entry.is_object() {
+                        *entry = Value::Object(serde_json::Map::new());
+                    }
+                    append_table(entry.as_object_mut().unwrap(), &keys[1..]);
+                }
+                append_table(&mut root, &table_path);
+            } else {
+                parser.expect(']')?;
+            }
+        } else {
+            let keys = parser.key()?;
+            parser.expect('=')?;
+            let val = parser.value()?;
+            let mut full = table_path.clone();
+            full.extend(keys);
+            // Insert, descending into the last array-table element
+            // when the table path crosses one.
+            fn insert_full(map: &mut serde_json::Map<String, Value>, keys: &[String], val: Value) {
+                if keys.len() == 1 {
+                    map.insert(keys[0].clone(), val);
+                    return;
+                }
+                let entry = map
+                    .entry(keys[0].clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                match entry {
+                    Value::Object(inner) => insert_full(inner, &keys[1..], val),
+                    Value::Array(items) => {
+                        if let Some(Value::Object(inner)) = items.last_mut() {
+                            insert_full(inner, &keys[1..], val);
+                        }
+                    }
+                    other => {
+                        *other = Value::Object(serde_json::Map::new());
+                        if let Value::Object(inner) = other {
+                            insert_full(inner, &keys[1..], val);
+                        }
+                    }
+                }
+            }
+            insert_full(&mut root, &full, val);
+        }
+        // Rest of the line must be blank or a comment.
+        parser.skip_ws_comments(false);
+        match parser.peek() {
+            None | Some('\n') => {}
+            Some('#') => parser.skip_ws_comments(true),
+            Some(other) => return Err(format!("unexpected {other:?} in TOML")),
+        }
+    }
+    Ok(Value::Object(root))
 }

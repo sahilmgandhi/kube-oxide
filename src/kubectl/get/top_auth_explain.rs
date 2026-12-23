@@ -23,10 +23,23 @@ pub(crate) async fn cmd_top(opts: &GlobalOpts) -> Result<()> {
     let what = positional.first().map(|s| s.as_str()).unwrap_or("pods");
     let name_filter = positional.get(1).cloned();
     let client = connect(opts).await?;
+    // Context namespace, not hardcoded "default" (#120).
+    let ns_owned;
     let ns = if opts.all_namespaces {
         None
     } else {
-        Some(opts.namespace.as_deref().unwrap_or("default"))
+        ns_owned = opts
+            .namespace
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if client.default_namespace.is_empty() {
+                    "default".into()
+                } else {
+                    client.default_namespace.clone()
+                }
+            });
+        Some(ns_owned.as_str())
     };
     if let Some(r) = top_dispatch_a(opts, args, &client, ns, &name_filter, what).await {
         return r;
@@ -56,15 +69,18 @@ async fn top_dispatch_a(
             "pods" | "pod" | "po" => {
                 if args.containers {
                     let rows: Vec<_> = client
-                        .metrics_containers(ns)
-                        .await
+                        .metrics_containers_result(ns)
+                        .await?
                         .into_iter()
                         .filter(|(_, pod, _, _, _)| {
                             name_filter.as_deref().is_none_or(|name| pod == name)
                         })
                         .collect();
-                    if rows.is_empty() {
-                        bail!("error: Metrics API not available");
+                    if rows.is_empty() && name_filter.is_some() {
+                        bail!(
+                            "error: pod \"{}\" not found",
+                            name_filter.as_deref().unwrap_or("")
+                        );
                     }
                     let (headers, rows): (Vec<String>, Vec<Vec<String>>) = if opts.all_namespaces {
                         (
@@ -99,10 +115,7 @@ async fn top_dispatch_a(
                     print_table(&headers, &rows, opts.no_headers);
                     return Ok(());
                 }
-                let metrics = client.metrics("pods", ns).await;
-                if metrics.is_empty() {
-                    bail!("error: Metrics API not available");
-                }
+                let metrics = client.metrics_result("pods", ns).await?;
                 let mut rows: Vec<Vec<String>> = metrics
                     .iter()
                     .filter(|(key, _)| {
@@ -118,6 +131,12 @@ async fn top_dispatch_a(
                         }
                     })
                     .collect();
+                if rows.is_empty() && name_filter.is_some() {
+                    bail!(
+                        "error: pod \"{}\" not found",
+                        name_filter.as_deref().unwrap_or("")
+                    );
+                }
                 rows.sort();
                 let headers: Vec<String> = if opts.all_namespaces {
                     vec![
@@ -153,10 +172,7 @@ async fn top_dispatch_b(
     let result: Result<()> = async {
         match what {
             "nodes" | "node" | "no" => {
-                let metrics = client.metrics("nodes", None).await;
-                if metrics.is_empty() {
-                    bail!("error: Metrics API not available");
-                }
+                let metrics = client.metrics_result("nodes", None).await?;
                 let nodes = client
                     .list(&Gvr::new("", "v1", "nodes"), None)
                     .await
@@ -206,6 +222,12 @@ async fn top_dispatch_b(
                         vec![name.clone(), top_cpu(cpu), cpu_pct, top_mem(mem), mem_pct]
                     })
                     .collect();
+                if rows.is_empty() && name_filter.is_some() {
+                    bail!(
+                        "error: node \"{}\" not found",
+                        name_filter.as_deref().unwrap_or("")
+                    );
+                }
                 rows.sort();
                 print_table(
                     &[
@@ -245,6 +267,9 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Auth(auth) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if auth.subcommand() == "reconcile" {
+        return cmd_auth_reconcile(opts, &client).await;
+    }
     if let Some(r) = auth_dispatch_a(opts, &client, auth).await {
         return r;
     }
@@ -252,6 +277,92 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
         return r;
     }
     unreachable!("auth_dispatch dispatch")
+}
+
+/// `auth reconcile -f FILE`: ensure RBAC objects from the file
+/// exist with exactly the file's rules/subjects, creating or
+/// updating (extra permissions/subjects are removed by the
+/// replace; --remove-extra-* accepted for compatibility) (#122).
+pub(crate) async fn cmd_auth_reconcile(opts: &GlobalOpts, client: &KubeClient) -> Result<()> {
+    let manifests = load_manifests_async(opts).await?;
+    if manifests.is_empty() {
+        bail!("error: no objects passed to auth reconcile");
+    }
+    for obj in &manifests {
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if !matches!(
+            kind,
+            "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding"
+        ) {
+            bail!("error: auth reconcile only handles RBAC objects, got {kind}");
+        }
+        let def = def_for_object(client, obj).await?;
+        let ns = object_ns(opts, client, &def, obj);
+        let name = obj_name(obj).to_string();
+        if name.is_empty() {
+            bail!("error: {kind} object has no metadata.name");
+        }
+        match client.get(&def.gvr, ns.as_deref(), &name).await {
+            Ok(existing) => {
+                // roleRef is immutable: a changed roleRef needs
+                // delete + recreate.
+                let role_ref_changed =
+                    obj.get("roleRef") != existing.get("roleRef") && obj.get("roleRef").is_some();
+                if role_ref_changed {
+                    client.delete(&def.gvr, ns.as_deref(), &name).await?;
+                    for _ in 0..60 {
+                        if client.get(&def.gvr, ns.as_deref(), &name).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    let mut desired = obj.clone();
+                    if let Some(ns) = &ns {
+                        desired["metadata"]["namespace"] = Value::String(ns.clone());
+                    }
+                    client.create(&def.gvr, ns.as_deref(), desired).await?;
+                    println!(
+                        "{}/{} reconciled",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(&name)
+                    );
+                    continue;
+                }
+                let mut desired = obj.clone();
+                if let Some(ns) = &ns {
+                    desired["metadata"]["namespace"] = Value::String(ns.clone());
+                }
+                if let Some(rv) = crate::types::KubeObject::parse(&existing)
+                    .metadata
+                    .resource_version
+                {
+                    desired["metadata"]["resourceVersion"] = Value::String(rv.to_string());
+                }
+                client
+                    .replace(&def.gvr, ns.as_deref(), &name, desired)
+                    .await?;
+                println!(
+                    "{}/{} reconciled",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&name)
+                );
+            }
+            Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => {
+                let mut desired = obj.clone();
+                if let Some(ns) = &ns {
+                    desired["metadata"]["namespace"] = Value::String(ns.clone());
+                }
+                client.create(&def.gvr, ns.as_deref(), desired).await?;
+                println!(
+                    "{}/{} created",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(&name)
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn auth_dispatch_a(
@@ -476,6 +587,14 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         .cloned()
         .unwrap_or_default();
     // Find definition by kind + group.
+    // --api-version=apps/v1beta1 (or v1) picks that GVK.
+    let (want_group, want_version) = match &args.api_version {
+        Some(av) => match av.rsplit_once('/') {
+            Some((g, v)) => (Some(g.to_string()), Some(v.to_string())),
+            None => (Some(String::new()), Some(av.clone())),
+        },
+        None => (None, None),
+    };
     let mut current: Option<Value> = definitions
         .values()
         .find(|d| {
@@ -483,7 +602,12 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
                 .group_version_kinds
                 .map(|gvks| {
                     gvks.iter().any(|g| {
-                        g.kind == Some(def.kind.as_str()) && g.group == Some(def.gvr.group.as_str())
+                        g.kind == Some(def.kind.as_str())
+                            && g.group == Some(def.gvr.group.as_str())
+                            && want_group.as_deref().is_none_or(|wg| g.group == Some(wg))
+                            && want_version
+                                .as_deref()
+                                .is_none_or(|wv| g.version == Some(wv))
                     })
                 })
                 .unwrap_or(false)
@@ -496,7 +620,10 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         println!("GROUP:      {}", def.gvr.group);
     }
     println!("KIND:       {}", def.kind);
-    println!("VERSION:    {}", def.gvr.version);
+    println!(
+        "VERSION:    {}",
+        want_version.as_deref().unwrap_or(&def.gvr.version)
+    );
     // Walk field path through $ref/properties.
     let _resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
         if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
@@ -566,50 +693,119 @@ fn explain_walk(
     Ok(resolved)
 }
 
-fn explain_props(resolved: &Value, recursive: bool, definitions: &serde_json::Map<String, Value>) {
-    let resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
-        if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
-            let key = r.trim_start_matches("#/definitions/");
-            if let Some(def) = definitions.get(key) {
-                return def.clone();
+/// kubectl-style type name for an OpenAPI schema: arrays are
+/// `[]ContainerPort`, refs are the type name, maps are
+/// `map[string]string` (#122).
+pub(crate) fn explain_type_name(schema: &Value) -> String {
+    if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
+        let key = r.trim_start_matches("#/definitions/");
+        return key.rsplit('.').next().unwrap_or(key).to_string();
+    }
+    match schema.get("type").and_then(|v| v.as_str()) {
+        Some("array") => {
+            let items = schema.get("items").cloned().unwrap_or(json!({}));
+            format!("[]{}", explain_type_name(&items))
+        }
+        Some("object") => {
+            if let Some(additional) = schema.get("additionalProperties") {
+                format!("map[string]{}", explain_type_name(additional))
+            } else {
+                "Object".to_string()
             }
         }
-        schema.clone()
-    };
-    if let Some(props) = resolved.get("properties").and_then(|v| v.as_object()) {
+        Some("integer") => match schema.get("format").and_then(|v| v.as_str()) {
+            Some("int32") => "int32".to_string(),
+            _ => "integer".to_string(),
+        },
+        Some("number") => "float".to_string(),
+        Some(other) => other.to_string(),
+        None => "Object".to_string(),
+    }
+}
+
+fn explain_resolve_ref(schema: &Value, definitions: &serde_json::Map<String, Value>) -> Value {
+    if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
+        let key = r.trim_start_matches("#/definitions/");
+        if let Some(def) = definitions.get(key) {
+            return def.clone();
+        }
+    }
+    // Array of objects: fields live on the item schema.
+    if schema.get("type").and_then(|v| v.as_str()) == Some("array")
+        && let Some(items) = schema.get("items")
+    {
+        return explain_resolve_ref(items, definitions);
+    }
+    schema.clone()
+}
+
+fn explain_props(resolved: &Value, recursive: bool, definitions: &serde_json::Map<String, Value>) {
+    if resolved
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .is_some()
+    {
         println!("\nFIELDS:");
-        let required: Vec<&str> = resolved
-            .get("required")
-            .and_then(|v| v.as_array())
-            .map(|r| r.iter().filter_map(|x| x.as_str()).collect())
-            .unwrap_or_default();
-        for (name, prop) in props {
-            let prop = resolve_ref(prop, definitions);
-            let ty = prop
-                .get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("object");
-            let req = if required.contains(&name.as_str()) {
-                " -required-"
-            } else {
-                ""
-            };
-            println!("  {name}\t<{ty}>{req}");
-            if let Some(desc) = prop.get("description").and_then(|v| v.as_str()) {
-                for line in desc.lines() {
-                    println!("    {line}");
-                }
-                println!();
+        explain_props_at(resolved, recursive, definitions, 1, &mut Vec::new());
+    }
+}
+
+fn explain_props_at(
+    resolved: &Value,
+    recursive: bool,
+    definitions: &serde_json::Map<String, Value>,
+    depth: usize,
+    seen_refs: &mut Vec<String>,
+) {
+    let Some(props) = resolved.get("properties").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let required: Vec<&str> = resolved
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|r| r.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let indent = "  ".repeat(depth);
+    for (name, prop) in props {
+        let ty = explain_type_name(prop);
+        let req = if depth == 1 && required.contains(&name.as_str()) {
+            " -required-"
+        } else {
+            ""
+        };
+        println!("{indent}{name}\t<{ty}>{req}");
+        let resolved_prop = explain_resolve_ref(prop, definitions);
+        if depth == 1
+            && !recursive
+            && let Some(desc) = resolved_prop.get("description").and_then(|v| v.as_str())
+        {
+            for line in desc.lines() {
+                println!("    {}", crate::ui::clean_text(line));
             }
-            if recursive && let Some(sub) = prop.get("properties").and_then(|v| v.as_object()) {
-                for (sub_name, sub_prop) in sub {
-                    let sub_prop = resolve_ref(sub_prop, definitions);
-                    let sub_ty = sub_prop
-                        .get("type")
+            println!();
+        }
+        if recursive && depth < 12 {
+            // Cycle guard on $ref type names along this path.
+            let ref_key = prop
+                .get("$ref")
+                .and_then(|v| v.as_str())
+                .map(|r| r.to_string())
+                .or_else(|| {
+                    prop.pointer("/items/$ref")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("object");
-                    println!("    {sub_name} <{sub_ty}>");
+                        .map(|r| r.to_string())
+                });
+            if let Some(key) = &ref_key {
+                if seen_refs.contains(key) {
+                    continue;
                 }
+                seen_refs.push(key.clone());
+            }
+            if resolved_prop.get("properties").is_some() {
+                explain_props_at(&resolved_prop, recursive, definitions, depth + 1, seen_refs);
+            }
+            if ref_key.is_some() {
+                seen_refs.pop();
             }
         }
     }

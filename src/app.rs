@@ -253,6 +253,7 @@ pub struct App {
     pub error: Option<String>,
     pub readonly: bool,
     pub no_exit_on_ctrl_c: bool,
+    pub node_shell: bool,
     pub demo: bool,
     pub context_name: String,
     pub cluster_url: String,
@@ -646,6 +647,7 @@ mod tests {
             args: vec![],
             background: false,
             confirm: false,
+            dangerous: false,
         }];
         app.hotkeys = vec![crate::config::Hotkey {
             key: String::new(),

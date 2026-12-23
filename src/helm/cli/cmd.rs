@@ -32,6 +32,7 @@ pub(crate) fn validate_helm_positionals(
         ("repo", Some("list")) => (0, 0, ""),
         ("repo", Some("update")) => (0, usize::MAX, "[REPO...]"),
         ("repo", Some("remove")) => (1, usize::MAX, "NAME..."),
+        ("repo", Some("index")) => (0, 1, "[DIR]"),
         ("search", _) => (0, 1, "[KEYWORD]"),
         ("package", _) => (1, usize::MAX, "CHART..."),
         ("env" | "version", _) => (0, 0, ""),
@@ -162,7 +163,10 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         let mut cleaned = Vec::new();
         let mut iter = opts.rest.iter().skip(1);
         while let Some(arg) = iter.next() {
-            if VALUE_FLAGS.contains(&arg.as_str()) {
+            if arg == "--" {
+                cleaned.extend(iter.by_ref().cloned());
+                break;
+            } else if VALUE_FLAGS.contains(&arg.as_str()) {
                 iter.next();
             } else if arg.starts_with('-') {
                 continue;
@@ -244,7 +248,7 @@ async fn helm_dispatch_a(
                 let release_name = args.first().cloned().unwrap_or_default();
                 let target: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
                 let client = connect(opts).await?;
-                helm_rollback_release(
+                let rollback_result = helm_rollback_release(
                     &client,
                     namespace,
                     &release_name,
@@ -252,7 +256,51 @@ async fn helm_dispatch_a(
                     parse_timeout_secs(opts.typed.helm().timeout()),
                     opts.typed.helm().no_hooks(),
                 )
-                .await?;
+                .await;
+                if let Err(error) = rollback_result {
+                    if opts.typed.helm().cleanup_on_fail() {
+                        // Best-effort: delete pods created by the
+                        // failed rollback attempt.
+                        if let Ok(def) = resolve_def(&client, "pods").await
+                            && let Ok(pods) = client
+                                .list_label_selector(
+                                    &def.gvr,
+                                    Some(namespace),
+                                    &format!("app.kubernetes.io/instance={release_name}"),
+                                )
+                                .await
+                        {
+                            for pod in &pods {
+                                let _ = client
+                                    .delete(&def.gvr, Some(namespace), obj_name(pod))
+                                    .await;
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+                if opts.typed.helm().recreate_pods() {
+                    let def = resolve_def(&client, "pods").await?;
+                    let pods = client
+                        .list_label_selector(
+                            &def.gvr,
+                            Some(namespace),
+                            &format!("app.kubernetes.io/instance={release_name}"),
+                        )
+                        .await
+                        .unwrap_or_default();
+                    for pod in &pods {
+                        let _ = client
+                            .delete(&def.gvr, Some(namespace), obj_name(pod))
+                            .await;
+                    }
+                }
+                if let Some(max) = opts.typed.helm().history_max() {
+                    let max: usize = max.parse().map_err(|_| {
+                        anyhow::anyhow!("Error: invalid --history-max value \"{max}\"")
+                    })?;
+                    helm_prune_history(&client, namespace, &release_name, max).await?;
+                }
                 println!("Rollback was a success! Happy Helming!");
                 Ok(())
             }
@@ -276,7 +324,7 @@ async fn helm_dispatch_a(
                 );
                 println!("HELM_CONFIG_HOME=\"{}\"", helm_config_dir().display());
                 println!("HELM_DATA_HOME=\"{}\"", helm_data_dir().display());
-                println!("HELM_DEBUG=\"false\"");
+                println!("HELM_DEBUG=\"{}\"", opts.debug);
                 println!("HELM_NAMESPACE=\"{namespace}\"");
                 Ok(())
             }
@@ -364,10 +412,28 @@ async fn helm_dispatch_b(
         "plugin" => helm_cmd_plugin(opts, args).await,
         "verify" => helm_cmd_verify(opts, args).await,
         "version" => {
-            println!(
-                "version.BuildInfo{{Version:\"v{}\", GitCommit:\"\", GoVersion:\"rust\"}}",
-                env!("CARGO_PKG_VERSION")
-            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            match opts.typed.helm() {
+                crate::kubectl::typed::HelmCommand::Version(a) if a.template.is_some() => {
+                    let template = a.template.clone().unwrap_or_default();
+                    println!(
+                        "{}",
+                        template
+                            .replace("{{.Version}}", &version)
+                            .replace("{{ .Version }}", &version)
+                            .replace("{{.GitCommit}}", "")
+                            .replace("{{ .GitCommit }}", "")
+                            .replace("{{.GoVersion}}", "rust")
+                            .replace("{{ .GoVersion }}", "rust")
+                    );
+                }
+                crate::kubectl::typed::HelmCommand::Version(a) if a.short => {
+                    println!("{version}");
+                }
+                _ => println!(
+                    "version.BuildInfo{{Version:\"{version}\", GitCommit:\"\", GoVersion:\"rust\"}}"
+                ),
+            }
             Ok(())
         }
             _ => unreachable!(),
@@ -445,7 +511,7 @@ pub(crate) async fn helm_cmd_template(
     } else {
         "release-name".into()
     };
-    let values = helm_values_async(opts.clone(), chart.clone(), None).await?;
+    let (values, _config) = helm_values_async(opts.clone(), chart.clone(), None).await?;
     let include_tests = sub == "template" && !opts.typed.helm().skip_tests();
     // Helm semantics: `template`/`lint` render offline (`lookup`
     // returns {}), except `template --dry-run=server`, which
@@ -464,6 +530,7 @@ pub(crate) async fn helm_cmd_template(
         false,
         include_tests,
         lookup,
+        sub == "lint",
     )
     .await?;
     if helm_template_lint(opts, sub, &chart, &manifests, &chart_path)? {
@@ -489,10 +556,20 @@ fn helm_template_show(
     };
     match what {
         "chart" => print!("{}", crate::ui::clean_for_terminal(&chart.chart_yaml)),
-        "values" => print!(
-            "{}",
-            crate::yaml::to_string(&chart.values).unwrap_or_default()
-        ),
+        "values" => {
+            if chart.values_yaml.is_empty() {
+                print!(
+                    "{}",
+                    crate::yaml::to_string(&chart.values).unwrap_or_default()
+                );
+            } else {
+                // Verbatim: comments survive (#117).
+                print!("{}", crate::ui::clean_for_terminal(&chart.values_yaml));
+                if !chart.values_yaml.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
         "readme" => print!("{}", crate::ui::clean_for_terminal(&chart.readme)),
         "crds" => {
             for crd in &chart.crds {
@@ -506,13 +583,27 @@ fn helm_template_show(
         "all" => {
             print!("{}", crate::ui::clean_for_terminal(&chart.chart_yaml));
             println!("---");
-            print!(
-                "{}",
-                crate::yaml::to_string(&chart.values).unwrap_or_default()
-            );
+            if chart.values_yaml.is_empty() {
+                print!(
+                    "{}",
+                    crate::yaml::to_string(&chart.values).unwrap_or_default()
+                );
+            } else {
+                print!("{}", crate::ui::clean_for_terminal(&chart.values_yaml));
+                if !chart.values_yaml.ends_with('\n') {
+                    println!();
+                }
+            }
             if !chart.readme.is_empty() {
                 println!("---");
                 print!("{}", crate::ui::clean_for_terminal(&chart.readme));
+            }
+            for crd in &chart.crds {
+                println!("---");
+                print!("{}", crate::ui::clean_for_terminal(crd));
+                if !crd.ends_with('\n') {
+                    println!();
+                }
             }
         }
         other => bail!("Error: unknown command \"{other}\" for \"helm show\""),
@@ -521,7 +612,7 @@ fn helm_template_show(
 }
 
 fn helm_template_lint(
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
     sub: &str,
     chart: &crate::helm::Chart,
     manifests: &[(String, String)],
@@ -530,15 +621,33 @@ fn helm_template_lint(
     if sub != "lint" {
         return Ok(false);
     }
-    println!("==> Linting {}", chart_path);
+    let (strict, quiet, with_subcharts) = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Lint(a) => (a.strict, a.quiet, a.with_subcharts),
+        _ => (false, false, false),
+    };
+    if !quiet {
+        println!("==> Linting {}", chart_path);
+    }
+    if with_subcharts {
+        // Subcharts under charts/ must themselves load/lint.
+        let charts_dir = chart.dir.join("charts");
+        if charts_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&charts_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("Chart.yaml").exists() {
+                    crate::helm::load_chart(&path).map_err(|e| {
+                        anyhow::anyhow!("Error: subchart {} failed lint: {e}", path.display())
+                    })?;
+                }
+            }
+        }
+    }
     let mut errors = Vec::new();
-    // SemVer version check
-    let version_parts: Vec<&str> = chart.version.trim_start_matches('v').split('.').collect();
-    if version_parts.len() != 3
-        || version_parts
-            .iter()
-            .any(|part| part.parse::<u64>().is_err())
-    {
+    // SemVer version check (prerelease/build metadata are valid
+    // SemVer: 1.0.0-alpha.1 linted as an error before, #114).
+    if !crate::helm::valid_semver(&chart.version) {
         errors.push(format!(
             "[ERROR] Chart.yaml: version '{}' is not a valid SemVer",
             chart.version
@@ -556,10 +665,15 @@ fn helm_template_lint(
         && !chart_path.ends_with(".tgz")
         && !chart_path.ends_with(".tar.gz")
     {
-        println!(
+        let warning = format!(
             "[WARNING] Chart.yaml: directory name ({dir_name}) and chart name ({}) must be the same",
             chart.name
         );
+        if strict {
+            errors.push(warning.replace("[WARNING]", "[ERROR]"));
+        } else if !quiet {
+            println!("{warning}");
+        }
     }
     for (path, rendered) in manifests {
         if path.ends_with("NOTES.txt") {
@@ -577,15 +691,21 @@ fn helm_template_lint(
             }
         }
     }
-    for error in &errors {
-        println!("{error}");
+    if !quiet {
+        for error in &errors {
+            println!("{error}");
+        }
+        println!("[INFO] Chart.yaml: icon is recommended");
     }
-    println!("[INFO] Chart.yaml: icon is recommended");
     if errors.is_empty() {
-        println!("\n1 chart(s) linted, 0 chart(s) failed");
+        if !quiet {
+            println!("\n1 chart(s) linted, 0 chart(s) failed");
+        }
         return Ok(true);
     }
-    println!("\n1 chart(s) linted, 1 chart(s) failed");
+    if !quiet {
+        println!("\n1 chart(s) linted, 1 chart(s) failed");
+    }
     bail!("Error: 1 chart(s) linted, 1 chart(s) failed");
 }
 
@@ -791,7 +911,7 @@ pub(crate) async fn helm_cmd_install(
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
-    let (namespace, release_name, chart, client, latest, revision, manifests, notes) =
+    let (namespace, release_name, chart, client, latest, revision, manifests, notes, config) =
         helm_install_render(opts, sub, args, namespace).await?;
     let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests);
     if opts.dry_run.is_some() {
@@ -818,14 +938,13 @@ pub(crate) async fn helm_cmd_install(
         version: Some(revision),
         info: Some(crate::types::HelmReleaseInfo {
             status: Some("deployed".into()),
-            description: Some(
+            description: Some(opts.typed.helm().description().unwrap_or_else(|| {
                 if revision > 1 {
-                    "Upgrade complete"
+                    "Upgrade complete".into()
                 } else {
-                    "Install complete"
+                    "Install complete".into()
                 }
-                .into(),
-            ),
+            })),
             first_deployed: Some(crate::util::now_rfc3339()),
             last_deployed: Some(crate::util::now_rfc3339()),
             // Upstream location; top-level `notes` below is
@@ -855,13 +974,19 @@ pub(crate) async fn helm_cmd_install(
             ),
             ..Default::default()
         }),
-        config: Some(helm_user_values(opts).unwrap_or(json!({}))),
+        config: Some(config),
         manifest: Some(manifest_text),
         notes: Some(notes),
         hooks: Some(hook_entries),
         ..Default::default()
     };
     helm_store_release(&client, &release).await?;
+    if let Some(max) = opts.typed.helm().history_max() {
+        let max: usize = max
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{max}\""))?;
+        helm_prune_history(&client, &namespace, &release_name, max).await?;
+    }
     println!("NAME: {release_name}");
     println!("LAST DEPLOYED: {}", crate::util::now_rfc3339());
     println!("NAMESPACE: {namespace}");
@@ -888,6 +1013,7 @@ async fn helm_install_render(
     u64,
     Vec<(String, String)>,
     String,
+    Value,
 )> {
     let namespace = namespace.to_string();
     let (release_name, chart_path) = if opts.typed.helm().generate_name() && args.len() == 1 {
@@ -920,12 +1046,20 @@ async fn helm_install_render(
         None => Vec::new(),
     };
     let latest = helm_latest(&existing, &release_name);
-    let reuse_base = if opts.typed.helm().reuse_values() {
-        latest.as_ref().and_then(|r| r.config.clone())
-    } else {
-        None
-    };
-    let values = helm_values_async(opts.clone(), chart.clone(), reuse_base).await?;
+    if opts.typed.helm().reset_values()
+        && (opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values())
+    {
+        bail!(
+            "Error: --reset-values cannot be combined with --reuse-values/--reset-then-reuse-values"
+        );
+    }
+    let reuse_base =
+        if opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values() {
+            latest.as_ref().and_then(|r| r.config.clone())
+        } else {
+            None
+        };
+    let (values, config) = helm_values_async(opts.clone(), chart.clone(), reuse_base).await?;
     if sub == "install" && latest.is_some() && !opts.typed.helm().replace() {
         bail!("Error: cannot re-use a name that is still in use");
     }
@@ -952,13 +1086,67 @@ async fn helm_install_render(
         // loop's hook_runs_for keeps them from executing here.
         true,
         lookup,
+        false,
     )
     .await?;
-    let notes = manifests
-        .iter()
-        .find(|(path, _)| path.ends_with("NOTES.txt"))
-        .map(|(_, content)| content.clone())
-        .unwrap_or_default();
+    let mut manifests = manifests;
+    if let Some(renderer) = opts.typed.helm().post_renderer() {
+        // --post-renderer CMD: rendered manifest on stdin,
+        // replacement manifest on stdout.
+        let input = manifests
+            .iter()
+            .filter(|(path, _)| !path.ends_with("NOTES.txt"))
+            .map(|(_, content)| content.clone())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let mut parts = renderer.split_whitespace();
+        let program = parts.next().unwrap_or_default().to_string();
+        if program.is_empty() {
+            bail!("Error: --post-renderer requires a command");
+        }
+        let renderer_args: Vec<String> = parts.map(|s| s.to_string()).collect();
+        let output = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut child = std::process::Command::new(&program)
+                .args(&renderer_args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(input.as_bytes())?;
+            }
+            child.wait_with_output()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Error: post-renderer task: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Error: running post-renderer: {e}"))?;
+        if !output.status.success() {
+            bail!("Error: post-renderer exited with status {}", output.status);
+        }
+        let rendered = String::from_utf8_lossy(&output.stdout).to_string();
+        let notes_entry: Vec<(String, String)> = manifests
+            .iter()
+            .filter(|(path, _)| path.ends_with("NOTES.txt"))
+            .cloned()
+            .collect();
+        manifests = vec![("post-renderer.yaml".into(), rendered)];
+        manifests.extend(notes_entry);
+    }
+    let notes = if opts.typed.helm().render_subchart_notes() {
+        manifests
+            .iter()
+            .filter(|(path, _)| path.ends_with("NOTES.txt"))
+            .map(|(_, content)| content.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        manifests
+            .iter()
+            .find(|(path, _)| path.ends_with("NOTES.txt"))
+            .map(|(_, content)| content.clone())
+            .unwrap_or_default()
+    };
     Ok((
         namespace,
         release_name,
@@ -968,6 +1156,7 @@ async fn helm_install_render(
         revision,
         manifests,
         notes,
+        config,
     ))
 }
 
@@ -1038,6 +1227,9 @@ async fn helm_install_prepare(
             )
             .await;
     }
+    if opts.typed.helm().skip_crds() {
+        return Ok(());
+    }
     for crd_text in &chart.crds {
         for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())]) {
             if let Ok(def) = def_for_object(client, &object).await {
@@ -1081,6 +1273,17 @@ async fn helm_install_apply(
     };
     let apply_and_wait = helm_install_apply_and_wait(&mut apply_ctx);
     if let Err(error) = apply_and_wait.await {
+        if opts.typed.helm().cleanup_on_fail() && !atomic {
+            // Delete what this attempt created.
+            for object in created.iter().rev() {
+                if let Ok(def) = def_for_object(client, object).await {
+                    let obj_ns = object_namespace(object, def.namespaced, namespace);
+                    let _ = client
+                        .delete(&def.gvr, obj_ns.as_deref(), obj_name(object))
+                        .await;
+                }
+            }
+        }
         if atomic {
             let previous = if sub == "upgrade" {
                 latest.as_ref()
@@ -1136,6 +1339,9 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
             continue;
         }
         if !hook_events(&object).is_empty() {
+            if opts.typed.helm().no_hooks() {
+                continue;
+            }
             let timeout = parse_timeout_secs(opts.typed.helm().timeout());
             helm_run_one_hook(client, object, namespace, timeout).await?;
             continue;
@@ -1153,11 +1359,30 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         }
         match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
             Ok(existing_obj) => {
-                let mut updated = object.clone();
-                stamp_resource_version(&mut updated, &existing_obj);
-                client
-                    .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
-                    .await?;
+                if opts.typed.helm().force() {
+                    // --force: delete and recreate.
+                    client.delete(&def.gvr, obj_ns.as_deref(), &name).await?;
+                    for _ in 0..60 {
+                        if client
+                            .get(&def.gvr, obj_ns.as_deref(), &name)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                    client
+                        .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                        .await?;
+                    created.push(object.clone());
+                } else {
+                    let mut updated = object.clone();
+                    stamp_resource_version(&mut updated, &existing_obj);
+                    client
+                        .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
+                        .await?;
+                }
             }
             Err(_) => {
                 client
@@ -1172,7 +1397,7 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
             }
         }
     }
-    if wait_enabled(opts.typed.helm().wait(), atomic) {
+    if wait_enabled(opts.typed.helm().wait(), atomic) || opts.typed.helm().wait_for_jobs() {
         let timeout = parse_timeout_secs(opts.typed.helm().timeout());
         let deadline = std::time::Instant::now()
             .checked_add(std::time::Duration::from_secs(timeout))
@@ -1180,7 +1405,32 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         loop {
             let mut ready = true;
             for object in helm_apply_manifests(manifests) {
-                if object_kind(&object) != "Deployment" || !hook_events(&object).is_empty() {
+                let kind = object_kind(&object);
+                if !hook_events(&object).is_empty() {
+                    continue;
+                }
+                if kind == "Job" && opts.typed.helm().wait_for_jobs() {
+                    let name = obj_name(&object);
+                    let def = def_for_object(client, &object).await?;
+                    let obj_ns = object_namespace(&object, def.namespaced, namespace);
+                    let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
+                    let succeeded = live
+                        .pointer("/status/succeeded")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let failed = live
+                        .pointer("/status/failed")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if failed > 0 {
+                        bail!("Error: job {name} failed");
+                    }
+                    if succeeded < 1 {
+                        ready = false;
+                    }
+                    continue;
+                }
+                if kind != "Deployment" {
                     continue;
                 }
                 let name = obj_name(&object);

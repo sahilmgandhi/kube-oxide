@@ -397,3 +397,21 @@ async fn get_filename_fetches_manifest_objects_from_cluster() {
             .is_err()
     );
 }
+
+#[test]
+fn explain_type_names() {
+    assert_eq!(
+        explain_type_name(
+            &json!({"type": "array", "items": {"$ref": "#/definitions/io.k8s.api.core.v1.ContainerPort"}})
+        ),
+        "[]ContainerPort"
+    );
+    assert_eq!(
+        explain_type_name(&json!({"type": "object", "additionalProperties": {"type": "string"}})),
+        "map[string]string"
+    );
+    assert_eq!(
+        explain_type_name(&json!({"type": "integer", "format": "int32"})),
+        "int32"
+    );
+}

@@ -47,7 +47,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         );
     }
     let ignore = HelmIgnore::load(path)?;
-    let values = load_chart_values(path, &ignore)?;
+    let (values, values_yaml) = load_chart_values(path, &ignore)?;
     let mut total_bytes = 0usize;
     let mut templates = Vec::new();
     collect_files(
@@ -100,6 +100,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         app_version: meta.app_version().to_string(),
         description: meta.description().to_string(),
         values,
+        values_yaml,
         templates,
         crds,
         files,
@@ -109,8 +110,9 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     })
 }
 
-fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<Value> {
+fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<(Value, String)> {
     let values_path = path.join("values.yaml");
+    let mut raw = String::new();
     let values = if !ignore.is_ignored("values.yaml", false)
         && std::fs::symlink_metadata(&values_path).is_ok()
     {
@@ -120,6 +122,7 @@ fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<Value> {
                 path.display()
             )
         })?;
+        raw = text.clone();
         let parsed: Value = crate::yaml::from_str(&text).map_err(|_| {
             anyhow::anyhow!(
                 "error: loading chart {}: invalid values.yaml",
@@ -137,7 +140,7 @@ fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<Value> {
     } else {
         json!({})
     };
-    Ok(values)
+    Ok((values, raw))
 }
 
 /// Subchart entries under `charts/`: unpacked directories and
@@ -344,10 +347,11 @@ pub(crate) async fn render_chart_opts_async_lookup(
     is_upgrade: bool,
     include_tests: bool,
     lookup: Option<LookupFn>,
+    allow_library: bool,
 ) -> Result<Vec<(String, String)>> {
     tokio::task::spawn_blocking(move || {
         let _guard = install_lookup(lookup);
-        render_chart_opts(
+        render_chart_opts_library(
             &chart,
             &release_name,
             &namespace,
@@ -355,6 +359,7 @@ pub(crate) async fn render_chart_opts_async_lookup(
             revision,
             is_upgrade,
             include_tests,
+            allow_library,
         )
     })
     .await

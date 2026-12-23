@@ -424,10 +424,29 @@ impl HelmRepositoriesFile {
     pub fn fresh() -> Self {
         Self {
             api_version: Some(String::new()),
-            generated: Some(String::new()),
+            // Upstream Helm parses this as RFC3339; "" broke
+            // every later `helm` command (#115).
+            generated: Some(crate::util::now_rfc3339()),
             repositories: Vec::new(),
             extra: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_repositories_generated_is_rfc3339() {
+        // #115: generated: "" broke upstream Helm.
+        let generated = HelmRepositoriesFile::fresh().generated.unwrap();
+        assert!(
+            generated.len() >= 20 && generated.ends_with('Z'),
+            "{generated}"
+        );
+        assert_eq!(&generated[4..5], "-");
+        assert_eq!(&generated[10..11], "T");
     }
 }
 

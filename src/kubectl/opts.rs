@@ -44,6 +44,8 @@ pub struct GlobalOpts {
     /// set-cluster must tell `=false` from unset).
     pub insecure_set: bool,
     pub server: Option<String>,
+    /// Helm persistent `--debug` (#105).
+    pub debug: bool,
     pub rest: Vec<String>,
     /// Helm values files in CLI order (-f/--values interleaved).
     pub ordered_values: Vec<String>,
@@ -73,7 +75,7 @@ pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
 /// attached `-kDIR` forms; last wins, pflag semantics).
 pub(crate) fn kustomize_dir(opts: &GlobalOpts) -> Option<String> {
     let mut result = None;
-    let mut iter = opts.rest.iter();
+    let mut iter = opts.rest.iter().take_while(|a| a.as_str() != "--");
     while let Some(arg) = iter.next() {
         if arg == "-k" || arg == "--kustomize" {
             if let Some(value) = iter.next() {

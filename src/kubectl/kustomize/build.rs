@@ -170,6 +170,13 @@ fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Va
                 if doc.pointer("/spec/selector/matchLabels").is_some() {
                     doc["spec"]["selector"]["matchLabels"][k] = v.clone();
                 }
+                // commonLabels also lands in a Service's flat
+                // spec.selector map (#119), like `labels` does.
+                if doc.get("kind").and_then(|v| v.as_str()) == Some("Service")
+                    && doc.pointer("/spec/selector").is_some_and(|s| s.is_object())
+                {
+                    doc["spec"]["selector"][k] = v.clone();
+                }
             }
         }
         // Modern labels: [{pairs, includeSelectors, includeTemplates}]
@@ -414,7 +421,49 @@ fn kustomize_generator_one(
     let (kust, dir, check_contained) = (ctx.kust, ctx.dir, ctx.check_contained);
     let (prefix, suffix, namespace) = (ctx.prefix, ctx.suffix, ctx.namespace);
     let name = generator.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let data = kustomize_generator_data(generator, dir, check_contained)?;
+    let mut data = kustomize_generator_data(generator, dir, check_contained)?;
+    // behavior: merge|replace|create against a base generator
+    // output of the same kind/name (#119): merge/replace must
+    // not append a duplicate with its own hash.
+    let behavior = generator
+        .get("behavior")
+        .and_then(|v| v.as_str())
+        .unwrap_or("create");
+    let existing_idx = docs.iter().position(|doc| {
+        doc.get("kind").and_then(|v| v.as_str()) == Some(kind) && {
+            let actual = obj_name(doc);
+            actual == name
+                || actual == format!("{prefix}{name}{suffix}")
+                || actual.starts_with(&format!("{name}-"))
+                || actual.contains(&format!("-{name}-"))
+                || actual.ends_with(&format!("-{name}"))
+        }
+    });
+    if behavior == "create" && generator.get("behavior").is_some() && existing_idx.is_some() {
+        bail!("error: {kind} {name} already exists (behavior: create)");
+    }
+    if behavior == "merge"
+        && let Some(idx) = existing_idx
+        && let Some(existing_data) = docs[idx].get("data").and_then(|v| v.as_object()).cloned()
+    {
+        let mut merged = serde_json::Map::new();
+        for (k, v) in existing_data {
+            // Secret data is base64 on the wire; merge in plain.
+            let plain = if kind == "Secret" {
+                v.as_str()
+                    .and_then(crate::util::base64_decode)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
+            } else {
+                v.as_str().unwrap_or("").to_string()
+            };
+            merged.insert(k, Value::String(plain));
+        }
+        for (k, v) in data {
+            merged.insert(k, v);
+        }
+        data = merged;
+    }
     // Kustomize hash suffix: SHA-256 of the JSON encoding
     // {"data":{...},"kind":K,"name":""[,"type":T]} (secret
     // data base64-encoded), hex transcoded 0->g 1->h 3->k
@@ -488,8 +537,44 @@ fn kustomize_generator_one(
     } else {
         obj["data"] = Value::Object(data);
     }
+    // generatorOptions + per-generator options labels/annotations.
+    for options in [kust.get("generatorOptions"), generator.get("options")]
+        .into_iter()
+        .flatten()
+    {
+        for (field, meta) in [("labels", "labels"), ("annotations", "annotations")] {
+            if let Some(pairs) = options.get(field).and_then(|v| v.as_object()) {
+                for (k, v) in pairs {
+                    obj["metadata"][meta][k] = v.clone();
+                }
+            }
+        }
+    }
     generated_names.push((name.to_string(), final_name.clone()));
-    docs.push(obj);
+    if matches!(behavior, "merge" | "replace")
+        && let Some(idx) = existing_idx
+    {
+        let old_name = obj_name(&docs[idx]).to_string();
+        // Keep base metadata (labels/annotations/namespace) that
+        // the overlay generator did not override.
+        if let Some(old_meta) = docs[idx]
+            .get("metadata")
+            .and_then(|v| v.as_object())
+            .cloned()
+        {
+            for (k, v) in old_meta {
+                if k != "name" && obj["metadata"].get(&k).is_none() {
+                    obj["metadata"][&k] = v;
+                }
+            }
+        }
+        if old_name != final_name {
+            generated_names.push((old_name, final_name.clone()));
+        }
+        docs[idx] = obj;
+    } else {
+        docs.push(obj);
+    }
     Ok(())
 }
 
@@ -537,27 +622,81 @@ fn kustomize_generator_data(
 }
 
 pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result<()> {
-    // replacements: source field -> target fields
+    // replacements: source field -> target fields. Selection is
+    // by kind/group/version/name/namespace/label+annotation
+    // selectors (name is exact modulo namePrefix/hash renaming);
+    // source.options delimiter/index and target.options.create
+    // are honored (#119).
+    let select_matches = |select: Option<&Value>, doc: &Value| -> bool {
+        let Some(select) = select else { return true };
+        // Reuse target matching, but name here is not a regex:
+        // strip it and check separately.
+        let mut probe = select.clone();
+        let name = probe
+            .as_object_mut()
+            .and_then(|m| m.remove("name"))
+            .and_then(|v| v.as_str().map(str::to_string));
+        if !kustomize_target_matches(&probe, doc) {
+            return false;
+        }
+        match name {
+            None => true,
+            Some(n) => {
+                let actual = obj_name(doc);
+                actual == n
+                    || actual.ends_with(&format!("-{n}"))
+                    || actual.starts_with(&format!("{n}-"))
+                    || actual.contains(&format!("-{n}-"))
+            }
+        }
+    };
     if let Some(replacements) = kust.get("replacements").and_then(|v| v.as_array()) {
         for replacement in replacements {
             let source = replacement.get("source");
             let source_value = source.and_then(|src| {
-                let kind = src.get("kind").and_then(|v| v.as_str());
-                let name = src.get("name").and_then(|v| v.as_str());
                 let field = src
                     .get("fieldPath")
                     .and_then(|v| v.as_str())
                     .unwrap_or("metadata.name");
-                if let Some(value) = src.get("value") {
-                    return Some(value.clone());
+                let mut value = if let Some(value) = src.get("value") {
+                    Some(value.clone())
+                } else {
+                    docs.iter()
+                        .find(|doc| select_matches(Some(src), doc))
+                        .and_then(|doc| get_field_path(doc, field).cloned())
+                }?;
+                // options: {delimiter, index} picks one piece of a
+                // delimited string (or one array element).
+                if let Some(options) = src.get("options") {
+                    if let Some(delimiter) = options.get("delimiter").and_then(|v| v.as_str())
+                        && let Some(text) = value.as_str()
+                        && !delimiter.is_empty()
+                    {
+                        let parts: Vec<&str> = text.split(delimiter).collect();
+                        let index = options.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let idx = if index < 0 {
+                            parts.len() as i64 + index
+                        } else {
+                            index
+                        };
+                        value = Value::String(
+                            parts
+                                .get(idx as usize)
+                                .map(|s| s.to_string())
+                                .unwrap_or_default(),
+                        );
+                    } else if let Some(index) = options.get("index").and_then(|v| v.as_i64())
+                        && let Some(arr) = value.as_array()
+                    {
+                        let idx = if index < 0 {
+                            arr.len() as i64 + index
+                        } else {
+                            index
+                        };
+                        value = arr.get(idx as usize).cloned().unwrap_or(Value::Null);
+                    }
                 }
-                docs.iter()
-                    .find(|doc| {
-                        kind.map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
-                            .unwrap_or(true)
-                            && name.map(|n| obj_name(doc).contains(n)).unwrap_or(true)
-                    })
-                    .and_then(|doc| get_field_path(doc, field).cloned())
+                Some(value)
             });
             if let (Some(value), Some(targets)) = (
                 source_value,
@@ -565,7 +704,10 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
             ) {
                 for target in targets {
                     let select = target.get("select");
-                    let kind = select.and_then(|s| s.get("kind")).and_then(|v| v.as_str());
+                    let create = target
+                        .pointer("/options/create")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let field_paths: Vec<String> = target
                         .get("fieldPaths")
                         .and_then(|v| v.as_array())
@@ -577,12 +719,16 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
                         })
                         .unwrap_or_else(|| vec!["metadata.name".into()]);
                     for doc in docs.iter_mut() {
-                        if kind
-                            .map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
-                            .unwrap_or(true)
-                        {
+                        if select_matches(select, doc) {
                             for field in &field_paths {
                                 if field.trim().is_empty() {
+                                    continue;
+                                }
+                                // Without create:true a missing
+                                // field is left alone (upstream
+                                // errors; silently inventing the
+                                // field is the bug in #119).
+                                if !create && get_field_path(doc, field).is_none() {
                                     continue;
                                 }
                                 set_field_path(doc, field, value.clone());
@@ -594,6 +740,185 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
         }
     }
     Ok(())
+}
+
+/// `replicas: [{name, count}]`, `vars: [{name, objref, fieldref}]`
+/// (`$(VAR)` substitution), and `sortOptions: {order: legacy|fifo}`
+/// (#119). Called after patches/replacements.
+pub(crate) fn kustomize_replicas_vars_sort(kust: &Value, docs: &mut [Value]) {
+    if let Some(replicas) = kust.get("replicas").and_then(|v| v.as_array()) {
+        for entry in replicas {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(count) = entry.get("count").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            for doc in docs.iter_mut() {
+                let actual = obj_name(doc).to_string();
+                if actual == name
+                    || actual.ends_with(&format!("-{name}"))
+                    || actual.starts_with(&format!("{name}-"))
+                {
+                    doc["spec"]["replicas"] = json!(count);
+                }
+            }
+        }
+    }
+    if let Some(vars) = kust.get("vars").and_then(|v| v.as_array()) {
+        let mut substitutions: Vec<(String, String)> = Vec::new();
+        for var in vars {
+            let Some(name) = var.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let objref = var.get("objref");
+            let kind = objref.and_then(|o| o.get("kind")).and_then(|v| v.as_str());
+            let obj_name_want = objref.and_then(|o| o.get("name")).and_then(|v| v.as_str());
+            let field = var
+                .pointer("/fieldref/fieldpath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("metadata.name");
+            if let Some(value) = docs
+                .iter()
+                .find(|doc| {
+                    kind.map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
+                        .unwrap_or(true)
+                        && obj_name_want
+                            .map(|n| {
+                                let actual = obj_name(doc);
+                                actual == n
+                                    || actual.ends_with(&format!("-{n}"))
+                                    || actual.starts_with(&format!("{n}-"))
+                            })
+                            .unwrap_or(true)
+                })
+                .and_then(|doc| get_field_path(doc, field))
+                .and_then(|v| v.as_str().map(str::to_string))
+            {
+                substitutions.push((format!("$({name})"), value));
+            }
+        }
+        fn substitute(value: &mut Value, subs: &[(String, String)]) {
+            match value {
+                Value::String(text) => {
+                    for (from, to) in subs {
+                        if text.contains(from.as_str()) {
+                            *text = text.replace(from.as_str(), to);
+                        }
+                    }
+                }
+                Value::Array(arr) => arr.iter_mut().for_each(|v| substitute(v, subs)),
+                Value::Object(map) => map.values_mut().for_each(|v| substitute(v, subs)),
+                _ => {}
+            }
+        }
+        if !substitutions.is_empty() {
+            for doc in docs.iter_mut() {
+                substitute(doc, &substitutions);
+            }
+        }
+    }
+    // sortOptions.order: legacy = kustomize's kind ordering;
+    // fifo (and absent) keep build order.
+    if kust.pointer("/sortOptions/order").and_then(|v| v.as_str()) == Some("legacy") {
+        const ORDER: &[&str] = &[
+            "Namespace",
+            "NetworkPolicy",
+            "ResourceQuota",
+            "LimitRange",
+            "PodSecurityPolicy",
+            "PodDisruptionBudget",
+            "ServiceAccount",
+            "Secret",
+            "SecretList",
+            "ConfigMap",
+            "StorageClass",
+            "PersistentVolume",
+            "PersistentVolumeClaim",
+            "CustomResourceDefinition",
+            "ClusterRole",
+            "ClusterRoleBinding",
+            "Role",
+            "RoleBinding",
+            "Service",
+            "DaemonSet",
+            "Pod",
+            "ReplicationController",
+            "ReplicaSet",
+            "Deployment",
+            "DeploymentConfig",
+            "HorizontalPodAutoscaler",
+            "StatefulSet",
+            "Job",
+            "CronJob",
+            "IngressClass",
+            "Ingress",
+            "APIService",
+        ];
+        docs.sort_by(|a, b| {
+            let rank = |doc: &Value| {
+                ORDER
+                    .iter()
+                    .position(|k| Some(*k) == doc.get("kind").and_then(|v| v.as_str()))
+                    .unwrap_or(ORDER.len())
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| obj_name(a).cmp(obj_name(b)))
+        });
+    }
+}
+
+/// Patch/replacement target matching: kind, group, version,
+/// name (regex when it carries metacharacters, e.g. `^app-.*`),
+/// namespace, and label/annotation selectors. A selector-only
+/// target must NOT match every resource (#119).
+pub(crate) fn kustomize_target_matches(target: &Value, doc: &Value) -> bool {
+    let field_ok = |key: &str, actual: Option<&str>| {
+        target
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|want| actual == Some(want))
+            .unwrap_or(true)
+    };
+    let api = doc.get("apiVersion").and_then(|v| v.as_str()).unwrap_or("");
+    let (group, version) = match api.split_once('/') {
+        Some((g, v)) => (g, v),
+        None => ("", api),
+    };
+    if !field_ok("kind", doc.get("kind").and_then(|v| v.as_str()))
+        || !field_ok("group", Some(group))
+        || !field_ok("version", Some(version))
+        || !field_ok(
+            "namespace",
+            doc.pointer("/metadata/namespace").and_then(|v| v.as_str()),
+        )
+    {
+        return false;
+    }
+    if let Some(name) = target.get("name").and_then(|v| v.as_str()) {
+        let actual = obj_name(doc);
+        // Upstream target.name is a regex (`web` matches anywhere,
+        // `^app-.*` anchors); substring matching broke anchors.
+        let ok = crate::util::cached_regex(name)
+            .map(|re| re.is_match(actual))
+            .unwrap_or(actual == name);
+        if !ok {
+            return false;
+        }
+    }
+    for (key, field) in [
+        ("labelSelector", "/metadata/labels"),
+        ("annotationSelector", "/metadata/annotations"),
+    ] {
+        if let Some(sel) = target.get(key).and_then(|v| v.as_str()) {
+            let labels = doc.pointer(field).cloned().unwrap_or_else(|| json!({}));
+            if !selector_matches(sel, &labels) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn kustomize_annotations_patches(
@@ -627,6 +952,11 @@ pub(crate) fn kustomize_annotations_patches(
     if let Some(patches) = kust.get("patches").and_then(|v| v.as_array()) {
         patch_specs.extend(patches.iter().cloned());
     }
+    // patchesJson6902: [{target, path|patch}] — same spec shape
+    // as `patches` with a JSON6902 op list (#119).
+    if let Some(patches) = kust.get("patchesJson6902").and_then(|v| v.as_array()) {
+        patch_specs.extend(patches.iter().cloned());
+    }
     if let Some(patches) = kust.get("patchesStrategicMerge").and_then(|v| v.as_array()) {
         for patch in patches {
             patch_specs.push(json!({"path": patch}));
@@ -648,19 +978,7 @@ pub(crate) fn kustomize_annotations_patches(
                 // No target: patch doc itself names kind/name.
                 return true;
             };
-            let kind_ok = target
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
-                .unwrap_or(true);
-            let name_ok = target
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|n| {
-                    obj_name(doc) == n || obj_name(doc).ends_with(n) || obj_name(doc).contains(n)
-                })
-                .unwrap_or(true);
-            kind_ok && name_ok
+            kustomize_target_matches(target, doc)
         };
         // JSON6902 patch is a list of ops.
         if let Ok(ops) = crate::yaml::from_str::<Value>(&patch_text)
@@ -723,5 +1041,122 @@ mod tests {
         );
         // No replacements key: no-op.
         kustomize_replacements(&json!({}), &mut docs).unwrap();
+    }
+    #[test]
+    fn target_selectors_and_name_regex() {
+        let fe = json!({"kind": "Deployment", "apiVersion": "apps/v1",
+            "metadata": {"name": "app-web", "labels": {"tier": "frontend"},
+                         "annotations": {"team": "a"}}});
+        let be = json!({"kind": "Deployment", "apiVersion": "apps/v1",
+            "metadata": {"name": "app-api", "labels": {"tier": "backend"}}});
+        // Selector-only target matches only the labelled resource.
+        let t = json!({"labelSelector": "tier=frontend"});
+        assert!(kustomize_target_matches(&t, &fe));
+        assert!(!kustomize_target_matches(&t, &be));
+        let t = json!({"annotationSelector": "team=a"});
+        assert!(kustomize_target_matches(&t, &fe));
+        assert!(!kustomize_target_matches(&t, &be));
+        // Name is a regex.
+        assert!(kustomize_target_matches(&json!({"name": "^app-.*"}), &fe));
+        assert!(!kustomize_target_matches(&json!({"name": "^web-.*"}), &fe));
+        assert!(kustomize_target_matches(
+            &json!({"kind": "Deployment", "group": "apps", "version": "v1"}),
+            &fe
+        ));
+        assert!(!kustomize_target_matches(&json!({"group": "batch"}), &fe));
+    }
+
+    #[test]
+    fn replacements_name_delimiter_create_dotted_key() {
+        let kust = json!({"replacements": [{
+            "source": {"value": "host.example.com:8443",
+                       "options": {"delimiter": ":", "index": 0}},
+            "targets": [{
+                "select": {"kind": "Deployment", "name": "web"},
+                "fieldPaths": ["metadata.annotations.[replaced.host]"],
+                "options": {"create": true}
+            }]
+        }]});
+        let mut docs = vec![
+            json!({"kind": "Deployment", "metadata": {"name": "web"}}),
+            json!({"kind": "Deployment", "metadata": {"name": "api"}}),
+        ];
+        kustomize_replacements(&kust, &mut docs).unwrap();
+        assert_eq!(
+            docs[0]
+                .pointer("/metadata/annotations/replaced.host")
+                .unwrap(),
+            "host.example.com"
+        );
+        assert!(docs[1].pointer("/metadata/annotations").is_none());
+        // Without create, a missing field is not invented.
+        let kust = json!({"replacements": [{
+            "source": {"value": "x"},
+            "targets": [{"select": {"kind": "Deployment"},
+                         "fieldPaths": ["metadata.annotations.new"]}]
+        }]});
+        kustomize_replacements(&kust, &mut docs).unwrap();
+        assert!(docs[0].pointer("/metadata/annotations/new").is_none());
+    }
+
+    #[test]
+    fn replicas_vars_sort_options() {
+        let kust = json!({
+            "replicas": [{"name": "web", "count": 3}],
+            "vars": [{"name": "SVC", "objref": {"kind": "Service", "name": "web-svc"}}],
+            "sortOptions": {"order": "legacy"}
+        });
+        let mut docs = vec![
+            json!({"kind": "Deployment", "metadata": {"name": "web"},
+                   "spec": {"replicas": 1, "template": {"spec": {"containers": [
+                       {"name": "c", "args": ["--host=$(SVC)"]}]}}}}),
+            json!({"kind": "Service", "metadata": {"name": "web-svc"}}),
+            json!({"kind": "Namespace", "metadata": {"name": "prod"}}),
+        ];
+        kustomize_replicas_vars_sort(&kust, &mut docs);
+        assert_eq!(docs[0]["kind"], "Namespace");
+        assert_eq!(docs[1]["kind"], "Service");
+        assert_eq!(docs[2].pointer("/spec/replicas").unwrap(), 3);
+        assert_eq!(
+            docs[2]
+                .pointer("/spec/template/spec/containers/0/args/0")
+                .unwrap(),
+            "--host=web-svc"
+        );
+    }
+
+    #[test]
+    fn generator_merge_replace_and_options() {
+        let dir = std::env::temp_dir().join(format!("kust-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        std::fs::create_dir_all(dir.join("overlay")).unwrap();
+        std::fs::write(
+            dir.join("base/kustomization.yaml"),
+            "configMapGenerator:\n- name: cfg\n  literals: [A=1, B=2]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("overlay/kustomization.yaml"),
+            "resources: [../base]\ngeneratorOptions:\n  labels: {env: prod}\n  annotations: {team: a}\nconfigMapGenerator:\n- name: cfg\n  behavior: merge\n  literals: [B=override, C=3]\n",
+        )
+        .unwrap();
+        let docs = kustomize_build(&dir.join("overlay")).unwrap();
+        let cms: Vec<_> = docs.iter().filter(|d| d["kind"] == "ConfigMap").collect();
+        assert_eq!(cms.len(), 1, "{docs:?}");
+        assert_eq!(cms[0]["data"], json!({"A": "1", "B": "override", "C": "3"}));
+        assert_eq!(cms[0].pointer("/metadata/labels/env").unwrap(), "prod");
+        assert_eq!(cms[0].pointer("/metadata/annotations/team").unwrap(), "a");
+        // replace drops base keys.
+        std::fs::write(
+            dir.join("overlay/kustomization.yaml"),
+            "resources: [../base]\nconfigMapGenerator:\n- name: cfg\n  behavior: replace\n  literals: [Z=9]\n",
+        )
+        .unwrap();
+        let docs = kustomize_build(&dir.join("overlay")).unwrap();
+        let cms: Vec<_> = docs.iter().filter(|d| d["kind"] == "ConfigMap").collect();
+        assert_eq!(cms.len(), 1);
+        assert_eq!(cms[0]["data"], json!({"Z": "9"}));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

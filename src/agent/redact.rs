@@ -10,15 +10,43 @@ pub(crate) fn now_secs() -> i64 {
 /// Strip noise agents don't need (managedFields is huge) and redact
 /// Secret data/stringData values unless opted in: an agent with read
 /// access to the cluster should not silently exfiltrate credentials.
+#[cfg(test)]
 pub(crate) fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool) {
-    clean_inner(obj, show_secrets, force_secret, true);
+    clean_inner(obj, show_secrets, force_secret, false, true);
+}
+
+/// `clean_with` when the caller knows the object's kind from the
+/// request (list endpoints omit `kind`/`apiVersion` on items, so
+/// an immutable ConfigMap looks exactly like a kind-less Secret
+/// to the shape heuristic, #104).
+pub(crate) fn clean_with_known(obj: &mut Value, show_secrets: bool, known_kind: Option<&str>) {
+    clean_inner(
+        obj,
+        show_secrets,
+        known_kind.is_some_and(|k| k.eq_ignore_ascii_case("secret")),
+        known_kind.is_some_and(|k| !k.eq_ignore_ascii_case("secret")),
+        true,
+    );
 }
 
 /// Redact Secret values in place, keeping managedFields (TUI
 /// read-only YAML view: the operator may inspect structure, but
 /// `y`/`m`/copy must not bypass the secret-decode gate).
+#[cfg(test)]
 pub(crate) fn redact_secrets(obj: &mut Value) {
-    clean_inner(obj, false, false, false);
+    clean_inner(obj, false, false, false, false);
+}
+
+/// `redact_secrets` with the kind known from the current view
+/// (list items omit `kind`, #104).
+pub(crate) fn redact_secrets_known(obj: &mut Value, known_kind: Option<&str>) {
+    clean_inner(
+        obj,
+        false,
+        known_kind.is_some_and(|k| k.eq_ignore_ascii_case("secret")),
+        known_kind.is_some_and(|k| !k.eq_ignore_ascii_case("secret")),
+        false,
+    );
 }
 
 pub(crate) fn redacted_placeholder(value: &Value) -> Value {
@@ -103,17 +131,17 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
     if !plausible {
         return false;
     }
-    // Very large string fields: parsing each as YAML is a CPU
-    // sink, and a literal secret/stringData mention at that size
-    // fails closed; the line scan below still runs for the
-    // data+kind-only shape.
-    if text.len() > 256 * 1024
-        && (contains_ascii_ci(text, "secret") || contains_ascii_ci(text, "stringdata"))
-    {
+    // Parse up to a bounded size (the YAML parser's own budget
+    // caps anchor expansion); past it, a plausible shape fails
+    // closed — anchors/escapes spell Secret without any literal
+    // a line scan can see, so size must not be an escape hatch
+    // (#110).
+    const EMBED_PARSE_MAX: usize = 4 * 1024 * 1024;
+    if text.len() > EMBED_PARSE_MAX {
         return true;
     }
     let trimmed = text.trim_start();
-    if text.len() <= 256 * 1024
+    if text.len() <= EMBED_PARSE_MAX
         && (trimmed.starts_with('{') || trimmed.starts_with('['))
         && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
         && contains_secret_manifest(&parsed)
@@ -125,7 +153,7 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
     // real kind, which a line scan cannot see. The parser's
     // budget caps anchor expansion; unparseable text falls
     // through to the line scan below.
-    if text.len() <= 256 * 1024
+    if text.len() <= EMBED_PARSE_MAX
         && let Ok(docs) = crate::yaml::from_str_multiple::<Value>(text)
         && docs.iter().any(contains_secret_manifest)
     {
@@ -192,6 +220,7 @@ pub(crate) fn clean_inner(
     obj: &mut Value,
     show_secrets: bool,
     force_secret: bool,
+    known_non_secret: bool,
     strip_managed: bool,
 ) {
     // Recurse: a Secret nested inside another object (List items,
@@ -200,7 +229,16 @@ pub(crate) fn clean_inner(
     match obj {
         Value::Array(items) => {
             for item in items {
-                clean_inner(item, show_secrets, false, strip_managed);
+                // A manifest embedded as an array element string
+                // is the same leak as one in a map value (#110).
+                if !show_secrets
+                    && let Value::String(text) = item
+                    && embeds_secret_manifest(text)
+                {
+                    *item = json!("<redacted embedded Secret>");
+                    continue;
+                }
+                clean_inner(item, show_secrets, false, false, strip_managed);
             }
             return;
         }
@@ -215,8 +253,13 @@ pub(crate) fn clean_inner(
         || secret_type(obj)
         // `immutable` is on Secrets AND ConfigMaps (v1.21+), so
         // it only hints Secret when kind was lost entirely; an
-        // explicit kind: ConfigMap must never redact (#95).
-        || (!shape.kind_present && shape.immutable_present && shape.data_present);
+        // explicit kind: ConfigMap must never redact (#95), and
+        // neither must a list item whose kind the caller knows
+        // from the request (#104).
+        || (!shape.kind_present
+            && !known_non_secret
+            && shape.immutable_present
+            && shape.data_present);
     // `stringData` exists only on Secrets, so redact it even when
     // the enclosing object lost its kind.
     let redact_string_data = !show_secrets && (is_secret || shape.string_data_present);
@@ -281,7 +324,7 @@ pub(crate) fn clean_inner(
                 *value = json!("<redacted embedded Secret>");
                 continue;
             }
-            clean_inner(value, show_secrets, false, strip_managed);
+            clean_inner(value, show_secrets, false, false, strip_managed);
         }
     }
 }

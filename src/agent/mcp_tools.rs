@@ -2,7 +2,7 @@ use super::*;
 
 /// MCP tool definitions (name, description, input schema, write-gated).
 pub fn mcp_tools(write: bool) -> Vec<Value> {
-    let ns = json!({"type": "string", "description": "namespace; omit for all namespaces"});
+    let ns = json!({"type": "string", "description": "namespace; omit for the startup -n/config namespace, else all namespaces"});
     let ns_one = json!({"type": "string", "description": "namespace of the object; omit for cluster-scoped or default namespace"});
     let show_secrets = json!({"type": "boolean", "description": "reveal Secret values (only honored with --write); redacted by default"});
     let mut tools = vec![

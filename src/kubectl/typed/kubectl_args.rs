@@ -34,6 +34,12 @@ macro_rules! typed_args {
 typed_args!(GetArgs, "kubectl-oxide get", CommonArgs, |o| {
     /// TYPE [NAME...] positionals (empty for `get -f FILE`).
     resources: Vec<String> = pos(o),
+    #[arg(long = "show-kind")]
+    show_kind: bool = b(o, &["--show-kind"]),
+    #[arg(long)]
+    raw: Option<String> = v(o, &["--raw"]),
+    #[arg(long = "chunk-size")]
+    chunk_size: Option<String> = v(o, &["--chunk-size"]),
     #[arg(short = 'R', long)]
     recursive: bool = b(o, &["--recursive", "-R"]),
     #[arg(short, long)]
@@ -81,6 +87,10 @@ typed_args!(ClusterInfoArgs, "kubectl-oxide cluster-info", CommonArgs, |o| {
     args: Vec<String> = pos(o),
 });
 typed_args!(EventsArgs, "kubectl-oxide events", CommonArgs, |o| {
+    #[arg(long = "for")]
+    for_object: Option<String> = v(o, &["--for"]),
+    #[arg(long)]
+    types: Option<String> = v(o, &["--types"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(TopArgs, "kubectl-oxide top", CommonArgs, |o| {
@@ -94,6 +104,8 @@ typed_args!(TopArgs, "kubectl-oxide top", CommonArgs, |o| {
 typed_args!(ExplainArgs, "kubectl-oxide explain", CommonArgs, |o| {
     #[arg(long)]
     recursive: bool = b(o, &["--recursive"]),
+    #[arg(long = "api-version")]
+    api_version: Option<String> = v(o, &["--api-version"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(CompletionArgs, "kubectl-oxide completion", CommonArgs, |o| {
@@ -121,16 +133,25 @@ typed_args!(AuthWhoamiArgs, "kubectl-oxide auth whoami", CommonArgs, |o| {
     list: bool = b(o, &["--list"]),
     args: Vec<String> = pos_skip(o, 1),
 });
+typed_args!(AuthReconcileArgs, "kubectl-oxide auth reconcile", CommonArgs, |o| {
+    #[arg(long = "remove-extra-permissions")]
+    remove_extra_permissions: bool = b(o, &["--remove-extra-permissions"]),
+    #[arg(long = "remove-extra-subjects")]
+    remove_extra_subjects: bool = b(o, &["--remove-extra-subjects"]),
+    args: Vec<String> = pos_skip(o, 1),
+});
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum AuthCommand {
     CanI(AuthCanIArgs),
     Whoami(AuthWhoamiArgs),
+    Reconcile(AuthReconcileArgs),
 }
 impl AuthCommand {
     pub fn from_opts(o: &GlobalOpts) -> Self {
         match o.rest.first().map(|s| s.as_str()) {
             Some("whoami") => Self::Whoami(AuthWhoamiArgs::from_opts(o)),
+            Some("reconcile") => Self::Reconcile(AuthReconcileArgs::from_opts(o)),
             _ => Self::CanI(AuthCanIArgs::from_opts(o)),
         }
     }
@@ -138,6 +159,7 @@ impl AuthCommand {
         match self {
             Self::CanI(_) => "can-i",
             Self::Whoami(_) => "whoami",
+            Self::Reconcile(_) => "reconcile",
         }
     }
 }
@@ -236,12 +258,54 @@ typed_args!(CreateArgs, "kubectl-oxide create", CommonArgs, |o| {
     from: Option<String> = v(o, &["--from"]),
     #[arg(long = "node-port")]
     node_port: Option<String> = v(o, &["--node-port"]),
+    /// `create secret generic --type`.
+    #[arg(long = "type")]
+    secret_type: Option<String> = v(o, &["--type"]),
+    /// `create token --audience` (repeatable).
+    #[arg(long)]
+    audience: Vec<String> = vs(o, "--audience"),
+    #[arg(long)]
+    rule: Vec<String> = vs(o, "--rule"),
+    #[arg(long)]
+    class: Option<String> = v(o, &["--class"]),
+    #[arg(long)]
+    annotation: Vec<String> = vs(o, "--annotation"),
+    #[arg(long)]
+    verb: Vec<String> = vs(o, "--verb"),
+    #[arg(long)]
+    resource: Vec<String> = vs(o, "--resource"),
+    #[arg(long = "resource-name")]
+    resource_name: Vec<String> = vs(o, "--resource-name"),
+    #[arg(long)]
+    role: Option<String> = v(o, &["--role"]),
+    #[arg(long)]
+    clusterrole: Option<String> = v(o, &["--clusterrole"]),
+    #[arg(long)]
+    group: Vec<String> = vs(o, "--group"),
+    #[arg(long)]
+    serviceaccount: Vec<String> = vs(o, "--serviceaccount"),
+    #[arg(long)]
+    hard: Vec<String> = vs(o, "--hard"),
+    #[arg(long)]
+    value: Option<String> = v(o, &["--value"]),
+    #[arg(long)]
+    description: Option<String> = v(o, &["--description"]),
+    #[arg(long = "global-default")]
+    global_default: bool = b(o, &["--global-default"]),
+    #[arg(long = "preemption-policy")]
+    preemption_policy: Option<String> = v(o, &["--preemption-policy"]),
+    #[arg(long = "min-available")]
+    min_available: Option<String> = v(o, &["--min-available"]),
+    #[arg(long = "max-unavailable")]
+    max_unavailable: Option<String> = v(o, &["--max-unavailable"]),
     args: Vec<String> = pos(o),
     /// Command after `--` (create job).
     #[arg(last = true)]
     command_args: Vec<String> = after(o),
 });
 typed_args!(ApplyArgs, "kubectl-oxide apply", CommonArgs, |o| {
+    #[arg(long)]
+    force: bool = b(o, &["--force"]),
     #[arg(long = "server-side")]
     server_side: bool = b(o, &["--server-side"]),
     #[arg(long)]
@@ -259,6 +323,9 @@ typed_args!(ApplyArgs, "kubectl-oxide apply", CommonArgs, |o| {
 typed_args!(DeleteArgs, "kubectl-oxide delete", CommonArgs, |o| {
     #[arg(long)]
     all: bool = b(o, &["--all"]),
+    /// --now: grace period 0 (like --force without the warning).
+    #[arg(long)]
+    now: bool = b(o, &["--now"]),
     #[arg(long)]
     force: bool = b(o, &["--force"]),
     #[arg(long = "grace-period")]
@@ -287,6 +354,10 @@ typed_args!(ReplaceArgs, "kubectl-oxide replace", CommonArgs, |o| {
 typed_args!(PatchArgs, "kubectl-oxide patch", CommonArgs, |o| {
     #[arg(short, long)]
     patch: Option<String> = v(o, &["-p", "--patch"]),
+    #[arg(long = "patch-file")]
+    patch_file: Option<String> = v(o, &["--patch-file"]),
+    #[arg(long)]
+    subresource: Option<String> = v(o, &["--subresource"]),
     #[arg(long = "type")]
     patch_type: Option<String> = v(o, &["--type"]),
     args: Vec<String> = pos(o),
@@ -294,6 +365,8 @@ typed_args!(PatchArgs, "kubectl-oxide patch", CommonArgs, |o| {
 typed_args!(ScaleArgs, "kubectl-oxide scale", CommonArgs, |o| {
     #[arg(long)]
     replicas: Option<String> = v(o, &["--replicas"]),
+    #[arg(long = "current-replicas")]
+    current_replicas: Option<String> = v(o, &["--current-replicas"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(ExposeArgs, "kubectl-oxide expose", CommonArgs, |o| {
@@ -305,6 +378,8 @@ typed_args!(ExposeArgs, "kubectl-oxide expose", CommonArgs, |o| {
     service_type: Option<String> = v(o, &["--type"]),
     #[arg(long)]
     name: Option<String> = v(o, &["--name"]),
+    #[arg(long)]
+    protocol: Option<String> = v(o, &["--protocol"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(RunArgs, "kubectl-oxide run", CommonArgs, |o| {
@@ -317,6 +392,20 @@ typed_args!(RunArgs, "kubectl-oxide run", CommonArgs, |o| {
     /// `--command`: args after `--` are the full command.
     #[arg(long = "command")]
     command_only: bool = b(o, &["--command"]),
+    #[arg(long)]
+    rm: bool = b(o, &["--rm"]),
+    #[arg(long)]
+    env: Vec<String> = vs(o, "--env"),
+    #[arg(long)]
+    expose: bool = b(o, &["--expose"]),
+    #[arg(long)]
+    overrides: Option<String> = v(o, &["--overrides"]),
+    #[arg(short = 'i', long)]
+    stdin: bool = b(o, &["-i", "--stdin", "-it", "-ti"]),
+    #[arg(short, long)]
+    tty: bool = b(o, &["-t", "--tty", "-it", "-ti"]),
+    #[arg(long)]
+    labels: Option<String> = v(o, &["--labels"]),
     args: Vec<String> = pos(o),
     #[arg(last = true)]
     command_args: Vec<String> = after(o),
@@ -342,17 +431,25 @@ typed_args!(WaitArgs, "kubectl-oxide wait", CommonArgs, |o| {
 typed_args!(LabelArgs, "kubectl-oxide label", CommonArgs, |o| {
     #[arg(long)]
     overwrite: bool = b(o, &["--overwrite"]),
+    #[arg(long)]
+    all: bool = b(o, &["--all"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(AnnotateArgs, "kubectl-oxide annotate", CommonArgs, |o| {
     #[arg(long)]
     overwrite: bool = b(o, &["--overwrite"]),
+    #[arg(long)]
+    all: bool = b(o, &["--all"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(EditArgs, "kubectl-oxide edit", CommonArgs, |o| {
     args: Vec<String> = pos(o),
 });
 typed_args!(DiffArgs, "kubectl-oxide diff", CommonArgs, |o| {
+    #[arg(short = 'R', long)]
+    recursive: bool = b(o, &["--recursive", "-R"]),
+    #[arg(short, long)]
+    kustomize: Option<String> = v(o, &["-k", "--kustomize"]),
     args: Vec<String> = pos(o),
 });
 
@@ -364,6 +461,8 @@ macro_rules! rollout_args {
             timeout: Option<String> = v(o, &["--timeout"]),
             #[arg(long = "to-revision")]
             to_revision: Option<String> = v(o, &["--to-revision"]),
+            #[arg(long)]
+            revision: Option<String> = v(o, &["--revision"]),
             args: Vec<String> = pos_skip(o, 1),
         });
     };
@@ -425,6 +524,16 @@ impl RolloutCommand {
             Self::Undo(a) => a.to_revision.as_deref(),
         }
     }
+    pub fn revision(&self) -> Option<&str> {
+        match self {
+            Self::Status(a) => a.revision.as_deref(),
+            Self::History(a) => a.revision.as_deref(),
+            Self::Restart(a) => a.revision.as_deref(),
+            Self::Pause(a) => a.revision.as_deref(),
+            Self::Resume(a) => a.revision.as_deref(),
+            Self::Undo(a) => a.revision.as_deref(),
+        }
+    }
     pub fn args(&self) -> &[String] {
         match self {
             Self::Status(a) => &a.args,
@@ -445,25 +554,63 @@ macro_rules! set_args {
             limits: Option<String> = v(o, &["--limits"]),
             #[arg(long)]
             requests: Option<String> = v(o, &["--requests"]),
+            #[arg(long)]
+            from: Option<String> = v(o, &["--from"]),
+            #[arg(long)]
+            group: Vec<String> = vs(o, "--group"),
+            #[arg(long)]
+            serviceaccount: Vec<String> = vs(o, "--serviceaccount"),
             args: Vec<String> = pos_skip(o, 1),
         });
     };
 }
 set_args!(SetImageArgs, "kubectl-oxide set image");
-set_args!(SetEnvArgs, "kubectl-oxide set env");
-set_args!(SetResourcesArgs, "kubectl-oxide set resources");
+// `set env|resources -c/--containers NAME[,NAME...]` selects the
+// containers to update (upstream); `*` means all.
+macro_rules! set_container_args {
+    ($name:ident, $cmd:literal) => {
+        typed_args!($name, $cmd, CommonArgs, |o| {
+            #[arg(long)]
+            limits: Option<String> = v(o, &["--limits"]),
+            #[arg(long)]
+            requests: Option<String> = v(o, &["--requests"]),
+            #[arg(long)]
+            from: Option<String> = v(o, &["--from"]),
+            #[arg(long)]
+            group: Vec<String> = vs(o, "--group"),
+            #[arg(long)]
+            serviceaccount: Vec<String> = vs(o, "--serviceaccount"),
+            #[arg(short = 'c', long = "containers")]
+            containers: Option<String> = v(o, &["-c", "--containers"]),
+            args: Vec<String> = pos_skip(o, 1),
+        });
+    };
+}
+set_container_args!(SetEnvArgs, "kubectl-oxide set env");
+set_container_args!(SetResourcesArgs, "kubectl-oxide set resources");
+set_args!(SetSelectorArgs, "kubectl-oxide set selector");
+set_args!(SetSubjectArgs, "kubectl-oxide set subject");
+set_args!(SetServiceAccountArgs, "kubectl-oxide set serviceaccount");
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum SetCommand {
     Image(SetImageArgs),
     Env(SetEnvArgs),
     Resources(SetResourcesArgs),
+    Selector(SetSelectorArgs),
+    Subject(SetSubjectArgs),
+    ServiceAccount(SetServiceAccountArgs),
 }
 impl SetCommand {
     pub fn from_opts(o: &GlobalOpts) -> Self {
         match o.rest.first().map(|s| s.as_str()) {
             Some("env") => Self::Env(SetEnvArgs::from_opts(o)),
             Some("resources") => Self::Resources(SetResourcesArgs::from_opts(o)),
+            Some("selector") => Self::Selector(SetSelectorArgs::from_opts(o)),
+            Some("subject") => Self::Subject(SetSubjectArgs::from_opts(o)),
+            Some("serviceaccount" | "sa") => {
+                Self::ServiceAccount(SetServiceAccountArgs::from_opts(o))
+            }
             _ => Self::Image(SetImageArgs::from_opts(o)),
         }
     }
@@ -472,6 +619,9 @@ impl SetCommand {
             Self::Image(_) => "image",
             Self::Env(_) => "env",
             Self::Resources(_) => "resources",
+            Self::Selector(_) => "selector",
+            Self::Subject(_) => "subject",
+            Self::ServiceAccount(_) => "serviceaccount",
         }
     }
     pub fn limits(&self) -> Option<&str> {
@@ -479,6 +629,9 @@ impl SetCommand {
             Self::Image(a) => a.limits.as_deref(),
             Self::Env(a) => a.limits.as_deref(),
             Self::Resources(a) => a.limits.as_deref(),
+            Self::Selector(a) => a.limits.as_deref(),
+            Self::Subject(a) => a.limits.as_deref(),
+            Self::ServiceAccount(a) => a.limits.as_deref(),
         }
     }
     pub fn requests(&self) -> Option<&str> {
@@ -486,6 +639,39 @@ impl SetCommand {
             Self::Image(a) => a.requests.as_deref(),
             Self::Env(a) => a.requests.as_deref(),
             Self::Resources(a) => a.requests.as_deref(),
+            Self::Selector(a) => a.requests.as_deref(),
+            Self::Subject(a) => a.requests.as_deref(),
+            Self::ServiceAccount(a) => a.requests.as_deref(),
+        }
+    }
+    pub fn from(&self) -> Option<&str> {
+        match self {
+            Self::Image(a) => a.from.as_deref(),
+            Self::Env(a) => a.from.as_deref(),
+            Self::Resources(a) => a.from.as_deref(),
+            Self::Selector(a) => a.from.as_deref(),
+            Self::Subject(a) => a.from.as_deref(),
+            Self::ServiceAccount(a) => a.from.as_deref(),
+        }
+    }
+    pub fn groups(&self) -> &[String] {
+        match self {
+            Self::Image(a) => &a.group,
+            Self::Env(a) => &a.group,
+            Self::Resources(a) => &a.group,
+            Self::Selector(a) => &a.group,
+            Self::Subject(a) => &a.group,
+            Self::ServiceAccount(a) => &a.group,
+        }
+    }
+    pub fn serviceaccounts(&self) -> &[String] {
+        match self {
+            Self::Image(a) => &a.serviceaccount,
+            Self::Env(a) => &a.serviceaccount,
+            Self::Resources(a) => &a.serviceaccount,
+            Self::Selector(a) => &a.serviceaccount,
+            Self::Subject(a) => &a.serviceaccount,
+            Self::ServiceAccount(a) => &a.serviceaccount,
         }
     }
     pub fn args(&self) -> &[String] {
@@ -493,6 +679,16 @@ impl SetCommand {
             Self::Image(a) => &a.args,
             Self::Env(a) => &a.args,
             Self::Resources(a) => &a.args,
+            Self::Selector(a) => &a.args,
+            Self::Subject(a) => &a.args,
+            Self::ServiceAccount(a) => &a.args,
+        }
+    }
+    pub fn containers(&self) -> Option<&str> {
+        match self {
+            Self::Env(a) => a.containers.as_deref(),
+            Self::Resources(a) => a.containers.as_deref(),
+            _ => None,
         }
     }
 }
@@ -518,6 +714,10 @@ typed_args!(LogsArgs, "kubectl-oxide logs", CommonArgs, |o| {
     tail: Option<String> = v(o, &["--tail"]),
     #[arg(long)]
     since: Option<String> = v(o, &["--since"]),
+    #[arg(long = "since-time")]
+    since_time: Option<String> = v(o, &["--since-time"]),
+    #[arg(long = "limit-bytes")]
+    limit_bytes: Option<String> = v(o, &["--limit-bytes"]),
     #[arg(skip)]
     pod: Option<String> = pos(o).into_iter().next(),
     args: Vec<String> = pos(o),
@@ -555,6 +755,12 @@ typed_args!(CpArgs, "kubectl-oxide cp", CommonArgs, |o| {
 typed_args!(DebugArgs, "kubectl-oxide debug", CommonArgs, |o| {
     #[arg(long)]
     image: Option<String> = v(o, &["--image"]),
+    #[arg(long = "copy-to")]
+    copy_to: Option<String> = v(o, &["--copy-to"]),
+    #[arg(long)]
+    target: Option<String> = v(o, &["--target"]),
+    #[arg(long = "share-processes")]
+    share_processes: bool = b(o, &["--share-processes"]),
     #[arg(short, long)]
     container: Option<String> = v(o, &["-c", "--container"]),
     #[arg(short = 'i', long)]
@@ -570,6 +776,10 @@ typed_args!(ProxyArgs, "kubectl-oxide proxy", CommonArgs, |o| {
     port: Option<String> = v(o, &["--port"]),
     #[arg(long)]
     address: Option<String> = v(o, &["--address"]),
+    #[arg(long = "reject-paths")]
+    reject_paths: Option<String> = v(o, &["--reject-paths"]),
+    #[arg(long = "api-prefix")]
+    api_prefix: Option<String> = v(o, &["--api-prefix"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(CordonArgs, "kubectl-oxide cordon", CommonArgs, |o| {
@@ -697,6 +907,21 @@ typed_args!(ConfigSetCredentialsArgs, "kubectl-oxide config set-credentials", Co
 typed_args!(ConfigUnsetArgs, "kubectl-oxide config unset", CommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
+typed_args!(ConfigGetClustersArgs, "kubectl-oxide config get-clusters", CommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(ConfigGetUsersArgs, "kubectl-oxide config get-users", CommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(ConfigSetArgs, "kubectl-oxide config set", CommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(ConfigDeleteClusterArgs, "kubectl-oxide config delete-cluster", CommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(ConfigDeleteUserArgs, "kubectl-oxide config delete-user", CommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 1),
+});
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ConfigCommand {
@@ -710,6 +935,11 @@ pub enum ConfigCommand {
     SetCluster(ConfigSetClusterArgs),
     SetCredentials(ConfigSetCredentialsArgs),
     Unset(ConfigUnsetArgs),
+    GetClusters(ConfigGetClustersArgs),
+    GetUsers(ConfigGetUsersArgs),
+    Set(ConfigSetArgs),
+    DeleteCluster(ConfigDeleteClusterArgs),
+    DeleteUser(ConfigDeleteUserArgs),
 }
 #[allow(dead_code)]
 impl ConfigCommand {
@@ -724,6 +954,11 @@ impl ConfigCommand {
             Some("set-cluster") => Self::SetCluster(ConfigSetClusterArgs::from_opts(o)),
             Some("set-credentials") => Self::SetCredentials(ConfigSetCredentialsArgs::from_opts(o)),
             Some("unset") => Self::Unset(ConfigUnsetArgs::from_opts(o)),
+            Some("get-clusters") => Self::GetClusters(ConfigGetClustersArgs::from_opts(o)),
+            Some("get-users") => Self::GetUsers(ConfigGetUsersArgs::from_opts(o)),
+            Some("set") => Self::Set(ConfigSetArgs::from_opts(o)),
+            Some("delete-cluster") => Self::DeleteCluster(ConfigDeleteClusterArgs::from_opts(o)),
+            Some("delete-user") => Self::DeleteUser(ConfigDeleteUserArgs::from_opts(o)),
             _ => Self::View(ConfigViewArgs::from_opts(o)),
         }
     }
@@ -739,6 +974,11 @@ impl ConfigCommand {
             Self::SetCluster(_) => "set-cluster",
             Self::SetCredentials(_) => "set-credentials",
             Self::Unset(_) => "unset",
+            Self::GetClusters(_) => "get-clusters",
+            Self::GetUsers(_) => "get-users",
+            Self::Set(_) => "set",
+            Self::DeleteCluster(_) => "delete-cluster",
+            Self::DeleteUser(_) => "delete-user",
         }
     }
 }
@@ -800,8 +1040,11 @@ pub(crate) fn parse_ctx_ns(o: &GlobalOpts, namespace_mode: bool) -> CtxNsParse {
     let mut iter = o.rest.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            // After `--` every token is a name, even flag-shaped.
+            "--" => out.args.extend(iter.by_ref().cloned()),
             "-d" | "--delete" if !namespace_mode => {
-                out.delete.extend(iter.by_ref().cloned());
+                out.delete
+                    .extend(iter.by_ref().filter(|a| a.as_str() != "--").cloned());
             }
             "-u" | "--unset" => out.unset = true,
             "-c" | "--current" => out.current = true,

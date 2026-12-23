@@ -31,6 +31,39 @@ impl KubeClient {
     /// Pod logs (tail, one-shot) for CLI output: lines capped at
     /// `MAX_CLI_LOG_LINE_BYTES`; total size is the caller's
     /// `--tail` choice, as with kubectl.
+    // Mirrors the kubectl log flag set; bundling would diverge
+    // from the sibling pod_logs* signatures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pod_logs_full(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+        since_time: Option<&str>,
+        limit_bytes: Option<u64>,
+    ) -> Result<String> {
+        self.pod_logs_capped_extra(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            timestamps,
+            MAX_CLI_LOG_LINE_BYTES,
+            None,
+            since_time,
+            limit_bytes,
+        )
+        .await
+    }
+
+    // Mirrors the kubectl log flag set; bundling would diverge
+    // from the sibling pod_logs* signatures.
     #[allow(clippy::too_many_arguments)]
     pub async fn pod_logs_ts(
         &self,
@@ -69,6 +102,37 @@ impl KubeClient {
         max_line_bytes: usize,
         max_total_bytes: Option<usize>,
     ) -> Result<String> {
+        self.pod_logs_capped_extra(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            previous,
+            since_seconds,
+            timestamps,
+            max_line_bytes,
+            max_total_bytes,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn pod_logs_capped_extra(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        previous: bool,
+        since_seconds: Option<u64>,
+        timestamps: bool,
+        max_line_bytes: usize,
+        max_total_bytes: Option<usize>,
+        since_time: Option<&str>,
+        limit_bytes: Option<u64>,
+    ) -> Result<String> {
         use futures::StreamExt;
         let mut path = format!(
             "/api/v1/namespaces/{}/pods/{}/log?tailLines={tail_lines}&timestamps={timestamps}",
@@ -83,6 +147,12 @@ impl KubeClient {
         }
         if let Some(since) = since_seconds {
             path.push_str(&format!("&sinceSeconds={since}"));
+        }
+        if let Some(since_time) = since_time {
+            path.push_str(&format!("&sinceTime={}", url_encode(since_time)));
+        }
+        if let Some(limit) = limit_bytes {
+            path.push_str(&format!("&limitBytes={limit}"));
         }
         let req = Request::builder()
             .method(Method::GET)
@@ -125,6 +195,33 @@ impl KubeClient {
         since_seconds: Option<u64>,
         max_line_bytes: usize,
     ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
+        self.pod_logs_stream_full(
+            namespace,
+            pod,
+            container,
+            tail_lines,
+            timestamps,
+            since_seconds,
+            max_line_bytes,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pod_logs_stream_full(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        tail_lines: u32,
+        timestamps: bool,
+        since_seconds: Option<u64>,
+        max_line_bytes: usize,
+        since_time: Option<&str>,
+        limit_bytes: Option<u64>,
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
         let mut path = format!(
             "/api/v1/namespaces/{}/pods/{}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}",
             encode_segment(namespace),
@@ -135,6 +232,12 @@ impl KubeClient {
         }
         if let Some(since) = since_seconds {
             path.push_str(&format!("&sinceSeconds={since}"));
+        }
+        if let Some(since_time) = since_time {
+            path.push_str(&format!("&sinceTime={}", url_encode(since_time)));
+        }
+        if let Some(limit) = limit_bytes {
+            path.push_str(&format!("&limitBytes={limit}"));
         }
         let req = Request::builder()
             .method(Method::GET)
@@ -192,12 +295,26 @@ impl KubeClient {
         command: &[String],
         tty: bool,
     ) -> Result<kube::api::AttachedProcess> {
+        self.exec_command_io(namespace, pod, container, command, tty, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_command_io(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        command: &[String],
+        tty: bool,
+        stdin: bool,
+    ) -> Result<kube::api::AttachedProcess> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::{Api, AttachParams};
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
         let params = AttachParams {
             container: container.map(|c| c.to_string()),
-            stdin: true,
+            stdin,
             stdout: true,
             stderr: !tty, // tty merges stderr into stdout
             tty,
@@ -217,15 +334,29 @@ impl KubeClient {
         pod: &str,
         container: Option<&str>,
     ) -> Result<kube::api::AttachedProcess> {
+        self.attach_with(namespace, pod, container, true, true)
+            .await
+    }
+
+    /// Attach honoring `-i`/`-t`: a non-TTY container attached
+    /// with tty=true never delivers stdin and hangs (#118).
+    pub async fn attach_with(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: Option<&str>,
+        stdin: bool,
+        tty: bool,
+    ) -> Result<kube::api::AttachedProcess> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::{Api, AttachParams};
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
         let params = AttachParams {
             container: container.map(|c| c.to_string()),
-            stdin: true,
+            stdin,
             stdout: true,
-            stderr: false, // tty merges stderr into stdout
-            tty: true,
+            stderr: !tty, // tty merges stderr into stdout
+            tty,
             ..AttachParams::default()
         };
         let attached = pods
@@ -255,15 +386,26 @@ impl KubeClient {
     /// Pod/node metrics from metrics-server, keyed by "namespace/name"
     /// (pods) or "name" (nodes) -> (cpu, memory) display strings.
     /// Per-container pod metrics: (ns, pod, container, cpu, mem).
+    #[allow(dead_code)] // error-swallowing wrapper kept for TUI callers
     pub async fn metrics_containers(
         &self,
         namespace: Option<&str>,
     ) -> Vec<(String, String, String, String, String)> {
+        self.metrics_containers_result(namespace)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Metrics with errors propagated: `top` must not turn a
+    /// 401/403/network failure into "Metrics API not available"
+    /// (#120). TUI surfaces keep the swallowing wrapper above.
+    pub async fn metrics_containers_result(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<Vec<(String, String, String, String, String)>> {
         let gvr = Gvr::new("metrics.k8s.io", "v1beta1", "pods");
         let mut out = Vec::new();
-        let Ok(items) = self.list(&gvr, namespace).await else {
-            return out;
-        };
+        let items = self.list(&gvr, namespace).await?;
         for item in &items {
             let metrics = PodMetrics::parse(item);
             let pod = metrics.metadata.name.unwrap_or("");
@@ -285,7 +427,7 @@ impl KubeClient {
             }
         }
         out.sort();
-        out
+        Ok(out)
     }
 
     pub async fn metrics(
@@ -293,11 +435,19 @@ impl KubeClient {
         kind: &str,
         namespace: Option<&str>,
     ) -> std::collections::HashMap<String, (String, String)> {
+        self.metrics_result(kind, namespace)
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn metrics_result(
+        &self,
+        kind: &str,
+        namespace: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
         let gvr = Gvr::new("metrics.k8s.io", "v1beta1", kind);
         let mut out = std::collections::HashMap::new();
-        let Ok(items) = self.list(&gvr, namespace).await else {
-            return out;
-        };
+        let items = self.list(&gvr, namespace).await?;
         for item in &items {
             let pod_metrics = PodMetrics::parse(item);
             let name = pod_metrics.metadata.name.unwrap_or("").to_string();
@@ -326,6 +476,6 @@ impl KubeClient {
             };
             out.insert(key, (cpu, mem));
         }
-        out
+        Ok(out)
     }
 }

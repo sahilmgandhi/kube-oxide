@@ -51,6 +51,7 @@ fn demo_agent() -> Agent {
         readonly: false,
         aliases: Vec::new(),
         show_secrets: false,
+        default_namespace: None,
     }
 }
 
@@ -79,6 +80,7 @@ async fn write_gated_without_write() {
         readonly: false,
         aliases: Vec::new(),
         show_secrets: false,
+        default_namespace: None,
     };
     assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
     assert!(mcp_tools(false).iter().all(|t| t["name"] != "delete"));
@@ -146,6 +148,75 @@ fn immutable_configmap_not_redacted() {
     let mut obj = json!({"immutable": true, "data": {"token": "c2VjcmV0"}});
     clean_with(&mut obj, false, false);
     assert!(!obj.to_string().contains("c2VjcmV0"), "{obj}");
+}
+
+#[test]
+fn list_item_immutable_configmap_not_redacted() {
+    // #104 exact shape: list endpoints omit kind/apiVersion on
+    // items; the caller knows the kind from the request.
+    let mut obj = json!({
+        "immutable": true,
+        "metadata": {"name": "imm-cm-ann", "annotations": {"my-note": "keep-me-visible"}},
+        "data": {"key": "plain-val"}, "binaryData": {"bin": "AA=="}
+    });
+    clean_with_known(&mut obj, false, Some("ConfigMap"));
+    assert_eq!(obj["data"]["key"], "plain-val");
+    assert_eq!(obj["binaryData"]["bin"], "AA==");
+    assert_eq!(obj["metadata"]["annotations"]["my-note"], "keep-me-visible");
+    // The same shape known to be a Secret still redacts.
+    let mut obj = json!({
+        "immutable": true,
+        "metadata": {"name": "s", "annotations": {"a": "hunter2"}},
+        "data": {"token": "c2VjcmV0"}
+    });
+    clean_with_known(&mut obj, false, Some("Secret"));
+    assert!(!obj.to_string().contains("c2VjcmV0"), "{obj}");
+    assert!(!obj.to_string().contains("hunter2"), "{obj}");
+    // TUI read-only YAML path.
+    let mut obj = json!({"immutable": true, "data": {"key": "plain-val"}});
+    redact_secrets_known(&mut obj, Some("ConfigMap"));
+    assert_eq!(obj["data"]["key"], "plain-val");
+}
+
+#[test]
+fn embedded_secret_in_array_and_large_string_redacted() {
+    // #110: manifest embedded as an array element string.
+    let mut obj = json!({"kind": "ConfigMap", "data": {"plain": "ok"},
+        "spec": {"args": ["kind: Secret\nstringData:\n  pw: hunter2\n", "fine"]}});
+    clean_with(&mut obj, false, false);
+    assert!(!obj.to_string().contains("hunter2"), "{obj}");
+    assert!(obj.to_string().contains("fine"), "{obj}");
+    // #110: >256 KiB anchor-spelled Secret (no literal kind:
+    // Secret line for the old line scan to catch).
+    let pad = "#".repeat(300 * 1024);
+    let manifest = format!("{pad}\nx: &k Secret\nkind: *k\ndata:\n  pw: hunter2\n");
+    assert!(embeds_secret_manifest(&manifest));
+    let mut obj = json!({"kind": "ConfigMap", "data": {"m": manifest}});
+    clean_with(&mut obj, false, false);
+    assert!(
+        !obj.to_string().contains("hunter2"),
+        "large embedded secret leaked"
+    );
+}
+
+#[tokio::test]
+async fn events_messages_redacted() {
+    // #110: Agent::events must redact like describe. Demo data
+    // has no secret-bearing event, so exercise the same cleaning
+    // the events path applies to a crafted event object.
+    let mut event = json!({
+        "metadata": {"name": "e1", "namespace": "default",
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration":
+                "{\"kind\":\"Secret\",\"stringData\":{\"pw\":\"hunter2\"}}"}},
+        "type": "Warning", "reason": "Failed",
+        "message": "kind: Secret\nstringData:\n  pw: hunter2\n",
+        "involvedObject": {"kind": "Pod", "name": "web"}
+    });
+    clean_with_known(&mut event, false, Some("Event"));
+    assert!(!event.to_string().contains("hunter2"), "{event}");
+    let agent = demo_agent();
+    let events = agent.events(None, false).await.unwrap();
+    assert!(events["count"].as_u64().unwrap() >= 1);
 }
 
 #[test]
@@ -313,10 +384,40 @@ async fn readonly_demo_blocks_write_tools() {
     assert!(agent.restart("deploy", "default", "web").await.is_err());
     // tools/list gate mirrors require_write.
     assert!(
-        mcp_tools(!agent.readonly && (agent.write || agent.demo))
+        mcp_tools(!agent.readonly && agent.write)
             .iter()
             .all(|t| t["name"] != "delete")
     );
+}
+
+#[tokio::test]
+async fn demo_without_write_blocks_write_tools_and_sanitize_matches_tui() {
+    // #124: --demo alone must not enable writes.
+    let agent = demo_agent();
+    assert!(!agent.write);
+    assert!(agent.delete("pods", Some("default"), "web").await.is_err());
+    assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
+    assert!(agent.restart("deploy", "default", "web").await.is_err());
+    // Sanitize uses the TUI rule set: findings carry resource/level
+    // and cover more than pods.
+    let out = agent.sanitize(None).await.unwrap();
+    assert!(out["count"].as_u64().unwrap() >= 1, "{out}");
+    assert!(
+        out["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["resource"].is_string() && f["level"].is_string()),
+        "{out}"
+    );
+    // MCP default namespace from startup config (#124).
+    let mut agent = demo_agent();
+    agent.default_namespace = Some("kube-system".into());
+    let out = agent
+        .call_tool("list", &json!({"resource": "pods"}))
+        .await
+        .unwrap();
+    assert_eq!(out["namespace"], "kube-system");
 }
 
 #[tokio::test]
@@ -469,6 +570,9 @@ async fn mcp_ready(agent: &mut Agent, version: &str) -> McpSession {
 #[tokio::test]
 async fn mcp_lifecycle_gates_until_initialized() {
     let mut agent = demo_agent();
+    // Write tools need --write even in demo (#124); this test
+    // asserts their annotations.
+    agent.write = true;
     let mut session = McpSession::new();
     // Ping is allowed before initialize; nothing else is.
     let resp = mcp(
@@ -965,6 +1069,7 @@ async fn mcp_tools_call_validation_and_write_gating() {
             readonly: false,
             aliases: Vec::new(),
             show_secrets: false,
+            default_namespace: None,
         },
     ] {
         let mut session = mcp_ready(&mut gated, "2025-06-18").await;

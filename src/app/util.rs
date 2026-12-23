@@ -163,17 +163,23 @@ pub fn clean_for_display(obj: &Value) -> Value {
     obj
 }
 
-/// YAML display object honoring read-only secret redaction:
-/// base64 `data:` in the YAML view (or via `m` managedFields /
-/// `Y` copy) must not bypass the read-only secret-decode gate.
-pub fn display_obj(obj: &Value, readonly: bool, managed: bool) -> Value {
+/// YAML display object honoring read-only secret redaction,
+/// with the kind known from the current view:
+/// list items omit `kind`, so an immutable ConfigMap must not
+/// be redacted as a kind-less Secret (#104).
+pub fn display_obj_kind(
+    obj: &Value,
+    readonly: bool,
+    managed: bool,
+    known_kind: Option<&str>,
+) -> Value {
     let mut out = if managed {
         obj.clone()
     } else {
         clean_for_display(obj)
     };
     if readonly {
-        crate::agent::redact_secrets(&mut out);
+        crate::agent::redact_secrets_known(&mut out, known_kind);
     }
     out
 }

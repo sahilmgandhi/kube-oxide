@@ -332,58 +332,100 @@ pub(crate) async fn cmd_cluster_info(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Events(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
     let client = connect(opts).await?;
     let gvr = Gvr::new("", "v1", "events");
+    // Context namespace, not hardcoded "default" (#120).
+    let ns_owned;
     let ns = if opts.all_namespaces {
         None
     } else {
-        Some(opts.namespace.as_deref().unwrap_or("default"))
+        ns_owned = opts
+            .namespace
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if client.default_namespace.is_empty() {
+                    "default".into()
+                } else {
+                    client.default_namespace.clone()
+                }
+            });
+        Some(ns_owned.as_str())
     };
     let mut events = filter_objects(opts, client.list(&gvr, ns).await?);
+    // --for pod/name (or kind/name, case-insensitive kind).
+    if let Some(for_object) = &args.for_object {
+        let (kind, name) = for_object
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("error: --for must be TYPE/NAME"))?;
+        events.retain(|e| {
+            let (ekind, ename) = crate::resource::event_object(e);
+            ename == Some(name) && ekind.is_some_and(|k| k.eq_ignore_ascii_case(kind))
+        });
+    }
+    // --types Normal,Warning
+    if let Some(types) = &args.types {
+        let wanted: Vec<&str> = types.split(',').map(str::trim).collect();
+        events.retain(|e| {
+            t::Event::parse(e)
+                .and_then(|ev| ev.type_)
+                .is_some_and(|t| wanted.contains(&t))
+        });
+    }
+    // Sort by last seen (lastTimestamp/eventTime), not creation.
     events.sort_by(|a, b| {
-        let ta = t::KubeObject::parse(a)
-            .metadata
-            .creation_timestamp
-            .unwrap_or("");
-        let tb = t::KubeObject::parse(b)
-            .metadata
-            .creation_timestamp
-            .unwrap_or("");
+        let ta = crate::resource::event_last_seen(a).unwrap_or("");
+        let tb = crate::resource::event_last_seen(b).unwrap_or("");
         ta.cmp(tb)
     });
+    if opts.output.is_some() {
+        let def = ResourceDef {
+            gvr: gvr.clone(),
+            kind: "Event".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        return print_objects(opts, &def, &events, false);
+    }
     let now = now_unix();
     let rows: Vec<Vec<String>> = events
         .iter()
         .map(|e| {
-            // Field-for-field the old walk: core v1 `count`
-            // only, not the events.k8s.io series/deprecated
-            // fallbacks `Event::count` applies elsewhere.
             let event = t::Event::parse(e).unwrap_or_default();
-            let count = event.count.unwrap_or(1);
-            let age = crate::resource::obj_age(e, now);
+            let count = event.count();
+            // LAST SEEN from lastTimestamp; "xN over <span>"
+            // spans firstTimestamp..lastTimestamp, not the
+            // creation age twice (#120).
+            let last_ts = event
+                .last_seen()
+                .and_then(crate::resource::parse_rfc3339_unix);
+            let first_ts = e
+                .get("firstTimestamp")
+                .and_then(|v| v.as_str())
+                .and_then(crate::resource::parse_rfc3339_unix);
+            let age = match last_ts {
+                Some(ts) => crate::resource::format_age(now - ts),
+                None => crate::resource::obj_age(e, now),
+            };
             let last = if count > 1 {
-                format!("{age} (x{count} over {age})")
+                let span = match (first_ts, last_ts) {
+                    (Some(first), Some(last)) => crate::resource::format_age(last - first),
+                    _ => age.clone(),
+                };
+                format!("{age} (x{count} over {span})")
             } else {
                 age
             };
+            let (kind, name) = event.object();
             vec![
                 last,
                 event.type_.unwrap_or("").into(),
                 event.reason.unwrap_or("").into(),
-                format!(
-                    "{}/{}",
-                    event
-                        .involved_object
-                        .as_ref()
-                        .and_then(|o| o.kind)
-                        .unwrap_or(""),
-                    event
-                        .involved_object
-                        .as_ref()
-                        .and_then(|o| o.name)
-                        .unwrap_or("")
-                ),
-                event.message.unwrap_or("").into(),
+                format!("{}/{}", kind.unwrap_or(""), name.unwrap_or("")),
+                event.message().unwrap_or("").into(),
             ]
         })
         .collect();

@@ -45,7 +45,7 @@ pub(crate) use write::*;
 pub(crate) use crate::util::{base64_encode, sha256_hex};
 pub(crate) use describe::{describe_kubectl, three_way_patch};
 pub(crate) use get::parse_type_names;
-pub(crate) use helpers::{jsonpath, selector_matches};
+pub(crate) use helpers::{jsonpath, jsonpath_values, selector_matches};
 pub(crate) use kustomize::go_template;
 pub(crate) use opts::{GlobalOpts, parse_args_for};
 pub(crate) use write::{flag_value, positionals};
@@ -259,27 +259,40 @@ async fn run_dispatch_c(
                 if other.contains('/') || other.starts_with('-') || other.contains("..") {
                     Err(anyhow::anyhow!("error: unknown command \"{other}\""))
                 } else {
-                    // Spec: hyphens -> underscores; multi-word joins with '-'.
-                    let mut candidates =
-                        vec![(format!("kubectl-{}", other.replace('-', "_")), 1usize)];
-                    // args[1] becomes part of the executable name: a
-                    // slash/dot there would turn PATH lookup into
-                    // executing an arbitrary relative path.
-                    if args.len() > 1
-                        && !args[1].starts_with('-')
-                        && args[1]
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    {
-                        candidates.push((format!("kubectl-{other}-{}", args[1]), 2));
+                    // Longest-prefix match wins (#122): with both
+                    // kubectl-foo and kubectl-foo-baz on PATH,
+                    // `foo baz` runs kubectl-foo-baz. Hyphens in
+                    // a word become underscores; words join '-'.
+                    // Words past the first become part of the
+                    // executable name: a slash/dot there would
+                    // turn PATH lookup into an arbitrary path.
+                    let mut words = vec![other.to_string()];
+                    for arg in &args[1..] {
+                        if arg.starts_with('-')
+                            || !arg
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        {
+                            break;
+                        }
+                        words.push(arg.clone());
+                    }
+                    let mut candidates = Vec::new();
+                    for take in (1..=words.len()).rev() {
                         candidates.push((
                             format!(
-                                "kubectl-{}_{}",
-                                other.replace('-', "_"),
-                                args[1].replace('-', "_")
+                                "kubectl-{}",
+                                words[..take]
+                                    .iter()
+                                    .map(|w| w.replace('-', "_"))
+                                    .collect::<Vec<_>>()
+                                    .join("-")
                             ),
-                            2,
+                            take,
                         ));
+                        if take > 1 {
+                            candidates.push((format!("kubectl-{}", words[..take].join("-")), take));
+                        }
                     }
                     let mut result = None;
                     for (plugin, consumed) in candidates {

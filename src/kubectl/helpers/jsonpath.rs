@@ -68,6 +68,41 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     .collect()
 }
 
+/// Values (not stringified) for `-o jsonpath-as-json`: a single
+/// object's `{.data}` is `[<data object>]`, a list's
+/// `{.items[*].metadata.name}` is `["a","b"]` — never `[]` for a
+/// single object nor double-encoded strings (#120).
+pub fn jsonpath_values(expr: &str, value: &Value) -> Vec<Value> {
+    let expr = expr.trim();
+    if let Some(rest) = expr.strip_prefix("{range ")
+        && let Some((path, body)) = rest.split_once('}')
+    {
+        let body = body.strip_suffix("{end}").unwrap_or(body);
+        let mut out = Vec::new();
+        for item in eval_path(
+            path.trim()
+                .strip_prefix('.')
+                .filter(|_| !path.trim().starts_with(".."))
+                .unwrap_or(path.trim()),
+            value,
+        ) {
+            out.extend(jsonpath_values(body, &item));
+        }
+        return out;
+    }
+    let path = expr.trim_start_matches('{').trim_end_matches('}');
+    if let Some(lit) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return vec![Value::String(lit.replace("\\n", "\n").replace("\\t", "\t"))];
+    }
+    eval_path(
+        path.trim()
+            .strip_prefix('.')
+            .filter(|_| !path.trim().starts_with(".."))
+            .unwrap_or(path.trim()),
+        value,
+    )
+}
+
 fn eval_path(path: &str, value: &Value) -> Vec<Value> {
     // Split on unescaped dots outside brackets/quotes.
     // `..` is recursive descent, kept as its own segment.
@@ -302,14 +337,14 @@ fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> b
         let filter = filter.trim().trim_start_matches('@');
         // Operator outside quotes: ==, !=, <=, >=, <, >, =~.
         let mut found: Option<(usize, &'static str)> = None;
-        let bytes = filter.as_bytes();
-        let mut quote: Option<u8> = None;
-        let mut i = 0;
-        while i < bytes.len() {
+        // Scan by char, not byte: slicing at a byte offset inside
+        // a multibyte char (e.g. a filter on `@.é`) panicked (#111).
+        let mut quote: Option<char> = None;
+        for (i, c) in filter.char_indices() {
             match quote {
-                Some(q) if bytes[i] == q => quote = None,
+                Some(q) if c == q => quote = None,
                 Some(_) => {}
-                None if bytes[i] == b'\'' || bytes[i] == b'"' => quote = Some(bytes[i]),
+                None if c == '\'' || c == '"' => quote = Some(c),
                 None => {
                     for op in ["==", "!=", "<=", ">=", "=~", "<", ">"] {
                         if filter[i..].starts_with(op) {
@@ -322,7 +357,6 @@ fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> b
                     }
                 }
             }
-            i += 1;
         }
         let (fpath, op, want) = match found {
             Some((i, op)) => (
@@ -398,4 +432,20 @@ fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> b
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filter_with_non_ascii_field_does_not_panic() {
+        // #111: byte-offset slicing panicked on `@.é`.
+        let value = json!({"items": [{"é": 1, "name": "a"}, {"é": 2, "name": "b"}]});
+        assert_eq!(
+            jsonpath("{.items[?(@.é==1)].name}", &value),
+            vec!["a".to_string()]
+        );
+    }
 }

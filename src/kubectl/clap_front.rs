@@ -58,6 +58,7 @@ const GLOBAL_IDS: &[&str] = &[
     "impersonate_groups",
     "token",
     "insecure",
+    "debug",
     "server",
 ];
 
@@ -94,26 +95,30 @@ enum GlobalKind {
     /// logs/stern: `-f` is --follow, --filename stays long-only
     /// (and is then rejected as inapplicable).
     FilenameLongOnly,
-    /// helm template: `-s` is --show-only, --server long-only.
-    ServerLongOnly,
+    /// helm: persistent `--debug` at every level (#105).
+    Helm,
+    /// helm template: --debug plus --server long-only.
+    HelmTemplate,
+    /// helm list: `-f` is --filter, --filename long-only.
+    HelmList,
 }
 
 fn global_args(kind: GlobalKind) -> Vec<Arg> {
     let filename = Arg::new("filename")
         .long("filename")
         .action(ArgAction::Append);
-    let filename = if kind == GlobalKind::FilenameLongOnly {
+    let filename = if matches!(kind, GlobalKind::FilenameLongOnly | GlobalKind::HelmList) {
         filename
     } else {
         filename.short('f')
     };
     let server = value_arg(Arg::new("server").long("server"));
-    let server = if kind == GlobalKind::ServerLongOnly {
+    let server = if matches!(kind, GlobalKind::HelmTemplate) {
         server
     } else {
         server.short('s')
     };
-    vec![
+    let mut args = vec![
         value_arg(Arg::new("namespace").short('n').long("namespace")),
         bool_arg(Arg::new("all_namespaces").short('A').long("all-namespaces")),
         value_arg(Arg::new("output").short('o').long("output")),
@@ -148,13 +153,20 @@ fn global_args(kind: GlobalKind) -> Vec<Arg> {
         value_arg(Arg::new("token").long("token")),
         bool_arg(Arg::new("insecure").long("insecure-skip-tls-verify")),
         server,
-    ]
+    ];
+    if matches!(
+        kind,
+        GlobalKind::Helm | GlobalKind::HelmTemplate | GlobalKind::HelmList
+    ) {
+        args.push(bool_arg(Arg::new("debug").long("debug")));
+    }
+    args
 }
 
 /// Local flags for a command, generated from its typed struct:
 /// everything in the struct's clap definition that is not a
 /// global and not a positional.
-fn local_args<T: CommandFactory>(command: &str) -> Vec<Arg> {
+fn local_args<T: CommandFactory>(command: &str, leaf_name: &str) -> Vec<Arg> {
     let cmd = T::command();
     let mut out = Vec::new();
     for arg in cmd.get_arguments() {
@@ -167,7 +179,9 @@ fn local_args<T: CommandFactory>(command: &str) -> Vec<Arg> {
         let arg = arg.clone();
         // logs: `-f` is --follow (the typed struct omits the short
         // because its flattened common args claim `-f`).
-        let arg = if command == "logs" && id == "follow" {
+        let arg = if (command == "logs" && id == "follow")
+            || (command == "helm" && leaf_name == "list" && id == "filter")
+        {
             arg.short('f')
         } else {
             arg
@@ -195,7 +209,7 @@ fn base_command(name: &'static str) -> Command {
 fn leaf<T: CommandFactory>(name: &'static str, command: &str, kind: GlobalKind) -> Command {
     base_command(name)
         .args(global_args(kind))
-        .args(local_args::<T>(command))
+        .args(local_args::<T>(command, name))
         .arg(Arg::new("args").num_args(0..))
         .arg(
             Arg::new("after_dashdash")
@@ -206,8 +220,12 @@ fn leaf<T: CommandFactory>(name: &'static str, command: &str, kind: GlobalKind) 
 }
 
 fn parent(name: &'static str, subs: Vec<Command>) -> Command {
+    parent_kind(name, subs, GlobalKind::Full)
+}
+
+fn parent_kind(name: &'static str, subs: Vec<Command>, kind: GlobalKind) -> Command {
     base_command(name)
-        .args(global_args(GlobalKind::Full))
+        .args(global_args(kind))
         .subcommands(subs)
         .allow_external_subcommands(true)
 }
@@ -287,6 +305,7 @@ fn command_tree_a(command: &str) -> Option<Command> {
             vec![
                 leaf::<AuthCanIArgs>("can-i", command, full),
                 leaf::<AuthWhoamiArgs>("whoami", command, full),
+                leaf::<AuthReconcileArgs>("reconcile", command, full),
             ],
         ),
         "certificate" => parent(
@@ -320,6 +339,9 @@ fn command_tree_b(command: &str) -> Option<Command> {
                 leaf::<SetImageArgs>("image", command, full),
                 leaf::<SetEnvArgs>("env", command, full),
                 leaf::<SetResourcesArgs>("resources", command, full),
+                leaf::<SetSelectorArgs>("selector", command, full),
+                leaf::<SetSubjectArgs>("subject", command, full),
+                leaf::<SetServiceAccountArgs>("serviceaccount", command, full).alias("sa"),
             ],
         ),
         "config" => parent(
@@ -335,6 +357,11 @@ fn command_tree_b(command: &str) -> Option<Command> {
                 leaf::<ConfigSetClusterArgs>("set-cluster", command, full),
                 leaf::<ConfigSetCredentialsArgs>("set-credentials", command, full),
                 leaf::<ConfigUnsetArgs>("unset", command, full),
+                leaf::<ConfigGetClustersArgs>("get-clusters", command, full),
+                leaf::<ConfigGetUsersArgs>("get-users", command, full),
+                leaf::<ConfigSetArgs>("set", command, full),
+                leaf::<ConfigDeleteClusterArgs>("delete-cluster", command, full),
+                leaf::<ConfigDeleteUserArgs>("delete-user", command, full),
             ],
         ),
         "kubecm" => parent(
@@ -346,37 +373,40 @@ fn command_tree_b(command: &str) -> Option<Command> {
 }
 
 fn command_tree_c(command: &str) -> Option<Command> {
-    let full = GlobalKind::Full;
+    let full = GlobalKind::Helm;
     Some(match command {
-        "helm" => parent(
+        "helm" => parent_kind(
             "helm",
             vec![
-                leaf::<HelmTemplateArgs>("template", command, GlobalKind::ServerLongOnly),
+                leaf::<HelmTemplateArgs>("template", command, GlobalKind::HelmTemplate),
                 leaf::<HelmLintArgs>("lint", command, full),
                 leaf::<HelmShowArgs>("show", command, full),
                 leaf::<HelmInstallArgs>("install", command, full),
                 leaf::<HelmUpgradeArgs>("upgrade", command, full),
                 leaf::<HelmUninstallArgs>("uninstall", command, full),
-                leaf::<HelmListArgs>("list", command, full).alias("ls"),
+                leaf::<HelmListArgs>("list", command, GlobalKind::HelmList).alias("ls"),
                 leaf::<HelmHistoryArgs>("history", command, full),
                 leaf::<HelmStatusArgs>("status", command, full),
                 leaf::<HelmGetArgs>("get", command, full),
                 leaf::<HelmRollbackArgs>("rollback", command, full),
-                parent(
+                parent_kind(
                     "repo",
                     vec![
                         leaf::<HelmRepoAddArgs>("add", command, full),
                         leaf::<HelmRepoListArgs>("list", command, full),
                         leaf::<HelmRepoUpdateArgs>("update", command, full),
                         leaf::<HelmRepoRemoveArgs>("remove", command, full),
+                        leaf::<HelmRepoIndexArgs>("index", command, full),
                     ],
+                    GlobalKind::Helm,
                 ),
-                parent(
+                parent_kind(
                     "search",
                     vec![
                         leaf::<HelmSearchRepoArgs>("repo", command, full),
                         leaf::<HelmSearchHubArgs>("hub", command, full),
                     ],
+                    GlobalKind::Helm,
                 ),
                 leaf::<HelmPackageArgs>("package", command, full),
                 leaf::<HelmPullArgs>("pull", command, full),
@@ -385,24 +415,26 @@ fn command_tree_c(command: &str) -> Option<Command> {
                 leaf::<HelmVersionArgs>("version", command, full),
                 leaf::<HelmCompletionArgs>("completion", command, full),
                 leaf::<HelmHelpArgs>("help", command, full),
-                parent(
+                parent_kind(
                     "dependency",
                     vec![
                         leaf::<HelmDependencyListArgs>("list", command, full),
                         leaf::<HelmDependencyUpdateArgs>("update", command, full),
                         leaf::<HelmDependencyBuildArgs>("build", command, full),
                     ],
+                    GlobalKind::Helm,
                 )
                 .alias("dependencies"),
                 leaf::<HelmTestArgs>("test", command, full),
-                parent(
+                parent_kind(
                     "registry",
                     vec![
                         leaf::<HelmRegistryLoginArgs>("login", command, full),
                         leaf::<HelmRegistryLogoutArgs>("logout", command, full),
                     ],
+                    GlobalKind::Helm,
                 ),
-                parent(
+                parent_kind(
                     "plugin",
                     vec![
                         leaf::<HelmPluginInstallArgs>("install", command, full),
@@ -410,9 +442,11 @@ fn command_tree_c(command: &str) -> Option<Command> {
                         leaf::<HelmPluginUninstallArgs>("uninstall", command, full),
                         leaf::<HelmPluginUpdateArgs>("update", command, full),
                     ],
+                    GlobalKind::Helm,
                 ),
                 leaf::<HelmVerifyArgs>("verify", command, full),
             ],
+            GlobalKind::Helm,
         ),
         _ => return None,
     })
@@ -461,10 +495,8 @@ fn rewrite_args(command: &str, args: &[String]) -> Result<Vec<String>> {
             out.extend_from_slice(&args[i..]);
             break;
         }
-        // exec: attached `-nVALUE` was never a namespace there.
-        if command == "exec" && arg.starts_with("-n") && arg.len() > 2 {
-            bail!("error: unknown shorthand flag: -n for exec");
-        }
+        // exec: attached `-nVALUE` is the namespace global,
+        // like every other kubectl command (#105).
         // conform/validate single-dash long flags, and `-output`.
         if let Some(rest) = arg.strip_prefix('-')
             && !rest.starts_with('-')
@@ -789,10 +821,12 @@ fn global_string(chain: &[ArgMatches], id: &str) -> Option<String> {
 }
 
 fn global_bool(chain: &[ArgMatches], id: &str) -> bool {
+    // try_get_one: not every level defines every global
+    // (`debug` exists only on helm levels, #105).
     chain
         .iter()
         .rev()
-        .find_map(|m| m.get_one::<bool>(id).copied())
+        .find_map(|m| m.try_get_one::<bool>(id).ok().flatten().copied())
         .unwrap_or(false)
 }
 
@@ -882,8 +916,8 @@ fn validate_subcommand(command: &str, path: &[String], rest: &[String]) -> Resul
     let sub2 = path.get(1).map(|s| s.as_str()).unwrap_or("");
     match command {
         "auth" => {
-            if !matches!(sub, "can-i" | "whoami") {
-                bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami)");
+            if !matches!(sub, "can-i" | "whoami" | "reconcile") {
+                bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami|reconcile)");
             }
         }
         "certificate" => {
@@ -900,8 +934,13 @@ fn validate_subcommand(command: &str, path: &[String], rest: &[String]) -> Resul
             }
         }
         "set" => {
-            if !matches!(sub, "image" | "env" | "resources") {
-                bail!("error: unknown set subcommand \"{sub}\" (image|env|resources)");
+            if !matches!(
+                sub,
+                "image" | "env" | "resources" | "selector" | "subject" | "serviceaccount" | "sa"
+            ) {
+                bail!(
+                    "error: unknown set subcommand \"{sub}\" (image|env|resources|selector|subject|serviceaccount)"
+                );
             }
         }
         "config" => {
@@ -917,6 +956,11 @@ fn validate_subcommand(command: &str, path: &[String], rest: &[String]) -> Resul
                     | "set-cluster"
                     | "set-credentials"
                     | "unset"
+                    | "get-clusters"
+                    | "get-users"
+                    | "set"
+                    | "delete-cluster"
+                    | "delete-user"
             ) {
                 bail!("error: unknown config subcommand \"{sub}\"");
             }
@@ -931,7 +975,7 @@ fn validate_subcommand(command: &str, path: &[String], rest: &[String]) -> Resul
                 "error: unknown helm subcommand \"\" (template, lint, show, install, upgrade, uninstall, list, history, status, get, rollback, repo, search, package, pull, create, env, dependency, test, registry, plugin, verify, completion, help)"
             ),
             "repo" => {
-                if !matches!(sub2, "add" | "list" | "update" | "remove") {
+                if !matches!(sub2, "add" | "list" | "update" | "remove" | "index") {
                     bail!("error: unknown helm repo subcommand \"{sub2}\"");
                 }
             }
@@ -1048,6 +1092,22 @@ pub(crate) fn parse(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 .map(|v| v.cloned().collect())
                 .unwrap_or_default();
         }
+        // `--` only separates a command for exec/run/debug (and
+        // `create job`); everywhere else the tokens after it are
+        // ordinary positionals (`helm verify -- -chart.tgz`,
+        // #105). Fold them back into rest behind the `--`
+        // marker so positionals() sees them verbatim while flag
+        // scanners stop at the marker.
+        let dashdash_is_command = matches!(command, "exec" | "run" | "debug")
+            || (command == "create"
+                && matches!(
+                    positionals(&opts.rest).first().map(|s| s.as_str()),
+                    Some("job" | "cronjob" | "cj")
+                ));
+        if !dashdash_is_command && !opts.after_dashdash.is_empty() {
+            opts.rest.push("--".into());
+            opts.rest.append(&mut opts.after_dashdash);
+        }
     }
 
     parse_validate_empty(&opts, &rewritten, known, helm_plugin, command, &parsed)?;
@@ -1114,6 +1174,7 @@ fn parse_globals(
     opts.insecure = global_bool(chain, "insecure");
     opts.insecure_set = global_present(chain, "insecure");
     opts.server = global_string(chain, "server");
+    opts.debug = global_bool(chain, "debug");
 
     // Helm values files in CLI order: -f occurrences before the
     // subcommand, then -f/--values interleaved at the leaf.
@@ -1275,9 +1336,19 @@ mod tests {
                 "unknown helm repo subcommand \"bogus\"",
             ),
             (
+                "logs",
+                &["deploy/web", "--filename", "/nonexistent"][..],
+                "unknown flag: --filename for logs",
+            ),
+            (
+                "logs",
+                &["deploy/web", "-w"][..],
+                "unknown flag: --watch for logs",
+            ),
+            (
                 "exec",
-                &["pod", "-nprod", "--", "ls"][..],
-                "unknown shorthand flag: -n for exec",
+                &["pod", "--filename", "/nonexistent", "--", "ls"][..],
+                "unknown flag: --filename for exec",
             ),
         ] {
             let err = parse(cmd, args).unwrap_err().to_string();
@@ -1298,6 +1369,65 @@ mod tests {
         let o = parse("helm", &["-n", "prod", "myplugin", "--flag", "-n", "other"]).unwrap();
         assert_eq!(o.namespace.as_deref(), Some("prod"));
         assert_eq!(o.rest, ["myplugin", "--flag", "-n", "other"]);
+    }
+
+    #[test]
+    fn dashdash_positionals_and_cli_parity_105() {
+        // #105: helm args after `--` are positionals, even
+        // hyphen-leading ones.
+        for (args, want) in [
+            (
+                &["verify", "--", "-chart.tgz"][..],
+                vec!["verify", "-chart.tgz"],
+            ),
+            (
+                &["lint", "--", "-chart.tgz"][..],
+                vec!["lint", "-chart.tgz"],
+            ),
+            (
+                &["plugin", "install", "--", "-plug"][..],
+                vec!["plugin", "install", "-plug"],
+            ),
+            (
+                &["template", "rel", "--", "-chart.tgz"][..],
+                vec!["template", "rel", "-chart.tgz"],
+            ),
+        ] {
+            let o = parse("helm", args).unwrap();
+            assert_eq!(positionals(&o.rest), want, "{args:?}");
+            assert!(o.after_dashdash.is_empty());
+        }
+        // A flag-shaped token after `--` is not a flag.
+        let o = parse("helm", &["template", "rel", "./c", "--", "--set=x"]).unwrap();
+        assert!(!o.has("--set"));
+        assert_eq!(positionals(&o.rest), ["template", "rel", "./c", "--set=x"]);
+        // exec attached namespace, both positions (the leading
+        // form is reordered after `exec` by cli_shared).
+        let o = parse("exec", &["-nprod", "pod", "--", "echo", "ok"]).unwrap();
+        assert_eq!(o.namespace.as_deref(), Some("prod"));
+        assert_eq!(o.after_dashdash, ["echo", "ok"]);
+        // set resources -c/--containers.
+        let o = parse(
+            "set",
+            &["resources", "deploy/web", "-c", "busy", "--limits=cpu=200m"],
+        )
+        .unwrap();
+        let super::typed::TypedCommand::Set(set) = &o.typed else {
+            panic!("typed set");
+        };
+        assert_eq!(set.containers(), Some("busy"));
+        assert_eq!(set.limits(), Some("cpu=200m"));
+        // helm --debug before/after the subcommand.
+        for args in [
+            &["--debug", "template", "rel", "./c"][..],
+            &["template", "--debug", "rel", "./c"][..],
+            &["repo", "--debug", "list"][..],
+        ] {
+            let o = parse("helm", args).unwrap();
+            assert!(o.debug, "{args:?}");
+        }
+        // kubectl has no --debug.
+        assert!(parse("get", &["pods", "--debug"]).is_err());
     }
 
     #[test]

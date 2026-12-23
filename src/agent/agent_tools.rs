@@ -13,13 +13,44 @@ impl Agent {
             // Bad resource names are caller error: MCP maps them
             // to -32602, not an isError tool result.
             Some(Resolved::Special(_)) => Err(invalid_params(format!(
-                "{} is a special view; use pulse/sanitize/top instead",
+                "{} is a special view; use pulse/sanitize instead",
                 truncated(resource)
             ))),
             None => Err(invalid_params(format!(
                 "unknown resource {:?}; try `resources` for the catalog or a full GVR like apps/v1/deployments",
                 truncated(resource)
             ))),
+        }
+    }
+
+    /// resolve_def plus API discovery for dynamic GVRs: a
+    /// cluster-scoped CRD/built-in outside the registry must not
+    /// be assumed namespaced (#124: namespaced path 404s).
+    pub async fn resolve_def_discovered(&self, resource: &str) -> Result<ResourceDef> {
+        let def = self.resolve_def(resource)?;
+        let is_dynamic = matches!(resolve(resource, &self.aliases), Some(Resolved::Dynamic(_)));
+        if !is_dynamic || self.demo {
+            return Ok(def);
+        }
+        let Some(client) = &self.client else {
+            return Ok(def);
+        };
+        match client.discover_resources_cached(true).await {
+            Ok(discovered) => match discovered.into_iter().find(|r| r.gvr == def.gvr) {
+                Some(found) => Ok(ResourceDef {
+                    kind: found.kind,
+                    namespaced: found.namespaced,
+                    aliases: &[],
+                    gvr: found.gvr,
+                }),
+                None => Err(invalid_params(format!(
+                    "unknown resource {:?}: not served by this cluster; try `resources` for the catalog",
+                    truncated(resource)
+                ))),
+            },
+            // Discovery failure: keep the guess rather than
+            // failing a possibly-valid namespaced CRD read.
+            Err(_) => Ok(def),
         }
     }
 
@@ -78,7 +109,10 @@ impl Agent {
         if let Some(filter) = filter {
             validate_filter(filter).map_err(invalid_params)?;
         }
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
+        // Cluster-scoped: a default namespace must not leak into
+        // the request or the reported scope (#124).
+        let namespace = if def.namespaced { namespace } else { None };
         let mut items = self.list_objects(&def, namespace).await?;
         if let Some(filter) = filter {
             items.retain(|o| matches_filter(o, filter));
@@ -101,7 +135,7 @@ impl Agent {
                 });
                 if raw {
                     let mut object = obj.clone();
-                    clean_with(&mut object, self.show_secrets, def.kind == "Secret");
+                    clean_with_known(&mut object, self.show_secrets, Some(&def.kind));
                     row["object"] = object;
                 }
                 row
@@ -146,7 +180,7 @@ impl Agent {
     pub async fn get(&self, resource: &str, namespace: Option<&str>, name: &str) -> Result<Value> {
         validate_namespace(namespace)?;
         validate_name("name", name)?;
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
         let namespace = self.effective_ns(&def, namespace);
         let namespace = namespace.as_deref();
         if self.demo {
@@ -156,7 +190,7 @@ impl Agent {
                 .find(|o| obj_name(o) == name)
                 .ok_or_else(|| anyhow::anyhow!("{} {name} not found (demo)", def.gvr.resource))?;
             let mut found = found;
-            clean_with(&mut found, self.show_secrets, def.kind == "Secret");
+            clean_with_known(&mut found, self.show_secrets, Some(&def.kind));
             return Ok(found);
         }
         let client = self
@@ -164,7 +198,7 @@ impl Agent {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
         let mut obj = client.get(&def.gvr, namespace, name).await?;
-        clean_with(&mut obj, self.show_secrets, def.kind == "Secret");
+        clean_with_known(&mut obj, self.show_secrets, Some(&def.kind));
         Ok(obj)
     }
 
@@ -174,7 +208,7 @@ impl Agent {
         namespace: Option<&str>,
         name: &str,
     ) -> Result<Value> {
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
         let obj = self.get(resource, namespace, name).await?;
         let namespace = self.effective_ns(&def, namespace);
         let namespace = namespace.as_deref();
@@ -191,7 +225,7 @@ impl Agent {
                     .iter()
                     .map(|e| {
                         let mut e = e.clone();
-                        clean_with(&mut e, self.show_secrets, false);
+                        clean_with_known(&mut e, self.show_secrets, Some("Event"));
                         e
                     })
                     .collect();
@@ -279,6 +313,13 @@ impl Agent {
         let rows: Vec<Value> = items
             .iter()
             .map(|e| {
+                // Event messages are cluster-controlled free text
+                // and can embed a whole Secret manifest; run the
+                // same redaction as describe before extracting
+                // fields (#110).
+                let mut cleaned = e.clone();
+                clean_with_known(&mut cleaned, self.show_secrets, Some("Event"));
+                let e = &cleaned;
                 let event = crate::types::Event::parse(e).unwrap_or_default();
                 json!({
                     "namespace": obj_namespace(e),
@@ -340,66 +381,57 @@ impl Agent {
         }))
     }
 
-    /// Popeye-style findings as structured data.
+    /// Popeye-style findings as structured data. Same rule set
+    /// and thresholds as TUI `:popeye` (crate::app::sanitize)
+    /// over the same resources (#124).
     pub async fn sanitize(&self, namespace: Option<&str>) -> Result<Value> {
         validate_namespace(namespace)?;
-        let pods_def = self.resolve_def("pods")?;
-        let pods = self.list_objects(&pods_def, namespace).await?;
         let mut findings = Vec::new();
-        for pod in &pods {
-            let ns = obj_namespace(pod);
-            let name = obj_name(pod);
-            let pod_typed = crate::types::Pod::parse(pod);
-            let containers = pod_typed.spec.containers.as_deref().unwrap_or(&[]);
-            for c in containers {
-                let cname = c.name.unwrap_or("");
-                let image = c.image.unwrap_or("");
-                let mut add = |issue: &str| {
-                    findings.push(json!({
-                        "namespace": ns, "pod": name, "container": cname, "issue": issue,
-                        "severity": "warn", "level": "WARN",
-                    }));
-                };
-                if !image_pinned(image) {
-                    add("image unpinned or :latest");
-                }
-                if c.resources.as_ref().is_none_or(|r| r.limits.is_none()) {
-                    add("no resource limits");
-                }
-                if c.resources.as_ref().is_none_or(|r| r.requests.is_none()) {
-                    add("no resource requests");
-                }
-                if c.liveness_probe.is_none() && c.readiness_probe.is_none() {
-                    add("no probes");
-                }
-                if c.security_context
-                    .as_ref()
-                    .and_then(|sc| sc.run_as_user)
-                    .flatten()
-                    == Some(0)
-                {
-                    add("runs as root");
-                }
-            }
-            let restarts: u64 = pod_typed
-                .status
-                .container_statuses
-                .iter()
-                .filter_map(|s| s.restart_count)
-                .sum();
-            if restarts >= 5 {
+        for resource in [
+            "pods",
+            "services",
+            "deployments",
+            "statefulsets",
+            "namespaces",
+        ] {
+            let def = self.resolve_def(resource)?;
+            let scope = if def.namespaced { namespace } else { None };
+            let objects = self.list_objects(&def, scope).await?;
+            for issue in crate::app::sanitize(&def, &objects) {
+                // [level, namespace, name, issue]
+                let (level, ns, name, text) = (
+                    issue.first().cloned().unwrap_or_default(),
+                    issue.get(1).cloned().unwrap_or_default(),
+                    issue.get(2).cloned().unwrap_or_default(),
+                    issue.get(3).cloned().unwrap_or_default(),
+                );
                 findings.push(json!({
-                    "namespace": ns, "pod": name, "container": null,
-                    "issue": format!("{restarts} restarts"),
-                    "severity": "warn", "level": "WARN",
+                    "resource": resource,
+                    "namespace": ns,
+                    "name": name,
+                    "pod": if resource == "pods" { json!(name) } else { Value::Null },
+                    "container": Value::Null,
+                    "issue": text,
+                    "severity": level.to_lowercase(),
+                    "level": level,
                 }));
             }
         }
+        findings.sort_by(|a, b| {
+            let rank = |v: &Value| match v["level"].as_str() {
+                Some("WARN") => 0,
+                Some("INFO") => 1,
+                _ => 2,
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.to_string().cmp(&b.to_string()))
+        });
         Ok(json!({"count": findings.len(), "findings": findings}))
     }
 
     pub(crate) fn require_write(&self) -> Result<()> {
-        if !self.readonly && (self.write || self.demo) {
+        if !self.readonly && self.write {
             Ok(())
         } else {
             bail!("read-only: restart/scale/delete need --write (CLI) or `mcp --write`")
@@ -421,7 +453,7 @@ impl Agent {
                 "argument \"replicas\" must fit in i32, got {replicas}"
             )));
         }
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
         // Merge-patching spec.replicas into arbitrary kinds (a
         // Secret, a CR) is not scaling; only real workloads.
         if !matches!(
@@ -451,7 +483,7 @@ impl Agent {
         self.require_write()?;
         validate_name("namespace", namespace)?;
         validate_name("name", name)?;
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
         if !matches!(
             def.gvr.resource.as_str(),
             "deployments" | "statefulsets" | "daemonsets"
@@ -488,7 +520,7 @@ impl Agent {
         self.require_write()?;
         validate_namespace(namespace)?;
         validate_name("name", name)?;
-        let def = self.resolve_def(resource)?;
+        let def = self.resolve_def_discovered(resource).await?;
         // A namespaced delete without a namespace would build a
         // cluster-scoped/collection path; require it explicitly.
         if def.namespaced && namespace.is_none() {

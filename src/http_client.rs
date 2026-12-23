@@ -261,7 +261,11 @@ mod tests {
     fn url_validation() {
         assert!(parse_url("https://example.com/x", false).is_ok());
         assert!(parse_url("http://example.com/x", false).is_err());
+        // Plain HTTP is rejected outright in FIPS builds (#112).
+        #[cfg(not(feature = "fips"))]
         assert!(parse_url("http://127.0.0.1:5000/x", true).is_ok());
+        #[cfg(feature = "fips")]
+        assert!(parse_url("http://127.0.0.1:5000/x", true).is_err());
         assert!(parse_url("https://user@example.com/x", false).is_err());
         assert!(parse_url("https://2130706433/x", false).is_err());
         assert!(parse_url("https://0x7f000001/x", false).is_err());
@@ -323,6 +327,15 @@ mod tests {
         assert!(ip_is_internal("2001:0:4136:e378::1".parse().unwrap())); // Teredo
         assert!(ip_is_internal("2001:20::1".parse().unwrap())); // ORCHIDv2
         assert!(ip_is_internal("192.0.0.170".parse().unwrap()));
+        // #109: multicast and Alibaba metadata.
+        assert!(ip_is_internal("224.0.0.1".parse().unwrap()));
+        assert!(ip_is_internal("239.255.255.255".parse().unwrap()));
+        assert!(ip_is_internal("ff02::1".parse().unwrap()));
+        assert!(ip_is_metadata("100.100.100.200".parse().unwrap()));
+        assert!(host_is_metadata("METADATA.GOOGLE.INTERNAL."));
+        assert!(host_is_metadata("metadata.goog"));
+        assert!(parse_url("https://metadata.goog/x", false).is_err());
+        assert!(parse_url("https://100.100.100.200/x", false).is_err());
     }
 
     #[test]
@@ -348,6 +361,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "fips"))]
     fn redirect_private_vet_decision() {
         let initial = parse_url("http://127.0.0.1:5000/index.yaml", true).unwrap();
         let same = parse_url("http://127.0.0.1:5000/chart.tgz", true).unwrap();
@@ -396,6 +410,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(not(feature = "fips"))]
     async fn redirect_to_other_loopback_port_refused() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         // Plain-http loopback start must not redirect to another
@@ -427,6 +442,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(not(feature = "fips"))]
     async fn redirect_same_loopback_authority_ok() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -513,6 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(any(feature = "ring", feature = "fips"))]
     async fn tls_custom_ca_insecure_and_mtls() {
         // Self-signed server cert for 127.0.0.1: default roots
         // refuse it, --ca-file (the cert itself) and --insecure

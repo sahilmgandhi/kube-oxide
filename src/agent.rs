@@ -38,4 +38,8 @@ pub struct Agent {
     /// Secret values are redacted unless explicitly opted in
     /// (CLI `--show-secrets`; MCP only honors it with `--write`).
     pub show_secrets: bool,
+    /// Startup namespace scope from -n/config defaultNamespace:
+    /// MCP list/events/pulse/sanitize use it when the call omits
+    /// namespace (else all namespaces, as documented) (#124).
+    pub default_namespace: Option<String>,
 }

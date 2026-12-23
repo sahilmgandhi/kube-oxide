@@ -426,7 +426,22 @@ pub(crate) fn local_tz_info(unix: i64) -> TzType {
 /// matching sprig's `dateInZone`.
 pub(crate) fn convert_date_zone(date: &str, zone: &str) -> String {
     let parts = parse_date_value(date);
-    let unix = date_unix(&parts);
+    // A naive date string (no offset/abbreviation) is local time
+    // in Go, not UTC (#116); instants from now/toDate carry a zone.
+    let unix = if date_has_zone(date) {
+        date_unix(&parts)
+    } else {
+        let naive = date_unix(&parts);
+        let mut info = local_tz_info(naive);
+        for _ in 0..2 {
+            let settled = local_tz_info(naive - info.offset_sec);
+            if settled.offset_sec == info.offset_sec {
+                break;
+            }
+            info = settled;
+        }
+        naive - info.offset_sec
+    };
     let info = match zone.trim() {
         "UTC" | "" => TzType {
             offset_sec: 0,
@@ -459,4 +474,36 @@ pub(crate) fn date_arg_string(value: &Value) -> String {
         Value::Number(n) if !n.is_f64() => rfc3339_from_unix(n.as_i64().unwrap_or(0), 0, 0),
         other => value_to_string(other),
     }
+}
+
+/// Does a date string carry zone information (Z, a numeric
+/// offset, or a trailing abbreviation after an offset)?
+pub(crate) fn date_has_zone(date: &str) -> bool {
+    let text = date.trim();
+    if (text.ends_with('Z') || text.ends_with('z')) && text.contains('T') {
+        return true;
+    }
+    // Trailing abbreviation: "...-04:00 EDT" / "... -0500 EST".
+    if let Some((head, tail)) = text.rsplit_once(' ')
+        && head.contains(':')
+        && !tail.is_empty()
+        && tail.len() <= 8
+        && tail.chars().all(|c| c.is_ascii_alphabetic())
+        && head.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // Numeric offset after the time: +hh:mm, -hhmm, +hh.
+    let bytes = text.as_bytes();
+    if text.len() > 10 {
+        for i in (11..bytes.len()).rev() {
+            if bytes[i] == b'+' || bytes[i] == b'-' {
+                let tail = &text[i + 1..];
+                let digits: String = tail.chars().filter(|c| c.is_ascii_digit()).collect();
+                return matches!(digits.len(), 2 | 4 | 6)
+                    && tail.chars().all(|c| c.is_ascii_digit() || c == ':');
+            }
+        }
+    }
+    false
 }

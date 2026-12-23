@@ -34,14 +34,18 @@ pub(crate) fn no_proxy_list_matches(list: &str, host: &str, port: u16) -> bool {
             return true;
         }
         // CIDR entries (curl supports them): a LAN range the user
-        // exempted must not be sent to the proxy after all.
-        if let Some((network, prefix)) = entry.split_once('/')
-            && let (Ok(network), Ok(prefix), Some(host_ip)) = (
+        // exempted must not be sent to the proxy after all. A
+        // malformed CIDR matches nothing (it must not fall
+        // through to hostname matching, #109).
+        if let Some((network, prefix)) = entry.split_once('/') {
+            let parsed = (
                 network.trim_matches(['[', ']']).parse::<IpAddr>(),
                 prefix.parse::<u32>(),
                 host_ip(host),
-            )
-        {
+            );
+            let (Ok(network), Ok(prefix), Some(host_ip)) = parsed else {
+                return false;
+            };
             let (network, host_ip) = (normalize_ip(network), host_ip);
             return match (network, host_ip) {
                 (IpAddr::V4(net), IpAddr::V4(ip)) if prefix <= 32 => {
@@ -63,18 +67,53 @@ pub(crate) fn no_proxy_list_matches(list: &str, host: &str, port: u16) -> bool {
                 _ => false,
             };
         }
-        let (entry_host, entry_port) = match entry.rsplit_once(':') {
-            // host:port (but not a bare IPv6 literal)
-            Some((h, p)) if !h.contains(':') || h.starts_with('[') => (
-                h.trim_matches(['[', ']']).to_string(),
-                p.parse::<u16>().ok(),
-            ),
-            _ => (entry.trim_matches(['[', ']']).to_string(), None),
+        // `[::1]`, `[::1]:8080`, bare `::1`, `example.com`,
+        // `example.com:8080`. A malformed port (`example.com:x`,
+        // `:0`, `:99999`) makes the entry match nothing (#109).
+        let valid_port = |p: &str| p.parse::<u16>().ok().filter(|port| *port != 0);
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            let Some((inside, after)) = rest.split_once(']') else {
+                return false;
+            };
+            let port = if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                match valid_port(p) {
+                    Some(port) => Some(port),
+                    None => return false,
+                }
+            } else {
+                return false;
+            };
+            (inside.to_string(), port)
+        } else if entry.parse::<IpAddr>().is_ok() {
+            (entry.clone(), None)
+        } else if let Some((h, p)) = entry.rsplit_once(':') {
+            if h.contains(':') {
+                return false;
+            }
+            match valid_port(p) {
+                Some(port) => (h.to_string(), Some(port)),
+                None => return false,
+            }
+        } else {
+            (entry.clone(), None)
         };
         if entry_port.is_some_and(|p| p != port) {
             return false;
         }
         let entry_host = entry_host.trim_start_matches('.').trim_end_matches('.');
+        if entry_host.is_empty() {
+            return false;
+        }
+        // IP entries match exactly (normalized); hostname suffix
+        // matching must not let `1` exempt `127.0.0.1`.
+        if let Ok(entry_ip) = entry_host.parse::<IpAddr>() {
+            return host_ip(host) == Some(normalize_ip(entry_ip));
+        }
+        if host_ip(host).is_some() {
+            return false;
+        }
         host == entry_host || host.ends_with(&format!(".{entry_host}"))
     })
 }
@@ -141,6 +180,14 @@ pub(crate) fn parse_proxy(raw: &str) -> Option<Proxy> {
     {
         return None;
     }
+    // Normalize like target hosts and refuse inet_aton forms:
+    // `0xa9fea9fe`, `METADATA.GOOGLE.INTERNAL`, and
+    // `metadata.google.internal.` must not bypass the metadata
+    // proxy check in proxy_for (#109).
+    let host = normalize_host(&host)?;
+    if host_is_nonstandard_numeric(&host) {
+        return None;
+    }
     let basic_auth =
         userinfo.map(|user| crate::util::base64_encode(percent_decode(user).as_bytes()));
     Some(Proxy {
@@ -152,15 +199,25 @@ pub(crate) fn parse_proxy(raw: &str) -> Option<Proxy> {
 }
 
 pub(crate) fn percent_decode(value: &str) -> String {
+    // Decode from bytes, never slicing the &str: `%aé` in proxy
+    // userinfo sliced inside the multibyte char and panicked (#111).
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
         {
-            out.push(byte);
+            out.push(hi * 16 + lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -168,4 +225,72 @@ pub(crate) fn percent_decode(value: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_multibyte_after_percent_does_not_panic() {
+        // #111 exact repro shape: HTTPS_PROXY userinfo `%aé`.
+        assert_eq!(percent_decode("user:%aé"), "user:%aé");
+        assert_eq!(percent_decode("user:p%40ss"), "user:p@ss");
+        assert!(parse_proxy("http://user:%aé@127.0.0.1:8080").is_some());
+    }
+
+    #[test]
+    fn proxy_metadata_bypasses_refused() {
+        // #109 exact repros: hex inet_aton, uppercase, and
+        // trailing-dot metadata proxy hosts.
+        assert!(parse_proxy("http://0xa9fea9fe:80").is_none());
+        assert!(parse_proxy("http://0XA9FEA9FE:80").is_none());
+        for raw in [
+            "http://METADATA.GOOGLE.INTERNAL:80",
+            "http://metadata.google.internal.:80",
+            "http://metadata.goog:80",
+            "http://100.100.100.200:80",
+        ] {
+            let proxy = parse_proxy(raw).unwrap();
+            assert!(host_is_metadata(&proxy.host), "{raw}: {}", proxy.host);
+        }
+        // Ordinary proxies still parse, normalized.
+        let proxy = parse_proxy("http://Proxy.Example.COM.:3128").unwrap();
+        assert_eq!(proxy.host, "proxy.example.com");
+        assert_eq!(proxy.port, 3128);
+    }
+
+    #[test]
+    fn no_proxy_ipv6_and_malformed_ports() {
+        // #109: bracketed IPv6 without port, bare IPv6, and
+        // malformed ports.
+        assert!(no_proxy_list_matches("[::1]", "::1", 443));
+        assert!(no_proxy_list_matches("[::1]:8080", "::1", 8080));
+        assert!(!no_proxy_list_matches("[::1]:8080", "::1", 443));
+        assert!(no_proxy_list_matches("::1", "::1", 443));
+        assert!(no_proxy_list_matches("[0:0::1]", "::1", 443));
+        assert!(!no_proxy_list_matches(
+            "example.com:notaport",
+            "example.com",
+            80
+        ));
+        assert!(!no_proxy_list_matches("example.com:0", "example.com", 80));
+        assert!(!no_proxy_list_matches(
+            "example.com:99999",
+            "example.com",
+            80
+        ));
+        assert!(no_proxy_list_matches(
+            "example.com:8080",
+            "example.com",
+            8080
+        ));
+        assert!(no_proxy_list_matches(".example.com", "www.example.com", 80));
+        // Hostname suffix matching must not exempt IP hosts.
+        assert!(!no_proxy_list_matches("1", "127.0.0.1", 80));
+        assert!(no_proxy_list_matches("127.0.0.1", "127.0.0.1", 80));
+        // Malformed CIDR matches nothing.
+        assert!(!no_proxy_list_matches("10.0.0.0/33", "10.0.0.1", 80));
+        assert!(no_proxy_list_matches("10.0.0.0/8", "10.0.0.1", 80));
+    }
 }

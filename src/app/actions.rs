@@ -324,7 +324,8 @@ impl App {
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let shown = display_obj(&obj, self.readonly, false);
+            let kind = self.special.is_none().then_some(self.def.kind.as_str());
+            let shown = display_obj_kind(&obj, self.readonly, false, kind);
             let yaml = crate::yaml::to_string(&shown).unwrap_or_else(|_| format!("{shown:#}"));
             self.mode = Mode::Text {
                 title,
@@ -355,7 +356,8 @@ impl App {
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let shown = display_obj(&obj, self.readonly, true);
+            let kind = self.special.is_none().then_some(self.def.kind.as_str());
+            let shown = display_obj_kind(&obj, self.readonly, true, kind);
             self.mode = Mode::Text {
                 title,
                 lines: crate::describe::describe_lines(&self.def, &shown),

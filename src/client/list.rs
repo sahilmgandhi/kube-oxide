@@ -290,10 +290,21 @@ impl KubeClient {
     }
 
     pub async fn delete(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<()> {
+        self.delete_with_policy(gvr, namespace, name, "Background")
+            .await
+    }
+
+    pub async fn delete_with_policy(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+        propagation_policy: &str,
+    ) -> Result<()> {
         let body = serde_json::json!({
             "kind": "DeleteOptions",
             "apiVersion": "v1",
-            "propagationPolicy": "Background"
+            "propagationPolicy": propagation_policy
         });
         self.request_json(
             Method::DELETE,

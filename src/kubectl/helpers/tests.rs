@@ -234,3 +234,37 @@ fn mixed_objects_name_and_document() {
     assert_eq!(doc["kind"], "Pod");
     assert!(doc["metadata"].get("managedFields").is_some());
 }
+
+#[test]
+fn qualified_name_and_jsonpath_as_json_values() {
+    let def = ResourceDef {
+        gvr: Gvr::new("apps", "v1", "deployments"),
+        kind: "Deployment".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    assert_eq!(qualified_kind(&def), "deployment.apps");
+    let core = ResourceDef {
+        gvr: Gvr::new("", "v1", "pods"),
+        kind: "Pod".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    assert_eq!(qualified_kind(&core), "pod");
+    // Single object: {.data} is the data object, not [].
+    let cm = json!({"kind": "ConfigMap", "data": {"k": "v"}});
+    assert_eq!(jsonpath_values("{.data}", &cm), vec![json!({"k": "v"})]);
+    // List: strings stay strings (no double encoding).
+    let list = json!({"items": [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}]});
+    assert_eq!(
+        jsonpath_values("{.items[*].metadata.name}", &list),
+        vec![json!("a"), json!("b")]
+    );
+    // Range body separators are carried per item; print joins
+    // range parts with "" so {" "} is not doubled.
+    let pod = json!({"spec": {"containers": [{"name": "main"}, {"name": "sidecar"}]}});
+    assert_eq!(
+        jsonpath("{range .spec.containers[*]}{.name}{\" \"}{end}", &pod).join(""),
+        "main sidecar "
+    );
+}

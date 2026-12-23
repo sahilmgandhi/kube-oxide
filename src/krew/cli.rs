@@ -133,7 +133,15 @@ pub(crate) fn validate_krew_positionals(sub: &str, args: &[String]) -> Result<()
 pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
     let sub = opts.rest.first().cloned().unwrap_or_default();
     let args: Vec<String> = positionals(&opts.rest[1.min(opts.rest.len())..]);
-    validate_krew_positionals(&sub, &args)?;
+    // `install --manifest=FILE` has no plugin positional (#125).
+    let manifest_install = sub == "install"
+        && opts
+            .rest
+            .iter()
+            .any(|a| a == "--manifest" || a.starts_with("--manifest="));
+    if !manifest_install {
+        validate_krew_positionals(&sub, &args)?;
+    }
     let root = krew_root();
     let index_dir = root.join("index/default");
     match sub.as_str() {

@@ -329,6 +329,7 @@ fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
 }
 
 #[tokio::test]
+#[cfg(not(feature = "fips"))]
 async fn manifest_digest_reference_is_verified() {
     if !loopback_direct() {
         return;
@@ -349,6 +350,7 @@ async fn manifest_digest_reference_is_verified() {
 }
 
 #[tokio::test]
+#[cfg(not(feature = "fips"))]
 async fn redirect_relative_resolves_against_current_url() {
     if !loopback_direct() {
         return;

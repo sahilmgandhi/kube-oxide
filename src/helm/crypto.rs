@@ -4,8 +4,43 @@ use super::*;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::io::Read;
+#[cfg(any(feature = "ring", feature = "fips"))]
 mod certs;
+#[cfg(any(feature = "ring", feature = "fips"))]
 pub(crate) use certs::*;
+// Neither provider: rcgen is not compiled, and lib.rs already
+// emits the compile_error! naming the fix; these stubs keep
+// that the only error instead of a cascade (#112).
+#[cfg(not(any(feature = "ring", feature = "fips")))]
+pub(crate) fn cert_dict(cert_pem: String, key_pem: String) -> Value {
+    json!({"Cert": cert_pem, "Key": key_pem})
+}
+#[cfg(not(any(feature = "ring", feature = "fips")))]
+pub(crate) fn gen_self_signed(
+    _cn: &str,
+    _ips: &Value,
+    _dns_names: &Value,
+    _days: &Value,
+    _is_ca: bool,
+    _given_key_pem: Option<&str>,
+) -> Result<Value> {
+    bail!("error: certificate generation requires the ring or fips feature")
+}
+#[cfg(not(any(feature = "ring", feature = "fips")))]
+pub(crate) fn gen_signed(
+    _cn: &str,
+    _ips: &Value,
+    _dns_names: &Value,
+    _days: &Value,
+    _ca: &Value,
+    _given_key_pem: Option<&str>,
+) -> Result<Value> {
+    bail!("error: certificate generation requires the ring or fips feature")
+}
+#[cfg(not(any(feature = "ring", feature = "fips")))]
+pub(crate) fn gen_private_key(_kind: &str) -> Result<String> {
+    bail!("error: certificate generation requires the ring or fips feature")
+}
 mod der_hash;
 pub(crate) use der_hash::*;
 mod semver;

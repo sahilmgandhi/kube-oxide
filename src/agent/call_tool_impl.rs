@@ -167,7 +167,7 @@ impl Agent {
             "list" => {
                 self.list(
                     req("resource")?,
-                    s("namespace"),
+                    s("namespace").or(self.default_namespace.as_deref()),
                     s("filter"),
                     typed.raw.unwrap_or(false),
                 )
@@ -198,11 +198,20 @@ impl Agent {
                 .await
             }
             "events" => {
-                self.events(s("namespace"), typed.warnings_only.unwrap_or(false))
+                self.events(
+                    s("namespace").or(self.default_namespace.as_deref()),
+                    typed.warnings_only.unwrap_or(false),
+                )
+                .await
+            }
+            "pulse" => {
+                self.pulse(s("namespace").or(self.default_namespace.as_deref()))
                     .await
             }
-            "pulse" => self.pulse(s("namespace")).await,
-            "sanitize" => self.sanitize(s("namespace")).await,
+            "sanitize" => {
+                self.sanitize(s("namespace").or(self.default_namespace.as_deref()))
+                    .await
+            }
             "scale" => {
                 self.scale(
                     req("resource")?,

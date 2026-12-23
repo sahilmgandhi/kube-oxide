@@ -19,6 +19,7 @@ fn semver_hashes_and_release_payload_roundtrip() {
 }
 
 #[test]
+#[cfg(not(feature = "fips"))]
 fn apr1_bcrypt_and_htpasswd() {
     // openssl passwd -apr1 -salt AbCdEfGh password
     assert_eq!(
@@ -83,6 +84,7 @@ fn apr1_bcrypt_and_htpasswd() {
     );
 }
 #[test]
+#[cfg(not(feature = "fips"))]
 fn scrypt_rfc7914_and_derive_password_vector() {
     // RFC 7914 section 12: scrypt("", "", 16, 1, 1, 64).
     let dk = scrypt(b"", b"", 16, 1, 1, 64);
@@ -121,4 +123,15 @@ fn scrypt_rfc7914_and_derive_password_vector() {
     );
     assert!(derive_password(1, "bogus", "p", "u", "s").is_err());
     assert!(derive_password(0, "long", "p", "u", "s").is_err());
+}
+
+#[test]
+fn valid_semver_accepts_prerelease_and_build() {
+    // #114: helm lint must accept prerelease versions.
+    for ok in ["1.0.0", "1.0.0-alpha.1", "v1.2.3+build.5", "0.1.0-rc.1+001"] {
+        assert!(valid_semver(ok), "{ok}");
+    }
+    for bad in ["1.0", "01.0.0", "1.0.0-01", "1.0.0-", "a.b.c", ""] {
+        assert!(!valid_semver(bad), "{bad}");
+    }
 }

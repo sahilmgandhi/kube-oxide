@@ -358,6 +358,12 @@ async fn handle_action_d(
                 cli.context = Some(name.clone());
                 match KubeClient::connect(&cli).await {
                     Ok(client) => {
+                        // Kill the old cluster's watch/logs before
+                        // swapping clients (#123 cross-cluster leak).
+                        runtime.stop_watch();
+                        runtime.stop_logs();
+                        runtime.watch_failures = 0;
+                        runtime.watch_retry_at = None;
                         app.context_name = client.context_name.clone();
                         app.cluster_url = client.cluster_url.clone();
                         if let Ok(version) = client.server_version().await {
@@ -365,8 +371,29 @@ async fn handle_action_d(
                         }
                         runtime.client = Some(client);
                         runtime.cli = cli;
+                        // Per-context config for the new context
+                        // (readOnly lockdown must follow the switch).
+                        let cfg = load_config_async(&runtime.cli).await;
+                        app.readonly = if runtime.cli.write {
+                            false
+                        } else if runtime.cli.readonly {
+                            true
+                        } else {
+                            cfg.read_only
+                        };
+                        app.node_shell = cfg.node_shell;
+                        app.plugins = cfg.plugins.clone();
+                        app.hotkeys = cfg.hotkeys.clone();
+                        app.views = cfg.views.clone();
+                        app.keybindings = cfg.keybindings.clone();
+                        app.user_aliases = cfg.aliases.clone();
+                        app.favorite_namespaces = cfg.favorite_namespaces.clone();
+                        app.workload_resources = cfg.workload_resources.clone();
+                        runtime.fast_forwards = cfg.fast_forwards.clone();
+                        app.rows.clear();
                         app.special = None;
                         app.synthetic = None;
+                        app.synthetic_context = None;
                         app.status = format!("context: {name}");
                         load(app, runtime).await;
                     }

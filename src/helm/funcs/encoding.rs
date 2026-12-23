@@ -108,3 +108,25 @@ pub(crate) fn b32_decode(text: &str) -> Vec<u8> {
     }
     out
 }
+
+/// Random string over `charset` with rejection sampling: plain
+/// `byte % len` biases toward the first `256 % len` symbols
+/// (#116).
+pub(crate) fn random_string(charset: &[u8], n: usize) -> Result<String> {
+    if charset.is_empty() || n == 0 {
+        return Ok(String::new());
+    }
+    let limit = 256 - (256 % charset.len());
+    let mut out = String::with_capacity(n);
+    while out.len() < n {
+        for byte in random_bytes((n - out.len()).saturating_mul(2).max(16))? {
+            if (byte as usize) < limit {
+                out.push(charset[byte as usize % charset.len()] as char);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}

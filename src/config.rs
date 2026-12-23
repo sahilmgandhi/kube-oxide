@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub splashless: bool,
     pub mouse: bool,
     pub no_exit_on_ctrl_c: bool,
+    /// featureGates.nodeShell; explicit false disables node shell.
+    pub node_shell: bool,
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
     pub favorite_namespaces: Vec<String>,
@@ -64,6 +66,7 @@ impl Default for AppConfig {
             splashless: false,
             mouse: true,
             no_exit_on_ctrl_c: false,
+            node_shell: true,
             aliases: Vec::new(),
             favorite_namespaces: Vec::new(),
             workload_resources: Vec::new(),
@@ -124,7 +127,15 @@ fn cluster_context_dir(cluster: &str) -> Option<PathBuf> {
 /// Every file `load()` may read, for hot-reload mtime watching:
 /// top-level files plus per-cluster/per-context overrides (a
 /// readOnly flip there is a lockdown action and must reload).
+#[allow(dead_code)]
 pub fn config_watch_files() -> Vec<PathBuf> {
+    config_watch_files_for(None, None)
+}
+
+/// Watch files for a known kubeconfig cluster/context (#123):
+/// per-context overrides apply without K9S_CLUSTER/K9S_CONTEXT
+/// env vars; the env vars still win when set.
+pub fn config_watch_files_for(cluster: Option<&str>, context: Option<&str>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in all_dirs() {
         for file in [
@@ -139,7 +150,15 @@ pub fn config_watch_files() -> Vec<PathBuf> {
             files.push(dir.join(file));
         }
     }
-    if let (Ok(cluster), Ok(context)) = (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
+    let cluster = std::env::var("K9S_CLUSTER")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| cluster.map(str::to_string));
+    let context = std::env::var("K9S_CONTEXT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| context.map(str::to_string));
+    if let (Some(cluster), Some(context)) = (cluster, context)
         && let Some(cluster_dir) = cluster_context_dir(&cluster)
     {
         for file in ["config.yaml", "views.yaml", "aliases.yaml"] {
@@ -258,7 +277,16 @@ fn malformed_config_readonly(text: &str) -> bool {
 }
 
 impl AppConfig {
+    #[allow(dead_code)]
     pub fn load() -> Self {
+        Self::load_for(None, None)
+    }
+
+    /// Load with the active kubeconfig cluster/context so
+    /// `clusters/<cluster>/<context>/config.yaml` (e.g.
+    /// `readOnly: true`) applies without env vars (#123).
+    /// K9S_CLUSTER/K9S_CONTEXT still override when set.
+    pub fn load_for(cluster: Option<&str>, context: Option<&str>) -> Self {
         let mut cfg = AppConfig::default();
         if let Some(path) = first_existing(&config_dirs(), "config.yaml") {
             if let Some(text) = read_config_file(&path) {
@@ -298,9 +326,17 @@ impl AppConfig {
             cfg.keybindings = parse_keybindings(&text);
         }
         // Per-context config: clusters/<cluster>/<context>/config.yaml
-        // overrides global when K9S_CONTEXT/K9S_CLUSTER identify it.
-        if let (Ok(cluster), Ok(context)) =
-            (std::env::var("K9S_CLUSTER"), std::env::var("K9S_CONTEXT"))
+        // overrides global for the active kubeconfig identity
+        // (or K9S_CLUSTER/K9S_CONTEXT when exported).
+        let cluster = std::env::var("K9S_CLUSTER")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| cluster.map(str::to_string));
+        let context = std::env::var("K9S_CONTEXT")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| context.map(str::to_string));
+        if let (Some(cluster), Some(context)) = (cluster, context)
             && let Some(cluster_dir) = cluster_context_dir(&cluster)
         {
             // Cluster-level files (context-agnostic, k9s #4392)
@@ -404,6 +440,26 @@ impl AppConfig {
         }
         if let Some(v) = k9s.default_namespace {
             self.default_namespace = Some(v);
+        }
+        // k9s v0.60 schema keys (#123).
+        if let Some(ns) = k9s.namespace {
+            if let Some(v) = ns.active.filter(|v| !v.trim().is_empty()) {
+                self.default_namespace = Some(v);
+            }
+            if let Some(mut list) = ns.favorites {
+                list.truncate(MAX_CONFIG_ENTRIES);
+                self.favorite_namespaces = list;
+            }
+        }
+        if let Some(view) = k9s.view
+            && let Some(v) = view.active.filter(|v| !v.trim().is_empty())
+        {
+            self.default_view = v;
+        }
+        if let Some(gates) = k9s.feature_gates
+            && let Some(v) = gates.node_shell
+        {
+            self.node_shell = v;
         }
         if let Some(ui) = k9s.ui {
             if let Some(v) = ui.skin {
@@ -509,6 +565,25 @@ k9s:
         assert!(cfg.headless);
         assert!(!cfg.mouse);
         assert_eq!(cfg.favorite_namespaces, vec!["kube-system", "prod"]);
+    }
+
+    #[test]
+    fn parses_v060_schema_keys_and_dangerous_plugin() {
+        // #123: namespace.active/favorites, view.active,
+        // featureGates.nodeShell were dropped.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml(
+            "k9s:\n  namespace:\n    active: prod\n    favorites: [prod, staging]\n  view:\n    active: deployments\n  featureGates:\n    nodeShell: false\n",
+        );
+        assert_eq!(cfg.default_namespace.as_deref(), Some("prod"));
+        assert_eq!(cfg.favorite_namespaces, vec!["prod", "staging"]);
+        assert_eq!(cfg.default_view, "deployments");
+        assert!(!cfg.node_shell);
+        // #124: dangerous: true must parse.
+        let plugins = parse_plugins(
+            "plugins:\n  nuke:\n    shortCut: Shift-N\n    command: kubectl\n    dangerous: true\n",
+        );
+        assert!(plugins[0].dangerous);
     }
 
     #[test]
@@ -1046,6 +1121,7 @@ pub struct Plugin {
     pub args: Vec<String>,
     pub background: bool,
     pub confirm: bool,
+    pub dangerous: bool,
 }
 
 /// Parse k9s `plugins.yaml`.
@@ -1066,6 +1142,7 @@ pub fn parse_plugins(text: &str) -> Vec<Plugin> {
             args: spec.args,
             background: spec.background,
             confirm: spec.confirm,
+            dangerous: spec.dangerous,
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));

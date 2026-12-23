@@ -452,7 +452,9 @@ impl App {
                         return Some(self.pick_container(PickerPurpose::Shell));
                     }
                 } else if self.def.gvr.resource == "nodes" && self.selected_obj().is_some() {
-                    if self.readonly {
+                    if !self.node_shell {
+                        self.status = "node shell disabled (featureGates.nodeShell: false)".into();
+                    } else if self.readonly {
                         self.status = "read-only mode: node shell disabled".into();
                     } else {
                         // Privileged host pod: confirm first.
@@ -504,7 +506,10 @@ impl App {
     fn on_key_table2_a(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
             KeyCode::Char('b') => {
-                if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
+                if self.readonly && self.def.gvr.resource == "services" {
+                    // Reject before opening the prompt (#124).
+                    self.status = "read-only mode: benchmark disabled".into();
+                } else if self.def.gvr.resource == "services" && self.selected_obj().is_some() {
                     let obj = self.selected_obj().cloned().unwrap();
                     let port = crate::types::Service::parse(&obj)
                         .spec

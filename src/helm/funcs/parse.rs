@@ -10,6 +10,9 @@ struct LayoutState<'a> {
     mi: i64,
     ss: i64,
     offset: i64,
+    /// A zone token (offset or MST) was present; without one Go's
+    /// ParseInLocation reads the value as local time (#116).
+    zone_seen: bool,
     pm: Option<bool>,
     yearday: Option<i64>,
 }
@@ -26,6 +29,7 @@ pub(crate) fn parse_layout_date(layout: &str, value: &str) -> Option<String> {
         mi: 0,
         ss: 0,
         offset: 0,
+        zone_seen: false,
         pm: None,
         yearday: None,
     };
@@ -34,7 +38,7 @@ pub(crate) fn parse_layout_date(layout: &str, value: &str) -> Option<String> {
     while !layout.is_empty() {
         if layout.starts_with(".000") || layout.starts_with(".999") {
             let kind = layout.as_bytes()[1];
-            let count = layout[1..].chars().take_while(|c| *c as u8 == kind).count();
+            let count = layout[1..].bytes().take_while(|b| *b == kind).count();
             if let Some(frac) = st.rest.strip_prefix('.') {
                 let n = frac.chars().take_while(|c| c.is_ascii_digit()).count();
                 let mut digits: String = frac.chars().take(n.min(9)).collect();
@@ -92,7 +96,34 @@ pub(crate) fn parse_layout_date(layout: &str, value: &str) -> Option<String> {
         offset_sec: st.offset * 60,
         abbrev: String::new(),
     };
-    Some(rfc3339_from_unix(date_unix(&parts), nanos, st.offset))
+    if st.zone_seen {
+        return Some(rfc3339_from_unix(date_unix(&parts), nanos, st.offset));
+    }
+    // No zone in the layout: Go `time.ParseInLocation(layout,
+    // value, time.Local)` (Sprig toDate), not UTC (#116). Resolve
+    // the local offset at the naive instant, iterating once so a
+    // DST transition between the guess and the answer settles.
+    let naive_unix = date_unix(&parts);
+    let mut info = local_tz_info(naive_unix);
+    for _ in 0..2 {
+        let unix = naive_unix - info.offset_sec;
+        let settled = local_tz_info(unix);
+        if settled.offset_sec == info.offset_sec {
+            return Some(rfc3339_from_unix_sec(
+                unix,
+                nanos,
+                info.offset_sec,
+                &info.abbrev,
+            ));
+        }
+        info = settled;
+    }
+    Some(rfc3339_from_unix_sec(
+        naive_unix - info.offset_sec,
+        nanos,
+        info.offset_sec,
+        &info.abbrev,
+    ))
 }
 
 fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
@@ -105,6 +136,7 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
         mi,
         ss,
         offset,
+        zone_seen,
         pm,
         yearday,
     } = st;
@@ -142,13 +174,21 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
             *y = if yy >= 69 { 1900 + yy } else { 2000 + yy };
         }
         "January" | "Jan" => {
-            let lower = rest.to_lowercase();
+            // ASCII case-insensitive prefix on byte boundaries:
+            // to_lowercase() can change byte length (İ, Kelvin K)
+            // and slicing by the ASCII name length then panics.
             let (i, name) = MONTHS.iter().enumerate().find(|(_, name)| {
-                lower.starts_with(&name.to_lowercase())
-                    || lower.starts_with(&name[..3].to_lowercase())
+                rest.get(..name.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(name))
+                    || rest
+                        .get(..3)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&name[..3]))
             })?;
             *mo = i as i64 + 1;
-            let len = if lower.starts_with(&name.to_lowercase()) {
+            let len = if rest
+                .get(..name.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            {
                 name.len()
             } else {
                 3
@@ -156,7 +196,13 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
             *rest = &(*rest)[len..];
         }
         "Monday" | "Mon" => {
-            let n = rest.chars().take_while(|c| c.is_alphabetic()).count();
+            // Byte length of the alphabetic run, not its char
+            // count: `toDate "Mon 2006" "é 2026"` panicked (#111).
+            let n: usize = rest
+                .chars()
+                .take_while(|c| c.is_alphabetic())
+                .map(char::len_utf8)
+                .sum();
             *rest = &(*rest)[n..];
         }
         "01" | "1" => *mo = take_digits(rest, 2)?,
@@ -171,24 +217,28 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
         "04" | "4" => *mi = take_digits(rest, 2)?,
         "05" | "5" => *ss = take_digits(rest, 2)?,
         "PM" | "pm" => {
-            let word: String = rest.chars().take(2).collect::<String>().to_lowercase();
-            *pm = Some(word == "pm");
+            let word: String = rest.chars().take(2).collect();
+            *pm = Some(word.eq_ignore_ascii_case("pm"));
             *rest = &(*rest)[word.len().min(rest.len())..];
         }
         "MST" => {
-            let n = rest
+            let n: usize = rest
                 .chars()
                 .take_while(|c| c.is_alphabetic() || *c == '+' || *c == '-')
-                .count();
+                .map(char::len_utf8)
+                .sum();
             *rest = &(*rest)[n..];
             *offset = 0;
+            *zone_seen = true;
         }
         _ => {
             // Zone offset tokens.
             if token.starts_with('Z') && (rest.starts_with('Z') || rest.starts_with('z')) {
                 *rest = &(*rest)[1..];
                 *offset = 0;
+                *zone_seen = true;
             } else {
+                *zone_seen = true;
                 let sign = match rest.chars().next() {
                     Some('-') => -1i64,
                     Some('+') => 1,

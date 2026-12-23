@@ -165,6 +165,9 @@ pub(crate) async fn watch_manifest_targets(
             continue;
         };
         let event = t::WatchEvent::parse(&event_value);
+        if event.type_ == Some("BOOKMARK") {
+            continue;
+        }
         if event.type_ == Some("ERROR") {
             let message = event.error_message().unwrap_or("watch error");
             bail!(
@@ -205,6 +208,26 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Get(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if let Some(chunk) = &args.chunk_size {
+        // Pagination chunk size: output is identical, but an
+        // invalid value must error, not be ignored (#122).
+        if chunk.parse::<u64>().map(|n| n == 0).unwrap_or(true) {
+            bail!("error: invalid --chunk-size value \"{chunk}\"");
+        }
+    }
+    if let Some(raw) = &args.raw {
+        // `get --raw /api/v1/...`: raw API response (#122).
+        if !raw.starts_with('/') {
+            bail!("error: --raw must be an absolute API path");
+        }
+        let client = connect(opts).await?;
+        let text = client.request_text_accept(raw, "application/json").await?;
+        print!("{}", crate::ui::clean_for_terminal(&text));
+        if !text.ends_with('\n') {
+            println!();
+        }
+        return Ok(());
+    }
     if !opts.filename.is_empty() || args.kustomize.is_some() {
         return cmd_get_filename(opts, args).await;
     }
@@ -279,9 +302,26 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
 /// being printed, separator placement, and table mode.
 struct GetRunState {
     multiple_types: bool,
+    /// Nothing has been printed yet. Empty resource types do
+    /// not consume this: `get all` must not emit blank-line
+    /// separators for types with no rows (#106).
     first_type: bool,
     any_objects: bool,
     table_output: bool,
+}
+
+impl GetRunState {
+    /// Whether to print a blank-line separator before a section
+    /// that is about to print. Sections that print nothing
+    /// neither get nor consume a separator.
+    fn separator_before(&mut self, will_print: bool) -> bool {
+        if !will_print || !self.multiple_types {
+            return false;
+        }
+        let separator = !self.first_type;
+        self.first_type = false;
+        separator
+    }
 }
 
 async fn get_target(
@@ -331,16 +371,15 @@ async fn get_target(
                     Value::String(format!("{}/{name}", def.kind.to_lowercase()));
             }
         }
-        if !state.first_type {
-            println!();
-        }
     }
-    state.first_type = false;
     let suppress = !names.is_empty() && objects.is_empty() && opts.ignore_not_found;
-    if !suppress
+    let will_print = !suppress
         && !opts.watch_only
-        && !(multiple_types && objects.is_empty() && opts.output.is_none())
-    {
+        && !(multiple_types && objects.is_empty() && opts.output.is_none());
+    if opts.output.is_none() && state.separator_before(will_print) {
+        println!();
+    }
+    if will_print {
         print_objects(opts, &def, &objects, names.len() == 1)?;
     }
     if opts.watch {
@@ -358,7 +397,6 @@ async fn get_target_table(
     state: &mut GetRunState,
 ) -> Result<Option<Option<Vec<Value>>>> {
     let (multiple_types, table_output) = (state.multiple_types, state.table_output);
-    let (first_type, any_objects) = (&mut state.first_type, &mut state.any_objects);
     let mut prefetched: Option<Vec<Value>> = None;
     if table_output
         && (names.is_empty() || (opts.selector.is_none() && opts.field_selector.is_none()))
@@ -413,16 +451,16 @@ async fn get_target_table(
         };
         match outcome {
             TableResult::Table(table) => {
-                *any_objects |= !table.rows.is_empty();
-                if multiple_types && opts.output.is_none() && !*first_type {
-                    println!();
-                }
-                *first_type = false;
+                state.any_objects |= !table.rows.is_empty();
                 // Named get, all missing, --ignore-not-found:
                 // upstream prints nothing at all (#81).
                 let suppress = !names.is_empty() && table.rows.is_empty() && opts.ignore_not_found;
-                if !suppress && !(multiple_types && table.rows.is_empty() && opts.output.is_none())
-                {
+                let will_print = !suppress
+                    && !(multiple_types && table.rows.is_empty() && opts.output.is_none());
+                if opts.output.is_none() && state.separator_before(will_print) {
+                    println!();
+                }
+                if will_print {
                     print_server_table(opts, def, &table, multiple_types);
                 }
                 return Ok(None);
@@ -432,4 +470,27 @@ async fn get_target_table(
         }
     }
     Ok(Some(prefetched))
+}
+
+#[cfg(test)]
+mod separator_tests {
+    use super::GetRunState;
+
+    #[test]
+    fn empty_types_emit_no_separator() {
+        // #106: get all with empty DaemonSets/Jobs/... between
+        // non-empty types prints exactly one blank line between
+        // printed sections, none leading/trailing.
+        let mut state = GetRunState {
+            multiple_types: true,
+            first_type: true,
+            any_objects: false,
+            table_output: true,
+        };
+        let separators: Vec<bool> = [true, false, false, true, false]
+            .iter()
+            .map(|will_print| state.separator_before(*will_print))
+            .collect();
+        assert_eq!(separators, [false, false, false, true, false]);
+    }
 }

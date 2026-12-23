@@ -273,7 +273,20 @@ pub(crate) async fn krew_cmd_search(
     let installed = krew_installed(root);
     let mut rows = Vec::new();
     for (name, manifest) in plugins {
-        if !keyword.is_empty() && !name.to_lowercase().contains(&keyword) {
+        // Match name, shortDescription, and description (#125).
+        let matches = keyword.is_empty()
+            || name.to_lowercase().contains(&keyword)
+            || manifest
+                .spec
+                .short_description
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(&keyword))
+            || manifest
+                .spec
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(&keyword));
+        if !matches {
             continue;
         }
         rows.push(vec![
@@ -326,5 +339,6 @@ pub(crate) async fn krew_cmd_info(
                 .unwrap_or_else(|| manifest.spec.short_description.as_deref().unwrap_or(""))
         )
     );
+    print_krew_caveats(&manifest);
     Ok(())
 }

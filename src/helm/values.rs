@@ -29,26 +29,59 @@ pub fn set_value_parsed(values: &mut Value, path: &str, parsed: Value) {
         Idx(usize),
     }
     let mut segs = Vec::new();
-    for part in path.split('.') {
-        let mut rest = part;
-        if let Some(open) = rest.find('[') {
-            if open > 0 {
-                segs.push(Seg::Key(rest[..open].to_string()));
+    // Scan segments honoring `\.` (literal dot in a key, #114:
+    // `--set 'a\.b=1'` is {"a.b": 1}, not nested a -> b) and
+    // `a[0][1]` index segments.
+    {
+        let chars: Vec<char> = path.chars().collect();
+        let mut i = 0;
+        let mut key = String::new();
+        let flush_key = |key: &mut String, segs: &mut Vec<Seg>| {
+            if !key.is_empty() {
+                segs.push(Seg::Key(std::mem::take(key)));
             }
-            rest = &rest[open..];
-            while rest.starts_with('[') {
-                let Some(close) = rest.find(']') else { break };
-                if let Ok(i) = rest[1..close].parse::<usize>() {
-                    segs.push(Seg::Idx(i));
+        };
+        while i < chars.len() {
+            match chars[i] {
+                '\\' if i + 1 < chars.len() => {
+                    key.push(chars[i + 1]);
+                    i += 2;
                 }
-                rest = &rest[close + 1..];
+                '.' => {
+                    flush_key(&mut key, &mut segs);
+                    i += 1;
+                }
+                '[' => {
+                    // Index segment only for [digits]; a literal
+                    // bracket in a key name stays in the key.
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > i + 1 && j < chars.len() && chars[j] == ']' {
+                        flush_key(&mut key, &mut segs);
+                        if let Ok(idx) = chars[i + 1..j].iter().collect::<String>().parse::<usize>()
+                        {
+                            segs.push(Seg::Idx(idx));
+                        }
+                        i = j + 1;
+                        // `a[0].b`: the dot after an index is a
+                        // separator, not an empty key.
+                        if i < chars.len() && chars[i] == '.' {
+                            i += 1;
+                        }
+                    } else {
+                        key.push('[');
+                        i += 1;
+                    }
+                }
+                c => {
+                    key.push(c);
+                    i += 1;
+                }
             }
-            if !rest.is_empty() {
-                segs.push(Seg::Key(rest.to_string()));
-            }
-        } else if !part.is_empty() {
-            segs.push(Seg::Key(part.to_string()));
         }
+        flush_key(&mut key, &mut segs);
     }
     // `--set a[50000000]=x` would expand an array to the index,
     // and a path with 100k dots builds a Value nested deep
@@ -97,6 +130,13 @@ pub fn set_value_parsed(values: &mut Value, path: &str, parsed: Value) {
     }
 }
 
+/// Parsed templates by name/path: (defines, parsed files), the
+/// namespace shared between a chart and its subcharts.
+pub(crate) type SharedTemplates = (
+    BTreeMap<String, Rc<Vec<Node>>>,
+    BTreeMap<String, Rc<Vec<Node>>>,
+);
+
 pub struct Renderer {
     /// Named templates; RefCell so a `define`/`block` encountered
     /// while rendering (e.g. inside tpl) registers like Go's.
@@ -123,13 +163,56 @@ pub struct Renderer {
 /// `condition` is a comma-separated list of value paths; the first
 /// path that resolves to a boolean decides, paths that do not exist
 /// are skipped (`condition: nonexistent.flag,sub.enabled`).
+/// The values key (and `.Chart.Name`) a subchart renders under:
+/// its dependency `alias` when one is declared, else its name
+/// (#114). `helm dependency update` unpacks an aliased chart
+/// under `charts/<alias>`, but a hand-vendored `charts/<name>`
+/// with a single aliased dependency still keys by the alias.
+pub fn subchart_key(chart: &Chart, subchart: &Chart, subdir: &Path) -> String {
+    let base = subdir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // Packaged subcharts are `<name>-<version>.tgz`.
+    let base = base
+        .strip_suffix(".tgz")
+        .or_else(|| base.strip_suffix(".tar.gz"))
+        .unwrap_or(&base)
+        .to_string();
+    let deps = chart.meta().dependencies;
+    if let Some(dep) = deps
+        .iter()
+        .find(|d| d.alias.as_deref() == Some(base.as_str()))
+    {
+        return dep.alias.clone().unwrap_or(base);
+    }
+    let matching: Vec<_> = deps
+        .iter()
+        .filter(|d| d.name.as_deref() == Some(subchart.name.as_str()))
+        .collect();
+    if matching.len() == 1
+        && let Some(alias) = &matching[0].alias
+    {
+        return alias.clone();
+    }
+    subchart.name.clone()
+}
+
 pub fn dependency_disabled(chart: &Chart, subchart_name: &str, values: &Value) -> bool {
     // Values themselves are arbitrary user data, so condition/tag
     // lookups into `values` stay dynamic; the dependency list is
-    // typed ChartMeta.
-    for dep in chart.meta().dependencies {
-        if dep.name.as_deref() != Some(subchart_name) && dep.alias.as_deref() != Some(subchart_name)
-        {
+    // typed ChartMeta. An alias match wins over a name match so
+    // one alias of a chart can be disabled without the other.
+    let deps = chart.meta().dependencies;
+    let alias_match = deps
+        .iter()
+        .any(|dep| dep.alias.as_deref() == Some(subchart_name));
+    for dep in deps {
+        if alias_match {
+            if dep.alias.as_deref() != Some(subchart_name) {
+                continue;
+            }
+        } else if dep.name.as_deref() != Some(subchart_name) {
             continue;
         }
         if let Some(condition) = &dep.condition {

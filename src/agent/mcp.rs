@@ -478,7 +478,7 @@ async fn handle_mcp_method_a(
             }
             Some(mcp_result(
                 id.clone(),
-                json!({"tools": mcp_tools(!agent.readonly && (agent.write || agent.demo))}),
+                json!({"tools": mcp_tools(!agent.readonly && agent.write)}),
             ))
         }
         _ => None,
@@ -524,9 +524,7 @@ async fn handle_mcp_method_b(
             // --write, or readonly) is an unknown tool here, not
             // a call that reaches the mutation path and fails
             // there.
-            if matches!(name, "scale" | "restart" | "delete")
-                && (agent.readonly || !(agent.write || agent.demo))
-            {
+            if matches!(name, "scale" | "restart" | "delete") && (agent.readonly || !agent.write) {
                 return Some(mcp_error(
                     id.clone(),
                     -32602,

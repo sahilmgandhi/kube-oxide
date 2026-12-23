@@ -103,6 +103,12 @@ helm_chart_args!(HelmTemplateArgs, "helm-oxide template", |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
 helm_chart_args!(HelmLintArgs, "helm-oxide lint", |o| {
+    #[arg(long)]
+    strict: bool = b(o, &["--strict"]),
+    #[arg(long = "with-subcharts")]
+    with_subcharts: bool = b(o, &["--with-subcharts"]),
+    #[arg(long)]
+    quiet: bool = b(o, &["--quiet"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 helm_chart_args!(HelmShowArgs, "helm-oxide show", |o| {
@@ -125,6 +131,28 @@ helm_chart_args!(HelmInstallArgs, "helm-oxide install", |o| {
     atomic: bool = b(o, &["--atomic"]),
     #[arg(long = "include-crds")]
     include_crds: bool = b(o, &["--include-crds"]),
+    #[arg(long = "wait-for-jobs")]
+    wait_for_jobs: bool = b(o, &["--wait-for-jobs"]),
+    #[arg(long = "no-hooks")]
+    no_hooks: bool = b(o, &["--no-hooks"]),
+    #[arg(long = "skip-crds")]
+    skip_crds: bool = b(o, &["--skip-crds"]),
+    #[arg(long = "render-subchart-notes")]
+    render_subchart_notes: bool = b(o, &["--render-subchart-notes"]),
+    #[arg(long)]
+    description: Option<String> = v(o, &["--description"]),
+    #[arg(long = "post-renderer")]
+    post_renderer: Option<String> = v(o, &["--post-renderer"]),
+    #[arg(long = "reset-values")]
+    reset_values: bool = b(o, &["--reset-values"]),
+    #[arg(long = "reset-then-reuse-values")]
+    reset_then_reuse_values: bool = b(o, &["--reset-then-reuse-values"]),
+    #[arg(long = "cleanup-on-fail")]
+    cleanup_on_fail: bool = b(o, &["--cleanup-on-fail"]),
+    #[arg(long)]
+    force: bool = b(o, &["--force"]),
+    #[arg(long = "history-max")]
+    history_max: Option<String> = v(o, &["--history-max"]),
     #[arg(long)]
     timeout: Option<String> = v(o, &["--timeout"]),
     args: Vec<String> = pos_skip(o, 1),
@@ -146,6 +174,28 @@ helm_chart_args!(HelmUpgradeArgs, "helm-oxide upgrade", |o| {
     atomic: bool = b(o, &["--atomic"]),
     #[arg(long = "include-crds")]
     include_crds: bool = b(o, &["--include-crds"]),
+    #[arg(long = "wait-for-jobs")]
+    wait_for_jobs: bool = b(o, &["--wait-for-jobs"]),
+    #[arg(long = "no-hooks")]
+    no_hooks: bool = b(o, &["--no-hooks"]),
+    #[arg(long = "skip-crds")]
+    skip_crds: bool = b(o, &["--skip-crds"]),
+    #[arg(long = "render-subchart-notes")]
+    render_subchart_notes: bool = b(o, &["--render-subchart-notes"]),
+    #[arg(long)]
+    description: Option<String> = v(o, &["--description"]),
+    #[arg(long = "post-renderer")]
+    post_renderer: Option<String> = v(o, &["--post-renderer"]),
+    #[arg(long = "reset-values")]
+    reset_values: bool = b(o, &["--reset-values"]),
+    #[arg(long = "reset-then-reuse-values")]
+    reset_then_reuse_values: bool = b(o, &["--reset-then-reuse-values"]),
+    #[arg(long = "cleanup-on-fail")]
+    cleanup_on_fail: bool = b(o, &["--cleanup-on-fail"]),
+    #[arg(long)]
+    force: bool = b(o, &["--force"]),
+    #[arg(long = "history-max")]
+    history_max: Option<String> = v(o, &["--history-max"]),
     #[arg(long)]
     timeout: Option<String> = v(o, &["--timeout"]),
     args: Vec<String> = pos_skip(o, 1),
@@ -168,12 +218,44 @@ typed_args!(HelmUninstallArgs, "helm-oxide uninstall", HelmCommonArgs, |o| {
 typed_args!(HelmListArgs, "helm-oxide list", HelmCommonArgs, |o| {
     #[arg(short = 'q', long)]
     short: bool = b(o, &["--short", "-q"]),
+    // `-f` short added by the clap front-end (flattened common
+    // args claim `-f` for --filename in this struct's own clap).
+    #[arg(long)]
+    filter: Option<String> = v(o, &["--filter", "-f"]),
+    #[arg(short = 'a', long)]
+    all: bool = b(o, &["--all", "-a"]),
+    #[arg(short = 'd', long)]
+    date: bool = b(o, &["--date", "-d"]),
+    #[arg(short = 'm', long)]
+    max: Option<String> = v(o, &["--max", "-m"]),
+    #[arg(long)]
+    offset: Option<String> = v(o, &["--offset"]),
+    #[arg(short = 'r', long)]
+    reverse: bool = b(o, &["--reverse", "-r"]),
+    #[arg(long)]
+    pending: bool = b(o, &["--pending"]),
+    #[arg(long)]
+    failed: bool = b(o, &["--failed"]),
+    #[arg(long)]
+    deployed: bool = b(o, &["--deployed"]),
+    #[arg(long)]
+    superseded: bool = b(o, &["--superseded"]),
+    #[arg(long)]
+    uninstalled: bool = b(o, &["--uninstalled"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmHistoryArgs, "helm-oxide history", HelmCommonArgs, |o| {
+    #[arg(long)]
+    max: Option<String> = v(o, &["--max"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmStatusArgs, "helm-oxide status", HelmCommonArgs, |o| {
+    #[arg(long)]
+    revision: Option<String> = v(o, &["--revision"]),
+    #[arg(long = "show-desc")]
+    show_desc: bool = b(o, &["--show-desc"]),
+    #[arg(long = "show-resources")]
+    show_resources: bool = b(o, &["--show-resources"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmGetArgs, "helm-oxide get", HelmCommonArgs, |o| {
@@ -182,11 +264,23 @@ typed_args!(HelmGetArgs, "helm-oxide get", HelmCommonArgs, |o| {
     what: Option<String> = pos_skip(o, 1).into_iter().next(),
     #[arg(long)]
     all: bool = b(o, &["--all"]),
+    #[arg(long)]
+    revision: Option<String> = v(o, &["--revision"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmRollbackArgs, "helm-oxide rollback", HelmCommonArgs, |o| {
     #[arg(long = "no-hooks")]
     no_hooks: bool = b(o, &["--no-hooks"]),
+    #[arg(long = "cleanup-on-fail")]
+    cleanup_on_fail: bool = b(o, &["--cleanup-on-fail"]),
+    #[arg(long = "recreate-pods")]
+    recreate_pods: bool = b(o, &["--recreate-pods"]),
+    #[arg(long)]
+    wait: bool = b(o, &["--wait"]),
+    #[arg(long)]
+    force: bool = b(o, &["--force"]),
+    #[arg(long = "history-max")]
+    history_max: Option<String> = v(o, &["--history-max"]),
     #[arg(long)]
     timeout: Option<String> = v(o, &["--timeout"]),
     args: Vec<String> = pos_skip(o, 1),
@@ -194,6 +288,12 @@ typed_args!(HelmRollbackArgs, "helm-oxide rollback", HelmCommonArgs, |o| {
 typed_args!(HelmPackageArgs, "helm-oxide package", HelmCommonArgs, |o| {
     #[arg(short, long)]
     destination: Option<String> = v(o, &["-d", "--destination"]),
+    #[arg(long)]
+    version: Option<String> = v(o, &["--version"]),
+    #[arg(long = "app-version")]
+    app_version: Option<String> = v(o, &["--app-version"]),
+    #[arg(long = "dependency-update")]
+    dependency_update: bool = b(o, &["--dependency-update"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmPullArgs, "helm-oxide pull", HelmCommonArgs, |o| {
@@ -201,6 +301,8 @@ typed_args!(HelmPullArgs, "helm-oxide pull", HelmCommonArgs, |o| {
     plain_http: bool = b(o, &["--plain-http"]),
     #[arg(long)]
     untar: bool = b(o, &["--untar"]),
+    #[arg(long)]
+    untardir: Option<String> = v(o, &["--untardir"]),
     #[arg(long)]
     version: Option<String> = v(o, &["--version"]),
     #[arg(long)]
@@ -218,6 +320,10 @@ typed_args!(HelmEnvArgs, "helm-oxide env", HelmCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmVersionArgs, "helm-oxide version", HelmCommonArgs, |o| {
+    #[arg(long)]
+    short: bool = b(o, &["--short"]),
+    #[arg(long)]
+    template: Option<String> = v(o, &["--template"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmCompletionArgs, "helm-oxide completion", HelmCommonArgs, |o| {
@@ -231,6 +337,8 @@ typed_args!(HelmTestArgs, "helm-oxide test", HelmCommonArgs, |o| {
     timeout: Option<String> = v(o, &["--timeout"]),
     #[arg(long)]
     logs: bool = b(o, &["--logs"]),
+    #[arg(long)]
+    filter: Vec<String> = vs(o, "--filter"),
     args: Vec<String> = pos_skip(o, 1),
 });
 // registry|plugin|verify: parsed, then rejected as unsupported.
@@ -317,6 +425,13 @@ typed_args!(HelmRepoUpdateArgs, "helm-oxide repo update", HelmCommonArgs, |o| {
 typed_args!(HelmRepoRemoveArgs, "helm-oxide repo remove", HelmCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 2),
 });
+typed_args!(HelmRepoIndexArgs, "helm-oxide repo index", HelmCommonArgs, |o| {
+    #[arg(long)]
+    url: Option<String> = v(o, &["--url"]),
+    #[arg(long)]
+    merge: Option<String> = v(o, &["--merge"]),
+    args: Vec<String> = pos_skip(o, 2),
+});
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum HelmRepoCommand {
@@ -324,6 +439,7 @@ pub enum HelmRepoCommand {
     List(HelmRepoListArgs),
     Update(HelmRepoUpdateArgs),
     Remove(HelmRepoRemoveArgs),
+    Index(HelmRepoIndexArgs),
 }
 impl HelmRepoCommand {
     pub fn from_opts(o: &GlobalOpts) -> Self {
@@ -331,6 +447,7 @@ impl HelmRepoCommand {
             Some("list") => Self::List(HelmRepoListArgs::from_opts(o)),
             Some("update") => Self::Update(HelmRepoUpdateArgs::from_opts(o)),
             Some("remove") => Self::Remove(HelmRepoRemoveArgs::from_opts(o)),
+            Some("index") => Self::Index(HelmRepoIndexArgs::from_opts(o)),
             _ => Self::Add(HelmRepoAddArgs::from_opts(o)),
         }
     }
@@ -340,6 +457,7 @@ impl HelmRepoCommand {
             Self::List(_) => "list",
             Self::Update(_) => "update",
             Self::Remove(_) => "remove",
+            Self::Index(_) => "index",
         }
     }
     pub fn args(&self) -> &[String] {
@@ -348,6 +466,7 @@ impl HelmRepoCommand {
             Self::List(a) => &a.args,
             Self::Update(a) => &a.args,
             Self::Remove(a) => &a.args,
+            Self::Index(a) => &a.args,
         }
     }
     pub fn force_update(&self) -> bool {
@@ -362,6 +481,16 @@ impl HelmRepoCommand {
 typed_args!(HelmSearchRepoArgs, "helm-oxide search repo", HelmCommonArgs, |o| {
     #[arg(skip)]
     keyword: Option<String> = pos_skip(o, 2).into_iter().next(),
+    #[arg(long)]
+    versions: bool = b(o, &["--versions"]),
+    #[arg(long)]
+    version: Option<String> = v(o, &["--version"]),
+    #[arg(long)]
+    regexp: bool = b(o, &["--regexp"]),
+    #[arg(long)]
+    devel: bool = b(o, &["--devel"]),
+    #[arg(long = "max-col-width")]
+    max_col_width: Option<String> = v(o, &["--max-col-width", "-l"]),
     args: Vec<String> = pos_skip(o, 2),
 });
 
@@ -666,6 +795,7 @@ impl HelmCommand {
             Self::Install(a) => a.wait,
             Self::Upgrade(a) => a.wait,
             Self::Uninstall(a) => a.wait,
+            Self::Rollback(a) => a.wait,
             _ => false,
         }
     }
@@ -698,7 +828,99 @@ impl HelmCommand {
         match self {
             Self::Uninstall(a) => a.no_hooks,
             Self::Rollback(a) => a.no_hooks,
+            Self::Install(a) => a.no_hooks,
+            Self::Upgrade(a) => a.no_hooks,
             _ => false,
+        }
+    }
+    pub fn wait_for_jobs(&self) -> bool {
+        match self {
+            Self::Install(a) => a.wait_for_jobs,
+            Self::Upgrade(a) => a.wait_for_jobs,
+            _ => false,
+        }
+    }
+    pub fn skip_crds(&self) -> bool {
+        match self {
+            Self::Install(a) => a.skip_crds,
+            Self::Upgrade(a) => a.skip_crds,
+            _ => false,
+        }
+    }
+    pub fn render_subchart_notes(&self) -> bool {
+        match self {
+            Self::Install(a) => a.render_subchart_notes,
+            Self::Upgrade(a) => a.render_subchart_notes,
+            _ => false,
+        }
+    }
+    pub fn description(&self) -> Option<String> {
+        match self {
+            Self::Install(a) => a.description.clone(),
+            Self::Upgrade(a) => a.description.clone(),
+            Self::Uninstall(a) => a.description.clone(),
+            _ => None,
+        }
+    }
+    pub fn post_renderer(&self) -> Option<String> {
+        match self {
+            Self::Install(a) => a.post_renderer.clone(),
+            Self::Upgrade(a) => a.post_renderer.clone(),
+            _ => None,
+        }
+    }
+    pub fn reset_values(&self) -> bool {
+        match self {
+            Self::Install(a) => a.reset_values,
+            Self::Upgrade(a) => a.reset_values,
+            _ => false,
+        }
+    }
+    pub fn reset_then_reuse_values(&self) -> bool {
+        match self {
+            Self::Install(a) => a.reset_then_reuse_values,
+            Self::Upgrade(a) => a.reset_then_reuse_values,
+            _ => false,
+        }
+    }
+    pub fn cleanup_on_fail(&self) -> bool {
+        match self {
+            Self::Install(a) => a.cleanup_on_fail,
+            Self::Upgrade(a) => a.cleanup_on_fail,
+            Self::Rollback(a) => a.cleanup_on_fail,
+            _ => false,
+        }
+    }
+    pub fn force(&self) -> bool {
+        match self {
+            Self::Install(a) => a.force,
+            Self::Upgrade(a) => a.force,
+            Self::Rollback(a) => a.force,
+            _ => false,
+        }
+    }
+    pub fn history_max(&self) -> Option<String> {
+        match self {
+            Self::Install(a) => a.history_max.clone(),
+            Self::Upgrade(a) => a.history_max.clone(),
+            Self::Rollback(a) => a.history_max.clone(),
+            _ => None,
+        }
+    }
+    pub fn recreate_pods(&self) -> bool {
+        matches!(self, Self::Rollback(a) if a.recreate_pods)
+    }
+    pub fn revision(&self) -> Option<String> {
+        match self {
+            Self::Status(a) => a.revision.clone(),
+            Self::Get(a) => a.revision.clone(),
+            _ => None,
+        }
+    }
+    pub fn cascade(&self) -> Option<String> {
+        match self {
+            Self::Uninstall(a) => a.cascade.clone(),
+            _ => None,
         }
     }
 }

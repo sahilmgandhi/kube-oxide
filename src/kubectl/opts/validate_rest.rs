@@ -42,8 +42,33 @@ pub(crate) fn validate_create_args(opts: &GlobalOpts, pos: &[String]) -> Result<
         1
     };
     match kind {
-        "namespace" | "ns" | "configmap" | "cm" | "secret" | "serviceaccount" | "sa"
-        | "deployment" | "deploy" | "job" | "cronjob" | "cj" | "service" | "svc" | "token" => {}
+        "namespace"
+        | "ns"
+        | "configmap"
+        | "cm"
+        | "secret"
+        | "serviceaccount"
+        | "sa"
+        | "deployment"
+        | "deploy"
+        | "job"
+        | "cronjob"
+        | "cj"
+        | "service"
+        | "svc"
+        | "token"
+        | "ingress"
+        | "ing"
+        | "role"
+        | "clusterrole"
+        | "rolebinding"
+        | "clusterrolebinding"
+        | "quota"
+        | "resourcequota"
+        | "priorityclass"
+        | "pc"
+        | "pdb"
+        | "poddisruptionbudget" => {}
         other => bail!("error: unknown create type \"{other}\""),
     }
     if pos.get(name_idx).is_none() {
@@ -127,6 +152,11 @@ pub(crate) fn validate_config_args(opts: &GlobalOpts, pos: &[String]) -> Result<
         "set-cluster" => (1, 1, "config set-cluster NAME --server URL"),
         "set-credentials" => (1, 1, "config set-credentials NAME"),
         "unset" => (1, 1, "config unset PATH"),
+        "get-clusters" => (0, 0, "config get-clusters"),
+        "get-users" => (0, 0, "config get-users"),
+        "set" => (2, 2, "config set PROPERTY VALUE"),
+        "delete-cluster" => (1, 1, "config delete-cluster NAME"),
+        "delete-user" => (1, 1, "config delete-user NAME"),
         other => bail!("error: unknown config subcommand \"{other}\""),
     };
     if args.len() < min {
@@ -389,6 +419,50 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
         if !DRY_RUN_OK.contains(&command) || ignored_sub {
             bail!("error: unknown flag: --dry-run for {command}");
         }
+    }
+    // --filename/--watch are per-command flags in kubectl, not
+    // globals: commands that cannot honor them must reject them
+    // rather than silently ignore them (`logs --filename x`,
+    // `logs -w`, `exec --filename x` all exited 0, #105). The
+    // non-kubectl surfaces are covered by the allowed table
+    // below (helm honors -f as values files; stern/tree/... do
+    // not list either flag).
+    if !opts.filename.is_empty()
+        && !matches!(
+            command,
+            "get"
+                | "describe"
+                | "create"
+                | "apply"
+                | "delete"
+                | "replace"
+                | "diff"
+                | "conform"
+                | "validate"
+                | "kubecm"
+                | "helm"
+                | "stern"
+                | "tree"
+                | "capacity"
+                | "popeye"
+                | "ctx"
+                | "ns"
+                | "krew"
+        )
+    {
+        bail!("error: unknown flag: --filename for {command}");
+    }
+    if opts.watch_set
+        && !matches!(
+            command,
+            "get" | "helm" | "krew" | "stern" | "tree" | "capacity" | "popeye" | "ctx" | "ns"
+        )
+        && !(command == "rollout" && opts.rest.first().map(|s| s.as_str()) == Some("status"))
+    {
+        bail!("error: unknown flag: --watch for {command}");
+    }
+    if opts.watch_only && command != "get" {
+        bail!("error: unknown flag: --watch-only for {command}");
     }
     // Which globals each non-kubectl surface honors.
     let Some(allowed) = validate_globals_allowed(command) else {

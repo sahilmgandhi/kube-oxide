@@ -104,17 +104,55 @@ pub(crate) async fn helm_store_release(
     Ok(())
 }
 
+/// --history-max: delete oldest release Secrets beyond `max`
+/// (0 = unlimited, like Helm).
+pub(crate) async fn helm_prune_history(
+    client: &crate::client::KubeClient,
+    namespace: &str,
+    release_name: &str,
+    max: usize,
+) -> Result<()> {
+    if max == 0 {
+        return Ok(());
+    }
+    let releases = helm_releases(client, Some(namespace)).await?;
+    let mut versions: Vec<u64> = releases
+        .iter()
+        .filter(|r| r.name() == release_name)
+        .map(|r| r.version())
+        .collect();
+    versions.sort_unstable();
+    if versions.len() <= max {
+        return Ok(());
+    }
+    let def = resolve_def(client, "secrets").await?;
+    for version in &versions[..versions.len() - max] {
+        let _ = client
+            .delete(
+                &def.gvr,
+                Some(namespace),
+                &format!("sh.helm.release.v1.{release_name}.v{version}"),
+            )
+            .await;
+    }
+    Ok(())
+}
+
 pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
-    // Split on commas not inside {list} and not escaped with \,
+    // Split on commas not inside {list}/[array]/"string" and not
+    // escaped with \, (#114: --set-json 'arr=[1,2,3]' split
+    // inside the array and failed).
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut depth = 0i32;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut in_double = false;
     let mut chars = pair.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 if let Some(next) = chars.next() {
-                    if next == ',' {
+                    if next == ',' && !in_double {
                         cur.push(',');
                     } else {
                         cur.push(c);
@@ -122,15 +160,29 @@ pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
                     }
                 }
             }
-            '{' => {
-                depth += 1;
+            '"' => {
+                in_double = !in_double;
                 cur.push(c);
             }
-            '}' => {
-                depth -= 1;
+            '{' if !in_double => {
+                brace_depth += 1;
                 cur.push(c);
             }
-            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            '}' if !in_double => {
+                brace_depth = (brace_depth - 1).max(0);
+                cur.push(c);
+            }
+            '[' if !in_double => {
+                bracket_depth += 1;
+                cur.push(c);
+            }
+            ']' if !in_double => {
+                bracket_depth = (bracket_depth - 1).max(0);
+                cur.push(c);
+            }
+            ',' if brace_depth == 0 && bracket_depth == 0 && !in_double => {
+                out.push(std::mem::take(&mut cur))
+            }
             _ => cur.push(c),
         }
     }
@@ -167,13 +219,21 @@ fn parse_set_value_depth(raw: &str, depth: usize) -> Value {
 fn read_user_text_capped(file: &str) -> Result<String> {
     use std::io::Read;
     const MAX: u64 = 64 * 1024 * 1024;
-    let handle =
-        std::fs::File::open(file).map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
     let mut bytes = Vec::new();
-    handle
-        .take(MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+    if file == "-" {
+        // `-f -` reads values from stdin, like Helm (#114).
+        std::io::stdin()
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+    } else {
+        let handle =
+            std::fs::File::open(file).map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+        handle
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("Error: open {file}: {e}"))?;
+    }
     if bytes.len() as u64 > MAX {
         bail!("Error: {file}: file too large");
     }
@@ -217,7 +277,14 @@ fn user_values_files(
 /// key) used to be silently dropped, rendering with default
 /// values the user thought they had overridden.
 fn validated_set_pairs(flag: &str, pair: &str) -> Result<Vec<(String, String)>> {
-    split_set_pairs(pair)
+    // --set-literal takes the whole argument as one key=value:
+    // commas and braces in the value are literal (#114).
+    let items = if flag == "--set-literal" {
+        vec![pair.to_string()]
+    } else {
+        split_set_pairs(pair)
+    };
+    items
         .into_iter()
         .map(|item| match item.split_once('=') {
             Some((key, value)) if !key.trim().is_empty() => {
@@ -314,11 +381,15 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
 }
 
 /// #89: values files are blocking fs; async callers use this.
+/// Returns (render values, release config): config is the user
+/// overlay merged over any reused base, so `upgrade
+/// --reuse-values` persists the reused values instead of
+/// dropping them from the stored release (#115).
 pub(crate) async fn helm_values_async(
     opts: GlobalOpts,
     chart: crate::helm::Chart,
     base: Option<Value>,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     tokio::task::spawn_blocking(move || helm_values_with_base(&opts, &chart, base))
         .await
         .map_err(|e| anyhow::anyhow!("helm values task: {e}"))?
@@ -328,12 +399,16 @@ pub(crate) fn helm_values_with_base(
     opts: &GlobalOpts,
     chart: &crate::helm::Chart,
     base: Option<Value>,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     let mut values = chart.values.clone();
-    if let Some(base) = base {
-        values = crate::helm::merge_values(&values, &base);
+    if let Some(base) = &base {
+        values = crate::helm::merge_values(&values, base);
     }
     let user_values = helm_user_values(opts)?;
+    let config = match &base {
+        Some(base) => crate::helm::merge_values(base, &user_values),
+        None => user_values.clone(),
+    };
     if user_values
         .as_object()
         .map(|o| !o.is_empty())
@@ -358,7 +433,7 @@ pub(crate) fn helm_values_with_base(
             );
         }
     }
-    Ok(values)
+    Ok((values, config))
 }
 
 #[cfg(test)]
@@ -392,5 +467,22 @@ mod tests {
         }
         assert!(depth <= 130, "{depth}");
         assert_eq!(parse_set_value("{a,b}"), json!(["a", "b"]));
+    }
+
+    #[test]
+    fn set_pairs_respect_brackets_quotes_and_escaped_dots() {
+        // #114: --set-json arrays contain commas.
+        assert_eq!(
+            split_set_pairs("arr=[1,2,3],b=2"),
+            vec!["arr=[1,2,3]".to_string(), "b=2".to_string()]
+        );
+        assert_eq!(
+            split_set_pairs(r#"a="x,y",b={1,2}"#),
+            vec![r#"a="x,y""#.to_string(), "b={1,2}".to_string()]
+        );
+        // #114: --set 'a\.b=1' is one literal key.
+        let mut values = json!({});
+        crate::helm::set_value_parsed(&mut values, r"a\.b", json!(1));
+        assert_eq!(values, json!({"a.b": 1}));
     }
 }

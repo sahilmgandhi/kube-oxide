@@ -1,3 +1,50 @@
+/// Strict SemVer 2.0.0 validity (optional leading `v`, as
+/// Masterminds accepts): numeric core without leading zeroes,
+/// dot-separated prerelease/build identifiers.
+pub(crate) fn valid_semver(text: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let (core_pre, build) = match text.split_once('+') {
+        Some((head, build)) => (head, Some(build)),
+        None => (text, None),
+    };
+    if let Some(build) = build
+        && (build.is_empty()
+            || build.split('.').any(|id| {
+                id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            }))
+    {
+        return false;
+    }
+    let (core, pre) = match core_pre.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (core_pre, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part.chars().all(|c| c.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+        })
+    {
+        return false;
+    }
+    if let Some(pre) = pre
+        && (pre.is_empty()
+            || pre.split('.').any(|id| {
+                id.is_empty()
+                    || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    || (id.len() > 1
+                        && id.starts_with('0')
+                        && id.chars().all(|c| c.is_ascii_digit()))
+            }))
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn parse_semver(text: &str) -> (u64, u64, u64) {
     let (major, minor, patch, _, _) = parse_semver_parts(text);
     (major, minor, patch)

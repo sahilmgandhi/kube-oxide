@@ -51,7 +51,9 @@ pub fn demo_objects(gvr: &Gvr) -> Vec<Value> {
     if let Some(r) = demo_objects_c(gvr.resource.as_str()) {
         return r;
     }
-    unreachable!("demo_objects dispatch")
+    // Unknown/demo-less resources (statefulsets in :popeye)
+    // list empty rather than panicking.
+    Vec::new()
 }
 
 fn demo_objects_a(resource: &str) -> Option<Vec<Value>> {
@@ -182,7 +184,7 @@ fn demo_objects_b(resource: &str) -> Option<Vec<Value>> {
                    "metadata": {"name": "sh.helm.release.v1.web.v3", "namespace": "default",
                                 "labels": {"owner": "helm", "name": "web", "version": "3"},
                                 "creationTimestamp": ts(7_200)},
-                   "data": {"release": "H4sIAAqNH2sC/2XOPQ+CMBgE4L9E/WZgkEbI24gGTSztBhRpS6kDabT8eiG6sd49yV3jiWMUGdCvFqwwTMEAmKx4QcaShm7OM/9uod/Kij7GOk00v8NuMh2nXAr6CUDNvXG8P6irivdgLwErbqj2f1fEQ7U2hmMSnvFRsZWUtc1/tkdGpEk3eTlvNYs/SJdp4gVe/gJ9cpnajGBR+Myj6AtEfuhCzAAAAA=="}}),
+                   "data": {"release": "SDRzSUFBQUFBQUFDQTFXTlFRNUFNQlJFcnlLelJrSjNidlBwRnhMYXB2MklTTyt1YXNOeTNudkpYREMwTXJvQ0IvY29DK3pzdzJ4TklpcXRSd1pIUXk0MGo3UXQ4bFN6R1cxQ0Y0S1FiT0cxYnJFbmE4VGtoNG04NUdCbElVMUNlWHkrcWpmNVBhS3AyMW9oeG5nRExZMjZiSmNBQUFBPQ=="}}),
         ],
         "rolebindings" => vec![
             json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",

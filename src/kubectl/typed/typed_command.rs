@@ -217,6 +217,7 @@ impl TypedCommand {
             Self::Describe(a) => a.kustomize.as_deref(),
             Self::Delete(a) => a.kustomize.as_deref(),
             Self::Apply(a) => a.kustomize.as_deref(),
+            Self::Diff(a) => a.kustomize.as_deref(),
             _ => None,
         }
     }

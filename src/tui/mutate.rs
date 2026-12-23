@@ -483,21 +483,92 @@ pub(crate) async fn run_plugin(
                 .map(|s| s.to_string())
         })
         .unwrap_or_default();
-    let substitute = |text: &str| {
-        substitute_plugin_vars(
-            text,
-            &[
-                ("$RESOURCE_NAME", &app.def.gvr.resource),
-                ("$NAMESPACE", &namespace),
-                ("$CONTEXT", &app.context_name),
-                ("$FILTER", &app.filter),
-                ("$IMAGE", &image),
-                ("$NAME", &name),
-            ],
-        )
+    // $POD/$CONTAINER/$CLUSTER/$COL-<column> (#124).
+    let pod = if app.def.gvr.resource == "pods" || app.synthetic_context.is_some() {
+        name.clone()
+    } else {
+        String::new()
     };
+    let container = app
+        .selected_synthetic()
+        .filter(|_| app.special == Some(SpecialView::Containers))
+        .and_then(|row| row.first().cloned())
+        .or_else(|| {
+            obj.as_ref().and_then(|o| {
+                crate::types::Pod::parse(o)
+                    .spec
+                    .containers
+                    .as_ref()
+                    .and_then(|cs| cs.first())
+                    .and_then(|c| c.name)
+                    .map(str::to_string)
+            })
+        })
+        .unwrap_or_default();
+    let mut owned_vars: Vec<(String, String)> = vec![
+        ("$RESOURCE_NAME".into(), app.def.gvr.resource.clone()),
+        ("$NAMESPACE".into(), namespace.clone()),
+        ("$CONTEXT".into(), app.context_name.clone()),
+        ("$CLUSTER".into(), app.cluster_url.clone()),
+        ("$FILTER".into(), app.filter.clone()),
+        ("$IMAGE".into(), image.clone()),
+        ("$POD".into(), pod.clone()),
+        ("$CONTAINER".into(), container.clone()),
+        ("$NAME".into(), name.clone()),
+    ];
+    // $COL-NAME etc: displayed column values for the row.
+    let displayed = app.columns();
+    let cells: Vec<String> = if let Some(row) = app.selected_synthetic() {
+        row
+    } else if let Some(obj) = &obj {
+        let full = crate::resource::columns_for(&app.def, app.all_namespaces());
+        let mut row = crate::resource::row_for(
+            &app.def,
+            obj,
+            app.all_namespaces(),
+            crate::resource::now_unix(),
+        );
+        if let Some((cpu, mem)) = app.metrics.get(&format!("{namespace}/{name}")) {
+            for (col, val) in [("CPU", cpu), ("MEM", mem)] {
+                if let Some(i) = full.iter().position(|c| *c == col)
+                    && let Some(cell) = row.get_mut(i)
+                {
+                    *cell = val.clone();
+                }
+            }
+        }
+        displayed
+            .iter()
+            .map(|col| {
+                full.iter()
+                    .position(|c| c == col)
+                    .and_then(|i| row.get(i).cloned())
+                    .unwrap_or_default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (col, cell) in displayed.iter().zip(cells.iter()) {
+        owned_vars.push((format!("$COL-{col}"), cell.clone()));
+    }
+    let vars: Vec<(&str, &str)> = owned_vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let substitute = |text: &str| substitute_plugin_vars(text, &vars);
     let command = substitute(&plugin.command);
-    let args: Vec<String> = plugin.args.iter().map(|a| substitute(a)).collect();
+    // `command: sh, args: [-c, "... $IMAGE ..."]` is the standard
+    // k9s plugin shape: cluster-controlled values substituted
+    // into the shell string must be quoted, or a crafted image
+    // name is shell injection (#110). Direct-exec args keep the
+    // verbatim value.
+    let shell = plugin_is_shell(&plugin.command, &plugin.args);
+    let args: Vec<String> = plugin
+        .args
+        .iter()
+        .map(|a| substitute_plugin_vars_shell(a, &vars, shell))
+        .collect();
     if plugin.background {
         let mut cmd = tokio::process::Command::new(&command);
         cmd.args(&args)
@@ -505,6 +576,9 @@ pub(crate) async fn run_plugin(
             .env("NAME", &name)
             .env("NAMESPACE", &namespace)
             .env("CONTEXT", &app.context_name)
+            .env("CLUSTER", &app.cluster_url)
+            .env("POD", &pod)
+            .env("CONTAINER", &container)
             .env("FILTER", &app.filter);
         match run_capped(cmd, Duration::from_secs(300)).await {
             Ok((_status, body)) => {
@@ -523,6 +597,9 @@ pub(crate) async fn run_plugin(
         .env("NAME", &name)
         .env("NAMESPACE", &namespace)
         .env("CONTEXT", &app.context_name)
+        .env("CLUSTER", &app.cluster_url)
+        .env("POD", &pod)
+        .env("CONTAINER", &container)
         .env("FILTER", &app.filter)
         .status()
         .await;
@@ -560,7 +637,35 @@ pub(crate) async fn list_or_demo(
 /// never rescanned, so a cluster-controlled image/filter/context
 /// containing `$NAME`/`$IMAGE` cannot trigger a second round of
 /// substitution (chained `.replace()` calls could).
+fn plugin_is_shell(command: &str, args: &[String]) -> bool {
+    let base = command.rsplit('/').next().unwrap_or(command);
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+        && args.iter().any(|a| {
+            a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+        })
+}
+
+/// POSIX single-quote a value for embedding in a shell string.
+/// Values made only of shell-safe characters pass through
+/// unchanged, so `"$IMAGE"` / `$IMAGE` with a normal image ref
+/// render exactly as before.
+fn shell_quote_value(value: &str) -> String {
+    if !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+        })
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn substitute_plugin_vars(text: &str, vars: &[(&str, &str)]) -> String {
+    substitute_plugin_vars_shell(text, vars, false)
+}
+
+fn substitute_plugin_vars_shell(text: &str, vars: &[(&str, &str)], shell: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find('$') {
@@ -573,7 +678,11 @@ fn substitute_plugin_vars(text: &str, vars: &[(&str, &str)]) -> String {
             .max_by_key(|(token, _)| token.len())
         {
             Some((token, value)) => {
-                out.push_str(value);
+                if shell {
+                    out.push_str(&shell_quote_value(value));
+                } else {
+                    out.push_str(value);
+                }
                 rest = &tail[token.len()..];
             }
             None => {
@@ -588,7 +697,7 @@ fn substitute_plugin_vars(text: &str, vars: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod plugin_substitute_tests {
-    use super::substitute_plugin_vars;
+    use super::{plugin_is_shell, substitute_plugin_vars, substitute_plugin_vars_shell};
 
     #[test]
     fn substitution_is_single_pass() {
@@ -602,5 +711,30 @@ mod plugin_substitute_tests {
             substitute_plugin_vars("$NAMESPACE/$NAME $IMAGE $FILTER $UNKNOWN", &vars),
             "prod/web $NAME/evil $IMAGE $UNKNOWN"
         );
+    }
+
+    #[test]
+    fn shell_substitution_quotes_cluster_values() {
+        // #110: a crafted image must not break out of the
+        // plugin's `sh -c` string; normal refs pass through.
+        let vars = [
+            ("$IMAGE", "repo/app:1.2.3"),
+            ("$NAME", "x; rm -rf / #"),
+            ("$FILTER", "$(id)"),
+            ("$NAMESPACE", "a'b"),
+        ];
+        assert_eq!(
+            substitute_plugin_vars_shell("run $IMAGE $NAME $FILTER $NAMESPACE", &vars, true),
+            "run repo/app:1.2.3 'x; rm -rf / #' '$(id)' 'a'\\''b'"
+        );
+        // Direct-exec args stay verbatim.
+        assert_eq!(
+            substitute_plugin_vars_shell("run $NAME", &vars, false),
+            "run x; rm -rf / #"
+        );
+        assert!(plugin_is_shell("sh", &["-c".into(), "echo $IMAGE".into()]));
+        assert!(plugin_is_shell("/bin/bash", &["-ec".into(), "echo".into()]));
+        assert!(!plugin_is_shell("dive", &["$IMAGE".into()]));
+        assert!(!plugin_is_shell("sh", &["script.sh".into()]));
     }
 }

@@ -115,57 +115,86 @@ pub(crate) async fn cmd_port_forward(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// `--address` list (comma-separated IPs / localhost); default
+/// loopback only, like kubectl (#118).
+pub(crate) fn parse_forward_addresses(address: Option<&str>) -> Result<Vec<String>> {
+    match address {
+        None => Ok(vec!["127.0.0.1".into()]),
+        Some(list) => {
+            let mut out = Vec::new();
+            for addr in list.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+                if addr == "localhost" || addr.parse::<std::net::IpAddr>().is_ok() {
+                    out.push(addr.to_string());
+                } else {
+                    bail!("error: invalid --address \"{addr}\"");
+                }
+            }
+            if out.is_empty() {
+                bail!("error: invalid --address \"{list}\"");
+            }
+            Ok(out)
+        }
+    }
+}
+
 async fn port_forward_run(
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
     client: &KubeClient,
     ns: String,
     pod: String,
     forwards: Vec<(u16, u16)>,
 ) -> Result<()> {
+    let super::typed::TypedCommand::PortForward(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let addresses = parse_forward_addresses(args.address.as_deref())?;
     let mut tasks = Vec::new();
     for (local, remote) in forwards {
-        let client = client.clone();
-        let ns = ns.clone();
-        let pod = pod.clone();
-        tasks.push(tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", local)).await?;
-            let bound = listener.local_addr()?.port();
-            println!("Forwarding from 127.0.0.1:{bound} -> {remote}");
-            let mut accept_failures = 0u32;
-            loop {
-                let (mut socket, _) = match listener.accept().await {
-                    Ok(accepted) => {
-                        accept_failures = 0;
-                        accepted
-                    }
-                    Err(e) => {
-                        accept_failures += 1;
-                        match accept_retry_backoff(&e, accept_failures) {
-                            Some(backoff) => {
-                                if accept_failures == 1 || accept_failures.is_power_of_two() {
-                                    eprintln!("port-forward accept failed ({e}); retrying");
-                                }
-                                tokio::time::sleep(backoff).await;
-                                continue;
-                            }
-                            None => return Err(e.into()),
+        for address in &addresses {
+            let address = address.clone();
+            let client = client.clone();
+            let ns = ns.clone();
+            let pod = pod.clone();
+            tasks.push(tokio::spawn(async move {
+                let listener = tokio::net::TcpListener::bind((address.as_str(), local)).await?;
+                let bound = listener.local_addr()?.port();
+                println!("Forwarding from {address}:{bound} -> {remote}");
+                let mut accept_failures = 0u32;
+                loop {
+                    let (mut socket, _) = match listener.accept().await {
+                        Ok(accepted) => {
+                            accept_failures = 0;
+                            accepted
                         }
-                    }
-                };
-                let client = client.clone();
-                let ns = ns.clone();
-                let pod = pod.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
-                        && let Some(mut stream) = forwarder.take_stream(remote)
-                    {
-                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
-                    }
-                });
-            }
-            #[allow(unreachable_code)]
-            Ok::<(), anyhow::Error>(())
-        }));
+                        Err(e) => {
+                            accept_failures += 1;
+                            match accept_retry_backoff(&e, accept_failures) {
+                                Some(backoff) => {
+                                    if accept_failures == 1 || accept_failures.is_power_of_two() {
+                                        eprintln!("port-forward accept failed ({e}); retrying");
+                                    }
+                                    tokio::time::sleep(backoff).await;
+                                    continue;
+                                }
+                                None => return Err(e.into()),
+                            }
+                        }
+                    };
+                    let client = client.clone();
+                    let ns = ns.clone();
+                    let pod = pod.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut forwarder) = client.portforward(&ns, &pod, remote).await
+                            && let Some(mut stream) = forwarder.take_stream(remote)
+                        {
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                        }
+                    });
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
     }
     for task in tasks {
         task.await??;

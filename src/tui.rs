@@ -107,10 +107,39 @@ pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {
 /// Non-interactive agent commands + MCP server. JSON by default;
 /// errors go to stderr as JSON with a non-zero exit.
 /// #89: config loading reads many files; keep it off the executor.
-async fn load_config_async() -> AppConfig {
-    tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .expect("config load task")
+/// Active kubeconfig (cluster, context) for per-context config
+/// (#123), resolved from the kubeconfig itself so it works
+/// before connecting and without K9S_CLUSTER/K9S_CONTEXT.
+pub(crate) fn config_identity(cli: &Cli) -> (Option<String>, Option<String>) {
+    if cli.demo {
+        return (None, None);
+    }
+    let contexts = list_contexts(cli);
+    let chosen = cli
+        .context
+        .as_deref()
+        .and_then(|name| contexts.iter().find(|c| c.name == name))
+        .or_else(|| contexts.iter().find(|c| c.current));
+    let context = cli
+        .context
+        .clone()
+        .or_else(|| chosen.map(|c| c.name.clone()));
+    let cluster = cli
+        .cluster
+        .clone()
+        .or_else(|| chosen.map(|c| c.cluster.clone()))
+        .filter(|c| !c.is_empty());
+    (cluster, context)
+}
+
+async fn load_config_async(cli: &Cli) -> AppConfig {
+    let cli = cli.clone();
+    tokio::task::spawn_blocking(move || {
+        let (cluster, context) = config_identity(&cli);
+        AppConfig::load_for(cluster.as_deref(), context.as_deref())
+    })
+    .await
+    .expect("config load task")
 }
 
 pub(crate) struct Runtime {
@@ -175,7 +204,7 @@ fn watch_backoff(failures: u32) -> Duration {
 
 async fn run_tui(cli: Cli) -> Result<()> {
     run_tui_log_file(&cli).await;
-    let cfg = load_config_async().await;
+    let cfg = load_config_async(&cli).await;
     let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs);
     // #79: -r inf/1e20 panicked in Duration::from_secs_f64.
     if !refresh_secs.is_finite()
@@ -384,6 +413,7 @@ fn run_tui_app(init: TuiAppInit<'_>) -> App {
     app.views = cfg.views.clone();
     app.keybindings = cfg.keybindings.clone();
     app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
+    app.node_shell = cfg.node_shell;
     app.splash = !cli.splashless && !cfg.splashless;
     app.palette = if cli.invert {
         cfg.palette.inverted()
@@ -519,7 +549,7 @@ async fn event_loop(
     load(app, runtime).await;
     let splash_until = Instant::now() + Duration::from_millis(1500);
     let mut toast_until: Option<Instant> = None;
-    let mut last_config_mtime = config_mtime().await;
+    let mut last_config_mtime = config_mtime(&runtime.cli).await;
     let mut last_refresh = Instant::now();
     let mut last_click: Option<(Instant, usize, String)> = None;
     let mut last_title = String::new();
@@ -623,15 +653,16 @@ async fn event_config_reload(
     last_config_mtime: &mut Option<std::time::SystemTime>,
 ) {
     // Config hot-reload (checked on the poll cadence).
-    let mtime = config_mtime().await;
+    let mtime = config_mtime(&runtime.cli).await;
     if mtime != *last_config_mtime {
         *last_config_mtime = mtime;
-        let cfg = load_config_async().await;
+        let cfg = load_config_async(&runtime.cli).await;
         app.plugins = cfg.plugins.clone();
         app.hotkeys = cfg.hotkeys.clone();
         app.views = cfg.views.clone();
         app.keybindings = cfg.keybindings.clone();
         app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
+        app.node_shell = cfg.node_shell;
         app.favorite_namespaces = cfg.favorite_namespaces.clone();
         app.workload_resources = cfg.workload_resources.clone();
         app.palette = if runtime.cli.invert {
@@ -674,7 +705,7 @@ async fn event_config_reload(
             && *decoded
         {
             *decoded = false;
-            let obj = crate::app::display_obj(source, true, false);
+            let obj = crate::app::display_obj_kind(source, true, false, Some(&app.def.kind));
             let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
             *lines = yaml.lines().map(|l| l.to_string()).collect();
         }

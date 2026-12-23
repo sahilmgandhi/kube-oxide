@@ -831,3 +831,80 @@ fn zip_modes_not_group_or_other_writable() {
     );
     assert_ne!(mode & 0o100, 0, "helper lost its executable bit");
 }
+
+#[test]
+fn krew_os_arch_env_overrides_and_tar_xz_install() {
+    // #125: KREW_OS/KREW_ARCH win over the build target.
+    assert_eq!(
+        krew_os_arch_from(Some("Darwin".into()), Some("ARM64".into())),
+        ("darwin".to_string(), "arm64".to_string())
+    );
+    assert_eq!(
+        krew_os_arch_from(Some("  ".into()), None).0,
+        krew_os_arch_from(None, None).0
+    );
+    // .tar.xz archive (kubectl-foo = "xz-plugin") installs.
+    let hex = "fd377a585a000004e6d6b4460200210116000000742fe5a3e027ff00665d00359d4867e012fae31ad0c52ed752eb322802c8741bb49a027dba54a91ea67fa90a60f876d69f601fa23be678c7b699af7c3e3474ffac712d7ef25aef45011c80b5aeab8795b047b03a6f8ae59319e56b4b56c7556ba92df8ff553f4b00b80dd3e2db5bb06800000000fbd924d3affe8533000182018050000035d0a82cb1c467fb020000000004595a";
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let root = crate::fsutil::private_temp_dir("krew-xz-test").unwrap();
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo",
+        "https://example.com/foo.tar.xz",
+        &bytes,
+        &crate::types::KrewPlugin::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+        b"xz-plugin"
+    );
+}
+
+#[tokio::test]
+async fn krew_install_manifest_and_archive_local() {
+    // #125: --manifest + --archive installs without an index,
+    // honoring the platform selector for the (overridden) os/arch
+    // via a selector-less platform and printing caveats.
+    let root = crate::fsutil::private_temp_dir("krew-local-test").unwrap();
+    let archive = root.path().join("foo.tar.gz");
+    std::fs::write(&archive, plugin_tgz(&[("kubectl-foo", b"local")])).unwrap();
+    let manifest_path = root.path().join("foo.yaml");
+    std::fs::write(
+        &manifest_path,
+        "apiVersion: krew.googlecontainertools.github.com/v1alpha2\nkind: Plugin\nmetadata:\n  name: foo\nspec:\n  version: v0.1.0\n  caveats: |\n    run foo --help first\n  platforms:\n  - uri: https://example.com/foo.tar.gz\n    bin: kubectl-foo\n",
+    )
+    .unwrap();
+    let opts = GlobalOpts {
+        rest: vec![
+            "install".into(),
+            format!("--manifest={}", manifest_path.display()),
+            format!("--archive={}", archive.display()),
+        ],
+        ..Default::default()
+    };
+    krew_cmd_install(&opts, &[], root.path(), &root.path().join("index/default"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+        b"local"
+    );
+    assert!(root.path().join("receipts/foo.yaml").exists());
+    // --archive without --manifest is an error.
+    let opts = GlobalOpts {
+        rest: vec!["install".into(), "--archive=x.tgz".into()],
+        ..Default::default()
+    };
+    assert!(
+        krew_cmd_install(&opts, &[], root.path(), &root.path().join("index/default"))
+            .await
+            .is_err()
+    );
+}

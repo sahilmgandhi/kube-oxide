@@ -392,11 +392,12 @@ pub(crate) async fn node_shell(
     shell_result
 }
 
-pub(crate) async fn config_mtime() -> Option<std::time::SystemTime> {
+pub(crate) async fn config_mtime(cli: &Cli) -> Option<std::time::SystemTime> {
     // Includes per-cluster/per-context overrides: a readOnly
     // flip there must hot-reload like a top-level one.
+    let (cluster, context) = config_identity(cli);
     let mut latest = None;
-    for path in crate::config::config_watch_files() {
+    for path in crate::config::config_watch_files_for(cluster.as_deref(), context.as_deref()) {
         if let Ok(meta) = tokio::fs::metadata(&path).await
             && let Ok(modified) = meta.modified()
             && latest.is_none_or(|l| modified > l)

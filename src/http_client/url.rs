@@ -108,6 +108,7 @@ pub(crate) fn host_is_nonstandard_numeric(host: &str) -> bool {
         !p.is_empty()
             && (p.chars().all(|c| c.is_ascii_digit())
                 || p.strip_prefix("0x")
+                    .or_else(|| p.strip_prefix("0X"))
                     .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit())))
     })
 }
@@ -159,7 +160,9 @@ pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
 
 pub(crate) fn ip_is_metadata(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
-        IpAddr::V4(v4) => v4.is_link_local(),
+        // Link-local (169.254.169.254 IMDS, 169.254.170.2 ECS)
+        // plus Alibaba Cloud's 100.100.100.200 metadata address.
+        IpAddr::V4(v4) => v4.is_link_local() || v4.octets() == [100, 100, 100, 200],
         IpAddr::V6(v6) => {
             (v6.segments()[0] & 0xffc0) == 0xfe80
                 || v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap()
@@ -168,12 +171,18 @@ pub(crate) fn ip_is_metadata(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn host_is_metadata(host: &str) -> bool {
-    // Short names resolve to the metadata service through the
-    // cloud search domains (GCP `metadata`, EC2 `instance-data`).
+    // Normalize defensively: callers include proxy parsing,
+    // where `METADATA.GOOGLE.INTERNAL.` must not slip past
+    // (#109). Short names resolve to the metadata service
+    // through the cloud search domains (GCP `metadata`, EC2
+    // `instance-data`); `metadata.goog` is GCP's alias.
+    let Some(host) = normalize_host(host) else {
+        return false;
+    };
     matches!(
-        host,
-        "metadata.google.internal" | "metadata" | "instance-data"
-    ) || host_ip(host).is_some_and(ip_is_metadata)
+        host.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) || host_ip(&host).is_some_and(ip_is_metadata)
 }
 
 pub(crate) fn ip_is_internal(ip: IpAddr) -> bool {
@@ -190,6 +199,7 @@ pub(crate) fn ip_is_internal(ip: IpAddr) -> bool {
                 || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT 100.64/10
                 || (o[0] == 198 && (18..20).contains(&o[1])) // benchmarking 198.18/15
                 || o[..3] == [192, 0, 0] // IETF special-purpose 192.0.0.0/24
+                || v4.is_multicast() // 224.0.0.0/4
                 || o[0] >= 240 // reserved 240/4
         }
         IpAddr::V6(v6) => {
@@ -197,6 +207,7 @@ pub(crate) fn ip_is_internal(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (seg[0] & 0xffc0) == 0xfe80 // link-local
+                || (seg[0] & 0xff00) == 0xff00 // multicast ff00::/8
                 || (seg[0] & 0xfe00) == 0xfc00 // unique-local
                 || (seg[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation

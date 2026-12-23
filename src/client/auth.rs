@@ -3,11 +3,17 @@ use super::*;
 /// List contexts from the kubeconfig file(s), for the contexts view.
 pub(crate) fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
     let mut out = Vec::new();
+    // Merged current-context is first-file-wins; later files'
+    // current-context must not mark their contexts current.
+    let mut current: Option<String> = None;
     for path in crate::util::kubeconfig_paths(cli.kubeconfig.as_deref()) {
         let Ok(kc) = Kubeconfig::read_from(&path) else {
             continue;
         };
-        let current = kc.current_context.clone().unwrap_or_default();
+        if current.is_none() {
+            current = kc.current_context.clone();
+        }
+        let current = current.clone().unwrap_or_default();
         for named in &kc.contexts {
             let ctx = named.context.clone().unwrap_or_default();
             out.push(ContextInfo {
@@ -181,7 +187,16 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
     use std::io::IsTerminal;
     let interactive = match exec.interactive_mode {
         Some(kube::config::ExecInteractiveMode::Never) => false,
-        Some(kube::config::ExecInteractiveMode::Always) => true,
+        Some(kube::config::ExecInteractiveMode::Always) => {
+            // Always requires a terminal; without one it would
+            // hang to the interactive timeout (#121).
+            if !std::io::stdin().is_terminal() {
+                return Err(anyhow!(
+                    "exec credential plugin requires interactive mode but stdin is not a terminal"
+                ));
+            }
+            true
+        }
         _ => std::io::stdin().is_terminal(),
     };
     cmd.stdin(if interactive {
@@ -242,7 +257,10 @@ pub(crate) fn load_kubeconfig_files(
     path: &str,
 ) -> Result<Kubeconfig, kube::config::KubeconfigError> {
     let mut merged: Option<Kubeconfig> = None;
-    for file in path.split(':').filter(|f| !f.is_empty()) {
+    for file in path
+        .split(if cfg!(windows) { ';' } else { ':' })
+        .filter(|f| !f.is_empty())
+    {
         let kc = Kubeconfig::read_from(file)?;
         match &mut merged {
             None => merged = Some(kc),
@@ -318,6 +336,13 @@ pub(crate) fn advance_continue(
     seen: &mut std::collections::HashSet<String>,
     next: Option<String>,
 ) -> Result<Option<String>> {
+    // Distinct-token flood: cap pages so a hostile/broken
+    // server cannot loop the list forever (#121).
+    if seen.len() > 10_000 {
+        return Err(anyhow!(
+            "error: server returned too many continue pages; aborting list"
+        ));
+    }
     if let Some(token) = &next
         && !seen.insert(token.clone())
     {

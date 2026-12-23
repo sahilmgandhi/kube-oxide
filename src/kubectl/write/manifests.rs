@@ -556,6 +556,7 @@ pub(crate) fn object_ns_optional(
                 client
                     .map(|c| c.default_namespace.clone())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| dry_run_context_namespace(opts))
                     .unwrap_or_else(|| "default".into()),
             )
         })

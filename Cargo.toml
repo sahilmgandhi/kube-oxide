@@ -49,22 +49,26 @@ tokio = { version = "1", features = ["full"] }
 # Sprig certificate generation (genCA/genSignedCert/... in helm.rs).
 # Backend follows the TLS provider features below so a FIPS build
 # never links ring for cert signing either.
-rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-parser"] }
+# Optional so `--no-default-features` (neither provider) fails
+# with lib.rs compile_error! instead of inside rcgen (#112).
+rcgen = { version = "0.14", default-features = false, features = ["pem", "x509-parser"], optional = true }
 time = { version = "0.3", default-features = false, features = ["std"] }
 # Sprig bcrypt/htpasswd password hashing (helm/crypto.rs).
-bcrypt = "0.17"
+# Optional: FIPS builds fail closed via fips_gate and must not
+# compile bcrypt/blowfish at all (#112).
+bcrypt = { version = "0.17", optional = true }
 # Direct aws-lc-rs for FIPS-routed SHA-256/512 (#100); only in
 # fips builds, same crate rustls already pulls in there.
 aws-lc-rs = { version = "1", optional = true, features = ["fips"] }
 
 [features]
 default = ["ring"]
-ring = ["dep:sha2", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:
 #   cargo build --no-default-features --features fips
-fips = ["dep:aws-lc-rs", "kube/aws-lc-rs", "rustls/aws-lc-rs", "rustls/fips", "tokio-rustls/aws_lc_rs", "tokio-rustls/fips", "rcgen/aws_lc_rs", "rcgen/fips"]
+fips = ["dep:aws-lc-rs", "dep:rcgen", "kube/aws-lc-rs", "rustls/aws-lc-rs", "rustls/fips", "tokio-rustls/aws_lc_rs", "tokio-rustls/fips", "rcgen/aws_lc_rs", "rcgen/fips"]
 
 [profile.release]
 lto = true

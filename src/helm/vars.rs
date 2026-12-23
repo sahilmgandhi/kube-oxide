@@ -222,6 +222,17 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static ROOT_OVERRIDE: std::cell::RefCell<Option<Rc<Value>>> =
         const { std::cell::RefCell::new(None) };
+    /// Canonical caller paths that name the current include's
+    /// argument, which is also `$` while ROOT_OVERRIDE is swapped
+    /// to it (#113): dot storage `$.Values.d` / `$__ctx1.inner`
+    /// must read/write the swapped root, not the chart root.
+    pub(crate) static ROOT_ALIAS_STACK: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-file `.Template` for the top-level render: updating it
+    /// in the shared root would deep-clone all values per
+    /// template file via Rc::make_mut (#107 perf).
+    pub(crate) static TEMPLATE_OVERRIDE: std::cell::RefCell<Option<Value>> =
+        const { std::cell::RefCell::new(None) };
     pub(crate) static WRITE_LOG: std::cell::RefCell<Vec<(String, Value)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static DECLARED: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
@@ -543,8 +554,61 @@ pub(crate) fn parse_abs(path: &str) -> Option<(Option<String>, Vec<Seg>)> {
     Some((root, segs))
 }
 
+pub(crate) fn set_template_override(template: Option<Value>) -> Option<Value> {
+    TEMPLATE_OVERRIDE.with(|t| std::mem::replace(&mut *t.borrow_mut(), template))
+}
+
+fn template_override() -> Option<Value> {
+    TEMPLATE_OVERRIDE.with(|t| t.borrow().clone())
+}
+
+/// Traverse the per-file `.Template` override for a root path
+/// whose first segment is `Template`.
+fn traverse_template_override(segs: &[Seg], path: &str) -> Option<Result<Value>> {
+    let template = template_override()?;
+    Some(traverse_segs(&template, &segs[1..], path))
+}
+
+pub(crate) fn push_root_alias(abs: Option<&str>) {
+    if let Some(abs) = abs {
+        ROOT_ALIAS_STACK.with(|stack| stack.borrow_mut().push(abs.to_string()));
+    }
+}
+
+pub(crate) fn pop_root_alias(abs: Option<&str>) {
+    if abs.is_some() {
+        ROOT_ALIAS_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Rewrite a canonical path under the current include argument
+/// to the equivalent `$...` path in the swapped root.
+fn translate_root_alias(path: &str) -> String {
+    ROOT_ALIAS_STACK.with(|stack| {
+        let stack = stack.borrow();
+        if let Some(abs) = stack.last()
+            && abs != "$"
+            && let Some(rest) = path.strip_prefix(abs.as_str())
+            && (rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
+        {
+            return format!("${rest}");
+        }
+        path.to_string()
+    })
+}
+
 pub(crate) fn read_path(path: &str) -> Option<Value> {
+    let translated = translate_root_alias(path);
+    let path = &translated;
     let (root, segs) = parse_abs(path)?;
+    if root.is_none()
+        && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
+        && let Some(value) = traverse_template_override(&segs, path)
+    {
+        return value.ok();
+    }
     match root {
         None => ROOT_OVERRIDE.with(|r| {
             let slot = r.borrow();
@@ -574,6 +638,15 @@ pub(crate) fn read_path(path: &str) -> Option<Value> {
 /// Read `$.a.b.c` (rest = "a.b.c") from the root override without
 /// cloning the whole root (the .Values hot path).
 pub(crate) fn read_root_fields(rest: &str) -> Option<Value> {
+    if let Some(template) = template_override()
+        && (rest == "Template" || rest.starts_with("Template."))
+    {
+        let mut cur = &template;
+        for part in rest.split('.').skip(1).filter(|p| !p.is_empty()) {
+            cur = cur.get(part)?;
+        }
+        return Some(cur.clone());
+    }
     ROOT_OVERRIDE.with(|r| {
         let slot = r.borrow();
         let mut cur: &Value = slot.as_ref()?;
@@ -601,7 +674,15 @@ pub(crate) fn traverse_segs(cur: &Value, segs: &[Seg], path: &str) -> Result<Val
             Seg::Field(field) => match cur {
                 Value::Object(map) => match map.get(field) {
                     Some(value) => cur = value,
-                    None if last => return Ok(Value::Null),
+                    // Method values with no arguments: Files
+                    // AsConfig/AsSecrets and semver Inc*/String
+                    // (#114/#116). A real key always wins above.
+                    None if last => {
+                        if let Some(value) = method_field(cur, field) {
+                            return Ok(value);
+                        }
+                        return Ok(Value::Null);
+                    }
                     None => {
                         let next = match &segs[i + 1] {
                             Seg::Field(next) => next.as_str(),
@@ -659,7 +740,15 @@ pub(crate) fn traverse_fields(cur: &Value, fields: &[&str], path: &str) -> Resul
 /// the authoritative result, including final-missing nil and
 /// deep-missing errors.
 pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
+    let translated = translate_root_alias(path);
+    let path = &translated;
     let (root, segs) = parse_abs(path)?;
+    if root.is_none()
+        && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
+        && let Some(value) = traverse_template_override(&segs, path)
+    {
+        return Some(value);
+    }
     match root {
         None => ROOT_OVERRIDE.with(|r| {
             let slot = r.borrow();
@@ -674,6 +763,13 @@ pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
 
 /// Checked [`read_root_fields`] (see [`read_path_checked`]).
 pub(crate) fn read_root_fields_checked(rest: &str, path: &str) -> Option<Result<Value>> {
+    let fields: Vec<&str> = rest.split('.').filter(|p| !p.is_empty()).collect();
+    if fields.first() == Some(&"Template") {
+        let segs: Vec<Seg> = fields.iter().map(|f| Seg::Field(f.to_string())).collect();
+        if let Some(value) = traverse_template_override(&segs, path) {
+            return Some(value);
+        }
+    }
     ROOT_OVERRIDE.with(|r| {
         let slot = r.borrow();
         slot.as_ref().map(|cur| {
@@ -719,6 +815,8 @@ pub(crate) fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
 }
 
 pub(crate) fn write_path(path: &str, value: Value) {
+    let translated = translate_root_alias(path);
+    let path = &translated;
     let Some((root, segs)) = parse_abs(path) else {
         return;
     };
@@ -969,6 +1067,46 @@ pub(crate) fn lookup_resource(
 ) -> Option<Result<Value>> {
     let lookup = LOOKUP_FN.with(|slot| slot.borrow().clone())?;
     Some(lookup(api_version, kind, namespace, name))
+}
+
+/// No-argument method access on a value: `.Files.AsConfig`,
+/// `(.Files.Glob "x").AsSecrets`, `(semver "1.2.3").IncPatch`.
+pub(crate) fn method_field(cur: &Value, field: &str) -> Option<Value> {
+    match field {
+        "AsConfig" | "AsSecrets" => {
+            let map = cur.as_object()?;
+            if !map.values().all(Value::is_string) {
+                return None;
+            }
+            Some(Value::String(files_as_yaml(map, field == "AsSecrets")))
+        }
+        "IncMajor" | "IncMinor" | "IncPatch" => {
+            let (major, minor, patch, _, _) = semver_parts_of(cur)?;
+            Some(match field {
+                "IncMajor" => semver_value(major + 1, 0, 0, "", ""),
+                "IncMinor" => semver_value(major, minor + 1, 0, "", ""),
+                _ => semver_value(major, minor, patch + 1, "", ""),
+            })
+        }
+        "String" => semver_string(cur).map(Value::String),
+        _ => None,
+    }
+}
+
+/// Helm Files.AsConfig/AsSecrets: YAML map of basename to
+/// contents (base64 for secrets), as a string.
+pub(crate) fn files_as_yaml(files: &serde_json::Map<String, Value>, secrets: bool) -> String {
+    let mut map = serde_json::Map::new();
+    for (path, content) in files {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let value = if secrets {
+            b64_encode(&value_bytes(content))
+        } else {
+            value_to_string(content)
+        };
+        map.insert(name.to_string(), Value::String(value));
+    }
+    to_yaml_helm(&Value::Object(map))
 }
 
 #[cfg(test)]

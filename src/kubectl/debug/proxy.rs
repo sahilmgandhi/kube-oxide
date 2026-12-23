@@ -161,6 +161,7 @@ pub(crate) fn proxy_response(status: u16, payload: &str) -> String {
         200 => "OK",
         400 => "Bad Request",
         403 => "Forbidden",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -210,6 +211,25 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
             crate::ui::clean_text(&address)
         );
     }
+    // Validate --reject-paths regexes / --api-prefix up front.
+    let reject_paths: Vec<String> = args
+        .reject_paths
+        .as_deref()
+        .map(|list| {
+            list.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for pattern in &reject_paths {
+        crate::util::cached_regex(pattern)
+            .map_err(|e| anyhow::anyhow!("error: invalid --reject-paths regex: {e}"))?;
+    }
+    let api_prefix = args.api_prefix.clone().unwrap_or_else(|| "/".into());
+    if !api_prefix.starts_with('/') {
+        bail!("error: --api-prefix must start with /");
+    }
     let listener = tokio::net::TcpListener::bind((address.as_str(), port)).await?;
     println!(
         "Starting to serve on {}:{port}",
@@ -218,16 +238,25 @@ pub(crate) async fn cmd_proxy(opts: &GlobalOpts) -> Result<()> {
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
     let mut accept_failures = 0u32;
     loop {
-        proxy_accept(opts, &client, &listener, &connections, &mut accept_failures).await?;
+        proxy_accept(
+            &client,
+            &listener,
+            &connections,
+            &mut accept_failures,
+            &api_prefix,
+            &reject_paths,
+        )
+        .await?;
     }
 }
 
 async fn proxy_accept(
-    _opts: &GlobalOpts,
     client: &KubeClient,
     listener: &tokio::net::TcpListener,
     connections: &std::sync::Arc<tokio::sync::Semaphore>,
     accept_failures: &mut u32,
+    api_prefix: &str,
+    reject_paths: &[String],
 ) -> Result<()> {
     // Transient accept errors (aborted connection, EMFILE
     // while connections drain) back off and keep serving;
@@ -261,14 +290,61 @@ async fn proxy_accept(
         });
         return Ok(());
     };
-    proxy_spawn(client, socket, permit);
+    proxy_spawn(
+        client,
+        socket,
+        permit,
+        api_prefix.to_string(),
+        reject_paths.to_vec(),
+    );
     Ok(())
+}
+
+/// Apply --api-prefix (strip it; paths outside it 404) and
+/// --reject-paths (regexes -> 403) to a proxy path (#122).
+pub(crate) fn proxy_map_path(
+    path: &str,
+    api_prefix: &str,
+    reject_paths: &[String],
+) -> std::result::Result<String, (u16, &'static str)> {
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let prefix = api_prefix.trim_end_matches('/');
+    let mapped = if prefix.is_empty() {
+        path_only.to_string()
+    } else if let Some(rest) = path_only.strip_prefix(prefix) {
+        if rest.is_empty() {
+            "/".to_string()
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            return Err((404, "not found"));
+        }
+    } else {
+        return Err((404, "not found"));
+    };
+    for pattern in reject_paths {
+        if crate::util::cached_regex(pattern)
+            .map(|re| re.is_match(&mapped))
+            .unwrap_or(false)
+        {
+            return Err((403, "forbidden path"));
+        }
+    }
+    Ok(match query {
+        Some(q) => format!("{mapped}?{q}"),
+        None => mapped,
+    })
 }
 
 fn proxy_spawn(
     client: &KubeClient,
     socket: tokio::net::TcpStream,
     permit: tokio::sync::OwnedSemaphorePermit,
+    api_prefix: String,
+    reject_paths: Vec<String>,
 ) {
     let client = client.clone();
     let mut socket = socket;
@@ -322,6 +398,14 @@ fn proxy_spawn(
         let request = String::from_utf8_lossy(&raw).to_string();
         let (method, path, body_json) = match parse_proxy_request(&request) {
             Ok(parsed) => parsed,
+            Err((status, error)) => {
+                let payload = serde_json::json!({"error": error}).to_string();
+                write_proxy_response(&mut socket, status, &payload).await;
+                return;
+            }
+        };
+        let path = match proxy_map_path(&path, &api_prefix, &reject_paths) {
+            Ok(mapped) => mapped,
             Err((status, error)) => {
                 let payload = serde_json::json!({"error": error}).to_string();
                 write_proxy_response(&mut socket, status, &payload).await;

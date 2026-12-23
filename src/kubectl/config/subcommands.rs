@@ -100,7 +100,7 @@ pub(crate) fn config_cmd_view(
         }
         Some(o) if o.starts_with("jsonpath-as-json=") => {
             let expr = o.trim_start_matches("jsonpath-as-json=");
-            println!("{}", json!(jsonpath(expr, &view)));
+            println!("{}", json!(jsonpath_values(expr, &view)));
         }
         Some(o) if o.starts_with("go-template=") => {
             let template = o.trim_start_matches("go-template=");

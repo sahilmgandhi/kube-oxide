@@ -34,7 +34,7 @@ pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     if opts.kubeconfig.is_some()
         && !matches!(
             sub.as_str(),
-            "set-context" | "set-cluster" | "set-credentials"
+            "set-context" | "set-cluster" | "set-credentials" | "set"
         )
     {
         for file_path in &paths {
@@ -110,6 +110,9 @@ fn config_load(
             | "set-cluster"
             | "set-credentials"
             | "unset"
+            | "set"
+            | "delete-cluster"
+            | "delete-user"
     );
     // Merged view for existence validation; `config` below may be
     // reloaded from a single file for the actual mutation.
@@ -124,7 +127,9 @@ fn config_load(
             "set-cluster" => Some("clusters"),
             "set-credentials" => Some("users"),
             "set-context" | "delete-context" | "rename-context" => Some("contexts"),
-            "unset" => match pos
+            "delete-cluster" => Some("clusters"),
+            "delete-user" => Some("users"),
+            "unset" | "set" => match pos
                 .get(1)
                 .and_then(|k| k.split_once('.'))
                 .map(|(section, _)| section)
@@ -134,10 +139,31 @@ fn config_load(
             },
             _ => None,
         };
-        let entry_name = if sub == "unset" {
+        let entry_name = if sub == "unset" || sub == "set" {
+            // contexts.NAME[.property]: NAME may contain dots;
+            // strip a trailing known property segment.
             pos.get(1)
                 .and_then(|k| k.split_once('.'))
-                .map(|(_, name)| name.to_string())
+                .map(|(_, rest)| {
+                    let known = [
+                        "namespace",
+                        "cluster",
+                        "user",
+                        "server",
+                        "certificate-authority",
+                        "insecure-skip-tls-verify",
+                        "token",
+                        "username",
+                        "client-certificate",
+                        "client-key",
+                        "proxy-url",
+                        "tls-server-name",
+                    ];
+                    match rest.rsplit_once('.') {
+                        Some((name, prop)) if known.contains(&prop) => name.to_string(),
+                        _ => rest.to_string(),
+                    }
+                })
                 .unwrap_or_default()
         } else if sub == "set-context" && opts.has("--current") {
             crate::types::Kubeconfig::parse(&config)
@@ -328,20 +354,174 @@ fn cmd_config_c(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
                     }
                     save_config(config)?;
                 }
-            } else if let Some((section, name)) = key.split_once('.')
+            } else if let Some((section, rest)) = key.split_once('.')
                 && ["contexts", "clusters", "users"].contains(&section)
             {
-                if !config_entry_exists(merged, section, name) {
+                // contexts.NAME[.property]: entry names may
+                // contain dots; a trailing known property means
+                // unset just that field (#122).
+                let singular = section.trim_end_matches('s');
+                let known: &[&str] = match section {
+                    "contexts" => &["namespace", "cluster", "user"],
+                    "clusters" => &[
+                        "server",
+                        "certificate-authority",
+                        "certificate-authority-data",
+                        "insecure-skip-tls-verify",
+                        "proxy-url",
+                        "tls-server-name",
+                    ],
+                    _ => &[
+                        "token",
+                        "username",
+                        "client-certificate",
+                        "client-certificate-data",
+                        "client-key",
+                        "client-key-data",
+                    ],
+                };
+                let (name, property) = match rest.rsplit_once('.') {
+                    Some((name, prop))
+                        if known.contains(&prop) && config_entry_exists(merged, section, name) =>
+                    {
+                        (name.to_string(), Some(prop.to_string()))
+                    }
+                    _ => (rest.to_string(), None),
+                };
+                if !config_entry_exists(merged, section, &name) {
                     bail!("error: no {section} entry exists with the name \"{name}\"");
                 }
                 if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                    arr.retain(|c| config_entry_name(c).as_deref() != Some(name));
+                    if let Some(property) = property {
+                        for entry in arr.iter_mut() {
+                            if config_entry_name(entry).as_deref() == Some(name.as_str())
+                                && let Some(inner) =
+                                    entry.get_mut(singular).and_then(|v| v.as_object_mut())
+                            {
+                                inner.remove(&property);
+                            }
+                        }
+                    } else {
+                        arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
+                    }
                 }
                 save_config(config)?;
             } else {
                 bail!("error: unknown property \"{key}\"");
             }
             println!("Property \"{}\" unset.", crate::ui::clean_text(&key));
+        }
+        "get-clusters" => {
+            println!("NAME");
+            if let Some(arr) = config.get("clusters").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(name) = config_entry_name(entry) {
+                        println!("{}", crate::ui::clean_text(&name));
+                    }
+                }
+            }
+        }
+        "get-users" => {
+            println!("NAME");
+            if let Some(arr) = config.get("users").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(name) = config_entry_name(entry) {
+                        println!("{}", crate::ui::clean_text(&name));
+                    }
+                }
+            }
+        }
+        "delete-cluster" | "delete-user" => {
+            let section = if sub == "delete-cluster" {
+                "clusters"
+            } else {
+                "users"
+            };
+            let name = pos.get(1).cloned().unwrap_or_default();
+            if name.is_empty() || pos.len() > 2 {
+                bail!("error: you must specify a name");
+            }
+            if !config_entry_exists(merged, section, &name) {
+                bail!("error: no {section} entry exists with the name \"{name}\"");
+            }
+            if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
+            }
+            save_config(config)?;
+            println!(
+                "Deleted {} {} from {}",
+                section.trim_end_matches('s'),
+                crate::ui::clean_text(&name),
+                crate::ui::clean_text(save_path)
+            );
+        }
+        "set" => {
+            // config set PROPERTY VALUE, e.g.
+            // contexts.NAME.namespace VALUE / current-context VALUE
+            let property = pos.get(1).cloned().unwrap_or_default();
+            let value = pos.get(2).cloned().unwrap_or_default();
+            if property.is_empty() || pos.len() > 3 {
+                bail!("error: usage: config set PROPERTY VALUE");
+            }
+            if property == "current-context" {
+                config["current-context"] = Value::String(value);
+            } else if let Some((section, rest)) = property.split_once('.')
+                && ["contexts", "clusters", "users"].contains(&section)
+            {
+                let singular = section.trim_end_matches('s');
+                let (name, field) = rest
+                    .rsplit_once('.')
+                    .ok_or_else(|| anyhow::anyhow!("error: unknown property \"{property}\""))?;
+                if !config_entry_exists(merged, section, name) {
+                    bail!("error: no {section} entry exists with the name \"{name}\"");
+                }
+                // Create the entry in the save file if it was
+                // merged from another file.
+                if config
+                    .get(section)
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|arr| {
+                        !arr.iter()
+                            .any(|c| config_entry_name(c).as_deref() == Some(name))
+                    })
+                {
+                    let merged_entry = merged
+                        .get(section)
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|c| config_entry_name(c).as_deref() == Some(name))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| json!({"name": name, singular: {}}));
+                    if config.get(section).and_then(|v| v.as_array()).is_none() {
+                        config[section] = json!([]);
+                    }
+                    if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                        arr.push(merged_entry);
+                    }
+                }
+                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                    for entry in arr.iter_mut() {
+                        if config_entry_name(entry).as_deref() == Some(name) {
+                            if entry.get(singular).is_none() {
+                                entry[singular] = json!({});
+                            }
+                            entry[singular][field] = if value == "true" {
+                                json!(true)
+                            } else if value == "false" {
+                                json!(false)
+                            } else {
+                                Value::String(value.clone())
+                            };
+                        }
+                    }
+                }
+            } else {
+                bail!("error: unknown property \"{property}\"");
+            }
+            save_config(config)?;
+            println!("Property \"{}\" set.", crate::ui::clean_text(&property));
         }
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
@@ -381,6 +561,10 @@ pub(crate) const KUBECTL_COMMANDS: &[&str] = &[
     "conform",
     "kubecm",
     "alpha",
+    "helm",
+    "krew",
+    "plugin",
+    "validate",
     "debug",
     "proxy",
     "top",
@@ -417,7 +601,17 @@ pub(crate) fn cmd_completion(opts: &GlobalOpts) -> Result<()> {
                 println!("complete -c kubectl-oxide -c ko-ctl -n '__fish_use_subcommand' -a {cmd}");
             }
         }
-        other => bail!("error: unknown shell \"{other}\" (bash|zsh|fish)"),
+        "powershell" => {
+            println!(
+                "Register-ArgumentCompleter -CommandName 'kubectl-oxide','ko-ctl' -ScriptBlock {{ param($wordToComplete, $commandAst, $cursorPosition) @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }} }}",
+                KUBECTL_COMMANDS
+                    .iter()
+                    .map(|c| format!("'{c}'"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        other => bail!("error: unknown shell \"{other}\" (bash|zsh|fish|powershell)"),
     }
     Ok(())
 }
@@ -481,13 +675,29 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
     };
     if let Some(parent) = std::path::Path::new(path).parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        // Race-safe: another process may create it first.
+        match std::fs::create_dir_all(parent) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Only tighten a directory we may have just
+                    // created empty; create_dir_all on an existing
+                    // dir is Ok too, so check emptiness first.
+                    let empty = std::fs::read_dir(parent)
+                        .map(|mut entries| entries.next().is_none())
+                        .unwrap_or(false);
+                    if empty {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
     }
     // Serialize first so a failure never leaves a credential
@@ -520,6 +730,27 @@ pub(crate) fn save_kubeconfig(path: &str, config: &Value) -> Result<()> {
     }
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
     if let Err(e) = std::fs::rename(&tmp, &target) {
+        // Symlinked kubeconfig on another filesystem: rename
+        // gives EXDEV; copy through instead (#121).
+        let cross_device = e.raw_os_error() == Some(18);
+        if cross_device {
+            let result = (|| -> Result<()> {
+                use std::io::Write;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&target)?;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(&tmp);
+            return result;
+        }
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -760,6 +991,66 @@ mod tests {
         assert!(missing.exists());
         run(&["view"], &missing).await.unwrap();
         run(&["get-contexts"], &missing).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn config_unset_property_set_and_delete_cluster_user() {
+        let dir = std::env::temp_dir().join(format!(
+            "kube-oxide-config-test2-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(
+            &file,
+            "apiVersion: v1\nkind: Config\ncurrent-context: alpha\n\
+             contexts:\n- name: alpha\n  context: {cluster: c1, user: u1, namespace: prod}\n\
+             clusters:\n- name: c1\n  cluster: {server: https://x}\n\
+             users:\n- name: u1\n  user: {token: abc}\n",
+        )
+        .unwrap();
+        let kubeconfig = file.to_string_lossy().to_string();
+        let run = |args: &[&str]| {
+            let mut opts = parse_args_for(
+                "config",
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            opts.kubeconfig = Some(kubeconfig.clone());
+            async move { cmd_config(&opts).await }
+        };
+        // 3-segment unset removes only the property (#122).
+        run(&["unset", "contexts.alpha.namespace"]).await.unwrap();
+        let cfg = load_kubeconfig(&kubeconfig).unwrap();
+        assert!(config_entry_exists(&cfg, "contexts", "alpha"));
+        assert_eq!(cfg.pointer("/contexts/0/context/namespace"), None);
+        // config set writes it back.
+        run(&["set", "contexts.alpha.namespace", "staging"])
+            .await
+            .unwrap();
+        let cfg = load_kubeconfig(&kubeconfig).unwrap();
+        assert_eq!(
+            cfg.pointer("/contexts/0/context/namespace"),
+            Some(&json!("staging"))
+        );
+        run(&["get-clusters"]).await.unwrap();
+        run(&["get-users"]).await.unwrap();
+        run(&["delete-cluster", "c1"]).await.unwrap();
+        run(&["delete-user", "u1"]).await.unwrap();
+        let cfg = load_kubeconfig(&kubeconfig).unwrap();
+        assert!(!config_entry_exists(&cfg, "clusters", "c1"));
+        assert!(!config_entry_exists(&cfg, "users", "u1"));
+        assert!(run(&["delete-cluster", "c1"]).await.is_err());
+        // Completion: powershell accepted, commands current.
+        assert!(KUBECTL_COMMANDS.contains(&"helm"));
+        assert!(KUBECTL_COMMANDS.contains(&"validate"));
+        let opts = GlobalOpts {
+            rest: vec!["powershell".into()],
+            ..Default::default()
+        };
+        cmd_completion(&opts).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

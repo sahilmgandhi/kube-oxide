@@ -138,18 +138,29 @@ pub(crate) fn random_salt_chars(n: usize) -> Result<String> {
 /// template error, matching upstream.
 pub(crate) fn bcrypt_hash(password: &str) -> Result<String> {
     crate::util::fips_gate("bcrypt")?;
+    // bcrypt is not compiled into FIPS builds at all (#112);
+    // fips_gate above already returned the error there.
+    #[cfg(not(feature = "ring"))]
+    {
+        let _ = password;
+        bail!("error: bcrypt is not available in this build");
+    }
+    #[cfg(feature = "ring")]
     if password.len() > 72 {
         return Ok(
             "failed to encrypt string with bcrypt: crypto/bcrypt: password length exceeds 72 bytes"
                 .into(),
         );
     }
-    let salt: [u8; 16] = random_bytes(16)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
-    let parts = bcrypt::hash_with_salt(password, 10, salt)
-        .map_err(|e| anyhow::anyhow!("error: bcrypt: {e}"))?;
-    Ok(parts.format_for_version(bcrypt::Version::TwoA))
+    #[cfg(feature = "ring")]
+    {
+        let salt: [u8; 16] = random_bytes(16)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+        let parts = bcrypt::hash_with_salt(password, 10, salt)
+            .map_err(|e| anyhow::anyhow!("error: bcrypt: {e}"))?;
+        Ok(parts.format_for_version(bcrypt::Version::TwoA))
+    }
 }
 
 /// HMAC-SHA256 (RFC 2104) over the in-tree SHA-256. In a FIPS
@@ -380,6 +391,7 @@ pub(crate) fn render_master_password(seed: &[u8; 32], templates: &[&str]) -> Str
 
 /// Template set for a password type (test helper surface).
 #[cfg(test)]
+#[allow(dead_code)] // exercised by the non-FIPS scrypt test
 pub(crate) fn master_password_templates(password_type: &str) -> &'static [&'static str] {
     match password_type {
         "maximum" => &["anoxxxxxxxxxxxxxxxxx", "axxxxxxxxxxxxxxxxxno"],

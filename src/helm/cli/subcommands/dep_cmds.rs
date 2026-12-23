@@ -108,6 +108,36 @@ pub(crate) async fn helm_cmd_test(
             manifest.to_string(),
         )]));
     }
+    // --filter name=<test> (or label/annotation key=value):
+    // only matching test objects run (#117).
+    let filters: Vec<String> = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Test(a) => a.filter.clone(),
+        _ => Vec::new(),
+    };
+    if !filters.is_empty() {
+        objects.retain(|object| {
+            filters.iter().any(|filter| {
+                let Some((key, value)) = filter.split_once('=') else {
+                    return obj_name(object) == filter;
+                };
+                if key == "name" {
+                    obj_name(object) == value
+                } else {
+                    object
+                        .pointer(&format!("/metadata/labels/{key}"))
+                        .and_then(|v| v.as_str())
+                        == Some(value)
+                        || object
+                            .pointer(&format!("/metadata/annotations/{key}"))
+                            .and_then(|v| v.as_str())
+                            == Some(value)
+                }
+            })
+        });
+        if objects.is_empty() {
+            bail!("Error: no tests matched --filter");
+        }
+    }
     sort_apply_objects(&mut objects);
     let mut failures: Vec<String> = Vec::new();
     for mut object in objects {

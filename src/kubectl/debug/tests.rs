@@ -143,7 +143,7 @@ fn cp_upload_script_option_guards() {
     let script = cp_upload_script("-weird", "base", "-dest");
     assert!(script.contains("mkdir -p -- '-weird'"), "{script}");
     assert!(
-        script.contains("mktemp -d '-weird'/.kube-oxide-cp.")
+        script.contains("mktemp -d -- '-weird'/.kube-oxide-cp.")
             && script.contains("mv -- \"$tmp\"/'base' '-weird'/'-dest'"),
         "{script}"
     );
@@ -467,4 +467,83 @@ fn container_names() {
     let pod = serde_json::json!({"spec":{"containers":[{"name":"a"},{"name":"b"},{}]}});
     assert_eq!(pod_container_names(&pod), ["a", "b"]);
     assert!(pod_container_names(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn logs_all_containers_includes_init_and_ephemeral() {
+    let pod = serde_json::json!({"spec": {
+        "initContainers": [{"name": "init1"}],
+        "containers": [{"name": "main"}, {"name": "sidecar"}],
+        "ephemeralContainers": [{"name": "debugger-1"}],
+    }});
+    assert_eq!(
+        pod_container_names(&pod),
+        ["init1", "main", "sidecar", "debugger-1"]
+    );
+    assert_eq!(pod_main_container_names(&pod), ["main", "sidecar"]);
+    assert_eq!(parse_logs_limit_bytes(Some("1024")).unwrap(), Some(1024));
+    assert!(parse_logs_limit_bytes(Some("0")).is_err());
+    assert!(parse_logs_limit_bytes(Some("x")).is_err());
+    assert!(validate_since_time(Some("2026-01-01T00:00:00Z")).is_ok());
+    assert!(validate_since_time(Some("yesterday")).is_err());
+}
+
+#[test]
+fn port_forward_address_parsing() {
+    assert_eq!(parse_forward_addresses(None).unwrap(), ["127.0.0.1"]);
+    assert_eq!(
+        parse_forward_addresses(Some("0.0.0.0,::1")).unwrap(),
+        ["0.0.0.0", "::1"]
+    );
+    assert!(parse_forward_addresses(Some("evil.example")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn cp_nested_symlink_skipped_not_aborted() {
+    let dir = std::env::temp_dir().join(format!(
+        "kube-oxide-cp-symlink-{}-{}",
+        std::process::id(),
+        crate::resource::now_unix()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(2);
+    header.set_mode(0o644);
+    builder
+        .append_data(&mut header, "etc/hosts", &b"hi"[..])
+        .unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    header.set_link_name("/etc/passwd").unwrap();
+    builder
+        .append_data(&mut header, "etc/link", &b""[..])
+        .unwrap();
+    let tar = builder.into_inner().unwrap();
+    extract_cp_tar(tar.as_slice(), &dir, "etc").unwrap();
+    assert_eq!(std::fs::read(dir.join("etc/hosts")).unwrap(), b"hi");
+    assert!(!dir.join("etc/link").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_prefix_and_reject_paths() {
+    assert_eq!(
+        proxy_map_path("/api/v1/pods?limit=1", "/", &[]).unwrap(),
+        "/api/v1/pods?limit=1"
+    );
+    assert_eq!(
+        proxy_map_path("/k8s/api/v1/pods", "/k8s", &[]).unwrap(),
+        "/api/v1/pods"
+    );
+    assert_eq!(proxy_map_path("/other", "/k8s", &[]).unwrap_err().0, 404);
+    assert_eq!(
+        proxy_map_path("/api/v1/secrets", "/", &["secrets".into()])
+            .unwrap_err()
+            .0,
+        403
+    );
 }

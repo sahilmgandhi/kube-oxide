@@ -35,6 +35,8 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "--port",
         "--target-port",
         "--name",
+        "--manifest",
+        "--archive",
         "--image",
         "--restart",
         "--min",
@@ -94,6 +96,38 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
         "--node-port",
         "--from",
         "-d",
+        "--patch-file",
+        "--subresource",
+        "--current-replicas",
+        "--protocol",
+        "--env",
+        "--overrides",
+        "--labels",
+        "--group",
+        "--serviceaccount",
+        "--revision",
+        "--since-time",
+        "--limit-bytes",
+        "--chunk-size",
+        "--raw",
+        "--audience",
+        "--rule",
+        "--class",
+        "--annotation",
+        "--verb",
+        "--resource",
+        "--resource-name",
+        "--role",
+        "--clusterrole",
+        "--hard",
+        "--value",
+        "--preemption-policy",
+        "--min-available",
+        "--max-unavailable",
+        "--copy-to",
+        "--target",
+        "--reject-paths",
+        "--api-prefix",
     ];
     let mut out = Vec::new();
     let mut i = 0;
@@ -120,7 +154,7 @@ pub fn positionals(rest: &[String]) -> Vec<String> {
 pub fn flag_value(rest: &[String], flag: &str) -> Option<String> {
     // pflag semantics: last occurrence wins.
     let mut result = None;
-    let mut iter = rest.iter();
+    let mut iter = rest.iter().take_while(|a| a.as_str() != "--");
     while let Some(arg) = iter.next() {
         if arg == flag {
             if let Some(value) = iter.next() {
@@ -141,10 +175,17 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let patch_text = args
-        .patch
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("error: must specify --patch"))?;
+    let patch_text = match (&args.patch, &args.patch_file) {
+        (Some(p), None) => p.clone(),
+        (None, Some(path)) => {
+            crate::fsutil::read_text_capped(std::path::Path::new(path), 16 * 1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("error: cannot read --patch-file {path}"))?
+        }
+        (Some(_), Some(_)) => {
+            bail!("error: --patch and --patch-file cannot be specified together")
+        }
+        (None, None) => bail!("error: must specify --patch or --patch-file"),
+    };
     let patch_type = args
         .patch_type
         .clone()
@@ -178,10 +219,17 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
         }
         // Server dry-run must reach the apiserver so invalid patches
         // (e.g. JSON Patch removing a missing path) fail validation.
+        let mut path = def.gvr.object_path(ns.as_deref(), &name);
+        if let Some(sub) = &args.subresource {
+            if sub.is_empty() || !sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                bail!("error: invalid --subresource \"{sub}\"");
+            }
+            path = format!("{path}/{sub}");
+        }
         let path = if is_server_dry(opts) {
-            format!("{}?dryRun=All", def.gvr.object_path(ns.as_deref(), &name))
+            format!("{path}?dryRun=All")
         } else {
-            def.gvr.object_path(ns.as_deref(), &name)
+            path
         };
         let patched = client
             .patch_typed(&path, content_type, patch_text.clone().into_bytes())
@@ -211,10 +259,38 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
         }
         None => bail!("error: --replicas is required"),
     };
+    let mut names = names;
+    if names.is_empty() && opts.selector.is_some() {
+        let objects = client.list(&def.gvr, ns.as_deref()).await?;
+        names = filter_objects(opts, objects)
+            .iter()
+            .map(|o| obj_name(o).to_string())
+            .collect();
+    }
     if names.is_empty() || names.iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a resource name to scale.");
     }
+    let current_replicas: Option<i64> = match &args.current_replicas {
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| anyhow::anyhow!("error: invalid --current-replicas value \"{v}\""))?,
+        ),
+        None => None,
+    };
     for name in names {
+        if let Some(want_current) = current_replicas {
+            let current = client.get(&def.gvr, ns.as_deref(), &name).await?;
+            let actual = current
+                .pointer("/spec/replicas")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
+            if actual != want_current {
+                bail!(
+                    "error: {}/{name} current replicas {actual} != --current-replicas {want_current}",
+                    def.kind.to_lowercase()
+                );
+            }
+        }
         let patched = merge_patch_maybe_dry(
             opts,
             &client,
@@ -231,18 +307,21 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Result<()> {
-    let (positional, overwrite) = match &opts.typed {
-        super::typed::TypedCommand::Label(a) => (&a.args, a.overwrite),
-        super::typed::TypedCommand::Annotate(a) => (&a.args, a.overwrite),
+    let (positional, overwrite, all) = match &opts.typed {
+        super::typed::TypedCommand::Label(a) => (&a.args, a.overwrite, a.all),
+        super::typed::TypedCommand::Annotate(a) => (&a.args, a.overwrite, a.all),
         _ => unreachable!("dispatch"),
     };
     let client = connect(opts).await?;
     let (ty, rest) = parse_type_names(positional);
     // rest = names..., then k=v / k- pairs (contain = or end with -)
-    let (names, pairs): (Vec<String>, Vec<String>) = rest
+    let (mut names, pairs): (Vec<String>, Vec<String>) = rest
         .into_iter()
         .partition(|a| !a.contains('=') && !a.ends_with('-'));
-    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+    // -l/--all selects by label instead of naming (#122); the
+    // names are resolved after def/ns below.
+    let select_by_label = all || opts.selector.is_some();
+    if names.is_empty() && !select_by_label {
         bail!("error: You must specify a resource name.");
     }
     if pairs.is_empty() {
@@ -253,6 +332,19 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     }
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+    if names.is_empty() && select_by_label {
+        let objects = client.list(&def.gvr, ns.as_deref()).await?;
+        names = filter_objects(opts, objects)
+            .iter()
+            .map(|o| obj_name(o).to_string())
+            .collect();
+        if names.is_empty() {
+            bail!("error: no resources found");
+        }
+    }
+    if names.iter().any(|n| n.is_empty()) {
+        bail!("error: You must specify a resource name.");
+    }
     let field = if annotate { "annotations" } else { "labels" };
     let mut patch_map = serde_json::Map::new();
     for pair in &pairs {
@@ -517,7 +609,7 @@ async fn cmd_rollout_a(ctx: &RolloutCtx<'_>) -> Result<bool> {
 }
 
 async fn cmd_rollout_b(ctx: &RolloutCtx<'_>) -> Result<bool> {
-    let (opts, client, def, ns) = (ctx.opts, ctx.client, ctx.def, ctx.ns);
+    let (opts, args, client, def, ns) = (ctx.opts, ctx.args, ctx.client, ctx.def, ctx.ns);
     let (sub, name) = (ctx.sub, ctx.name);
     match sub {
         "history" => {
@@ -526,7 +618,9 @@ async fn cmd_rollout_b(ctx: &RolloutCtx<'_>) -> Result<bool> {
                 .list(&rs_gvr, ns.as_deref())
                 .await
                 .unwrap_or_default();
-            println!("REVISION  CHANGE-CAUSE");
+            if args.revision().is_none() {
+                println!("REVISION  CHANGE-CAUSE");
+            }
             let owned_by = |rs: &Value| {
                 crate::types::KubeObject::parse(rs)
                     .metadata
@@ -556,8 +650,32 @@ async fn cmd_rollout_b(ctx: &RolloutCtx<'_>) -> Result<bool> {
                 })
                 .collect();
             revisions.sort();
-            for (rev, cause) in revisions {
-                println!("{rev}         {}", crate::ui::clean_text(&cause));
+            if let Some(want) = args.revision() {
+                // --revision N: show that revision's pod template.
+                let want: i64 = want
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("error: invalid --revision value \"{want}\""))?;
+                let target = sets
+                    .iter()
+                    .find(|rs| owned_by(rs) && revision_of(rs) == Some(want))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("error: unable to find specified revision {want}")
+                    })?;
+                println!(
+                    "{}/{} with revision #{want}",
+                    def.kind.to_lowercase(),
+                    crate::ui::clean_text(name)
+                );
+                println!("Pod Template:");
+                let template = target
+                    .pointer("/spec/template")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                print!("{}", crate::yaml::to_string(&template)?);
+            } else {
+                for (rev, cause) in revisions {
+                    println!("{rev}         {}", crate::ui::clean_text(&cause));
+                }
             }
         }
         "restart" => {
@@ -655,6 +773,17 @@ async fn cmd_rollout_c(ctx: &RolloutCtx<'_>) -> Result<bool> {
     Ok(true)
 }
 
+/// `-c/--containers` selection for `set env|resources`:
+/// unset or `*` selects every container.
+pub(crate) fn container_selected(spec: Option<&str>, name: Option<&str>) -> bool {
+    match spec {
+        None => true,
+        Some(spec) => spec
+            .split(',')
+            .any(|want| want == "*" || Some(want) == name),
+    }
+}
+
 pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Set(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -666,9 +795,20 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         bail!("error: You must specify the type of resource to set.");
     }
     let (ty, rest) = parse_type_names(positional);
-    let (names, pairs): (Vec<String>, Vec<String>) = rest
+    let (mut names, pairs): (Vec<String>, Vec<String>) = rest
         .into_iter()
         .partition(|a| !a.contains('=') && !a.ends_with('-'));
+    // set serviceaccount TYPE NAME SA: SA is the last positional.
+    let mut service_account: Option<String> = None;
+    if sub == "serviceaccount" {
+        if names.len() != 2 {
+            bail!("error: usage: set serviceaccount TYPE NAME SERVICEACCOUNT");
+        }
+        service_account = names.pop();
+    }
+    if names.is_empty() {
+        bail!("error: You must specify a resource name.");
+    }
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
@@ -679,7 +819,96 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         } else {
             "/spec/template/spec"
         };
+        if let Some(spec) = args.containers() {
+            if spec.is_empty() || spec.split(',').any(|c| c.is_empty()) {
+                bail!("error: flag -c/--containers needs a value");
+            }
+            let existing: Vec<&str> = obj
+                .pointer(&format!("{pod_spec_ptr}/containers"))
+                .and_then(|v| v.as_array())
+                .map(|cs| {
+                    cs.iter()
+                        .filter_map(|c| crate::types::Container::parse(c).name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for want in spec.split(',') {
+                if want != "*" && !existing.contains(&want) {
+                    bail!("error: container {want} not found in {name}");
+                }
+            }
+        }
+        let mut custom_patch: Option<Value> = None;
         match sub {
+            "selector" => {
+                // set selector TYPE NAME 'app=web,tier=fe'
+                let mut match_labels = serde_json::Map::new();
+                for pair in &pairs {
+                    for term in pair.split(',') {
+                        if let Some((k, v)) = term.trim().split_once('=') {
+                            match_labels.insert(k.trim().to_string(), json!(v.trim()));
+                        }
+                    }
+                }
+                if match_labels.is_empty() {
+                    bail!("error: set selector requires a label selector");
+                }
+                let mut template_labels = obj
+                    .pointer("/spec/template/metadata/labels")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (k, v) in &match_labels {
+                    template_labels.insert(k.clone(), v.clone());
+                }
+                custom_patch = Some(json!({"spec": {
+                    "selector": {"matchLabels": match_labels},
+                    "template": {"metadata": {"labels": template_labels}}
+                }}));
+            }
+            "subject" => {
+                // set subject rolebinding NAME --user/--group/--serviceaccount
+                let mut subjects = Vec::new();
+                if let Some(user) = &opts.user {
+                    for u in user.split(',').filter(|s| !s.is_empty()) {
+                        subjects.push(json!({"kind": "User", "name": u,
+                            "apiGroup": "rbac.authorization.k8s.io"}));
+                    }
+                }
+                for group in args.groups() {
+                    for g in group.split(',').filter(|s| !s.is_empty()) {
+                        subjects.push(json!({"kind": "Group", "name": g,
+                            "apiGroup": "rbac.authorization.k8s.io"}));
+                    }
+                }
+                for sa in args.serviceaccounts() {
+                    for entry in sa.split(',').filter(|s| !s.is_empty()) {
+                        let (sa_ns, sa_name) = match entry.split_once(':') {
+                            Some((ns, n)) => (Some(ns.to_string()), n.to_string()),
+                            None => (ns.clone(), entry.to_string()),
+                        };
+                        let mut subject = json!({"kind": "ServiceAccount", "name": sa_name});
+                        if let Some(sa_ns) = sa_ns {
+                            subject["namespace"] = json!(sa_ns);
+                        }
+                        subjects.push(subject);
+                    }
+                }
+                if subjects.is_empty() {
+                    bail!("error: set subject requires --user/--group/--serviceaccount");
+                }
+                custom_patch = Some(json!({"subjects": subjects}));
+            }
+            "serviceaccount" => {
+                let sa = service_account.clone().unwrap_or_default();
+                if def.gvr.resource == "pods" {
+                    custom_patch = Some(json!({"spec": {"serviceAccountName": sa}}));
+                } else {
+                    custom_patch = Some(json!({"spec": {"template": {"spec": {
+                        "serviceAccountName": sa
+                    }}}}));
+                }
+            }
             "image" => {
                 for pair in &pairs {
                     let Some((container, image)) = pair.split_once('=') else {
@@ -701,6 +930,41 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                 }
             }
             "env" => {
+                if let Some(from) = args.from() {
+                    // --from=configmap/NAME | secret/NAME -> envFrom
+                    let (kind, source_name) = from.split_once('/').ok_or_else(|| {
+                        anyhow::anyhow!("error: --from must be configmap/NAME or secret/NAME")
+                    })?;
+                    let env_from = match kind {
+                        "configmap" | "cm" => {
+                            json!({"configMapRef": {"name": source_name}})
+                        }
+                        "secret" => json!({"secretRef": {"name": source_name}}),
+                        other => bail!("error: unsupported --from kind \"{other}\""),
+                    };
+                    if let Some(containers) = obj
+                        .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        for c in containers.iter_mut() {
+                            if !container_selected(
+                                args.containers(),
+                                crate::types::Container::parse(c).name,
+                            ) {
+                                continue;
+                            }
+                            if let Some(container_obj) = c.as_object_mut() {
+                                let env_from_arr =
+                                    container_obj.entry("envFrom").or_insert_with(|| json!([]));
+                                if let Some(arr) = env_from_arr.as_array_mut()
+                                    && !arr.contains(&env_from)
+                                {
+                                    arr.push(env_from.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 for pair in &pairs {
                     // KEY- removes the env var (kubectl set env).
                     let (key, value) = match pair.split_once('=') {
@@ -712,6 +976,12 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                         .and_then(|v| v.as_array_mut())
                     {
                         for c in containers.iter_mut() {
+                            if !container_selected(
+                                args.containers(),
+                                crate::types::Container::parse(c).name,
+                            ) {
+                                continue;
+                            }
                             // Non-object container entry: skip, don't
                             // panic on malformed cluster data (#66).
                             let Some(container_obj) = c.as_object_mut() else {
@@ -737,7 +1007,12 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                             .and_then(|v| v.as_array_mut())
                     {
                         for c in containers.iter_mut() {
-                            if !c.is_object() {
+                            if !c.is_object()
+                                || !container_selected(
+                                    args.containers(),
+                                    crate::types::Container::parse(c).name,
+                                )
+                            {
                                 continue;
                             }
                             for pair in spec.split(',') {
@@ -749,9 +1024,13 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                     }
                 }
             }
-            other => bail!("error: unknown set subcommand \"{other}\" (image|env|resources)"),
+            other => bail!(
+                "error: unknown set subcommand \"{other}\" (image|env|resources|selector|subject|serviceaccount)"
+            ),
         }
-        let patch = if def.gvr.resource == "pods" {
+        let patch = if let Some(custom) = custom_patch {
+            custom
+        } else if def.gvr.resource == "pods" {
             json!({"spec": obj.get("spec").cloned().unwrap_or(json!({}))})
         } else {
             json!({"spec": {"template": {"spec": obj
@@ -803,6 +1082,11 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     ) {
         bail!("error: invalid --type value \"{svc_type}\"");
     }
+    if let Some(protocol) = &args.protocol
+        && !matches!(protocol.as_str(), "TCP" | "UDP" | "SCTP")
+    {
+        bail!("error: invalid --protocol value \"{protocol}\" (TCP|UDP|SCTP)");
+    }
     if names.is_empty() || names.iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a resource name to expose.");
     }
@@ -837,7 +1121,8 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": svc_name, "labels": {"run": name}},
             "spec": {"type": svc_type, "selector": selector,
-                     "ports": [{"port": port, "targetPort": target_port}]}
+                     "ports": [{"port": port, "targetPort": target_port,
+                                "protocol": args.protocol.clone().unwrap_or_else(|| "TCP".into())}]}
         });
         let svc_def = resolve_def(&client, "services").await?;
         let created = create_maybe_dry(opts, &client, &svc_def, ns.as_deref(), svc).await?;
@@ -886,11 +1171,42 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
     if let Some(port) = run_port {
         container["ports"] = json!([{"containerPort": port}]);
     }
-    let pod = json!({
+    if args.stdin || args.tty {
+        container["stdin"] = json!(true);
+        container["stdinOnce"] = json!(true);
+        container["tty"] = json!(args.tty);
+    }
+    if !args.env.is_empty() {
+        let mut env = Vec::new();
+        for pair in &args.env {
+            for term in pair.split(',') {
+                let (k, v) = term
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("error: invalid --env \"{term}\""))?;
+                env.push(json!({"name": k, "value": v}));
+            }
+        }
+        container["env"] = json!(env);
+    }
+    let mut labels = json!({"run": name});
+    if let Some(spec) = &args.labels {
+        for term in spec.split(',') {
+            if let Some((k, v)) = term.trim().split_once('=') {
+                labels[k.trim()] = json!(v.trim());
+            }
+        }
+    }
+    let mut pod = json!({
         "apiVersion": "v1", "kind": "Pod",
-        "metadata": {"name": name, "labels": {"run": name}},
+        "metadata": {"name": name, "labels": labels},
         "spec": {"restartPolicy": restart, "containers": [container]}
     });
+    if let Some(overrides) = &args.overrides {
+        // --overrides is a JSON strategic-merge patch on the pod.
+        let patch: Value = serde_json::from_str(overrides)
+            .map_err(|e| anyhow::anyhow!("error: invalid --overrides JSON: {e}"))?;
+        crate::kubectl::kustomize::strategic_merge(&mut pod, &patch);
+    }
     let client = connect_optional_client_dry(opts).await?;
     let def = resolve_def_optional(client.as_ref(), "pods").await?;
     let ns = scope_ns_optional(opts, client.as_ref(), &def);
@@ -906,6 +1222,81 @@ pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {
         },
         opts,
     );
+    if args.expose {
+        let svc_port = run_port.unwrap_or(80);
+        let svc = json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": name, "labels": {"run": name}},
+            "spec": {"selector": {"run": name},
+                     "ports": [{"port": svc_port, "targetPort": svc_port}]}
+        });
+        let svc_def = resolve_def_optional(client.as_ref(), "services").await?;
+        let created_svc =
+            create_maybe_dry_optional(opts, client.as_ref(), &svc_def, ns.as_deref(), svc).await?;
+        result_line(
+            &svc_def,
+            &created_svc,
+            if opts.dry_run.is_some() {
+                "created (dry run)"
+            } else {
+                "created"
+            },
+            opts,
+        );
+    }
+    if opts.dry_run.is_none()
+        && let Some(client) = client.as_ref()
+    {
+        let ns_name = ns.clone().unwrap_or_else(|| "default".into());
+        if args.stdin || args.tty {
+            // Attach like `kubectl run -it`, retrying while the
+            // pod starts; --rm deletes afterwards.
+            let mut last_err = None;
+            let mut attached_ok = false;
+            for _ in 0..120 {
+                match client
+                    .attach_with(&ns_name, &name, Some(&name), true, args.tty)
+                    .await
+                {
+                    Ok(attached) => {
+                        let code = run_attached(attached, true, args.tty).await?;
+                        attached_ok = true;
+                        if args.rm {
+                            let _ = client.delete(&def.gvr, ns.as_deref(), &name).await;
+                            println!("pod \"{name}\" deleted");
+                        }
+                        if code != 0 {
+                            return Err(crate::util::ExitError(code).into());
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+            }
+            if !attached_ok && let Some(e) = last_err {
+                return Err(e);
+            }
+        } else if args.rm {
+            // --rm without attach: wait for a terminal phase,
+            // then delete (kubectl run --rm semantics).
+            loop {
+                let obj = client.get(&def.gvr, ns.as_deref(), &name).await?;
+                let phase = obj
+                    .pointer("/status/phase")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if matches!(phase, "Succeeded" | "Failed") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            client.delete(&def.gvr, ns.as_deref(), &name).await?;
+            println!("pod \"{name}\" deleted");
+        }
+    }
     Ok(())
 }
 
@@ -967,9 +1358,17 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
-    let (ty, names) = parse_type_names(&args.args);
+    let (ty, mut names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+    if names.is_empty() && opts.selector.is_some() {
+        // wait -l app=web --for=condition=Ready
+        let objects = client.list(&def.gvr, ns.as_deref()).await?;
+        names = filter_objects(opts, objects)
+            .iter()
+            .map(|o| obj_name(o).to_string())
+            .collect();
+    }
     if names.is_empty() {
         bail!("error: You must specify a resource name to wait on.");
     }
@@ -983,7 +1382,17 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         for name in &names {
             let obj = match client.get(&def.gvr, ns.as_deref(), name).await {
                 Ok(obj) => obj,
-                Err(_) if condition == "delete" => continue,
+                Err(e)
+                    if (condition == "delete" || condition == "create")
+                        && (e.to_string().contains("NotFound")
+                            || e.to_string().contains("404")) =>
+                {
+                    if condition == "delete" {
+                        continue;
+                    }
+                    all_met = false;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             let met = if let Some(cond) = condition.strip_prefix("condition=") {
@@ -1005,6 +1414,8 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                     }
                     None => !jsonpath(expr, &obj).is_empty(),
                 }
+            } else if condition == "create" {
+                true // get succeeded: it exists
             } else {
                 false // delete: get succeeded, so not deleted yet
             };
@@ -1024,9 +1435,9 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         }
         if deadline.is_some_and(|d| std::time::Instant::now() > d) {
             bail!(
-                "error: timed out waiting for the condition on {}/{:?}",
+                "error: timed out waiting for the condition on {}/{}",
                 def.kind.to_lowercase(),
-                names
+                names.join(", ")
             );
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1034,6 +1445,22 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
 }
 
 pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
+    // Exit 1 = differences found; errors exit >1 so CI can tell
+    // them apart (#121).
+    match cmd_diff_inner(opts).await {
+        Ok(()) => Ok(()),
+        Err(e) if crate::util::exit_code_of(&e) == Some(1) => Err(e),
+        Err(e) => {
+            eprintln!(
+                "{}",
+                crate::ui::clean_lines(&crate::util::format_api_error(&e.to_string()))
+            );
+            Err(crate::util::ExitError(2).into())
+        }
+    }
+}
+
+async fn cmd_diff_inner(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Diff(_args) = &opts.typed else {
         unreachable!("dispatch")
     };
@@ -1072,11 +1499,15 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
         }
         clean
     }
-    for obj in load_manifests_async(opts).await? {
+    for obj in load_manifests_or_kustomize(opts).await? {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &client, &def, &obj);
         let name = obj_name(&obj).to_string();
-        let live = client.get(&def.gvr, ns.as_deref(), &name).await.ok();
+        let live = match client.get(&def.gvr, ns.as_deref(), &name).await {
+            Ok(obj) => Some(obj),
+            Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => None,
+            Err(e) => return Err(e),
+        };
         let live_yaml = live
             .as_ref()
             .map(|v| crate::yaml::to_string(&normalize(v)).unwrap_or_default())

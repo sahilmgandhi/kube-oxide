@@ -101,7 +101,8 @@ fn empty_identity_values_and_server_combo_rejected() {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         assert!(parse_args_for("get", &args).is_err(), "{args:?}");
     }
-    // --server + auth flags would silently drop the auth.
+    // --server + --token is kubeconfig-less auth (#121): allowed
+    // and honored, not rejected.
     let o = parse_args_for(
         "get",
         &[
@@ -113,13 +114,14 @@ fn empty_identity_values_and_server_combo_rejected() {
         ],
     )
     .unwrap();
-    assert!(validate_server_combo(&o).is_err());
+    assert!(validate_server_combo(&o).is_ok());
     let o = parse_args_for(
         "get",
         &[
             "pods".into(),
             "--server".into(),
             "https://example.com:6443".into(),
+            "--insecure-skip-tls-verify".into(),
             "-n".into(),
             "prod".into(),
         ],
@@ -223,7 +225,7 @@ fn extra_positionals_and_invalid_values_rejected_before_connect() {
         ("taint", &["node1", "k=v:BogusEffect"][..]),
         ("wait", &["pod/web", "--for=bogus"][..]),
         ("top", &["bogus"][..]),
-        ("completion", &["powershell"][..]),
+        ("completion", &["tcsh"][..]),
         ("create", &["deployment", "web"][..]),
         (
             "create",

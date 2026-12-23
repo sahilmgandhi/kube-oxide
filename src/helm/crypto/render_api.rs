@@ -73,7 +73,7 @@ pub(crate) fn api_versions_json() -> Value {
 /// `.Chart.Annotations`. Bitnami's common.fips.enabled gates
 /// OPENSSL_FIPS on `.Chart.Annotations.fips == "true"`; omitting
 /// Annotations silently dropped that env var.
-pub(crate) fn chart_metadata_json(chart: &Chart) -> Value {
+pub(crate) fn chart_metadata_json_named(chart: &Chart, name: &str) -> Value {
     let meta = crate::types::ChartMeta::from_yaml(&chart.chart_yaml).unwrap_or_default();
     let annotations = meta
         .annotations
@@ -106,7 +106,8 @@ pub(crate) fn chart_metadata_json(chart: &Chart) -> Value {
         })
         .collect::<Vec<_>>();
     json!({
-        "Name": chart.name,
+        // Aliased subcharts report the alias as .Chart.Name (#114).
+        "Name": name,
         "Version": chart.version,
         "AppVersion": chart.app_version,
         "Description": chart.description,
@@ -166,6 +167,7 @@ pub fn render_chart(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // kept as the non-lint entry point
 pub fn render_chart_opts(
     chart: &Chart,
     release_name: &str,
@@ -175,10 +177,205 @@ pub fn render_chart_opts(
     is_upgrade: bool,
     include_tests: bool,
 ) -> Result<Vec<(String, String)>> {
+    render_chart_opts_library(
+        chart,
+        release_name,
+        namespace,
+        values,
+        revision,
+        is_upgrade,
+        include_tests,
+        false,
+    )
+}
+
+/// `allow_library` is for `helm lint`, which may lint a library
+/// chart; template/install/upgrade reject one like upstream
+/// Helm ("library charts are not installable", #114). Library
+/// *subcharts* always render (that is their purpose).
+#[allow(clippy::too_many_arguments)]
+pub fn render_chart_opts_library(
+    chart: &Chart,
+    release_name: &str,
+    namespace: &str,
+    values: &Value,
+    revision: u64,
+    is_upgrade: bool,
+    include_tests: bool,
+    allow_library: bool,
+) -> Result<Vec<(String, String)>> {
+    if !allow_library && chart.meta().type_.as_deref() == Some("library") {
+        bail!("Error: library charts are not installable");
+    }
     // One budget for the whole chart (all files + subcharts),
     // not a fresh allowance per template file.
     let _budget = chart_budget_guard();
-    let ctx = json!({
+    render_chart_inner(
+        chart,
+        &chart.name.clone(),
+        &chart.name.clone(),
+        release_name,
+        namespace,
+        values,
+        revision,
+        is_upgrade,
+        include_tests,
+        None,
+        0,
+    )
+}
+
+/// A subchart ready to render: loaded, keyed by alias-or-name,
+/// with its merged values and its dependency's import-values.
+struct PreparedSubchart {
+    chart: Chart,
+    key: String,
+    values: Value,
+    import_values: Option<Value>,
+}
+
+fn prepare_subcharts(chart: &Chart, values: &Value) -> Result<Vec<PreparedSubchart>> {
+    let deps = chart.meta().dependencies;
+    let mut used = vec![false; deps.len()];
+    let mut out = Vec::new();
+    let charts_dir = chart.dir.join("charts");
+    for subdir in subchart_paths(&charts_dir, &chart.ignore) {
+        let subchart = load_chart(&subdir)?;
+        let key = subchart_key(chart, &subchart, &subdir);
+        // dependencies condition/tags: redis-ha.enabled etc.
+        if dependency_disabled(chart, &key, values) {
+            continue;
+        }
+        // Match this instance to a dependency declaration (for
+        // import-values); two aliases of one chart consume two
+        // declarations.
+        let dep_index = deps
+            .iter()
+            .enumerate()
+            .find(|(i, dep)| !used[*i] && dep.alias.as_deref() == Some(key.as_str()))
+            .or_else(|| {
+                deps.iter().enumerate().find(|(i, dep)| {
+                    !used[*i] && dep.name.as_deref() == Some(subchart.name.as_str())
+                })
+            })
+            .map(|(i, _)| i);
+        let import_values = dep_index.and_then(|i| {
+            used[i] = true;
+            deps[i].import_values.clone()
+        });
+        let mut sub_values = merge_values(&subchart.values, values.get(&key).unwrap_or(&json!({})));
+        if let Some(global) = values.get("global") {
+            let merged_global =
+                merge_values(sub_values.get("global").unwrap_or(&json!({})), global);
+            if let Some(obj) = sub_values.as_object_mut() {
+                obj.insert("global".into(), merged_global);
+            }
+        }
+        out.push(PreparedSubchart {
+            chart: subchart,
+            key,
+            values: sub_values,
+            import_values,
+        });
+    }
+    Ok(out)
+}
+
+fn value_at_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = value;
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+fn set_value_at_path(value: &mut Value, path: &str, new: Value) {
+    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let mut cur = value;
+    for part in &parts[..parts.len() - 1] {
+        if !cur.is_object() {
+            *cur = json!({});
+        }
+        cur = cur
+            .as_object_mut()
+            .unwrap()
+            .entry(part.to_string())
+            .or_insert_with(|| json!({}));
+    }
+    if !cur.is_object() {
+        *cur = json!({});
+    }
+    let last = parts[parts.len() - 1];
+    let merged = match cur.get(last) {
+        Some(existing) if existing.is_object() && new.is_object() => merge_values(&new, existing),
+        _ => new,
+    };
+    cur.as_object_mut()
+        .unwrap()
+        .insert(last.to_string(), merged);
+}
+
+/// `dependencies[].import-values` (#114): string items import
+/// `exports.<item>` contents into the parent top level;
+/// `{child, parent}` items copy a child path to a parent path.
+/// Explicit parent values win over imported ones.
+fn apply_import_values(values: &Value, subs: &[PreparedSubchart]) -> Value {
+    let mut imported = json!({});
+    for sub in subs {
+        let Some(items) = sub.import_values.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            match item {
+                Value::String(key) => {
+                    if let Some(src) = sub
+                        .values
+                        .get("exports")
+                        .and_then(|exports| exports.get(key))
+                    {
+                        if src.is_object() {
+                            imported = merge_values(&imported, src);
+                        } else if let Some(obj) = imported.as_object_mut() {
+                            obj.insert(key.clone(), src.clone());
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    if let (Some(child), Some(parent)) = (
+                        map.get("child").and_then(Value::as_str),
+                        map.get("parent").and_then(Value::as_str),
+                    ) && let Some(src) = value_at_path(&sub.values, child)
+                    {
+                        set_value_at_path(&mut imported, parent, src.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if imported.as_object().is_some_and(|o| o.is_empty()) {
+        values.clone()
+    } else {
+        merge_values(&imported, values)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chart_ctx(
+    chart: &Chart,
+    name: &str,
+    prefix: &str,
+    values: &Value,
+    subcharts: Value,
+    release_name: &str,
+    namespace: &str,
+    revision: u64,
+    is_upgrade: bool,
+) -> Value {
+    json!({
         "Values": values,
         "Release": {
             "Name": release_name,
@@ -188,77 +385,103 @@ pub fn render_chart_opts(
             "IsInstall": !is_upgrade,
             "Service": "Helm",
         },
-        "Chart": chart_metadata_json(chart),
+        "Chart": chart_metadata_json_named(chart, name),
         "Capabilities": {
             "KubeVersion": kube_version_json(),
             "APIVersions": api_versions_json(),
-            "HelmVersion": {"Version": "v3.0.0", "GitCommit": "", "GitTreeState": "clean", "GoVersion": "rust"}
+            // Charts gate on Helm >= 3.9 (traefik); v3.0.0 broke
+            // them all (#113). Report a current Helm 3 release.
+            "HelmVersion": {"Version": "v3.17.0", "GitCommit": "", "GitTreeState": "clean", "GoVersion": "rust"}
         },
         "Files": chart.files.iter().map(|(p, c)| (p.clone(), Value::String(c.clone()))).collect::<serde_json::Map<_, _>>(),
-        "Template": {"Name": "", "BasePath": format!("{}/templates", chart.name)},
-    });
-    let renderer = Renderer::new_with_values(chart, values);
-    let mut out = Vec::new();
-    // subcharts under charts/ (depth-capped against symlink cycles)
-    thread_local! {
-        static SUBCHART_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    let depth = SUBCHART_DEPTH.with(|d| {
-        let v = d.get() + 1;
-        d.set(v);
-        v
-    });
+        "Template": {"Name": "", "BasePath": format!("{prefix}/templates")},
+        "Subcharts": subcharts,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chart_inner(
+    chart: &Chart,
+    name: &str,
+    prefix: &str,
+    release_name: &str,
+    namespace: &str,
+    values: &Value,
+    revision: u64,
+    is_upgrade: bool,
+    include_tests: bool,
+    shared: Option<SharedTemplates>,
+    depth: usize,
+) -> Result<Vec<(String, String)>> {
     if depth > 10 {
-        SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
         bail!("error: subchart nesting too deep (cycle?)");
     }
-    let subchart_result = (|| -> Result<Vec<(String, String)>> {
-        let mut sub_out = Vec::new();
-        let mut sub_bytes = 0usize;
-        let charts_dir = chart.dir.join("charts");
-        {
-            for subdir in subchart_paths(&charts_dir, &chart.ignore) {
-                {
-                    let subchart = load_chart(&subdir)?;
-                    // dependencies condition/tags: redis-ha.enabled etc.
-                    if dependency_disabled(chart, &subchart.name, values) {
-                        continue;
-                    }
-                    let mut sub_values = merge_values(
-                        &subchart.values,
-                        values.get(&subchart.name).unwrap_or(&json!({})),
-                    );
-                    if let Some(global) = values.get("global") {
-                        let merged_global =
-                            merge_values(sub_values.get("global").unwrap_or(&json!({})), global);
-                        if let Some(obj) = sub_values.as_object_mut() {
-                            obj.insert("global".into(), merged_global);
-                        }
-                    }
-                    let rendered = render_chart_opts(
-                        &subchart,
-                        release_name,
-                        namespace,
-                        &sub_values,
-                        revision,
-                        is_upgrade,
-                        include_tests,
-                    )?;
-                    for (path, content) in rendered {
-                        sub_bytes = sub_bytes.saturating_add(content.len());
-                        sub_out.push((format!("charts/{}/{path}", subchart.name), content));
-                    }
-                    if sub_bytes > 64 * 1024 * 1024 {
-                        bail!("error: rendered chart output too large");
-                    }
-                }
-            }
+    let subs = prepare_subcharts(chart, values)?;
+    let effective_values = apply_import_values(values, &subs);
+    // `.Subcharts.<key>` built-in (#114): each subchart's own
+    // Values/Chart/Files/Template, keyed by alias-or-name.
+    let mut subcharts_map = serde_json::Map::new();
+    for sub in &subs {
+        let sub_prefix = format!("{prefix}/charts/{}", sub.key);
+        subcharts_map.insert(
+            sub.key.clone(),
+            chart_ctx(
+                &sub.chart,
+                &sub.key,
+                &sub_prefix,
+                &sub.values,
+                json!({}),
+                release_name,
+                namespace,
+                revision,
+                is_upgrade,
+            ),
+        );
+    }
+    let ctx = chart_ctx(
+        chart,
+        name,
+        prefix,
+        &effective_values,
+        Value::Object(subcharts_map),
+        release_name,
+        namespace,
+        revision,
+        is_upgrade,
+    );
+    let renderer = Renderer::new_with_values_shared(chart, &effective_values, shared);
+    // One global template namespace for the whole chart tree:
+    // subcharts render with parent/sibling defines available.
+    let shared_for_subs = renderer.shared_templates();
+    let mut out = Vec::new();
+    let mut out_bytes = 0usize;
+    for sub in &subs {
+        let sub_prefix = format!("{prefix}/charts/{}", sub.key);
+        let rendered = render_chart_inner(
+            &sub.chart,
+            &sub.key,
+            &sub_prefix,
+            release_name,
+            namespace,
+            &sub.values,
+            revision,
+            is_upgrade,
+            include_tests,
+            Some(shared_for_subs.clone()),
+            depth + 1,
+        )?;
+        for (path, content) in rendered {
+            out_bytes = out_bytes.saturating_add(content.len());
+            out.push((format!("charts/{}/{path}", sub.key), content));
         }
-        Ok(sub_out)
-    })();
-    SUBCHART_DEPTH.with(|d| d.set(d.get() - 1));
-    out.extend(subchart_result?);
-    let mut out_bytes: usize = out.iter().map(|(_, c)| c.len()).sum();
+        if out_bytes > 64 * 1024 * 1024 {
+            bail!("error: rendered chart output too large");
+        }
+    }
+    // One ctx clone for all files; only `.Template` changes per
+    // file (deep-cloning values per template was O(files x
+    // values), #107 perf).
+    let mut file_ctx = ctx.clone();
     for (path, content) in &chart.templates {
         if path.ends_with("_helpers.tpl")
             || path.contains("/_")
@@ -266,9 +489,20 @@ pub fn render_chart_opts(
         {
             continue;
         }
-        let rendered = match renderer.render_file(path, &ctx) {
+        // `.Template.Name` is "<chart>/templates/<file>" (with the
+        // parent/charts/<sub> prefix for subcharts), per file.
+        if let Some(obj) = file_ctx.as_object_mut() {
+            obj.insert(
+                "Template".into(),
+                json!({
+                    "Name": format!("{prefix}/{path}"),
+                    "BasePath": format!("{prefix}/templates"),
+                }),
+            );
+        }
+        let rendered = match renderer.render_file(path, &file_ctx) {
             Some(rendered) => rendered?,
-            None => renderer.render(content, &ctx)?,
+            None => renderer.render(content, &file_ctx)?,
         };
         if rendered.trim().is_empty() {
             continue;
