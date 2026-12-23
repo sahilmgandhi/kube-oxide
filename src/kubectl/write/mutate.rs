@@ -788,8 +788,18 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Set(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let client = connect(opts).await?;
     let sub = args.subcommand();
+    // `set subject --user=alice` names a subject, not a
+    // kubeconfig user (upstream's local flag shadows the
+    // global): connecting with it would fail whenever alice
+    // is not a kubeconfig user entry (#122).
+    let client = if sub == "subject" {
+        let mut connect_opts = opts.clone();
+        connect_opts.user = None;
+        connect(&connect_opts).await?
+    } else {
+        connect(opts).await?
+    };
     let positional = args.args();
     if positional.is_empty() {
         bail!("error: You must specify the type of resource to set.");
@@ -1361,23 +1371,36 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
     let (ty, mut names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    if names.is_empty() && opts.selector.is_some() {
-        // wait -l app=web --for=condition=Ready
-        let objects = client.list(&def.gvr, ns.as_deref()).await?;
-        names = filter_objects(opts, objects)
-            .iter()
-            .map(|o| obj_name(o).to_string())
-            .collect();
-    }
-    if names.is_empty() {
-        bail!("error: You must specify a resource name to wait on.");
-    }
+    let selector_given = opts.selector.is_some() || opts.field_selector.is_some();
     let condition = args
         .for_condition
         .clone()
         .unwrap_or_else(|| "condition=Ready".into());
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     loop {
+        if names.is_empty() && selector_given {
+            // wait -l app=web --for=condition=Ready: resolve the
+            // selector each round so --for=create also waits for
+            // a matching object to appear (#121).
+            let objects = client.list(&def.gvr, ns.as_deref()).await?;
+            names = filter_objects(opts, objects)
+                .iter()
+                .map(|o| obj_name(o).to_string())
+                .collect();
+        }
+        if names.is_empty() {
+            if !selector_given {
+                bail!("error: You must specify a resource name to wait on.");
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                bail!(
+                    "error: timed out waiting for the condition on {}",
+                    def.kind.to_lowercase()
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        }
         let mut all_met = true;
         for name in &names {
             let obj = match client.get(&def.gvr, ns.as_deref(), name).await {

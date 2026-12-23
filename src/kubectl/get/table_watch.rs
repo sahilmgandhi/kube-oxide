@@ -97,109 +97,296 @@ pub(crate) fn server_table_rows(
     (headers, rows)
 }
 
+/// One classified watch stream line (#120). A 410 can arrive
+/// three ways: an in-stream `{"type":"ERROR","object":Status}`
+/// event, a bare Status line, or (handled by callers) an HTTP
+/// error opening the watch. All three mean the same thing:
+/// the resourceVersion is expired, relist for a fresh one —
+/// never reconnect with the stale version.
+pub(crate) enum WatchLine {
+    Bookmark(Option<String>),
+    /// 410 Gone / Expired / too-old resourceVersion: relist.
+    Expired,
+    /// Any other watch ERROR: surface it.
+    Error(String),
+    Object(Value),
+    Ignore,
+}
+
+fn rv_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn status_expired(status: &Value) -> bool {
+    let code = match status.get("code") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    };
+    let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    let message = status
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    code == Some(410)
+        || reason.eq_ignore_ascii_case("Expired")
+        || message.contains("too old")
+        || message.contains("resourceversion") && message.contains("expired")
+}
+
+pub(crate) fn classify_watch_line(line: &str) -> WatchLine {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return WatchLine::Ignore;
+    };
+    let event = t::WatchEvent::parse(&value);
+    let ty = event.type_.unwrap_or("");
+    if ty.eq_ignore_ascii_case("BOOKMARK") {
+        return WatchLine::Bookmark(rv_string(
+            event
+                .object
+                .as_ref()
+                .and_then(|o| o.pointer("/metadata/resourceVersion")),
+        ));
+    }
+    if ty.eq_ignore_ascii_case("ERROR") {
+        return match &event.object {
+            Some(status) if status_expired(status) => WatchLine::Expired,
+            _ => WatchLine::Error(event.error_message().unwrap_or("watch error").to_string()),
+        };
+    }
+    // Bare Status line (no watch envelope): a failure status is
+    // a watch error, 410/Expired means relist.
+    if value.get("kind").and_then(|v| v.as_str()) == Some("Status")
+        && value.get("status").and_then(|v| v.as_str()) == Some("Failure")
+    {
+        return if status_expired(&value) {
+            WatchLine::Expired
+        } else {
+            WatchLine::Error(
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("watch error")
+                    .to_string(),
+            )
+        };
+    }
+    match event.object {
+        Some(obj) => WatchLine::Object(obj),
+        None => WatchLine::Ignore,
+    }
+}
+
+/// Fresh resourceVersion from a (re)list, without printing the
+/// items: the list metadata version, else the newest item
+/// version. Watching from "0" when a version was available
+/// replays every object as ADDED (re-printing what `get`
+/// already showed, #120); "0" is only for an empty collection
+/// with no version at all.
+pub(crate) fn rv_or_max_item(items: &[Value], rv: Option<String>) -> String {
+    if let Some(rv) = rv.filter(|rv| !rv.is_empty()) {
+        return rv;
+    }
+    items
+        .iter()
+        .filter_map(|obj| {
+            rv_string(obj.pointer("/metadata/resourceVersion"))
+                .and_then(|rv| rv.parse::<u64>().ok())
+        })
+        .max()
+        .map(|rv| rv.to_string())
+        .unwrap_or_else(|| "0".into())
+}
+
+/// Relist for a fresh resourceVersion (items discarded, never
+/// re-printed). A failed relist is retried with backoff and
+/// then surfaced — never papered over by reconnecting the
+/// watch with the stale version (#120).
+async fn relist_rv(
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    failures: &mut u32,
+) -> Result<String> {
+    loop {
+        match client.list_with_rv(&def.gvr, ns).await {
+            Ok((items, rv)) => return Ok(rv_or_max_item(&items, rv)),
+            Err(e) => {
+                *failures += 1;
+                if *failures > 20 {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
 pub(crate) async fn watch_objects(
     client: &KubeClient,
     opts: &GlobalOpts,
     def: &ResourceDef,
 ) -> Result<()> {
     let ns = scope_ns(opts, client, def);
-    let (_, rv) = client.list_with_rv(&def.gvr, ns).await?;
-    let mut rv = rv.unwrap_or_else(|| "0".into());
+    let (items, rv) = client.list_with_rv(&def.gvr, ns).await?;
+    let mut rv = rv_or_max_item(&items, rv);
     let mut first = true;
+    // Consecutive disconnects without progress (a BOOKMARK or
+    // an object event). A healthy watch that the server times
+    // out periodically reconnects indefinitely, like kubectl;
+    // a watch that only ever 410s/errors gives up instead of
+    // looping on a stale resourceVersion forever (#120).
     let mut failures = 0u32;
-    // Reconnect on stream end / 410 Gone (relist), skip
-    // BOOKMARKs, surface ERRORs, and print each event as a
-    // single object — never wrapped in a List (#120).
     loop {
         let stream = match client.watch_stream(&def.gvr, ns, &rv).await {
             Ok(stream) => stream,
             Err(e) => {
+                // HTTP 410 on open (expired RV) or any other
+                // open failure: relist for a fresh RV before
+                // reconnecting, never retry the stale one.
                 failures += 1;
-                if failures > 5 {
+                if failures > 20 {
                     return Err(e);
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(250 * u64::from(failures)))
-                    .await;
-                // A stale resourceVersion is the usual cause.
-                if let Ok((_, fresh)) = client.list_with_rv(&def.gvr, ns).await {
-                    rv = fresh.unwrap_or_else(|| "0".into());
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                rv = relist_rv(client, def, ns, &mut failures).await?;
                 continue;
             }
         };
         use futures::StreamExt;
         let mut lines = stream;
         let mut relist = false;
+        let mut progress = false;
         while let Some(item) = lines.next().await {
-            let line =
-                item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
-            let Ok(event_value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let event = t::WatchEvent::parse(&event_value);
-            match event.type_ {
-                Some("BOOKMARK") => {
-                    if let Some(new_rv) = event
-                        .object
-                        .as_ref()
-                        .and_then(|o| o.pointer("/metadata/resourceVersion"))
-                        .and_then(|v| v.as_str())
-                    {
-                        rv = new_rv.to_string();
-                    }
-                    continue;
+            let line = match item {
+                Ok(line) => line,
+                Err(_) => {
+                    // Broken stream (reset, oversized event):
+                    // relist + reconnect, like a 410, instead
+                    // of exiting or retrying the stale RV.
+                    relist = true;
+                    break;
                 }
-                Some("ERROR") => {
-                    let message = event.error_message().unwrap_or("watch error");
-                    let code = event
-                        .object
-                        .as_ref()
-                        .and_then(|o| o.get("code"))
-                        .and_then(|v| v.as_i64());
-                    if code == Some(410) || message.contains("too old resource version") {
-                        relist = true;
-                        break;
+            };
+            match classify_watch_line(&line) {
+                WatchLine::Bookmark(new_rv) => {
+                    if let Some(new_rv) = new_rv {
+                        rv = new_rv;
                     }
+                    progress = true;
+                }
+                WatchLine::Expired => {
+                    relist = true;
+                    break;
+                }
+                WatchLine::Error(message) => {
                     bail!(
                         "error: watch {}: {}",
                         def.gvr.resource,
-                        crate::ui::clean_text(message)
+                        crate::ui::clean_text(&message)
                     );
                 }
-                _ => {}
-            }
-            failures = 0;
-            if let Some(obj) = event.object {
-                if let Some(new_rv) = obj
-                    .pointer("/metadata/resourceVersion")
-                    .and_then(|v| v.as_str())
-                {
-                    rv = new_rv.to_string();
-                }
-                let objects = filter_objects(opts, vec![obj]);
-                if !objects.is_empty() {
-                    let mut event_opts = opts.clone();
-                    if !(first && opts.watch_only) {
-                        event_opts.no_headers = true;
+                WatchLine::Object(obj) => {
+                    progress = true;
+                    if let Some(new_rv) = rv_string(obj.pointer("/metadata/resourceVersion")) {
+                        rv = new_rv;
                     }
-                    first = false;
-                    // Single object per event: -o json/yaml is
-                    // the object, not kind: List.
-                    print_objects(&event_opts, def, &objects, true)?;
-                    use std::io::Write;
-                    let _ = std::io::stdout().flush();
+                    let objects = filter_objects(opts, vec![obj]);
+                    if !objects.is_empty() {
+                        let mut event_opts = opts.clone();
+                        if !(first && opts.watch_only) {
+                            event_opts.no_headers = true;
+                        }
+                        first = false;
+                        // Single object per event: -o json/yaml
+                        // is the object, not kind: List.
+                        print_objects(&event_opts, def, &objects, true)?;
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
                 }
+                WatchLine::Ignore => {}
             }
         }
-        // Stream ended (server timeout) or 410: reconnect.
-        failures += 1;
-        if failures > 20 {
-            bail!("error: watch {}: too many reconnects", def.gvr.resource);
+        // Stream ended (server timeout), 410/ERROR-expired, or
+        // broken stream: reconnect, relisting first whenever
+        // the version may be stale. Relist items are never
+        // printed, so nothing already shown repeats.
+        if progress {
+            failures = 0;
+        } else {
+            failures += 1;
+            if failures > 20 {
+                bail!("error: watch {}: too many reconnects", def.gvr.resource);
+            }
         }
         if relist {
-            let (_, fresh) = client.list_with_rv(&def.gvr, ns).await?;
-            rv = fresh.unwrap_or_else(|| "0".into());
+            rv = relist_rv(client, def, ns, &mut failures).await?;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(test)]
+mod watch_line_tests {
+    use super::*;
+
+    #[test]
+    fn expired_410_forms_relist() {
+        // In-stream ERROR event, numeric code.
+        assert!(matches!(
+            classify_watch_line(
+                r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","reason":"Expired","code":410,"message":"too old resource version: 41 (99)"}}"#
+            ),
+            WatchLine::Expired
+        ));
+        // Reason/message only, no code.
+        assert!(matches!(
+            classify_watch_line(
+                r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","reason":"Expired","message":"The resourceVersion for the provided watch is too old."}}"#
+            ),
+            WatchLine::Expired
+        ));
+        // Bare Status line, string code.
+        assert!(matches!(
+            classify_watch_line(
+                r#"{"kind":"Status","status":"Failure","code":"410","message":"gone"}"#
+            ),
+            WatchLine::Expired
+        ));
+        // Other ERRORs surface, bookmarks/objects pass through.
+        assert!(matches!(
+            classify_watch_line(
+                r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","code":403,"message":"forbidden"}}"#
+            ),
+            WatchLine::Error(_)
+        ));
+        assert!(matches!(
+            classify_watch_line(
+                r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"99"}}}"#
+            ),
+            WatchLine::Bookmark(Some(rv)) if rv == "99"
+        ));
+        assert!(matches!(
+            classify_watch_line(r#"{"type":"ADDED","object":{"metadata":{"name":"web-1"}}}"#),
+            WatchLine::Object(_)
+        ));
+        assert!(matches!(classify_watch_line("not json"), WatchLine::Ignore));
+    }
+
+    #[test]
+    fn relist_rv_never_falls_back_to_zero_with_items() {
+        let items = vec![
+            serde_json::json!({"metadata": {"name": "a", "resourceVersion": "40"}}),
+            serde_json::json!({"metadata": {"name": "b", "resourceVersion": "42"}}),
+        ];
+        assert_eq!(rv_or_max_item(&items, Some("99".into())), "99");
+        assert_eq!(rv_or_max_item(&items, None), "42");
+        assert_eq!(rv_or_max_item(&[], None), "0");
     }
 }

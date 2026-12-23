@@ -79,7 +79,9 @@ pub(crate) fn delete_output_needs_object(output: Option<&str>) -> Result<bool> {
         Some(other)
             if [
                 "jsonpath=",
+                "jsonpath-file=",
                 "jsonpath-as-json=",
+                "jsonpath-as-json-file=",
                 "go-template=",
                 "go-template-file=",
                 "custom-columns=",

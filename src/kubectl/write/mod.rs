@@ -475,40 +475,46 @@ mod tests {
 
     #[tokio::test]
     async fn load_manifests_url_and_delete_dry_run_output() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let body = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: from-url}\n";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        let url = format!("http://{addr}/cm.yaml");
-        let opts = parse_args_for(
-            "get",
-            &[
-                "-f".to_string(),
-                url.clone(),
-                "-o".to_string(),
-                "json".to_string(),
-            ],
-        )
-        .unwrap();
-        let docs = load_manifests_async(&opts).await.unwrap();
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0]["metadata"]["name"], "from-url");
+        // Plain-http loopback manifest fetch (FIPS builds reject
+        // plain HTTP first, #112); delete dry-run below runs in
+        // both builds.
+        #[cfg(not(feature = "fips"))]
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf).await;
+                        let body = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: from-url}\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let url = format!("http://{addr}/cm.yaml");
+            let opts = parse_args_for(
+                "get",
+                &[
+                    "-f".to_string(),
+                    url.clone(),
+                    "-o".to_string(),
+                    "json".to_string(),
+                ],
+            )
+            .unwrap();
+            let docs = load_manifests_async(&opts).await.unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_eq!(docs[0]["metadata"]["name"], "from-url");
+        }
         // Delete client dry-run previews every -o format offline
         // (named stub + manifest object), and -o wide is refused.
         let parse = |args: &[&str]| {

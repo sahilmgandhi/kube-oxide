@@ -104,13 +104,15 @@ pub(crate) async fn fetch_manifest_objects(
 
 /// Watch the manifest-named objects: one collection watch per
 /// (type, namespace) group, events filtered to the named
-/// objects (and the selector), merged in arrival order.
+/// objects (and the selector), merged in arrival order. Each
+/// group reconnects on stream end and relists for a fresh
+/// resourceVersion on 410/ERROR-expired — never retrying the
+/// stale version, never re-printing relist items (#120).
 pub(crate) async fn watch_manifest_targets(
     client: &KubeClient,
     opts: &GlobalOpts,
     targets: &[ManifestTarget],
 ) -> Result<()> {
-    use futures::StreamExt;
     // Group names by (GVR, namespace), first-appearance order.
     type WatchGroup = (ResourceDef, Option<String>, Vec<String>, Vec<Value>);
     let mut groups: Vec<WatchGroup> = Vec::new();
@@ -133,51 +135,134 @@ pub(crate) async fn watch_manifest_targets(
         }
     }
     let multiple_types = groups.len() > 1;
-    let mut streams = Vec::new();
-    for (def, ns, names, objects) in groups {
-        // Start from the collection's current resourceVersion so
-        // the initial objects are not replayed as ADDED; a
-        // get-only RBAC grant may refuse the list, in which case
-        // the newest fetched object's resourceVersion is the
-        // best available starting point.
-        let rv = match client.list_with_rv(&def.gvr, ns.as_deref()).await {
-            Ok((_, rv)) => rv.unwrap_or_else(|| "0".into()),
-            Err(_) => objects
-                .iter()
-                .filter_map(|obj| {
-                    t::KubeObject::parse(obj)
-                        .metadata
-                        .resource_version
-                        .and_then(|rv| rv.parse::<u64>().ok())
-                })
-                .max()
-                .map(|rv| rv.to_string())
-                .unwrap_or_else(|| "0".into()),
-        };
-        let stream = client.watch_stream(&def.gvr, ns.as_deref(), &rv).await?;
-        streams.push(stream.map(move |item| (def.clone(), names.clone(), item)));
+    enum WatchMsg {
+        Event(ResourceDef, Vec<String>, Value),
+        Error(String),
     }
-    let mut merged = futures::stream::select_all(streams);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WatchMsg>(256);
+    for (def, ns, names, objects) in groups {
+        let client = client.clone();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            // Start from the collection's current
+            // resourceVersion so the initial objects are not
+            // replayed as ADDED; a get-only RBAC grant may
+            // refuse the list, in which case the newest fetched
+            // object's resourceVersion is the best available
+            // starting point.
+            let mut rv = match client.list_with_rv(&def.gvr, ns.as_deref()).await {
+                Ok((items, rv)) => rv_or_max_item(&items, rv),
+                Err(_) => rv_or_max_item(&objects, None),
+            };
+            let mut failures = 0u32;
+            loop {
+                let stream = match client.watch_stream(&def.gvr, ns.as_deref(), &rv).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        failures += 1;
+                        if failures > 20 {
+                            let _ = tx
+                                .send(WatchMsg::Error(format!(
+                                    "error: watch {}: {e}",
+                                    def.gvr.resource
+                                )))
+                                .await;
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        // Relist for a fresh RV; if the list is
+                        // refused (get-only RBAC) keep the last
+                        // known version — the failure cap above
+                        // still bounds a permanently stale watch.
+                        if let Ok((items, fresh)) =
+                            client.list_with_rv(&def.gvr, ns.as_deref()).await
+                        {
+                            rv = rv_or_max_item(&items, fresh);
+                        }
+                        continue;
+                    }
+                };
+                let mut lines = stream;
+                let mut relist = false;
+                let mut progress = false;
+                while let Some(item) = lines.next().await {
+                    let line = match item {
+                        Ok(line) => line,
+                        Err(_) => {
+                            relist = true;
+                            break;
+                        }
+                    };
+                    match classify_watch_line(&line) {
+                        WatchLine::Bookmark(new_rv) => {
+                            if let Some(new_rv) = new_rv {
+                                rv = new_rv;
+                            }
+                            progress = true;
+                        }
+                        WatchLine::Expired => {
+                            relist = true;
+                            break;
+                        }
+                        WatchLine::Error(message) => {
+                            let _ = tx
+                                .send(WatchMsg::Error(format!(
+                                    "error: watch {}: {}",
+                                    def.gvr.resource,
+                                    crate::ui::clean_text(&message)
+                                )))
+                                .await;
+                            return;
+                        }
+                        WatchLine::Object(obj) => {
+                            progress = true;
+                            if let Some(new_rv) = obj
+                                .pointer("/metadata/resourceVersion")
+                                .and_then(|v| v.as_str())
+                            {
+                                rv = new_rv.to_string();
+                            }
+                            if tx
+                                .send(WatchMsg::Event(def.clone(), names.clone(), obj))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        WatchLine::Ignore => {}
+                    }
+                }
+                if progress {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                    if failures > 20 {
+                        let _ = tx
+                            .send(WatchMsg::Error(format!(
+                                "error: watch {}: too many reconnects",
+                                def.gvr.resource
+                            )))
+                            .await;
+                        return;
+                    }
+                }
+                if relist
+                    && let Ok((items, fresh)) = client.list_with_rv(&def.gvr, ns.as_deref()).await
+                {
+                    rv = rv_or_max_item(&items, fresh);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+    }
+    drop(tx);
     let mut first = true;
-    while let Some((def, names, item)) = merged.next().await {
-        let line = item.map_err(|e| anyhow::anyhow!("error: watch {}: {e}", def.gvr.resource))?;
-        let Ok(event_value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let event = t::WatchEvent::parse(&event_value);
-        if event.type_ == Some("BOOKMARK") {
-            continue;
-        }
-        if event.type_ == Some("ERROR") {
-            let message = event.error_message().unwrap_or("watch error");
-            bail!(
-                "error: watch {}: {}",
-                def.gvr.resource,
-                crate::ui::clean_text(message)
-            );
-        }
-        let Some(obj) = event.object else {
-            continue;
+    while let Some(msg) = rx.recv().await {
+        let (def, names, obj) = match msg {
+            WatchMsg::Event(def, names, obj) => (def, names, obj),
+            WatchMsg::Error(message) => bail!("{message}"),
         };
         if !names.iter().any(|name| name == obj_name(&obj)) {
             continue;
