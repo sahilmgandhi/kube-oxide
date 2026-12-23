@@ -186,7 +186,14 @@ fn prepare_help(tool: CliTool, args: &mut [String]) -> Result<(), i32> {
             } else if help_at == 1 {
                 topic.push(args[0].clone());
             }
-            topic.extend_from_slice(&args[help_at + 1..]);
+            // `helm help --help` / `kubectl help -h` is root help,
+            // not a topic named "--help" (#20).
+            topic.extend(
+                args[help_at + 1..]
+                    .iter()
+                    .filter(|a| !matches!(a.as_str(), "--help" | "-h" | "--help=true"))
+                    .cloned(),
+            );
             let shown = print_help_for(&topic)
                 || (matches!(topic.first().map(|s| s.as_str()), Some("helm" | "krew"))
                     && topic.len() == 3
@@ -741,6 +748,19 @@ mod tests {
         let p = prep(CliTool::Helm, &["-n", "foo", "list"]).unwrap();
         assert_eq!(p.args, vec!["list", "-n", "foo"]);
         assert_eq!(p.opts.namespace.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn help_help_flag_is_root_help() {
+        // #20: `helm help --help` etc. print help, exit 0.
+        for (tool, args) in [
+            (CliTool::Helm, vec!["help", "--help"]),
+            (CliTool::Krew, vec!["help", "-h"]),
+            (CliTool::Kubectl, vec!["help", "--help"]),
+            (CliTool::Kubectl, vec!["helm", "help", "--help"]),
+        ] {
+            assert_eq!(prep(tool, &args).err(), Some(0), "{args:?}");
+        }
     }
 
     #[test]
