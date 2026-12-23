@@ -787,11 +787,16 @@ mod tests {
             assert!(err.contains("internal"), "{url}: {err}");
             assert!(err.contains(HELM_ALLOW_PRIVATE_REPOS_ENV), "{url}: {err}");
         }
-        let err = fetch_text("http://127.0.0.1:1/index.yaml")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(!err.contains("internal"), "{err}");
+        // Plain-http loopback is attempted, not blocked as
+        // internal (FIPS builds reject plain HTTP first, #112).
+        #[cfg(not(feature = "fips"))]
+        {
+            let err = fetch_text("http://127.0.0.1:1/index.yaml")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("internal"), "{err}");
+        }
     }
 
     #[test]

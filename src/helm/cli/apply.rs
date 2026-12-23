@@ -30,9 +30,50 @@ pub(crate) async fn helm_load_chart_ref(
     crate::helm::load_chart_async(path).await
 }
 
+/// Stored repository entry from repositories.yaml: base URL
+/// plus the credentials `helm repo add --username/--password`
+/// saved (#117). Username without a password sends an empty
+/// password, matching `repo add`/`repo update`.
+fn stored_repo_entry(repos_text: &str, repo: &str) -> (String, Option<(String, String)>) {
+    let repos: crate::types::HelmRepositoriesFile =
+        crate::yaml::from_str(repos_text).unwrap_or_default();
+    let Some(entry) = repos
+        .repositories
+        .iter()
+        .find(|r| r.name.as_deref() == Some(repo))
+    else {
+        return (String::new(), None);
+    };
+    let auth = entry
+        .username
+        .as_ref()
+        .map(|username| (username.clone(), entry.password.clone().unwrap_or_default()));
+    (entry.url.clone().unwrap_or_default(), auth)
+}
+
+/// Credentials for a repo chart download (#117): explicit
+/// `--username/--password` flags win over stored repo
+/// credentials, and neither is sent to a chart URL on another
+/// origin than the repository (an index pointing at a CDN
+/// mirror must not receive repo creds; `get_follow` also strips
+/// Authorization on cross-origin redirects). Explicit flags
+/// with no stored repository URL are for the chart URL itself.
+fn repo_chart_auth(
+    repo_url: &str,
+    full_url: &str,
+    flag_auth: Option<(String, String)>,
+    stored_auth: Option<(String, String)>,
+) -> Option<(String, String)> {
+    match flag_auth {
+        Some(auth) if repo_url.is_empty() || same_origin(repo_url, full_url) => Some(auth),
+        Some(_) => None,
+        None => stored_auth.filter(|_| same_origin(repo_url, full_url)),
+    }
+}
+
 async fn helm_load_repo_chart(
     chart_ref: &str,
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
 ) -> Result<Option<crate::helm::Chart>> {
     if let Some((repo, chart_name)) = chart_ref.split_once('/')
         && valid_name(repo)
@@ -56,6 +97,16 @@ async fn helm_load_repo_chart(
             .first()
             .map(String::as_str)
             .ok_or_else(|| anyhow::anyhow!("Error: chart has no download URL"))?;
+        // Repository URL + stored credentials from
+        // repositories.yaml (#117): needed for relative chart
+        // URLs and for authenticating the download itself,
+        // whether the index URL is relative or absolute.
+        let repos_text = read_text_capped(
+            &helm_config_dir().join("repositories.yaml"),
+            16 * 1024 * 1024,
+        )
+        .unwrap_or_default();
+        let (repo_url, stored_auth) = stored_repo_entry(&repos_text, repo);
         let full_url = if url
             .get(..7)
             .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
@@ -65,26 +116,19 @@ async fn helm_load_repo_chart(
         {
             url.to_string()
         } else {
-            // relative to repo URL from repositories.yaml
-            let repos_text = read_text_capped(
-                &helm_config_dir().join("repositories.yaml"),
-                16 * 1024 * 1024,
-            )
-            .unwrap_or_default();
-            let repos: crate::types::HelmRepositoriesFile =
-                crate::yaml::from_str(&repos_text).unwrap_or_default();
-            let base = repos
-                .repositories
-                .iter()
-                .find(|r| r.name.as_deref() == Some(repo))
-                .and_then(|r| r.url.clone())
-                .unwrap_or_default();
             format!(
                 "{}/{}",
-                base.trim_end_matches('/'),
+                repo_url.trim_end_matches('/'),
                 url.trim_start_matches('/')
             )
         };
+        let flag_auth = opts.typed.helm().oci_username().map(|username| {
+            (
+                username,
+                opts.typed.helm().oci_password().unwrap_or_default(),
+            )
+        });
+        let auth = repo_chart_auth(&repo_url, &full_url, flag_auth, stored_auth);
         let allow_http = helm_http_url_allowed(&full_url);
         if !full_url
             .get(..8)
@@ -110,7 +154,8 @@ async fn helm_load_repo_chart(
                 )
             })?
             .to_string();
-        return helm_load_repo_download(chart_ref, &full_url, allow_http, &digest).await;
+        return helm_load_repo_download(chart_ref, &full_url, allow_http, &digest, auth.as_ref())
+            .await;
     }
     Ok(None)
 }
@@ -120,12 +165,25 @@ async fn helm_load_repo_download(
     full_url: &str,
     allow_http: bool,
     digest: &str,
+    auth: Option<&(String, String)>,
 ) -> Result<Option<crate::helm::Chart>> {
     // In-process download (#83); digest verified below
-    // before unpacking from the in-memory buffer.
+    // before unpacking from the in-memory buffer. Stored repo
+    // credentials (#117) go out as Basic auth; get_follow
+    // strips Authorization on cross-origin redirects.
+    let authorization = auth.map(|(username, password)| {
+        format!(
+            "Basic {}",
+            base64_encode(format!("{username}:{password}").as_bytes())
+        )
+    });
+    let headers: Vec<(&str, &str)> = authorization
+        .as_deref()
+        .map(|value| vec![("Authorization", value)])
+        .unwrap_or_default();
     let response = crate::http_client::get_follow(
         full_url,
-        &[],
+        &headers,
         &crate::http_client::Options {
             max_bytes: 100 * 1024 * 1024,
             timeout: std::time::Duration::from_secs(120),
@@ -474,5 +532,129 @@ mod tests {
         opts.kubeconfig = Some(dir.join("missing").display().to_string());
         assert_eq!(context_namespace(&opts), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn stored_repo_credentials_used_for_chart_download() {
+        // #117: repo add --username/--password stores creds in
+        // repositories.yaml; pull/template/install chart
+        // downloads must send them (same origin only).
+        let text = "apiVersion: v1\nrepositories:\n- name: priv\n  url: https://charts.example.com/stable\n  username: alice\n  password: secret\n- name: useronly\n  url: https://charts.example.com/other\n  username: bob\n";
+        let (url, auth) = stored_repo_entry(text, "priv");
+        assert_eq!(url, "https://charts.example.com/stable");
+        assert_eq!(auth, Some(("alice".into(), "secret".into())));
+        // Same origin (relative URL resolved against repo, or
+        // absolute same-origin URL): creds sent.
+        assert_eq!(
+            repo_chart_auth(
+                &url,
+                "https://charts.example.com/stable/app-1.tgz",
+                None,
+                auth.clone()
+            ),
+            auth
+        );
+        // Cross-origin chart URL (CDN mirror in the index):
+        // stored creds must not leak there.
+        assert_eq!(
+            repo_chart_auth(
+                &url,
+                "https://cdn.example.net/app-1.tgz",
+                None,
+                auth.clone()
+            ),
+            None
+        );
+        // Explicit flags win over stored creds.
+        let flag = Some(("carol".into(), "hunter2".into()));
+        assert_eq!(
+            repo_chart_auth(
+                &url,
+                "https://charts.example.com/app.tgz",
+                flag.clone(),
+                auth
+            ),
+            flag
+        );
+        // Username-only entry sends an empty password, like
+        // repo add/update; unknown repo has no entry.
+        let (_, auth) = stored_repo_entry(text, "useronly");
+        assert_eq!(auth, Some(("bob".into(), String::new())));
+        assert_eq!(stored_repo_entry(text, "missing"), (String::new(), None));
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn repo_chart_download_sends_basic_auth() {
+        // #117 exact shape: a 401 repo that accepts the stored
+        // credentials; without them the download fails.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Minimal chart tgz the loader accepts.
+        let chart_yaml = b"apiVersion: v2\nname: app\nversion: 1.0.0\n";
+        let mut tar_bytes = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(chart_yaml.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "app/Chart.yaml", &chart_yaml[..])
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let digest = sha256_hex(&tar_bytes);
+        let expected = format!("Basic {}", base64_encode(b"alice:secret"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth = request
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
+                        })
+                    })
+                    .unwrap_or_default();
+                server_seen.lock().unwrap().push(auth.clone());
+                if auth == expected {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        tar_bytes.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&tar_bytes).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+        let url = format!("http://{addr}/app-1.0.0.tgz");
+        let err = helm_load_repo_download("priv/app", &url, true, &digest, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("401"), "{err}");
+        let auth = ("alice".to_string(), "secret".to_string());
+        let chart = helm_load_repo_download("priv/app", &url, true, &digest, Some(&auth))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chart.name, "app");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0], "");
+        assert_eq!(seen[1], format!("Basic {}", base64_encode(b"alice:secret")));
     }
 }

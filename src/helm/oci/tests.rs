@@ -378,6 +378,7 @@ async fn redirect_relative_resolves_against_current_url() {
 }
 
 #[tokio::test]
+#[cfg(not(feature = "fips"))]
 async fn realm_to_other_loopback_port_not_contacted() {
     if !loopback_direct() {
         return;

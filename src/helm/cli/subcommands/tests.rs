@@ -2,6 +2,7 @@ use super::*;
 use crate::helm::{helmignore_ignored, parse_helmignore};
 
 #[tokio::test]
+#[cfg(not(feature = "fips"))]
 async fn dependency_missing_digest_fails_closed_before_download() {
     // Local http repo index without a digest: dependency
     // download must error and never fetch the chart (#63),
