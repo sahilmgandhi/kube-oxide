@@ -102,19 +102,33 @@ pub(crate) async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<Tc
     connect_pinned(&addrs, &parsed.host).await
 }
 
+/// Vet a proxied target's addresses locally and return them
+/// for pinning (#109). With `block_private_dns`, every answer
+/// must be public; without it (the caller's explicit private
+/// origin / private-repo opt-in), private/loopback answers are
+/// allowed but a cloud-metadata answer never is. Either way
+/// the proxy is handed a vetted IP, never the hostname, so it
+/// cannot re-resolve the name to a metadata (or, in
+/// block-private mode, any internal) address.
+pub(crate) async fn vet_proxy_target(
+    parsed: &Parsed,
+    block_private_dns: bool,
+) -> Result<Vec<std::net::SocketAddr>> {
+    if block_private_dns {
+        vet_private_dns_via(parsed, true).await
+    } else {
+        resolve_vetted(&parsed.host, parsed.port, ip_is_metadata, "metadata").await
+    }
+}
+
 pub(crate) async fn connect_proxy_tunnel(
     proxy: &Proxy,
-    parsed: &Parsed,
-    pinned: Option<&[std::net::SocketAddr]>,
+    pinned: &[std::net::SocketAddr],
 ) -> Result<TcpStream> {
-    // In block-private-DNS mode the caller vetted the target's
-    // addresses locally; CONNECT to a vetted IP so the proxy
-    // cannot re-resolve the name to an internal address
-    // (rebinding, #109). TLS SNI / Host still use the name.
-    let targets: Vec<String> = match pinned {
-        Some(addrs) => addrs.iter().map(|a| a.to_string()).collect(),
-        None => vec![format!("{}:{}", parsed.authority_host(), parsed.port)],
-    };
+    // CONNECT to a vetted IP (see vet_proxy_target), so the
+    // proxy cannot re-resolve the name (rebinding, #109).
+    // TLS SNI / Host still use the name.
+    let targets: Vec<String> = pinned.iter().map(|a| a.to_string()).collect();
     let mut last_err = None;
     for target in &targets {
         match connect_proxy_tunnel_to(proxy, target).await {
@@ -166,6 +180,7 @@ async fn connect_proxy_tunnel_to(proxy: &Proxy, target: &str) -> Result<TcpStrea
 }
 
 impl Parsed {
+    #[cfg(test)]
     pub(crate) fn authority_host(&self) -> String {
         // CONNECT target needs brackets for IPv6 literals.
         if self.host.contains(':') {
@@ -188,7 +203,6 @@ pub(crate) async fn get_inner(
     opts: &Options,
     tls: Option<&TlsOptions>,
 ) -> Result<Response> {
-    let redacted = crate::util::redact_url(url);
     let parsed = parse_url(url, opts.allow_http)?;
     for (name, value) in headers {
         if name.is_empty()
@@ -210,35 +224,41 @@ pub(crate) async fn get_inner(
         }
     }
     let proxy = proxy_for(&parsed)?;
-    let vetted = if opts.block_private_dns && proxy.is_some() {
-        // Vet locally and pin: CONNECT goes to a vetted IP, so
-        // the proxy cannot re-resolve the name internally.
-        Some(vet_private_dns_via(&parsed, true).await?)
-    } else {
-        None
-    };
-    if let Some(scheme) = proxy.as_ref().and_then(|p| p.unsupported.as_ref()) {
+    get_inner_with_proxy(url, &parsed, headers, opts, tls, proxy.as_ref()).await
+}
+
+/// `get_inner` with the proxy already chosen (tests inject a
+/// loopback proxy without mutating proxy environment, which
+/// parallel tests would observe).
+pub(crate) async fn get_inner_with_proxy(
+    url: &str,
+    parsed: &Parsed,
+    headers: &[(&str, &str)],
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+    proxy: Option<&Proxy>,
+) -> Result<Response> {
+    let redacted = crate::util::redact_url(url);
+    if let Some(scheme) = proxy.and_then(|p| p.unsupported.as_ref()) {
         bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
     }
-    // Plain HTTP through a proxy uses absolute-form, except in
-    // block-private-DNS mode where absolute-form would let the
-    // proxy resolve (and rebind) the name: there it tunnels via
-    // CONNECT to the vetted IP and uses origin-form (#109).
-    let absolute_form = proxy.is_some() && !parsed.https && vetted.is_none();
-    let stream = match &proxy {
-        Some(proxy) if parsed.https || vetted.is_some() => {
-            connect_proxy_tunnel(proxy, &parsed, vetted.as_deref()).await?
+    // Always vet + pin a proxied target (#109): handing the
+    // proxy the hostname (CONNECT authority or absolute-form
+    // URI) lets it resolve the name to a cloud-metadata
+    // address even when private origins are allowed
+    // (block_private_dns=false, e.g. a user-typed manifest URL
+    // or the private-repo opt-in). Plain HTTP therefore also
+    // tunnels via CONNECT to the vetted IP and uses
+    // origin-form, never absolute-form with the hostname.
+    let stream = match proxy {
+        Some(proxy) => {
+            let vetted = vet_proxy_target(parsed, opts.block_private_dns).await?;
+            connect_proxy_tunnel(proxy, &vetted).await?
         }
-        Some(proxy) => connect_proxy(proxy).await?,
-        None => connect_direct(&parsed, opts).await?,
+        None => connect_direct(parsed, opts).await?,
     };
 
-    let request_uri = if absolute_form {
-        // Fragments are client-side only; never send one to a proxy.
-        url.split('#').next().unwrap_or(url).to_string()
-    } else {
-        parsed.path_and_query.clone()
-    };
+    let request_uri = parsed.path_and_query.clone();
     let mut builder = hyper::Request::builder()
         .method("GET")
         .uri(&request_uri)
@@ -248,9 +268,6 @@ pub(crate) async fn get_inner(
             format!("kube-oxide/{}", env!("CARGO_PKG_VERSION")),
         )
         .header("accept-encoding", "identity");
-    if absolute_form && let Some(auth) = proxy.as_ref().and_then(|p| p.basic_auth.as_ref()) {
-        builder = builder.header("proxy-authorization", format!("Basic {auth}"));
-    }
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }

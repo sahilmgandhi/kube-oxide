@@ -7,8 +7,11 @@
 //! crypto provider as the Kubernetes client (`ring`, or the
 //! AWS-LC FIPS module in `fips` builds) and the system root
 //! store. Proxy environment (`HTTP_PROXY`/`HTTPS_PROXY`/
-//! `ALL_PROXY`, `NO_PROXY`) is honored like curl: CONNECT
-//! tunnels for HTTPS, absolute-form for plain HTTP.
+//! `ALL_PROXY`, `NO_PROXY`) is honored like curl, except the
+//! target is always vetted locally and pinned: CONNECT goes to
+//! a vetted IP (plain HTTP too, with origin-form), never the
+//! hostname, so a proxy cannot resolve a name to a metadata
+//! address (#109).
 //!
 //! Callers keep their own stricter validation (OCI SSRF rules in
 //! `helm::oci`); this layer additionally refuses userinfo URLs,
@@ -64,6 +67,9 @@ pub(crate) struct Options {
     /// Vetted locally even when a proxy would resolve remotely,
     /// so a proxy cannot be used to reach internal addresses.
     /// Used by OCI pulls outside `--plain-http` local registries.
+    /// When false, private answers are allowed (explicit
+    /// private origin) but metadata answers are still refused
+    /// and proxied targets are still pinned to vetted IPs.
     pub(crate) block_private_dns: bool,
 }
 
@@ -483,6 +489,153 @@ mod tests {
             let err = vet_private_dns(&parsed).await.unwrap_err().to_string();
             assert!(err.contains("internal host"), "{url}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_target_vet_refuses_metadata_allows_private() {
+        // #109: with block_private_dns=false (private origins
+        // allowed, e.g. the private-repo opt-in) a proxied
+        // target resolving to a metadata address is still
+        // refused, while private/loopback targets vet fine and
+        // are pinned. Literal metadata hosts are already
+        // refused by parse_url; construct Parsed directly to
+        // exercise the DNS-answer vet a rebinding name hits.
+        let parsed = |host: &str| Parsed {
+            https: true,
+            host: host.to_string(),
+            authority: host.to_string(),
+            port: 443,
+            path_and_query: "/".to_string(),
+        };
+        for host in ["169.254.169.254", "100.100.100.200", "fd00:ec2::254"] {
+            let err = vet_proxy_target(&parsed(host), false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("metadata"), "{host}: {err}");
+        }
+        for host in ["192.168.1.10", "10.0.0.5", "127.0.0.1", "localhost"] {
+            let addrs = vet_proxy_target(&parsed(host), false).await.unwrap();
+            assert!(!addrs.is_empty(), "{host}");
+            assert!(addrs.iter().all(|a| !ip_is_metadata(a.ip())), "{host}");
+        }
+        // Block-private mode still refuses the private targets.
+        assert!(
+            vet_proxy_target(&parsed("192.168.1.10"), true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_connect_pins_vetted_ip_when_private_allowed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // #109 repro shape: HTTPS through a proxy with
+        // block_private_dns=false must CONNECT to the locally
+        // vetted IP, never the hostname the proxy could
+        // re-resolve to a metadata address.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let proxy = Proxy {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            basic_auth: None,
+            unsupported: None,
+        };
+        let url = "https://localhost:8443/manifest.yaml";
+        let parsed = parse_url(url, false).unwrap();
+        let opts = Options {
+            block_private_dns: false,
+            ..Default::default()
+        };
+        let err = get_inner_with_proxy(url, &parsed, &[], &opts, None, Some(&proxy))
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        assert!(err.contains("403"), "{err}");
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for request in &seen {
+            let target = request.split_whitespace().nth(1).unwrap_or("");
+            assert!(
+                target == "127.0.0.1:8443" || target == "[::1]:8443",
+                "CONNECT target must be a vetted IP, got: {request}"
+            );
+            assert!(!request.contains("localhost"), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn proxy_plain_http_tunnels_to_vetted_ip_origin_form() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // #109: plain HTTP through a proxy must not use
+        // absolute-form with the hostname either; it CONNECTs
+        // to the vetted IP and sends origin-form inside.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let connect = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            (connect, request)
+        });
+        let proxy = Proxy {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            basic_auth: None,
+            unsupported: None,
+        };
+        let url = "http://localhost:8080/cm.yaml";
+        let parsed = parse_url(url, true).unwrap();
+        let opts = Options {
+            allow_http: true,
+            block_private_dns: false,
+            ..Default::default()
+        };
+        let resp = get_inner_with_proxy(url, &parsed, &[], &opts, None, Some(&proxy))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        let (connect, request) = server.await.unwrap();
+        let target = connect.split_whitespace().nth(1).unwrap_or("");
+        assert!(
+            target == "127.0.0.1:8080" || target == "[::1]:8080",
+            "CONNECT target must be a vetted IP, got: {connect}"
+        );
+        assert!(request.starts_with("GET /cm.yaml "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("host: localhost:8080"),
+            "{request}"
+        );
     }
 
     #[test]
