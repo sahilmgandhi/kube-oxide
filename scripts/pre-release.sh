@@ -39,8 +39,10 @@ echo "== test"; cargo test --locked
 # mutually exclusive and startup asserts the aws-lc-rs provider
 # reports FIPS mode. Needs Go, CMake, and a C compiler
 # (aws-lc-fips-sys builds AWS-LC from source); gate not skipped.
-echo "== fips build check"
-cargo check --locked --no-default-features --features fips
+echo "== fips build + test + smoke (#100: check alone never links)"
+cargo build --locked --no-default-features --features fips
+cargo test --locked --no-default-features --features fips
+./target/debug/kube-oxide --version
 echo "== audit"
 if command -v cargo-audit >/dev/null; then
   cargo audit

@@ -8,7 +8,7 @@ VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
 FORMULA="packaging/homebrew/kube-oxide.rb"
 
 TMPDIRS=()
-cleanup() { [ "${#TMPDIRS[@]}" -gt 0 ] && rm -rf "${TMPDIRS[@]}"; }
+cleanup() { if [ "${#TMPDIRS[@]}" -gt 0 ]; then rm -rf "${TMPDIRS[@]}"; fi; }
 trap cleanup EXIT
 # mktmp runs in a command substitution, so it cannot append to
 # TMPDIRS itself; callers register the dir via track_tmp.
@@ -16,7 +16,16 @@ mktmp() { mktemp -d; }
 track_tmp() { TMPDIRS+=("$1"); }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
-if [ "${1:-}" = "--publish" ]; then
+PUBLISH=0; ALLOW_UNSIGNED=0
+for arg in "$@"; do
+  case "$arg" in
+    --publish) PUBLISH=1 ;;
+    --allow-unsigned) ALLOW_UNSIGNED=1 ;;
+    --help|-h) echo "usage: release.sh [--publish] [--allow-unsigned]"; exit 0 ;;
+    *) echo "ERROR: unknown flag: $arg" >&2; exit 2 ;;
+  esac
+done
+if [ "$PUBLISH" = 1 ]; then
   # Never publish from a dirty tree (ALLOW_DIRTY=1 overrides, deliberately).
   if [ -z "${ALLOW_DIRTY:-}" ] && [ -n "$(git status --porcelain)" ]; then
     echo "ERROR: working tree is dirty; commit/stash before --publish" >&2
@@ -50,6 +59,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
     # NOTARY_PROFILE keychain profile) for notarization.
     if [[ "$target" == *apple-darwin* && -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+      # Fail closed on publish (#101): unsigned macOS artifacts
+      # trip Gatekeeper; --allow-unsigned is the explicit opt-out.
+      if [ "$PUBLISH" = 1 ] && [ "$ALLOW_UNSIGNED" != 1 ]; then
+        echo "ERROR: $target would publish UNSIGNED; set APPLE_SIGNING_IDENTITY or pass --allow-unsigned" >&2
+        exit 1
+      fi
       echo "WARNING: $target binary is UNSIGNED (set APPLE_SIGNING_IDENTITY)" >&2
     fi
     if [[ "$target" == *apple-darwin* && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
@@ -60,14 +75,14 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
         zipdir="$(mktmp)"; track_tmp "$zipdir"; zip="$zipdir/kube-oxide.zip"
         ditto -c -k "$stage" "$zip"
         if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-          notary_out="$(xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait)"
+          notary_out="$(xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)"
         else
           notary_out="$(xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" \
             --team-id "${APPLE_TEAM_ID:?APPLE_TEAM_ID required}" \
-            --password "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD required}" --wait)"
+            --password "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD required}" --wait --output-format json)"
         fi
         echo "$notary_out"
-        if ! grep -q 'status: Accepted' <<<"$notary_out"; then
+        if ! python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status")=="Accepted" else 1)' <<<"$notary_out"; then
           echo "ERROR: notarization not Accepted for $target" >&2
           exit 1
         fi
@@ -94,7 +109,7 @@ fi
   done; } > SHA256SUMS)
 ls -la dist
 
-if [ "${1:-}" = "--publish" ]; then
+if [ "$PUBLISH" = 1 ]; then
   # Publish FIRST: committing the formula before publish advances HEAD,
   # changing .cargo_vcs_info.json in the .crate and guaranteeing a
   # Homebrew sha mismatch. Formula is synced from the published crate.
