@@ -387,9 +387,9 @@ mod tests {
     }
 
     #[test]
-    fn kustomize_labels_include_templates_by_default() {
-        // Upstream: labels pairs land on pod templates unless
-        // includeTemplates: false; selectors only when asked.
+    fn kustomize_labels_include_templates_opt_in() {
+        // Upstream: labels pairs land on pod templates only
+        // with includeTemplates: true; selectors only when asked.
         let dir = std::env::temp_dir().join(format!("kust-labels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -404,16 +404,18 @@ mod tests {
         };
         let doc = build("resources: [deploy.yaml]\nlabels:\n- pairs: {env: staging}\n");
         assert_eq!(doc.pointer("/metadata/labels/env").unwrap(), "staging");
-        assert_eq!(
-            doc.pointer("/spec/template/metadata/labels/env").unwrap(),
-            "staging",
-            "includeTemplates defaults true"
+        assert!(
+            doc.pointer("/spec/template/metadata/labels/env").is_none(),
+            "includeTemplates defaults false"
         );
         assert!(doc.pointer("/spec/selector/matchLabels/env").is_none());
         let doc = build(
-            "resources: [deploy.yaml]\nlabels:\n- pairs: {env: staging}\n  includeTemplates: false\n",
+            "resources: [deploy.yaml]\nlabels:\n- pairs: {env: staging}\n  includeTemplates: true\n",
         );
-        assert!(doc.pointer("/spec/template/metadata/labels/env").is_none());
+        assert_eq!(
+            doc.pointer("/spec/template/metadata/labels/env").unwrap(),
+            "staging"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

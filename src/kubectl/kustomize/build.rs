@@ -189,13 +189,13 @@ fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Va
                 .get("includeSelectors")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            // Upstream kustomize: includeTemplates defaults to
-            // true (only an explicit false opts out);
-            // includeSelectors defaults to false.
+            // Upstream kustomize (verified vs kubectl v1.32.2):
+            // includeTemplates and includeSelectors both default
+            // to false; only an explicit true opts in (#50).
             let include_templates = label_set
                 .get("includeTemplates")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             if let Some(pairs) = label_set.get("pairs").and_then(|v| v.as_object()) {
                 for (k, v) in pairs {
                     doc["metadata"]["labels"][k] = v.clone();
