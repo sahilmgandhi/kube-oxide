@@ -35,8 +35,9 @@ real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is `cargo check`
 verified with no FIPS artifacts published; macOS signing/notarization
 is wired in release.sh but untested without a cert. Internally,
-helm/krew dispatch and flag parsing still live under the kubectl
-module (shared GlobalOpts); only their entry points are separate.
+helm/krew have their own entry points and dispatch
+(`src/helm/cli`, `src/krew/cli`); shared flag parsing
+(GlobalOpts) still lives under the kubectl module.
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 
