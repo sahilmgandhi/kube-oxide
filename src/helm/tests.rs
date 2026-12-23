@@ -966,6 +966,11 @@ fn go_template_strictness_regressions() {
     assert_eq!(render(r#"{{ typeOf .Values.d.a }}"#).unwrap(), "int");
     assert_eq!(render(r#"{{ typeOf 1.5 }}"#).unwrap(), "float64");
     assert_eq!(render(r#"{{ typeIs "int" 1 }}"#).unwrap(), "true");
+    // #19: derivePassword through the template surface (Sprig vector).
+    assert_eq!(
+        render(r#"{{ derivePassword 1 "long" "password" "user" "example.com" }}"#).unwrap(),
+        "ZedaFaxcZaso9*"
+    );
     // break/continue outside a range and assignment to an
     // undeclared variable are Go parse errors, not no-ops.
     assert!(render(r#"{{ break }}"#).is_err());

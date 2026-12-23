@@ -125,6 +125,7 @@ impl Renderer {
                 | "date_in_zone"
                 | "htmlDateInZone"
                 | "htpasswd"
+                | "derivePassword"
                 | "lookup"
                 | "dateModify"
                 | "mustDateModify"
