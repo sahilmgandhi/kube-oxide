@@ -63,14 +63,13 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
     }
 }
 
-/// Only `--raw` disables redaction; `--flatten`/`--minify` do
-/// not. Deliberate deviation from kubectl, which treats
-/// `--flatten` as implying `--raw` (#51): flattening inlines
-/// cert/key file contents, and printing them (plus tokens)
-/// to anyone capturing `config view --flatten` output is a
-/// credential leak. `--flatten --raw` is fully unredacted.
+/// `--raw` and `--flatten` both disable redaction, matching
+/// kubectl: flattening inlines cert/key file contents into
+/// *-data fields, and upstream prints them (plus tokens)
+/// unredacted under `--flatten` alone (#51, verified vs
+/// kubectl v1.32.2). `--minify` alone still redacts.
 pub(crate) fn config_view_redacts(opts: &GlobalOpts) -> bool {
-    !opts.has("--raw")
+    !opts.has("--raw") && !opts.has("--flatten")
 }
 
 pub(crate) fn config_cmd_view(
@@ -86,9 +85,7 @@ pub(crate) fn config_cmd_view(
     if opts.has("--flatten") {
         config_view_flatten(opts, &mut view);
     }
-    // --flatten alone is not --raw (see config_view_redacts):
-    // flattened cert/key data becomes DATA+OMITTED/REDACTED
-    // unless --raw is also passed.
+    // --flatten implies --raw (see config_view_redacts).
     if config_view_redacts(opts) {
         redact_kubeconfig(&mut view);
     }
@@ -500,14 +497,13 @@ mod redact_tests {
     }
 
     #[test]
-    fn flatten_without_raw_still_redacts() {
-        // Regression: --flatten used to skip redaction entirely,
-        // printing tokens/private keys like --raw.
+    fn flatten_implies_raw() {
+        // Upstream kubectl: --flatten implies --raw (#51).
         let opts = |rest: &[&str]| GlobalOpts {
             rest: rest.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         };
-        assert!(config_view_redacts(&opts(&["view", "--flatten"])));
+        assert!(!config_view_redacts(&opts(&["view", "--flatten"])));
         assert!(config_view_redacts(&opts(&["view", "--minify"])));
         assert!(!config_view_redacts(&opts(&["view", "--flatten", "--raw"])));
         // --flatten --raw output is valid YAML with correctly
