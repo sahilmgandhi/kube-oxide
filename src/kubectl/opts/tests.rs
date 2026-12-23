@@ -387,3 +387,163 @@ fn get_filename_delete_output_and_api_resources_flags_parse() {
         );
     }
 }
+
+#[test]
+fn issue120_121_validation_repros_parse() {
+    let parse = |cmd: &str, args: &[&str]| {
+        parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    // #121: create deployment container command after `--` is
+    // the command, not extra positionals.
+    let o = parse(
+        "create",
+        &[
+            "deployment",
+            "web",
+            "--image=nginx",
+            "--dry-run=client",
+            "-o",
+            "yaml",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi",
+        ],
+    )
+    .unwrap();
+    assert_eq!(o.after_dashdash, ["/bin/sh", "-c", "echo hi"]);
+    // #121: wait --for=create and wait by selector.
+    assert!(parse("wait", &["pod/web", "--for=create"]).is_ok());
+    assert!(parse("wait", &["pod", "-l", "app=web", "--for=condition=Ready"]).is_ok());
+    assert!(parse("wait", &["pod", "--for=create", "-lapp=web"]).is_ok());
+    // Selector-less type-only wait is still a usage error.
+    assert!(parse("wait", &["pod", "--for=create"]).is_err());
+    assert!(parse("wait", &["pod/web", "--for=bogus"]).is_err());
+    // #121: diff -k (and -f still, neither is an error, both too).
+    assert!(parse("diff", &["-k", "dir/"]).is_ok());
+    assert!(parse("diff", &["--kustomize=dir/"]).is_ok());
+    assert!(parse("diff", &["-f", "pod.yaml"]).is_ok());
+    assert!(parse("diff", &[]).is_err());
+    assert!(parse("diff", &["-k", "dir/", "-f", "pod.yaml"]).is_err());
+    assert!(parse("diff", &["-k", "dir/", "-R"]).is_err());
+    // #121: --token-file is a global, anywhere kubectl allows it.
+    let o = parse("get", &["pods", "--token-file", "/tmp/token"]).unwrap();
+    assert_eq!(o.token_file.as_deref(), Some("/tmp/token"));
+    let o = parse("get", &["--token-file=/tmp/token", "pods"]).unwrap();
+    assert_eq!(o.token_file.as_deref(), Some("/tmp/token"));
+    assert!(parse("get", &["pods", "--token-file="]).is_err());
+    assert!(parse("get", &["pods", "--token-file", ""]).is_err());
+    // #120: events -o json|yaml; other formats still rejected.
+    assert!(parse("events", &["-o", "json"]).is_ok());
+    assert!(parse("events", &["-o", "yaml"]).is_ok());
+    assert!(parse("events", &["-o", "wide"]).is_err());
+    assert!(parse("events", &["-o", "bogus"]).is_err());
+}
+
+#[test]
+fn issue122_forms_parse() {
+    let parse = |cmd: &str, args: &[&str]| {
+        parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    let dir = std::env::temp_dir().join(format!("kube-oxide-122-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jsonpath_file = dir.join("expr.txt");
+    std::fs::write(&jsonpath_file, "{.metadata.name}").unwrap();
+    let patch_file = dir.join("patch.json");
+    std::fs::write(&patch_file, "{\"spec\":{\"replicas\":2}}").unwrap();
+    let jp = format!("jsonpath-file={}", jsonpath_file.display());
+    let pf = patch_file.to_string_lossy().to_string();
+
+    // Valid #122 forms: previously rejected by validation even
+    // though the implementations existed.
+    for (cmd, args) in [
+        ("get", vec!["--raw=/healthz"]),
+        ("get", vec!["--raw", "/api/v1/namespaces"]),
+        ("get", vec!["pods", "-o", jp.as_str()]),
+        ("delete", vec!["pod/web", "-o", jp.as_str()]),
+        ("patch", vec!["deploy/web", "--patch-file", pf.as_str()]),
+        (
+            "patch",
+            vec!["deploy/web", "--subresource=status", "-p", "{}"],
+        ),
+        (
+            "patch",
+            vec![
+                "deploy/web",
+                "--subresource",
+                "status",
+                "--patch-file",
+                pf.as_str(),
+            ],
+        ),
+        ("label", vec!["pods", "-l", "app=web", "tier=fe"]),
+        ("label", vec!["pods", "--all", "tier=fe"]),
+        ("annotate", vec!["pods", "-lapp=web", "note=hi"]),
+        ("annotate", vec!["deploy", "--all", "note=hi"]),
+        (
+            "set",
+            vec!["env", "deploy/web", "--from=configmap/app-config"],
+        ),
+        ("set", vec!["env", "deploy/web", "--from=secret/app-secret"]),
+        (
+            "set",
+            vec!["env", "deploy/web", "--from=configmap/c", "EXTRA=1"],
+        ),
+        ("set", vec!["subject", "rolebinding/admins", "--user=alice"]),
+        (
+            "set",
+            vec!["subject", "rolebinding", "admins", "--group=devs"],
+        ),
+        (
+            "set",
+            vec![
+                "subject",
+                "clusterrolebinding/admins",
+                "--serviceaccount=default:builder",
+            ],
+        ),
+        ("set", vec!["serviceaccount", "deploy/web", "builder"]),
+        ("set", vec!["serviceaccount", "deploy", "web", "builder"]),
+        ("auth", vec!["reconcile", "-f", "rbac.yaml"]),
+        (
+            "auth",
+            vec![
+                "reconcile",
+                "--filename=rbac.yaml",
+                "--remove-extra-subjects",
+            ],
+        ),
+    ] {
+        assert!(parse(cmd, &args).is_ok(), "{cmd} {args:?}");
+    }
+
+    // Invalid neighbours still rejected before connecting.
+    for (cmd, args) in [
+        ("get", vec!["--raw=healthz"]),
+        ("get", vec!["--raw=/healthz", "pods"]),
+        (
+            "get",
+            vec!["pods", "-o", "jsonpath-file=/nonexistent/expr.txt"],
+        ),
+        ("patch", vec!["deploy/web", "--subresource=status"]),
+        (
+            "patch",
+            vec!["deploy/web", "-p", "{}", "--patch-file", pf.as_str()],
+        ),
+        ("patch", vec!["deploy/web", "-p", "{}", "--subresource="]),
+        ("label", vec!["pods", "tier=fe"]),
+        ("label", vec!["pods", "-l", "app=web"]),
+        ("annotate", vec!["pods", "--all=false", "note=hi"]),
+        ("set", vec!["env", "deploy/web", "--from=deployment/web"]),
+        ("set", vec!["env", "deploy/web"]),
+        ("set", vec!["subject", "rolebinding/admins"]),
+        ("set", vec!["serviceaccount", "deploy/web"]),
+        ("set", vec!["serviceaccount", "deploy/web", "sa", "extra"]),
+        ("auth", vec!["reconcile"]),
+        ("auth", vec!["can-i", "get", "pods", "-f", "rbac.yaml"]),
+        ("auth", vec!["whoami", "-f", "rbac.yaml"]),
+    ] {
+        assert!(parse(cmd, &args).is_err(), "{cmd} {args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

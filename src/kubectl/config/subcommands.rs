@@ -94,17 +94,31 @@ pub(crate) fn config_cmd_view(
     }
     match opts.output.as_deref() {
         Some("json") => println!("{}", serde_json::to_string_pretty(&view)?),
-        Some(o) if o.starts_with("jsonpath=") => {
-            let expr = o.trim_start_matches("jsonpath=");
-            print!("{}", jsonpath(expr, &view).join(" "));
+        Some(o) if o.starts_with("jsonpath=") || o.starts_with("jsonpath-file=") => {
+            let expr = match o.strip_prefix("jsonpath-file=") {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading jsonpath file {path}: {e}"))?,
+                None => o.trim_start_matches("jsonpath=").to_string(),
+            };
+            print!("{}", jsonpath(expr.trim(), &view).join(" "));
         }
-        Some(o) if o.starts_with("jsonpath-as-json=") => {
-            let expr = o.trim_start_matches("jsonpath-as-json=");
-            println!("{}", json!(jsonpath_values(expr, &view)));
+        Some(o)
+            if o.starts_with("jsonpath-as-json=") || o.starts_with("jsonpath-as-json-file=") =>
+        {
+            let expr = match o.strip_prefix("jsonpath-as-json-file=") {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading jsonpath file {path}: {e}"))?,
+                None => o.trim_start_matches("jsonpath-as-json=").to_string(),
+            };
+            println!("{}", json!(jsonpath_values(expr.trim(), &view)));
         }
-        Some(o) if o.starts_with("go-template=") => {
-            let template = o.trim_start_matches("go-template=");
-            print!("{}", go_template(template, &view)?);
+        Some(o) if o.starts_with("go-template=") || o.starts_with("go-template-file=") => {
+            let template = match o.strip_prefix("go-template-file=") {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("error: reading go-template file {path}: {e}"))?,
+                None => o.trim_start_matches("go-template=").to_string(),
+            };
+            print!("{}", go_template(&template, &view)?);
         }
         _ => print!("{}", crate::yaml::to_string(&view)?),
     }

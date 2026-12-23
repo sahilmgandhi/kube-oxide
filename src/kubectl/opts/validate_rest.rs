@@ -183,7 +183,9 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
     let generic = matches!(output, "json" | "yaml" | "name" | "wide")
         || [
             "jsonpath=",
+            "jsonpath-file=",
             "jsonpath-as-json=",
+            "jsonpath-as-json-file=",
             "go-template=",
             "go-template-file=",
             "custom-columns=",
@@ -194,8 +196,13 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
     if !generic {
         bail!("error: output format \"{output}\" not recognized");
     }
-    // Template/column files must exist before connecting.
-    for prefix in ["go-template-file=", "custom-columns-file="] {
+    // Template/column/jsonpath files must exist before connecting.
+    for prefix in [
+        "go-template-file=",
+        "custom-columns-file=",
+        "jsonpath-file=",
+        "jsonpath-as-json-file=",
+    ] {
         if let Some(path) = output.strip_prefix(prefix)
             && !std::path::Path::new(path).exists()
         {
@@ -218,11 +225,15 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
                 && matches!(output, "json" | "yaml" | "name")
         }
         "version" => matches!(output, "json" | "yaml"),
+        // events prints the Event list via print_objects (#120).
+        "events" => matches!(output, "json" | "yaml"),
         "config" => match sub {
             "view" => {
                 matches!(output, "json" | "yaml")
                     || output.starts_with("jsonpath=")
+                    || output.starts_with("jsonpath-file=")
                     || output.starts_with("jsonpath-as-json=")
+                    || output.starts_with("jsonpath-as-json-file=")
                     || output.starts_with("go-template=")
                     || output.starts_with("go-template-file=")
             }
@@ -373,6 +384,7 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
         ("--as", opts.impersonate.is_some()),
         ("--as-group", !opts.impersonate_groups.is_empty()),
         ("--token", opts.token.is_some()),
+        ("--token-file", opts.token_file.is_some()),
         ("--server", opts.server.is_some()),
     ];
     // --dry-run is a per-command flag in kubectl, not a global:
@@ -427,7 +439,12 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     // non-kubectl surfaces are covered by the allowed table
     // below (helm honors -f as values files; stern/tree/... do
     // not list either flag).
+    // `auth reconcile -f FILE` is the one auth subcommand that
+    // takes a filename (#122); can-i/whoami still reject it.
+    let auth_reconcile =
+        command == "auth" && opts.rest.first().map(|s| s.as_str()) == Some("reconcile");
     if !opts.filename.is_empty()
+        && !auth_reconcile
         && !matches!(
             command,
             "get"
@@ -493,6 +510,7 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--as",
             "--as-group",
             "--token",
+            "--token-file",
             "--server",
         ],
         "stern" => &[
@@ -506,6 +524,7 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--as",
             "--as-group",
             "--token",
+            "--token-file",
             "--server",
         ],
         "tree" | "capacity" | "popeye" => &[
@@ -520,6 +539,7 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--as",
             "--as-group",
             "--token",
+            "--token-file",
             "--server",
         ],
         "ctx" | "ns" => &["--kubeconfig", "--context"],

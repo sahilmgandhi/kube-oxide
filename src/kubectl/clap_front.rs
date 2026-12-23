@@ -57,6 +57,7 @@ const GLOBAL_IDS: &[&str] = &[
     "impersonate",
     "impersonate_groups",
     "token",
+    "token_file",
     "insecure",
     "debug",
     "server",
@@ -151,6 +152,7 @@ fn global_args(kind: GlobalKind) -> Vec<Arg> {
             .long("as-group")
             .action(ArgAction::Append),
         value_arg(Arg::new("token").long("token")),
+        value_arg(Arg::new("token_file").long("token-file")),
         bool_arg(Arg::new("insecure").long("insecure-skip-tls-verify")),
         server,
     ];
@@ -1093,7 +1095,8 @@ pub(crate) fn parse(command: &str, args: &[String]) -> Result<GlobalOpts> {
                 .unwrap_or_default();
         }
         // `--` only separates a command for exec/run/debug (and
-        // `create job`); everywhere else the tokens after it are
+        // `create deployment|job|cronjob`, whose container command
+        // it is, #121); everywhere else the tokens after it are
         // ordinary positionals (`helm verify -- -chart.tgz`,
         // #105). Fold them back into rest behind the `--`
         // marker so positionals() sees them verbatim while flag
@@ -1102,7 +1105,7 @@ pub(crate) fn parse(command: &str, args: &[String]) -> Result<GlobalOpts> {
             || (command == "create"
                 && matches!(
                     positionals(&opts.rest).first().map(|s| s.as_str()),
-                    Some("job" | "cronjob" | "cj")
+                    Some("deployment" | "deploy" | "job" | "cronjob" | "cj")
                 ));
         if !dashdash_is_command && !opts.after_dashdash.is_empty() {
             opts.rest.push("--".into());
@@ -1171,6 +1174,7 @@ fn parse_globals(
     opts.impersonate = global_string(chain, "impersonate");
     opts.impersonate_groups = global_append(chain, "impersonate_groups");
     opts.token = global_string(chain, "token");
+    opts.token_file = global_string(chain, "token_file");
     opts.insecure = global_bool(chain, "insecure");
     opts.insecure_set = global_present(chain, "insecure");
     opts.server = global_string(chain, "server");
@@ -1238,6 +1242,7 @@ fn parse_validate_empty(
         ("--user", &opts.user),
         ("--as", &opts.impersonate),
         ("--token", &opts.token),
+        ("--token-file", &opts.token_file),
         ("--server", &opts.server),
     ] {
         if value.as_deref() == Some("") {

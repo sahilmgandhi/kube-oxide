@@ -78,6 +78,8 @@ pub struct CommonArgs {
     pub impersonate_groups: Vec<String>,
     #[arg(long)]
     pub token: Option<String>,
+    #[arg(long = "token-file")]
+    pub token_file: Option<String>,
     #[arg(long = "insecure-skip-tls-verify")]
     pub insecure: bool,
     #[arg(short, long)]
@@ -109,6 +111,7 @@ impl From<&GlobalOpts> for CommonArgs {
             impersonate: o.impersonate.clone(),
             impersonate_groups: o.impersonate_groups.clone(),
             token: o.token.clone(),
+            token_file: o.token_file.clone(),
             insecure: o.insecure,
             server: o.server.clone(),
         }
@@ -145,6 +148,8 @@ pub struct HelmCommonArgs {
     pub impersonate_groups: Vec<String>,
     #[arg(long)]
     pub token: Option<String>,
+    #[arg(long = "token-file")]
+    pub token_file: Option<String>,
     #[arg(long)]
     pub server: Option<String>,
 }
@@ -165,6 +170,7 @@ impl From<&GlobalOpts> for HelmCommonArgs {
             impersonate: o.impersonate.clone(),
             impersonate_groups: o.impersonate_groups.clone(),
             token: o.token.clone(),
+            token_file: o.token_file.clone(),
             server: o.server.clone(),
         }
     }
@@ -193,6 +199,8 @@ pub struct SternCommonArgs {
     pub impersonate_groups: Vec<String>,
     #[arg(long)]
     pub token: Option<String>,
+    #[arg(long = "token-file")]
+    pub token_file: Option<String>,
     #[arg(short, long)]
     pub server: Option<String>,
 }
@@ -210,6 +218,7 @@ impl From<&GlobalOpts> for SternCommonArgs {
             impersonate: o.impersonate.clone(),
             impersonate_groups: o.impersonate_groups.clone(),
             token: o.token.clone(),
+            token_file: o.token_file.clone(),
             server: o.server.clone(),
         }
     }
@@ -240,6 +249,8 @@ pub struct ToolCommonArgs {
     pub impersonate_groups: Vec<String>,
     #[arg(long)]
     pub token: Option<String>,
+    #[arg(long = "token-file")]
+    pub token_file: Option<String>,
     #[arg(short, long)]
     pub server: Option<String>,
 }
@@ -258,6 +269,7 @@ impl From<&GlobalOpts> for ToolCommonArgs {
             impersonate: o.impersonate.clone(),
             impersonate_groups: o.impersonate_groups.clone(),
             token: o.token.clone(),
+            token_file: o.token_file.clone(),
             server: o.server.clone(),
         }
     }

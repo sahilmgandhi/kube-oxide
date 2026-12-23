@@ -39,6 +39,9 @@ pub struct GlobalOpts {
     pub impersonate: Option<String>,
     pub impersonate_groups: Vec<String>,
     pub token: Option<String>,
+    /// `--token-file PATH` global (#121): bearer token read from
+    /// a file at connect time, like kubectl.
+    pub token_file: Option<String>,
     pub insecure: bool,
     /// `--insecure-skip-tls-verify` was given explicitly (config
     /// set-cluster must tell `=false` from unset).

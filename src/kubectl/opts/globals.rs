@@ -101,6 +101,7 @@ pub(crate) fn make_cli(opts: &GlobalOpts) -> Cli {
     cli.impersonate = opts.impersonate.clone();
     cli.impersonate_group = opts.impersonate_groups.clone();
     cli.token = opts.token.clone();
+    cli.token_file = opts.token_file.clone();
     cli.insecure_skip_tls_verify = opts.insecure;
     cli
 }
@@ -124,13 +125,37 @@ pub(crate) fn validate_server_combo(opts: &GlobalOpts) -> Result<()> {
 pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
     validate_server_combo(opts)?;
     if let Some(server) = &opts.server {
+        // --token-file is honored with --server too (#121), not
+        // just on the kubeconfig path: read it (capped, regular
+        // file only) when no inline --token was given.
+        let token_file_token;
+        let token = match (&opts.token, &opts.token_file) {
+            (Some(token), _) => Some(token.as_str()),
+            (None, Some(path)) => {
+                token_file_token =
+                    crate::fsutil::read_text_capped(std::path::Path::new(path), 1024 * 1024)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "reading --token-file {path}: missing, not a regular file, \
+                         invalid UTF-8, or over 1 MiB"
+                            )
+                        })?
+                        .trim()
+                        .to_string();
+                if token_file_token.is_empty() {
+                    bail!("reading --token-file: file contains no token");
+                }
+                Some(token_file_token.as_str())
+            }
+            (None, None) => None,
+        };
         return KubeClient::from_url_with_auth(
             server,
             opts.namespace
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default"),
-            opts.token.as_deref(),
+            token,
             opts.insecure,
             opts.impersonate.as_deref(),
             &opts.impersonate_groups,

@@ -303,6 +303,7 @@ const VALUE_GLOBALS: &[&str] = &[
     "--as",
     "--as-group",
     "--token",
+    "--token-file",
     "--server",
     "-s",
     "--color",
@@ -440,7 +441,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             }
             println!("  helm, krew (also the helm-oxide / krew-oxide symlink names)");
             println!(
-                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --server, --insecure-skip-tls-verify, --color"
+                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --token-file, --server, --insecure-skip-tls-verify, --color"
             );
             println!("Run `{prog} help <command>` for command usage.");
             return true;

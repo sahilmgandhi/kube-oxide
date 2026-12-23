@@ -560,7 +560,6 @@ pub(crate) const KUBECTL_COMMANDS: &[&str] = &[
     "popeye",
     "conform",
     "kubecm",
-    "alpha",
     "helm",
     "krew",
     "plugin",
@@ -1046,6 +1045,9 @@ mod tests {
         // Completion: powershell accepted, commands current.
         assert!(KUBECTL_COMMANDS.contains(&"helm"));
         assert!(KUBECTL_COMMANDS.contains(&"validate"));
+        // `alpha` is a prefix for events/debug, not a command
+        // of its own; it must not appear in completion (#122).
+        assert!(!KUBECTL_COMMANDS.contains(&"alpha"));
         let opts = GlobalOpts {
             rest: vec!["powershell".into()],
             ..Default::default()

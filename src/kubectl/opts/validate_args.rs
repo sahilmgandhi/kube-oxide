@@ -43,8 +43,25 @@ fn validate_args_a(command: &str, opts: &GlobalOpts) -> Result<bool> {
         "get" | "describe" => {
             // Upstream: (-f FILENAME | -k DIR | TYPE [NAME...]);
             // get -f/-k --watch watches those objects.
+            // `get --raw=/healthz` needs no TYPE (#122): the raw
+            // API path is the request.
+            let raw = if command == "get" {
+                flag("--raw")
+            } else {
+                None
+            };
+            if let Some(raw) = &raw {
+                if !raw.starts_with('/') {
+                    bail!("error: --raw must be an absolute API path");
+                }
+                if !pos.is_empty() || !opts.filename.is_empty() || kustomize_dir(opts).is_some() {
+                    bail!(
+                        "error: --raw and resource names/-f/--filename cannot be specified together"
+                    );
+                }
+            }
             let kustomize = validate_filename_options(opts, &pos, false)?;
-            if pos.is_empty() && opts.filename.is_empty() && kustomize.is_none() {
+            if pos.is_empty() && opts.filename.is_empty() && kustomize.is_none() && raw.is_none() {
                 bail!("error: You must specify the type of resource to {command}.");
             }
             for arg in &pos {
@@ -159,6 +176,12 @@ fn validate_args_b(command: &str, opts: &GlobalOpts) -> Result<bool> {
                 if pos.len() > 1 {
                     return Err(unexpected(&pos[1]));
                 }
+                // `auth reconcile -f FILE` (#122): the RBAC
+                // objects come from the file; without one there
+                // is nothing to reconcile.
+                if opts.filename.is_empty() {
+                    bail!("error: must specify -f/--filename");
+                }
             }
             _ => bail!("error: unknown auth subcommand \"{sub}\" (can-i|whoami|reconcile)"),
         },
@@ -254,10 +277,18 @@ fn validate_args_c(command: &str, opts: &GlobalOpts) -> Result<bool> {
                 bail!("error: You must specify the type of resource to delete.");
             }
         }
-        "replace" | "diff" => {
+        "replace" => {
             at_most(0)?;
             if opts.filename.is_empty() {
                 bail!("error: must specify -f/--filename");
+            }
+        }
+        "diff" => {
+            // diff takes FilenameOptions like apply: -f or -k
+            // (#121); -k excludes -f/-R/positionals.
+            let kustomize = validate_filename_options(opts, &pos, false)?;
+            if kustomize.is_none() && opts.filename.is_empty() {
+                bail!("error: must specify one of -f and -k");
             }
         }
         "patch" => {
@@ -268,8 +299,28 @@ fn validate_args_c(command: &str, opts: &GlobalOpts) -> Result<bool> {
                     .rest
                     .iter()
                     .any(|a| a.starts_with("-p") && a.len() > 2 && !a.starts_with("--"));
-            if !has_patch {
-                bail!("error: must specify --patch");
+            // --patch-file is an alternative to --patch, and
+            // --subresource (e.g. status) retargets either form
+            // (#122); neither requires --patch itself.
+            let patch_file = flag("--patch-file");
+            if has_patch && patch_file.is_some() {
+                bail!("error: --patch and --patch-file cannot be specified together");
+            }
+            if !has_patch && patch_file.is_none() {
+                bail!("error: must specify --patch or --patch-file");
+            }
+            if let Some(path) = &patch_file {
+                let text =
+                    crate::fsutil::read_text_capped(std::path::Path::new(path), 16 * 1024 * 1024)
+                        .ok_or_else(|| anyhow::anyhow!("error: cannot read --patch-file {path}"))?;
+                if serde_json::from_str::<Value>(&text).is_err() {
+                    bail!("error: invalid --patch-file value (not JSON)");
+                }
+            }
+            if let Some(sub) = flag("--subresource")
+                && (sub.is_empty() || !sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            {
+                bail!("error: invalid --subresource \"{sub}\"");
             }
             if let Some(ty) = flag("--type")
                 && !matches!(ty.as_str(), "merge" | "json" | "strategic")
@@ -360,6 +411,39 @@ fn validate_args_d(command: &str, opts: &GlobalOpts) -> Result<bool> {
                         bail!("error: invalid {name} value \"{spec}\" (cpu=500m,memory=512Mi)");
                     }
                 }
+            } else if sub == "env" {
+                // `set env TYPE NAME --from=configmap/NAME`
+                // (or secret/NAME) needs no KEY=VALUE pairs
+                // (#122); pairs may accompany --from.
+                if let Some(from) = flag("--from") {
+                    let valid = from.split_once('/').is_some_and(|(kind, name)| {
+                        matches!(kind, "configmap" | "cm" | "secret") && !name.is_empty()
+                    });
+                    if !valid {
+                        bail!("error: --from must be configmap/NAME or secret/NAME");
+                    }
+                } else if pairs.is_empty() {
+                    bail!("error: usage: set env TYPE NAME KEY=VALUE...|--from=configmap/NAME");
+                }
+            } else if sub == "subject" {
+                // `set subject rolebinding NAME --user=alice`
+                // (also --group/--serviceaccount): the subjects
+                // are flags, not KEY=VALUE pairs (#122).
+                if !pairs.is_empty() {
+                    bail!("error: usage: set subject TYPE NAME --user/--group/--serviceaccount");
+                }
+                if opts.user.is_none()
+                    && flag("--group").is_none()
+                    && flag("--serviceaccount").is_none()
+                {
+                    bail!("error: set subject requires --user/--group/--serviceaccount");
+                }
+            } else if matches!(sub, "serviceaccount" | "sa") {
+                // `set serviceaccount TYPE NAME SA`: the SA is
+                // the last positional, not a KEY=VALUE pair.
+                if names.len() != 2 || !pairs.is_empty() {
+                    bail!("error: usage: set serviceaccount TYPE NAME SERVICEACCOUNT");
+                }
             } else if pairs.is_empty() {
                 bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
             }
@@ -428,15 +512,33 @@ fn validate_args_e(command: &str, opts: &GlobalOpts) -> Result<bool> {
             }
         }
         "wait" => {
-            type_names(1, "wait TYPE NAME --for=condition=Ready")?;
+            // TYPE NAME..., or TYPE with a selector selecting the
+            // names (`wait pod -l app=web`, #121); the handler
+            // lists+filters in the selector form.
+            let selector_given = opts
+                .selector
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || opts
+                    .field_selector
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if pos.is_empty() {
+                bail!("error: usage: wait TYPE NAME --for=condition=Ready");
+            }
+            type_names(
+                usize::from(!selector_given),
+                "wait TYPE NAME --for=condition=Ready",
+            )?;
             duration_flag("--timeout")?;
             if let Some(cond) = flag("--for")
                 && cond != "delete"
+                && cond != "create"
                 && !cond.starts_with("condition=")
                 && !cond.starts_with("jsonpath=")
             {
                 bail!(
-                    "error: invalid --for value \"{cond}\" (condition=NAME|delete|jsonpath=EXPR)"
+                    "error: invalid --for value \"{cond}\" (condition=NAME|create|delete|jsonpath=EXPR)"
                 );
             }
         }
@@ -472,7 +574,13 @@ fn validate_args_f(command: &str, opts: &GlobalOpts) -> Result<bool> {
             let (names, pairs): (Vec<&String>, Vec<&String>) = after_type
                 .iter()
                 .partition(|a| !a.contains('=') && !a.ends_with('-'));
-            if names.is_empty() || names.iter().any(|n| n.contains('/')) {
+            // `-l SELECTOR` / `--all` select the objects instead
+            // of naming them (#122): `label pods -l app=web k=v`,
+            // `annotate pods --all k=v`. TYPE is still required
+            // (pos[0] above; a lone KEY=VALUE has no pairs left
+            // in after_type and fails the pairs check below).
+            let select_by_label = opts.selector.is_some() || opts.has("--all");
+            if (names.is_empty() && !select_by_label) || names.iter().any(|n| n.contains('/')) {
                 bail!("error: usage: {command} TYPE NAME KEY=VALUE...");
             }
             if pairs.is_empty() {
