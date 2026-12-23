@@ -417,10 +417,11 @@ pub(crate) fn event_lines(events: &[Value]) -> Vec<String> {
 }
 
 /// kubectl-describe event table (Type/Reason/Age/From/Message),
-/// with the leading blank line. Empty when there are no events.
+/// with the leading blank line. `Events: <none>` when empty,
+/// like kubectl describe (#51).
 pub(crate) fn event_table_lines(events: &[Value], now_unix: i64) -> Vec<String> {
     if events.is_empty() {
-        return Vec::new();
+        return vec![String::new(), "Events:          <none>".into()];
     }
     let mut lines = vec![
         String::new(),
@@ -529,7 +530,7 @@ mod tests {
         assert!(table[3].starts_with("  Warning\tBackOff\t"));
         assert!(table[3].ends_with("\tkubelet\trestarting"));
         assert!(event_lines(&[]).is_empty());
-        assert!(event_table_lines(&[], 0).is_empty());
+        assert_eq!(event_table_lines(&[], 0)[1], "Events:          <none>");
     }
 
     #[test]

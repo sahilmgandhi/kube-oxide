@@ -473,7 +473,14 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         };
         tcp_ports.push((p, target));
     }
-    let client = connect_optional_client_dry(opts).await?;
+    // `create job --from=cronjob/...` must read the CronJob, so
+    // it connects even under --dry-run=client (like kubectl);
+    // every other generator previews fully offline (#51/#106).
+    let client = if kind == "job" && args.from.is_some() {
+        Some(connect(opts).await?)
+    } else {
+        connect_optional_client_dry(opts).await?
+    };
     let mut container = json!({"name": name, "image": image});
     if let Some(port) = port_flag
         && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
