@@ -35,7 +35,7 @@ pub(crate) fn parse_field_path(field: &str) -> Vec<String> {
     // (#119). `[name=web]` list selectors keep their brackets.
     out.into_iter()
         .map(|seg| {
-            if let Some(inner) = seg.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            if let Some(inner) = seg.strip_circumfix('[', ']')
                 && inner.contains('.')
                 && !inner.contains('=')
             {

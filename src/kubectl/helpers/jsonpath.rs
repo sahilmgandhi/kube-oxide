@@ -16,7 +16,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
     if let Some(rest) = expr.strip_prefix("{range ")
         && let Some((path, body)) = rest.split_once('}')
     {
-        let body = body.strip_suffix("{end}").unwrap_or(body);
+        let body = body.trim_suffix("{end}");
         let mut out = Vec::new();
         for item in eval_path(
             path.trim()
@@ -39,7 +39,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                 break;
             };
             let inner = &rest[start + 1..start + end];
-            if let Some(lit) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if let Some(lit) = inner.strip_circumfix('"', '"') {
                 out.push_str(&lit.replace("\\n", "\n").replace("\\t", "\t"));
             } else {
                 out.push_str(&jsonpath(&format!("{{{inner}}}"), value).join(" "));
@@ -50,7 +50,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
         return vec![out];
     }
     let path = expr.trim_start_matches('{').trim_end_matches('}');
-    if let Some(lit) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+    if let Some(lit) = path.strip_circumfix('"', '"') {
         return vec![lit.replace("\\n", "\n").replace("\\t", "\t")];
     }
     eval_path(
@@ -77,7 +77,7 @@ pub fn jsonpath_values(expr: &str, value: &Value) -> Vec<Value> {
     if let Some(rest) = expr.strip_prefix("{range ")
         && let Some((path, body)) = rest.split_once('}')
     {
-        let body = body.strip_suffix("{end}").unwrap_or(body);
+        let body = body.trim_suffix("{end}");
         let mut out = Vec::new();
         for item in eval_path(
             path.trim()
@@ -91,7 +91,7 @@ pub fn jsonpath_values(expr: &str, value: &Value) -> Vec<Value> {
         return out;
     }
     let path = expr.trim_start_matches('{').trim_end_matches('}');
-    if let Some(lit) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+    if let Some(lit) = path.strip_circumfix('"', '"') {
         return vec![Value::String(lit.replace("\\n", "\n").replace("\\t", "\t"))];
     }
     eval_path(
@@ -333,7 +333,7 @@ fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
 }
 
 fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> bool {
-    if let Some(filter) = bracket.strip_prefix("?(").and_then(|f| f.strip_suffix(')')) {
+    if let Some(filter) = bracket.strip_circumfix("?(", ')') {
         let filter = filter.trim().trim_start_matches('@');
         // Operator outside quotes: ==, !=, <=, >=, <, >, =~.
         let mut found: Option<(usize, &'static str)> = None;
@@ -385,7 +385,7 @@ fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> b
         };
         for entry in entries {
             let fpath = fpath.trim();
-            let fpath = fpath.strip_prefix('.').unwrap_or(fpath);
+            let fpath = fpath.trim_prefix('.');
             let got = if fpath.is_empty() {
                 vec![entry.clone()]
             } else {

@@ -103,6 +103,7 @@ pub(crate) fn server_table_rows(
 /// error opening the watch. All three mean the same thing:
 /// the resourceVersion is expired, relist for a fresh one —
 /// never reconnect with the stale version.
+#[derive(Debug)]
 pub(crate) enum WatchLine {
     Bookmark(Option<String>),
     /// 410 Gone / Expired / too-old resourceVersion: relist.
@@ -335,48 +336,49 @@ pub(crate) async fn watch_objects(
 #[cfg(test)]
 mod watch_line_tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn expired_410_forms_relist() {
         // In-stream ERROR event, numeric code.
-        assert!(matches!(
+        assert_matches!(
             classify_watch_line(
                 r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","reason":"Expired","code":410,"message":"too old resource version: 41 (99)"}}"#
             ),
             WatchLine::Expired
-        ));
+        );
         // Reason/message only, no code.
-        assert!(matches!(
+        assert_matches!(
             classify_watch_line(
                 r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","reason":"Expired","message":"The resourceVersion for the provided watch is too old."}}"#
             ),
             WatchLine::Expired
-        ));
+        );
         // Bare Status line, string code.
-        assert!(matches!(
+        assert_matches!(
             classify_watch_line(
                 r#"{"kind":"Status","status":"Failure","code":"410","message":"gone"}"#
             ),
             WatchLine::Expired
-        ));
+        );
         // Other ERRORs surface, bookmarks/objects pass through.
-        assert!(matches!(
+        assert_matches!(
             classify_watch_line(
                 r#"{"type":"ERROR","object":{"kind":"Status","status":"Failure","code":403,"message":"forbidden"}}"#
             ),
             WatchLine::Error(_)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             classify_watch_line(
                 r#"{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"99"}}}"#
             ),
             WatchLine::Bookmark(Some(rv)) if rv == "99"
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             classify_watch_line(r#"{"type":"ADDED","object":{"metadata":{"name":"web-1"}}}"#),
             WatchLine::Object(_)
-        ));
-        assert!(matches!(classify_watch_line("not json"), WatchLine::Ignore));
+        );
+        assert_matches!(classify_watch_line("not json"), WatchLine::Ignore);
     }
 
     #[test]

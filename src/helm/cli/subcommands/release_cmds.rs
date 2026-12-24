@@ -725,7 +725,7 @@ pub(crate) async fn helm_cmd_create(
     {
         bail!("error: helm create NAME");
     }
-    let dir = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let dir = trimmed.trim_prefix("./");
     // A pre-planted symlink at ./<dir> (or a symlinked file
     // inside an existing directory) must not redirect these
     // writes outside the new chart directory.

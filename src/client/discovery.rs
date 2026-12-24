@@ -145,7 +145,7 @@ pub(crate) fn parse_table_page(text: &str) -> Result<(TableResult, Option<String
                 .rows
                 .into_iter()
                 .map(|row| {
-                    let meta = row.object.map(|o| o.metadata).unwrap_or_default();
+                    let meta = row.object.map_or_default(|o| o.metadata);
                     TableRow {
                         cells: row.cells.iter().map(table_cell_string).collect(),
                         name: meta.name,

@@ -979,7 +979,7 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
                     // KEY- removes the env var (kubectl set env).
                     let (key, value) = match pair.split_once('=') {
                         Some((key, value)) => (key, Some(value)),
-                        None => (pair.strip_suffix('-').unwrap_or(pair), None),
+                        None => (pair.trim_suffix('-'), None),
                     };
                     if let Some(containers) = obj
                         .pointer_mut(&format!("{pod_spec_ptr}/containers"))

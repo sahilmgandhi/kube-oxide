@@ -95,7 +95,7 @@ pub fn base64_decode_lenient(text: &str) -> Vec<u8> {
 /// One k8s quantity parser: 250m, 0.5, 10Gi, 128Mi, 50%, 1500n.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
-    let s = s.strip_suffix('%').unwrap_or(s);
+    let s = s.trim_suffix('%');
     if s.contains('%') {
         return None;
     }

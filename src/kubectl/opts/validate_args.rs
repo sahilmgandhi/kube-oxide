@@ -214,7 +214,7 @@ fn validate_args_b(command: &str, opts: &GlobalOpts) -> Result<bool> {
             }
             for taint in taints {
                 let effect = taint.rsplit(':').next().unwrap_or("");
-                let effect = effect.strip_suffix('-').unwrap_or(effect);
+                let effect = effect.trim_suffix('-');
                 // KEY- removes every effect for the key.
                 if taint.contains(':')
                     && !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute")
@@ -597,7 +597,7 @@ fn validate_args_f(command: &str, opts: &GlobalOpts) -> Result<bool> {
                 let key = pair
                     .split_once('=')
                     .map(|(k, _)| k)
-                    .unwrap_or_else(|| pair.strip_suffix('-').unwrap_or(pair));
+                    .unwrap_or_else(|| pair.trim_suffix('-'));
                 if key.is_empty() {
                     bail!("error: invalid {command} update \"{pair}\" (KEY=VALUE or KEY-)");
                 }

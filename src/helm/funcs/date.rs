@@ -267,7 +267,7 @@ pub(crate) fn parse_go_duration_ns(text: &str) -> Option<i128> {
     }
     let (sign, mut rest) = match text.strip_prefix('-') {
         Some(r) => (-1i128, r),
-        None => (1i128, text.strip_prefix('+').unwrap_or(text)),
+        None => (1i128, text.trim_prefix('+')),
     };
     if rest.is_empty() {
         return None;

@@ -651,7 +651,7 @@ pub(crate) async fn list_or_demo(
 /// substitution (chained `.replace()` calls could).
 fn is_shell_name(token: &str) -> bool {
     let base = token.rsplit('/').next().unwrap_or(token);
-    let base = base.strip_prefix('-').unwrap_or(base);
+    let base = base.trim_prefix('-');
     matches!(
         base,
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish"
@@ -928,7 +928,7 @@ fn shell_encode_value(value: &str, stack: &[ShellFrame], escaped: bool) -> Strin
             let sanitize_delimiter_lines = |text: &str| -> String {
                 text.split_inclusive('\n')
                     .map(|part| {
-                        let line = part.strip_suffix('\n').unwrap_or(part);
+                        let line = part.trim_suffix('\n');
                         if is_delimiter_line(line) {
                             format!(" {part}")
                         } else {

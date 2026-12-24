@@ -34,7 +34,7 @@ pub enum Dispatch {
 
 fn base_name(name: &str) -> &str {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    base.strip_suffix(".exe").unwrap_or(base)
+    base.trim_suffix(".exe")
 }
 
 /// Tool-name lookup: the eight symlink names.

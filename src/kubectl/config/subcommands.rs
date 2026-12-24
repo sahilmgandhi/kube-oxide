@@ -156,7 +156,7 @@ fn config_view_minify(_opts: &GlobalOpts, view: &mut Value) {
         "apiVersion": "v1",
         "kind": "Config",
         "current-context": current,
-        "contexts": ctx.map(|c| vec![c]).unwrap_or_default(),
+        "contexts": ctx.map_or_default(|c| vec![c]),
         "clusters": pick(view, "clusters", &cluster_name),
         "users": pick(view, "users", &user_name),
     });

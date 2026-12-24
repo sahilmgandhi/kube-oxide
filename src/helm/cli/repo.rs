@@ -643,7 +643,7 @@ pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) 
             response.status
         );
     }
-    Ok(String::from_utf8_lossy(&response.body).to_string())
+    Ok(String::from_utf8_lossy_owned(response.body))
 }
 
 pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {

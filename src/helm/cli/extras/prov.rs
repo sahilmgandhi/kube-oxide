@@ -33,7 +33,7 @@ pub(crate) fn parse_prov(text: &str) -> Result<ProvInfo> {
     // Clear-sign dash-escaping: lines starting "- " were "-".
     let body: String = body
         .lines()
-        .map(|line| line.strip_prefix("- ").unwrap_or(line))
+        .map(|line| line.trim_prefix("- "))
         .collect::<Vec<_>>()
         .join("\n");
     parse_prov_body(&body)
@@ -53,7 +53,7 @@ pub(crate) fn parse_prov_body(body: &str) -> Result<ProvInfo> {
     let mut files = Vec::new();
     for (name, digest) in &files_doc.files {
         if let Some(digest) = digest {
-            let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+            let hex = digest.trim_prefix("sha256:");
             files.push((name.clone(), hex.to_ascii_lowercase()));
         }
     }

@@ -565,7 +565,7 @@ pub(crate) fn to_yaml_helm(value: &Value) -> String {
         s.to_string()
     }
     fn numeric_like(s: &str) -> bool {
-        let body = s.strip_prefix(['-', '+']).unwrap_or(s);
+        let body = s.trim_prefix(['-', '+']);
         if body.is_empty() || !body.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             return false;
         }

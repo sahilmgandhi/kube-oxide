@@ -452,7 +452,7 @@ fn kustomize_generator_one(
             let plain = if kind == "Secret" {
                 v.as_str()
                     .and_then(crate::util::base64_decode)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .map(String::from_utf8_lossy_owned)
                     .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
             } else {
                 v.as_str().unwrap_or("").to_string()

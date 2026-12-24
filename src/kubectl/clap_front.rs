@@ -612,7 +612,7 @@ fn rewrite_args_helm_show_only(out: &[String]) -> Option<Vec<String>> {
             break;
         }
         if let Some(v) = tok.strip_prefix("-s").filter(|v| !v.is_empty()) {
-            show_only.push(format!("--show-only={}", v.strip_prefix('=').unwrap_or(v)));
+            show_only.push(format!("--show-only={}", v.trim_prefix('=')));
             idx += 1;
             continue;
         }

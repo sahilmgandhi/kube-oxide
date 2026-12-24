@@ -435,7 +435,7 @@ impl Renderer {
                 let text = text.trim();
                 let (sign, digits) = match text.strip_prefix('-') {
                     Some(rest) => (-1i64, rest),
-                    None => (1i64, text.strip_prefix('+').unwrap_or(text)),
+                    None => (1i64, text.trim_prefix('+')),
                 };
                 let digits = digits
                     .strip_prefix("0o")
@@ -995,10 +995,8 @@ impl Renderer {
                 Some(&value_to_string(&arg(5))),
             ),
             "buildCustomCert" => {
-                let cert =
-                    String::from_utf8_lossy(&b64_decode(&value_to_string(&arg(0)))).to_string();
-                let key =
-                    String::from_utf8_lossy(&b64_decode(&value_to_string(&arg(1)))).to_string();
+                let cert = String::from_utf8_lossy_owned(b64_decode(&value_to_string(&arg(0))));
+                let key = String::from_utf8_lossy_owned(b64_decode(&value_to_string(&arg(1))));
                 if cert.is_empty() || key.is_empty() {
                     bail!("error: buildCustomCert requires base64-encoded cert and key PEM");
                 }

@@ -247,7 +247,7 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
                 *rest = &(*rest)[1..];
                 let oh = take_digits(rest, 2)?;
                 let om = if token.contains(':') {
-                    *rest = rest.strip_prefix(':').unwrap_or(rest);
+                    *rest = rest.trim_prefix(':');
                     take_digits(rest, 2)?
                 } else if token.len() > 3 {
                     take_digits(rest, 2)?
@@ -266,7 +266,7 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
 pub(crate) fn parse_go_number(atom: &str) -> Option<Value> {
     let (sign, body) = match atom.strip_prefix('-') {
         Some(rest) => (-1i64, rest),
-        None => (1i64, atom.strip_prefix('+').unwrap_or(atom)),
+        None => (1i64, atom.trim_prefix('+')),
     };
     if body.is_empty() || body.starts_with('_') || body.ends_with('_') || body.contains("__") {
         return None;

@@ -3,7 +3,7 @@
 /// dot-separated prerelease/build identifiers.
 pub(crate) fn valid_semver(text: &str) -> bool {
     let text = text.trim();
-    let text = text.strip_prefix('v').unwrap_or(text);
+    let text = text.trim_prefix('v');
     let (core_pre, build) = match text.split_once('+') {
         Some((head, build)) => (head, Some(build)),
         None => (text, None),

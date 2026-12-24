@@ -223,10 +223,10 @@ pub(crate) fn parse_git_config_list(bytes: &[u8]) -> Vec<GitConfigEntry> {
         if scope.is_empty() && record.is_empty() {
             continue;
         }
-        let (key, value) = match record.iter().position(|b| *b == b'\n') {
-            Some(pos) => (
-                String::from_utf8_lossy(&record[..pos]).to_string(),
-                Some(String::from_utf8_lossy(&record[pos + 1..]).to_string()),
+        let (key, value) = match record.split_once(|b| *b == b'\n') {
+            Some((k, v)) => (
+                String::from_utf8_lossy(k).to_string(),
+                Some(String::from_utf8_lossy(v).to_string()),
             ),
             None => (String::from_utf8_lossy(record).to_string(), None),
         };
@@ -284,7 +284,7 @@ pub(crate) fn valid_pull_remote_url(url: &str) -> bool {
 }
 
 pub(crate) fn valid_fetch_refspec(remote: &str, value: &str) -> bool {
-    let value = value.strip_prefix('+').unwrap_or(value);
+    let value = value.trim_prefix('+');
     let Some((src, dst)) = value.split_once(':') else {
         return false;
     };

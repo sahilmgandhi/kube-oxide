@@ -47,7 +47,7 @@ pub(crate) fn find_action_end(text: &str) -> Option<usize> {
                     j -= 1;
                 }
                 if backslashes % 2 == 0 {
-                    in_char = !in_char;
+                    in_char.toggle();
                 }
             }
             b'"' if !in_raw && !in_char => {
@@ -58,7 +58,7 @@ pub(crate) fn find_action_end(text: &str) -> Option<usize> {
                     j -= 1;
                 }
                 if backslashes % 2 == 0 {
-                    in_string = !in_string;
+                    in_string.toggle();
                 }
             }
             b'}' if !in_string && !in_raw && !in_char && bytes[i + 1] == b'}' => return Some(i),

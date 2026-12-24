@@ -91,7 +91,7 @@ pub fn decode_secret_data(obj: &Value) -> Value {
             if let Some(encoded) = value.as_str()
                 && let Some(decoded) = crate::util::base64_decode(encoded)
             {
-                *value = Value::String(String::from_utf8_lossy(&decoded).into_owned());
+                *value = Value::String(String::from_utf8_lossy_owned(decoded));
             }
         }
     }

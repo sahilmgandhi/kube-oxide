@@ -16,7 +16,7 @@ pub(crate) async fn helm_releases(
         let secret = crate::types::Secret::parse(secret);
         let data = secret.data_value("release").unwrap_or("");
         // secret data is base64 of the payload string
-        let payload = String::from_utf8_lossy(&crate::helm::b64_decode(data)).to_string();
+        let payload = String::from_utf8_lossy_owned(crate::helm::b64_decode(data));
         if let Some(release) = crate::helm::decode_release_payload(payload.trim()) {
             // Payload decoding stays in helm::crypto (Value);
             // everything downstream is the typed release (#85).
@@ -161,7 +161,7 @@ pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
                 }
             }
             '"' => {
-                in_double = !in_double;
+                in_double.toggle();
                 cur.push(c);
             }
             '{' if !in_double => {

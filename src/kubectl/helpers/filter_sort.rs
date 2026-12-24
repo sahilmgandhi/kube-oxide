@@ -81,7 +81,7 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
                 if !rest.starts_with('(') {
                     continue;
                 }
-                let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+                let Some(inner) = rest.strip_circumfix('(', ')') else {
                     return false;
                 };
                 if !valid_key(k.trim()) {
