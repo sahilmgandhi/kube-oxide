@@ -2,7 +2,7 @@
 name = "kube-oxide"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, one small fast binary, plus an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
@@ -74,4 +74,14 @@ fips = ["dep:aws-lc-rs", "dep:rcgen", "kube/aws-lc-rs", "rustls/aws-lc-rs", "rus
 lto = true
 codegen-units = 1
 strip = true
+# Rust 1.101: keep builder paths out of panic messages/debuginfo.
+trim-paths = "all"
+
+# Cargo lints (1.100): flag dependencies nothing uses.
+[lints.cargo]
+unused_dependencies = "warn"
+
+[lints.rust]
+# 1.97: unused pub items in the binary crate.
+dead_code_pub_in_binary = "warn"
 
