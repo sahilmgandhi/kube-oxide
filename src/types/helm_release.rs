@@ -432,24 +432,6 @@ impl HelmRepositoriesFile {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fresh_repositories_generated_is_rfc3339() {
-        // #115: generated: "" broke upstream Helm.
-        let generated = HelmRepositoriesFile::fresh().generated.unwrap();
-        assert!(
-            generated.len() >= 20 && generated.ends_with('Z'),
-            "{generated}"
-        );
-        assert_eq!(&generated[4..5], "-");
-        assert_eq!(&generated[10..11], "T");
-    }
-}
-
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HelmRepository {
@@ -561,3 +543,20 @@ pub struct ChartIndexEntry {
 }
 
 // ---------- Krew plugin manifests / receipts (owned) ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_repositories_generated_is_rfc3339() {
+        // #115: generated: "" broke upstream Helm.
+        let generated = HelmRepositoriesFile::fresh().generated.unwrap();
+        assert!(
+            generated.len() >= 20 && generated.ends_with('Z'),
+            "{generated}"
+        );
+        assert_eq!(&generated[4..5], "-");
+        assert_eq!(&generated[10..11], "T");
+    }
+}

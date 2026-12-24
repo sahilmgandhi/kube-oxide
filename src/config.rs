@@ -535,268 +535,6 @@ pub fn builtin_aliases() -> Vec<(String, String)> {
     .map(|(a, t)| (a.to_string(), t.to_string()))
     .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_k9s_config() {
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml(
-            r#"
-k9s:
-  refreshRate: 5
-  readOnly: true
-  defaultView: deployments
-  favoriteNamespaces:
-    - kube-system
-    - prod
-  ui:
-    skin: dracula
-    headless: true
-    enableMouse: false
-"#,
-        );
-        assert_eq!(cfg.refresh_rate_secs, 5.0);
-        assert!(cfg.read_only);
-        assert_eq!(cfg.default_view, "deployments");
-        assert_eq!(cfg.skin.as_deref(), Some("dracula"));
-        assert!(cfg.headless);
-        assert!(!cfg.mouse);
-        assert_eq!(cfg.favorite_namespaces, vec!["kube-system", "prod"]);
-    }
-
-    #[test]
-    fn parses_v060_schema_keys_and_dangerous_plugin() {
-        // #123: namespace.active/favorites, view.active,
-        // featureGates.nodeShell were dropped.
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml(
-            "k9s:\n  namespace:\n    active: prod\n    favorites: [prod, staging]\n  view:\n    active: deployments\n  featureGates:\n    nodeShell: false\n",
-        );
-        assert_eq!(cfg.default_namespace.as_deref(), Some("prod"));
-        assert_eq!(cfg.favorite_namespaces, vec!["prod", "staging"]);
-        assert_eq!(cfg.default_view, "deployments");
-        assert!(!cfg.node_shell);
-        // #124: dangerous: true must parse.
-        let plugins = parse_plugins(
-            "plugins:\n  nuke:\n    shortCut: Shift-N\n    command: kubectl\n    dangerous: true\n",
-        );
-        assert!(plugins[0].dangerous);
-    }
-
-    #[test]
-    fn views_jsonpath_and_keybindings_and_no_exit() {
-        let views =
-            parse_views("views:\n  v1/pods:\n    columns: [NAME:.metadata.name, STATUS, AGE|R]\n");
-        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
-        assert_eq!(views[0].column_exprs[0].as_deref(), Some(".metadata.name"));
-        assert_eq!(
-            parse_keybindings("quit: Q\n"),
-            vec![("Shift-Q".to_string(), "Ctrl-C".to_string())]
-        );
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("k9s:\n  noExitOnCtrlC: true\n");
-        assert!(cfg.no_exit_on_ctrl_c);
-    }
-
-    #[test]
-    fn parses_skin_plugins_hotkeys() {
-        let palette = parse_skin(bundled_skin("dracula").unwrap());
-        assert_eq!(palette.bg, (0x28, 0x2a, 0x36));
-        assert_eq!(palette.bad, (0xff, 0x55, 0x55));
-        let plugins = parse_plugins(
-            "plugins:\n  dive:\n    shortCut: Shift-L\n    description: Dive\n    scopes: [containers]\n    command: dive\n    args: [$IMAGE]\n    background: true\n",
-        );
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].shortcut, "Shift-L");
-        assert!(plugins[0].background);
-        let hotkeys =
-            parse_hotkeys("hotKeys:\n  shift-1:\n    description: Pods\n    command: pods\n");
-        assert_eq!(hotkeys[0].command, "pods");
-        assert_eq!(hotkeys[0].key, "shift-1");
-        // Standard k9s form: name key + shortCut field (#52).
-        let hotkeys = parse_hotkeys(
-            "hotKeys:\n  view-secrets:\n    shortCut: Shift-Y\n    description: Secrets\n    command: secrets\n",
-        );
-        assert_eq!(hotkeys[0].key, "Shift-Y");
-        assert_eq!(hotkeys[0].command, "secrets");
-    }
-
-    #[test]
-    fn parses_views() {
-        let views = parse_views(
-            "views:\n  v1/pods:\n    columns: [NAME, STATUS, AGE]\n    sortColumn: NAME:asc\n    jumps:\n      shift-p: {resource: deployments}\n",
-        );
-        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
-        assert_eq!(views[0].jumps[0].1, "deployments");
-    }
-
-    #[test]
-    fn all_bundled_skins_parse() {
-        assert_eq!(bundled_skin_names().len(), 47);
-        for name in bundled_skin_names() {
-            assert!(bundled_skin(name).is_some(), "{name}");
-            let _ = parse_skin(bundled_skin(name).unwrap());
-        }
-        let bindings = parse_keybindings(
-            "views:\n  all:\n    keyBindings:\n      quit: {key: ctrl-q}\n      describe: {key: shift-d}\n",
-        );
-        assert!(bindings.contains(&("Ctrl-Q".into(), "Ctrl-C".into())));
-        assert!(bindings.contains(&("Shift-D".into(), "d".into())));
-    }
-
-    #[test]
-    fn empty_config_values_do_not_panic() {
-        // k9s #4319/#4321: null entries in aliases/thresholds/config.
-        let _ = parse_aliases("aliases:\n  po:\n  svc: services\n");
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("k9s:\n  thresholds:\n    cpu:\n      warn:\n");
-        cfg.apply_yaml("k9s:\n  ui:\n    skin:\n");
-        let _ = parse_plugins("plugins:\n  empty:\n");
-        let _ = parse_views("views:\n  v1/pods:\n");
-        let _ = parse_keybindings("keyBindings:\n  quit:\n");
-    }
-
-    #[test]
-    fn config_collections_are_capped() {
-        let mut text = String::from("plugins:\n");
-        for i in 0..2000 {
-            text.push_str(&format!(
-                "  p{i}:\n    shortCut: Shift-X\n    command: dive\n"
-            ));
-        }
-        assert_eq!(parse_plugins(&text).len(), MAX_CONFIG_ENTRIES);
-        let mut text = String::from("aliases:\n");
-        for i in 0..2000 {
-            text.push_str(&format!("  a{i}: pods\n"));
-        }
-        assert_eq!(parse_aliases(&text).len(), MAX_CONFIG_ENTRIES);
-    }
-
-    #[test]
-    fn parses_aliases() {
-        let aliases = parse_aliases("aliases:\n  dp: deployments\n  sec: v1/secrets\n");
-        assert_eq!(
-            aliases,
-            vec![
-                ("dp".to_string(), "deployments".to_string()),
-                ("sec".to_string(), "v1/secrets".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn garbage_config_is_tolerated() {
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("::not yaml::[");
-        assert_eq!(cfg.default_view, "pods");
-    }
-
-    #[test]
-    fn bool_spellings_do_not_disable_readonly_or_confirm() {
-        // Strict-boolean YAML leaves yes/"true" as strings; they
-        // must not read as absent (readOnly off, plugin confirm off).
-        for yaml in [
-            "k9s:\n  readOnly: yes\n",
-            "k9s:\n  readOnly: \"true\"\n",
-            "k9s:\n  readOnly: on\n",
-            "k9s:\n  readOnly: 1\n",
-        ] {
-            let mut cfg = AppConfig::default();
-            cfg.apply_yaml(yaml);
-            assert!(cfg.read_only, "{yaml}");
-        }
-        let plugins = parse_plugins(
-            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    confirm: \"true\"\n    background: yes\n",
-        );
-        assert!(plugins[0].confirm && plugins[0].background);
-        // Bare-string scopes must stay scoped, not widen to all.
-        let plugins = parse_plugins(
-            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    scopes: pods\n",
-        );
-        assert_eq!(plugins[0].scopes, vec!["pods"]);
-    }
-
-    #[test]
-    fn malformed_config_still_honors_readonly() {
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("k9s:\n  readOnly: true\n  ui: [unclosed\n");
-        assert!(cfg.read_only);
-        // And a malformed file without readOnly leaves it off.
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("k9s:\n  ui: [unclosed\n");
-        assert!(!cfg.read_only);
-        // Other spellings of the same lockdown must fail closed
-        // too: quoted key, space before colon, flow mapping,
-        // trailing comment, YAML tag.
-        for yaml in [
-            "k9s:\n  \"readOnly\": true\n  ui: [unclosed\n",
-            "k9s:\n  readOnly : true\n  ui: [unclosed\n",
-            "k9s: {readOnly: true, ui: [unclosed}\n",
-            "k9s:\n  readOnly: true # lockdown\n  ui: [unclosed\n",
-            "k9s:\n  readOnly: !!bool true\n  ui: [unclosed\n",
-        ] {
-            let mut cfg = AppConfig::default();
-            cfg.apply_yaml(yaml);
-            assert!(cfg.read_only, "{yaml}");
-        }
-        // A commented-out readOnly must not lock the TUI.
-        let mut cfg = AppConfig::default();
-        cfg.apply_yaml("k9s:\n  # readOnly: true\n  ui: [unclosed\n");
-        assert!(!cfg.read_only);
-    }
-
-    #[test]
-    fn empty_shortcuts_and_bad_ports_dropped() {
-        // Empty plugin shortcut matched every non-char key.
-        assert!(parse_plugins("plugins:\n  x:\n    command: dive\n").is_empty());
-        assert!(parse_plugins("plugins:\n  x:\n    shortCut: Shift-X\n").is_empty());
-        assert!(
-            parse_hotkeys("hotKeys:\n  x:\n    command: pods\n").is_empty() || {
-                // Legacy key-as-shortcut form: key "x" is a real binding.
-                parse_hotkeys("hotKeys:\n  x:\n    command: pods\n")[0].key == "x"
-            }
-        );
-        assert!(parse_keybindings("quit: \"\"\n").is_empty());
-        assert!(parse_aliases("aliases:\n  \"\": pods\n").is_empty());
-        assert!(
-            parse_aliases("aliases:\n  quit: dp\n  dp: deployments\n")
-                .contains(&("dp".to_string(), "deployments".to_string()))
-        );
-        // Port truncation: 70000 must not become 4464.
-        assert!(parse_fast_forwards("- {pod: web, local: 70000, remote: 80}\n").is_empty());
-        assert!(parse_fast_forwards("- {pod: web, local: 0, remote: 80}\n").is_empty());
-        assert_eq!(
-            parse_fast_forwards("- {pod: web, local: 8080, remote: 80}\n")[0].local,
-            8080
-        );
-    }
-
-    #[test]
-    fn cluster_context_traversal_refused() {
-        let base = std::path::Path::new("/cfg/clusters");
-        assert!(safe_join(base, "../../etc").is_none());
-        assert!(safe_join(base, "/etc").is_none());
-        assert!(safe_join(base, "..").is_none());
-        // EKS-style names with slashes/colons still work.
-        assert_eq!(
-            safe_join(base, "arn:aws:eks:us-east-1:123:cluster/prod").unwrap(),
-            base.join("arn:aws:eks:us-east-1:123:cluster/prod")
-        );
-        // Oversized config files read as absent.
-        let dir = crate::fsutil::private_temp_dir("kube-oxide-cfg-test").unwrap();
-        let path = dir.path().join("config.yaml");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(5 * 1024 * 1024).unwrap();
-        drop(file);
-        assert!(read_config_file(&path).is_none());
-        std::fs::write(&path, "k9s: {}\n").unwrap();
-        assert!(read_config_file(&path).is_some());
-    }
-}
-
 /// RGB palette derived from a k9s skin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -1414,4 +1152,265 @@ pub fn bundled_skin_names() -> Vec<&'static str> {
         "vscode-light",
         "xterm",
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_k9s_config() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml(
+            r#"
+k9s:
+  refreshRate: 5
+  readOnly: true
+  defaultView: deployments
+  favoriteNamespaces:
+    - kube-system
+    - prod
+  ui:
+    skin: dracula
+    headless: true
+    enableMouse: false
+"#,
+        );
+        assert_eq!(cfg.refresh_rate_secs, 5.0);
+        assert!(cfg.read_only);
+        assert_eq!(cfg.default_view, "deployments");
+        assert_eq!(cfg.skin.as_deref(), Some("dracula"));
+        assert!(cfg.headless);
+        assert!(!cfg.mouse);
+        assert_eq!(cfg.favorite_namespaces, vec!["kube-system", "prod"]);
+    }
+
+    #[test]
+    fn parses_v060_schema_keys_and_dangerous_plugin() {
+        // #123: namespace.active/favorites, view.active,
+        // featureGates.nodeShell were dropped.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml(
+            "k9s:\n  namespace:\n    active: prod\n    favorites: [prod, staging]\n  view:\n    active: deployments\n  featureGates:\n    nodeShell: false\n",
+        );
+        assert_eq!(cfg.default_namespace.as_deref(), Some("prod"));
+        assert_eq!(cfg.favorite_namespaces, vec!["prod", "staging"]);
+        assert_eq!(cfg.default_view, "deployments");
+        assert!(!cfg.node_shell);
+        // #124: dangerous: true must parse.
+        let plugins = parse_plugins(
+            "plugins:\n  nuke:\n    shortCut: Shift-N\n    command: kubectl\n    dangerous: true\n",
+        );
+        assert!(plugins[0].dangerous);
+    }
+
+    #[test]
+    fn views_jsonpath_and_keybindings_and_no_exit() {
+        let views =
+            parse_views("views:\n  v1/pods:\n    columns: [NAME:.metadata.name, STATUS, AGE|R]\n");
+        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
+        assert_eq!(views[0].column_exprs[0].as_deref(), Some(".metadata.name"));
+        assert_eq!(
+            parse_keybindings("quit: Q\n"),
+            vec![("Shift-Q".to_string(), "Ctrl-C".to_string())]
+        );
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  noExitOnCtrlC: true\n");
+        assert!(cfg.no_exit_on_ctrl_c);
+    }
+
+    #[test]
+    fn parses_skin_plugins_hotkeys() {
+        let palette = parse_skin(bundled_skin("dracula").unwrap());
+        assert_eq!(palette.bg, (0x28, 0x2a, 0x36));
+        assert_eq!(palette.bad, (0xff, 0x55, 0x55));
+        let plugins = parse_plugins(
+            "plugins:\n  dive:\n    shortCut: Shift-L\n    description: Dive\n    scopes: [containers]\n    command: dive\n    args: [$IMAGE]\n    background: true\n",
+        );
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].shortcut, "Shift-L");
+        assert!(plugins[0].background);
+        let hotkeys =
+            parse_hotkeys("hotKeys:\n  shift-1:\n    description: Pods\n    command: pods\n");
+        assert_eq!(hotkeys[0].command, "pods");
+        assert_eq!(hotkeys[0].key, "shift-1");
+        // Standard k9s form: name key + shortCut field (#52).
+        let hotkeys = parse_hotkeys(
+            "hotKeys:\n  view-secrets:\n    shortCut: Shift-Y\n    description: Secrets\n    command: secrets\n",
+        );
+        assert_eq!(hotkeys[0].key, "Shift-Y");
+        assert_eq!(hotkeys[0].command, "secrets");
+    }
+
+    #[test]
+    fn parses_views() {
+        let views = parse_views(
+            "views:\n  v1/pods:\n    columns: [NAME, STATUS, AGE]\n    sortColumn: NAME:asc\n    jumps:\n      shift-p: {resource: deployments}\n",
+        );
+        assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
+        assert_eq!(views[0].jumps[0].1, "deployments");
+    }
+
+    #[test]
+    fn all_bundled_skins_parse() {
+        assert_eq!(bundled_skin_names().len(), 47);
+        for name in bundled_skin_names() {
+            assert!(bundled_skin(name).is_some(), "{name}");
+            let _ = parse_skin(bundled_skin(name).unwrap());
+        }
+        let bindings = parse_keybindings(
+            "views:\n  all:\n    keyBindings:\n      quit: {key: ctrl-q}\n      describe: {key: shift-d}\n",
+        );
+        assert!(bindings.contains(&("Ctrl-Q".into(), "Ctrl-C".into())));
+        assert!(bindings.contains(&("Shift-D".into(), "d".into())));
+    }
+
+    #[test]
+    fn empty_config_values_do_not_panic() {
+        // k9s #4319/#4321: null entries in aliases/thresholds/config.
+        let _ = parse_aliases("aliases:\n  po:\n  svc: services\n");
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  thresholds:\n    cpu:\n      warn:\n");
+        cfg.apply_yaml("k9s:\n  ui:\n    skin:\n");
+        let _ = parse_plugins("plugins:\n  empty:\n");
+        let _ = parse_views("views:\n  v1/pods:\n");
+        let _ = parse_keybindings("keyBindings:\n  quit:\n");
+    }
+
+    #[test]
+    fn config_collections_are_capped() {
+        let mut text = String::from("plugins:\n");
+        for i in 0..2000 {
+            text.push_str(&format!(
+                "  p{i}:\n    shortCut: Shift-X\n    command: dive\n"
+            ));
+        }
+        assert_eq!(parse_plugins(&text).len(), MAX_CONFIG_ENTRIES);
+        let mut text = String::from("aliases:\n");
+        for i in 0..2000 {
+            text.push_str(&format!("  a{i}: pods\n"));
+        }
+        assert_eq!(parse_aliases(&text).len(), MAX_CONFIG_ENTRIES);
+    }
+
+    #[test]
+    fn parses_aliases() {
+        let aliases = parse_aliases("aliases:\n  dp: deployments\n  sec: v1/secrets\n");
+        assert_eq!(
+            aliases,
+            vec![
+                ("dp".to_string(), "deployments".to_string()),
+                ("sec".to_string(), "v1/secrets".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn garbage_config_is_tolerated() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("::not yaml::[");
+        assert_eq!(cfg.default_view, "pods");
+    }
+
+    #[test]
+    fn bool_spellings_do_not_disable_readonly_or_confirm() {
+        // Strict-boolean YAML leaves yes/"true" as strings; they
+        // must not read as absent (readOnly off, plugin confirm off).
+        for yaml in [
+            "k9s:\n  readOnly: yes\n",
+            "k9s:\n  readOnly: \"true\"\n",
+            "k9s:\n  readOnly: on\n",
+            "k9s:\n  readOnly: 1\n",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_yaml(yaml);
+            assert!(cfg.read_only, "{yaml}");
+        }
+        let plugins = parse_plugins(
+            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    confirm: \"true\"\n    background: yes\n",
+        );
+        assert!(plugins[0].confirm && plugins[0].background);
+        // Bare-string scopes must stay scoped, not widen to all.
+        let plugins = parse_plugins(
+            "plugins:\n  x:\n    shortCut: Shift-X\n    command: dive\n    scopes: pods\n",
+        );
+        assert_eq!(plugins[0].scopes, vec!["pods"]);
+    }
+
+    #[test]
+    fn malformed_config_still_honors_readonly() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  readOnly: true\n  ui: [unclosed\n");
+        assert!(cfg.read_only);
+        // And a malformed file without readOnly leaves it off.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  ui: [unclosed\n");
+        assert!(!cfg.read_only);
+        // Other spellings of the same lockdown must fail closed
+        // too: quoted key, space before colon, flow mapping,
+        // trailing comment, YAML tag.
+        for yaml in [
+            "k9s:\n  \"readOnly\": true\n  ui: [unclosed\n",
+            "k9s:\n  readOnly : true\n  ui: [unclosed\n",
+            "k9s: {readOnly: true, ui: [unclosed}\n",
+            "k9s:\n  readOnly: true # lockdown\n  ui: [unclosed\n",
+            "k9s:\n  readOnly: !!bool true\n  ui: [unclosed\n",
+        ] {
+            let mut cfg = AppConfig::default();
+            cfg.apply_yaml(yaml);
+            assert!(cfg.read_only, "{yaml}");
+        }
+        // A commented-out readOnly must not lock the TUI.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  # readOnly: true\n  ui: [unclosed\n");
+        assert!(!cfg.read_only);
+    }
+
+    #[test]
+    fn empty_shortcuts_and_bad_ports_dropped() {
+        // Empty plugin shortcut matched every non-char key.
+        assert!(parse_plugins("plugins:\n  x:\n    command: dive\n").is_empty());
+        assert!(parse_plugins("plugins:\n  x:\n    shortCut: Shift-X\n").is_empty());
+        assert!(
+            parse_hotkeys("hotKeys:\n  x:\n    command: pods\n").is_empty() || {
+                // Legacy key-as-shortcut form: key "x" is a real binding.
+                parse_hotkeys("hotKeys:\n  x:\n    command: pods\n")[0].key == "x"
+            }
+        );
+        assert!(parse_keybindings("quit: \"\"\n").is_empty());
+        assert!(parse_aliases("aliases:\n  \"\": pods\n").is_empty());
+        assert!(
+            parse_aliases("aliases:\n  quit: dp\n  dp: deployments\n")
+                .contains(&("dp".to_string(), "deployments".to_string()))
+        );
+        // Port truncation: 70000 must not become 4464.
+        assert!(parse_fast_forwards("- {pod: web, local: 70000, remote: 80}\n").is_empty());
+        assert!(parse_fast_forwards("- {pod: web, local: 0, remote: 80}\n").is_empty());
+        assert_eq!(
+            parse_fast_forwards("- {pod: web, local: 8080, remote: 80}\n")[0].local,
+            8080
+        );
+    }
+
+    #[test]
+    fn cluster_context_traversal_refused() {
+        let base = std::path::Path::new("/cfg/clusters");
+        assert!(safe_join(base, "../../etc").is_none());
+        assert!(safe_join(base, "/etc").is_none());
+        assert!(safe_join(base, "..").is_none());
+        // EKS-style names with slashes/colons still work.
+        assert_eq!(
+            safe_join(base, "arn:aws:eks:us-east-1:123:cluster/prod").unwrap(),
+            base.join("arn:aws:eks:us-east-1:123:cluster/prod")
+        );
+        // Oversized config files read as absent.
+        let dir = crate::fsutil::private_temp_dir("kube-oxide-cfg-test").unwrap();
+        let path = dir.path().join("config.yaml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(5 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(read_config_file(&path).is_none());
+        std::fs::write(&path, "k9s: {}\n").unwrap();
+        assert!(read_config_file(&path).is_some());
+    }
 }
