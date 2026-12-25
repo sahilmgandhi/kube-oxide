@@ -72,3 +72,10 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
   implementation.
 - `src/main.rs` + `src/multicall.rs` — single `kube-oxide` multicall binary,
   dispatched by argv[0] symlink name or `kube-oxide <tool>` selector.
+
+## Releasing a new version
+1. Write the CHANGELOG.md section for the version (`## [x.y.z] - YYYY-MM-DD`) and push it in small commits. release.sh refuses to ship without it and uses it as the GitHub release notes.
+2. Pull, then restore script exec bits if snapshot pushes stripped them: `chmod +x scripts/*.sh scripts/*.py` (both globs).
+3. Bump `version` in Cargo.toml and commit.
+4. Run `./scripts/release.sh --publish` — it checks the changelog section, builds, tests (including FIPS), publishes to crates.io, updates the Homebrew formula, and creates the GitHub release with notes from CHANGELOG.md.
+5. If it asks, commit/push the Homebrew formula change and re-run.
