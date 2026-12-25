@@ -72,20 +72,29 @@ neither) is a compile-time error, so `--features fips` without
 `--no-default-features`, and `--all-features`, do not build.
 At startup the binary installs the aws-lc-rs provider as the
 rustls process default and refuses to start unless it reports
-FIPS mode. `scripts/pre-release.sh` compile-checks this variant.
+FIPS mode. `scripts/pre-release.sh` builds, tests, and smoke-runs
+(`--version`) this variant.
 
 Building the FIPS variant requires Go, CMake, and a C compiler
 (aws-lc-fips-sys builds AWS-LC from source); verified with
-`cargo check --no-default-features --features fips` on Linux.
+`cargo build` + `cargo test --no-default-features --features fips`
+on Linux, where the FIPS module links statically.
 `Dockerfile.fips` packages the same build.
 
 On macOS the AWS-LC FIPS module is a shared library
 (`libaws_lc_fips_*_crypto.dylib`) with an `@rpath` install
-name. The binary embeds rpaths for the dylib next to the
-executable, in `../lib`, and in `deps/` (the cargo build tree),
-so a macOS FIPS deployment must ship that dylib in one of
-those locations; a bare binary copied elsewhere will not
-start.
+name; static linking is not available there (upstream
+aws-lc-rs #495). The binary embeds rpaths for the dylib next
+to the executable, in `../lib`, and in `deps/`, and `build.rs`
+copies the dylib from the aws-lc-fips-sys artifacts dir next
+to the built binary, so `./target/debug/kube-oxide` and
+`./target/release/kube-oxide` run directly. A macOS FIPS
+deployment must still ship that dylib in one of those rpath
+locations; a bare binary copied elsewhere will not start.
+`cargo install --no-default-features --features fips` does
+not install the dylib: copy it next to the installed binary
+(or into `../lib` relative to it), or set `DYLD_LIBRARY_PATH`
+to the directory containing it.
 
 Module/version pinning: `Cargo.lock` currently pins
 `aws-lc-rs` 1.20.0 and `aws-lc-fips-sys` 0.14.6. The CMVP

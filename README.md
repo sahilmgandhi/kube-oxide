@@ -32,8 +32,9 @@ template integers do not distinguish Go `int` literals from
 `int64` values (`typeOf 1` reports `int64`, Helm reports `int`);
 `helm verify` needs a `gpg` binary for the signature check;
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
-intermediates, macOS/ARM release builds); FIPS build is `cargo check`
-verified with no FIPS artifacts published; macOS signing/notarization
+intermediates, macOS/ARM release builds); FIPS build is build/test
+verified on Linux with no FIPS artifacts published (macOS FIPS
+needs the AWS-LC dylib shipped next to the binary, see SECURITY.md); macOS signing/notarization
 is wired in release.sh but untested without a cert. Internally,
 helm/krew have their own entry points and dispatch
 (`src/helm/cli`, `src/krew/cli`); shared flag parsing
