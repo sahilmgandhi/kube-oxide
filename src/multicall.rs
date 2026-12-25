@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Multicall dispatch (#86): one binary, routed by argv[0].
+//! Multicall dispatch (#86): one binary, routed by `argv[0]`.
 //!
 //! The only shipped binary is `kube-oxide`. Invoked under a tool
 //! name (symlink or copy) it runs that tool: `k9s-oxide`/`k9so`,
@@ -16,19 +16,26 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
+    /// k9s-oxide, the k9s terminal UI port.
     K9s,
+    /// kubectl-oxide, the kubectl port (plus extra tools).
     Kubectl,
+    /// helm-oxide, the Helm port.
     Helm,
+    /// krew-oxide, the Krew plugin manager port.
     Krew,
 }
 
 /// What an invocation resolves to. The `&'static str` is the
 /// canonical invoked name (`k9so` stays `k9so`), used as the
-/// synthetic argv[0] when forwarding args to a tool.
+/// synthetic `argv[0]` when forwarding args to a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dispatch {
+    /// Run this tool under the given invoked name with these args.
     Tool(Tool, &'static str, Vec<String>),
+    /// Print usage (bare `kube-oxide`, `--help`).
     Usage,
+    /// Print the kube-oxide version (`--version`).
     Version,
 }
 
@@ -52,12 +59,15 @@ fn lookup(name: &str) -> Option<(Tool, &'static str)> {
     }
 }
 
+/// The tool a symlink/copy name invokes, if it is one of the
+/// eight tool names (`k9s-oxide`, `k9so`, `kubectl-oxide`,
+/// `ko-ctl`, `helm-oxide`, `h-o`, `krew-oxide`, `k-o`).
 pub fn tool_for_name(name: &str) -> Option<Tool> {
     lookup(base_name(name)).map(|(tool, _)| tool)
 }
 
-/// Resolve an invocation from argv[0] + args. A tool name in
-/// argv[0] wins; otherwise (`kube-oxide`, or a renamed copy) the
+/// Resolve an invocation from `argv[0]` + args. A tool name in
+/// `argv[0]` wins; otherwise (`kube-oxide`, or a renamed copy) the
 /// first argument may select the tool by symlink name or by
 /// `k9s`/`kubectl`/`helm`/`krew`, bare/`--help` prints usage,
 /// `--version` prints the kube-oxide version, and anything else
