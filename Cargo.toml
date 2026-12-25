@@ -7,6 +7,7 @@ license = "Apache-2.0"
 description = "k9s, kubectl, Helm, and Krew rewritten in Rust: same keybindings and config, one small fast binary, plus an agent-friendly CLI/MCP surface"
 repository = "https://github.com/sahilmgandhi/kube-oxide"
 homepage = "https://www.sahilmgandhi.com/kube-oxide/"
+documentation = "https://docs.rs/kube-oxide"
 readme = "README.md"
 keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
