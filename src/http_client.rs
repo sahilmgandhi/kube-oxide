@@ -287,13 +287,19 @@ mod tests {
                 .authority_host(),
             "[::1]"
         );
-        for url in [
-            "http://[fd00:ec2::254]/latest",
-            "http://[::ffff:169.254.169.254]/latest",
-            "http://[fe80::1]/latest",
-        ] {
-            let err = parse_url(url, true).map(|_| ()).unwrap_err().to_string();
+        for host in ["[fd00:ec2::254]", "[::ffff:169.254.169.254]", "[fe80::1]"] {
+            // HTTPS reaches the metadata-host check in every build.
+            let url = format!("https://{host}/latest");
+            let err = parse_url(&url, true).map(|_| ()).unwrap_err().to_string();
             assert!(err.contains("metadata host"), "{url}: {err}");
+            // Plain HTTP is refused earlier in FIPS builds (#100),
+            // before host classification.
+            let url = format!("http://{host}/latest");
+            let err = parse_url(&url, true).map(|_| ()).unwrap_err().to_string();
+            #[cfg(not(feature = "fips"))]
+            assert!(err.contains("metadata host"), "{url}: {err}");
+            #[cfg(feature = "fips")]
+            assert!(err.contains("plain-HTTP URL in FIPS build"), "{url}: {err}");
         }
         assert!(host_is_internal("::1"));
         assert!(host_is_internal("::ffff:127.0.0.1"));

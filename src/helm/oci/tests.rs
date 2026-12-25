@@ -278,6 +278,7 @@ fn realm_trust_public_suffix_gaps() {
     ));
 }
 
+#[cfg(not(feature = "fips"))]
 fn loopback_direct() -> bool {
     let proxied = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
@@ -290,6 +291,7 @@ fn loopback_direct() -> bool {
     })
 }
 
+#[cfg(not(feature = "fips"))]
 /// Serve `responses` in order on loopback, recording request paths.
 async fn serve(
     responses: Vec<String>,
@@ -321,6 +323,7 @@ async fn serve(
     (port, paths, task)
 }
 
+#[cfg(not(feature = "fips"))]
 fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

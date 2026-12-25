@@ -967,9 +967,18 @@ fn go_template_strictness_regressions() {
     assert_eq!(render(r#"{{ typeOf 1.5 }}"#).unwrap(), "float64");
     assert_eq!(render(r#"{{ typeIs "int" 1 }}"#).unwrap(), "true");
     // #19: derivePassword through the template surface (Sprig vector).
+    // scrypt is not FIPS-approved, so FIPS builds refuse it (#100).
+    #[cfg(not(feature = "fips"))]
     assert_eq!(
         render(r#"{{ derivePassword 1 "long" "password" "user" "example.com" }}"#).unwrap(),
         "ZedaFaxcZaso9*"
+    );
+    #[cfg(feature = "fips")]
+    assert!(
+        render(r#"{{ derivePassword 1 "long" "password" "user" "example.com" }}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("not available in this FIPS build")
     );
     // break/continue outside a range and assignment to an
     // undeclared variable are Go parse errors, not no-ops.
