@@ -15,6 +15,25 @@ trap cleanup EXIT
 mktmp() { mktemp -d; }
 track_tmp() { TMPDIRS+=("$1"); }
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Release notes come from CHANGELOG.md: the "## [VERSION]" section
+# is the GitHub release body, so a version bump without a changelog
+# entry cannot ship. Prints the section body to stdout.
+changelog_section() {
+  python3 - "$VERSION" <<'PYEOF'
+import re, sys
+version = sys.argv[1]
+text = open("CHANGELOG.md").read()
+match = re.search(
+    rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+    text, re.M | re.S)
+if not match or not match.group(1).strip():
+    sys.exit(f"ERROR: CHANGELOG.md has no section for {version}; "
+             "add one before releasing")
+print(f"kube-oxide v{version}: k9s, kubectl, Helm, and Krew in Rust. "
+      "cargo install kube-oxide\n")
+print(match.group(1).strip())
+PYEOF
+}
 
 PUBLISH=0; ALLOW_UNSIGNED=0
 for arg in "$@"; do
@@ -35,9 +54,15 @@ elif ! grep -q "crates/kube-oxide/${VERSION}/download" "$FORMULA"; then
   echo "WARNING: $FORMULA is not at ${VERSION} (--publish syncs it)" >&2
 fi
 
+# Fail before the long builds if this version has no changelog
+# entry; the same text becomes dist/RELEASE_NOTES.md below.
+NOTES_TMP="$(mktmp)"; track_tmp "$NOTES_TMP"
+changelog_section > "$NOTES_TMP/RELEASE_NOTES.md"
+
 bash scripts/pre-release.sh
 rm -rf dist
 mkdir -p dist
+cp "$NOTES_TMP/RELEASE_NOTES.md" dist/RELEASE_NOTES.md
 python3 scripts/sbom.py > dist/sbom.cdx.json
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
@@ -163,5 +188,5 @@ PYEOF
   fi
   gh release create "v${VERSION}" "${release_assets[@]}" \
     --title "v${VERSION}" \
-    --notes "kube-oxide v${VERSION}: k9s, kubectl, Helm, and Krew in Rust. cargo install kube-oxide"
+    --notes-file dist/RELEASE_NOTES.md
 fi
