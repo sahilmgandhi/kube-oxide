@@ -5,7 +5,10 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/sahilmgandhi/kube-oxide/blob/master/LICENSE)
 
 The Kubernetes tools you use every day, rewritten in Rust:
-[k9s](https://github.com/derailed/k9s), kubectl, Helm, and Krew,
+[k9s](https://github.com/derailed/k9s),
+[kubectl](https://kubernetes.io/docs/reference/kubectl/),
+[Helm](https://github.com/helm/helm), and
+[Krew](https://github.com/kubernetes-sigs/krew),
 plus a handful of smaller tools, in one small crate. Same
 keybindings, same config files, one much smaller, faster binary.
 
