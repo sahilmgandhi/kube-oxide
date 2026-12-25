@@ -151,6 +151,8 @@ bash scripts/cluster-e2e.sh --context kind-test --watch-seconds 30
 Release integrity (checksums, cosign/attestation verification,
 macOS signing/notarization, FIPS builds) is documented in
 [SECURITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/SECURITY.md).
+Changes per release are in
+[CHANGELOG.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/CHANGELOG.md).
 
 ## License
 
