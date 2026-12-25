@@ -42,6 +42,17 @@ echo "== test"; cargo test --locked
 echo "== fips build + test + smoke (#100: check alone never links)"
 cargo build --locked --no-default-features --features fips
 cargo test --locked --no-default-features --features fips
+# macOS: FIPS module is a dylib with an @rpath install name and
+# aws-lc-fips-sys leaves it under target/debug/build/.../artifacts/,
+# so running the binary directly (unlike cargo test, which sets
+# DYLD_FALLBACK_LIBRARY_PATH) crashes in dyld. build.rs copies it
+# next to the binary; do it again here in case that copy is stale
+# or was deleted. Linux links FIPS statically: no-op there.
+if [ "$(uname -s)" = Darwin ]; then
+  # Oldest first so the newest hash dir wins on name collisions.
+  ls -tr target/debug/build/aws-lc-fips-sys*/out/build/artifacts/libaws_lc_fips*.dylib 2>/dev/null |
+    while IFS= read -r dylib; do cp -f "$dylib" target/debug/; done || true
+fi
 ./target/debug/kube-oxide --version
 echo "== audit"
 if command -v cargo-audit >/dev/null; then
