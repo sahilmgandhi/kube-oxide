@@ -50,7 +50,7 @@ cargo test --locked --no-default-features --features fips
 # or was deleted. Linux links FIPS statically: no-op there.
 if [ "$(uname -s)" = Darwin ]; then
   # Oldest first so the newest hash dir wins on name collisions.
-  ls -tr target/debug/build/aws-lc-fips-sys*/out/build/artifacts/libaws_lc_fips*.dylib 2>/dev/null |
+  find target/debug/build/aws-lc-fips-sys -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
     while IFS= read -r dylib; do cp -f "$dylib" target/debug/; done || true
 fi
 ./target/debug/kube-oxide --version
