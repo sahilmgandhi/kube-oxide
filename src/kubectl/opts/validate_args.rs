@@ -203,10 +203,24 @@ fn validate_args_b(command: &str, opts: &GlobalOpts) -> Result<bool> {
             } else {
                 &pos
             };
+            // #143: a non-node resource type is an error, not a
+            // node name (`taint pod web k=v:NoSchedule`).
+            if let Some(first) = pos.first() {
+                let ty = first.split('/').next().unwrap_or("");
+                if crate::resource::registry().iter().any(|d| {
+                    d.kind != "Node"
+                        && !matches!(ty, "node" | "nodes" | "no")
+                        && (d.gvr.resource == ty
+                            || d.kind.eq_ignore_ascii_case(ty)
+                            || d.aliases.contains(&ty))
+                }) {
+                    bail!("error: taint is only supported for nodes, got \"{ty}\"");
+                }
+            }
             let (nodes, taints): (Vec<&String>, Vec<&String>) = rest
                 .iter()
                 .partition(|a| !a.contains('=') && !a.contains(':') && !a.ends_with('-'));
-            if nodes.is_empty() {
+            if nodes.is_empty() && opts.selector.is_none() && !opts.has("--all") {
                 bail!("error: You must specify a node name.");
             }
             if taints.is_empty() {

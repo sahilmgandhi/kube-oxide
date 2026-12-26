@@ -479,43 +479,124 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
         unreachable!("dispatch")
     };
     let mut positional = positionals(&opts.rest);
-    if positional.first().map(|s| s.as_str()) == Some("nodes")
-        || positional.first().map(|s| s.as_str()) == Some("node")
-    {
-        positional.remove(0);
+    // #143: validate resource type; `node/name` form unwraps.
+    if let Some(first) = positional.first().cloned() {
+        if let Some((ty, name)) = first.split_once('/') {
+            if !matches!(ty, "node" | "nodes" | "no") {
+                bail!("error: taint is only supported for nodes, got \"{ty}\"");
+            }
+            positional[0] = name.to_string();
+        } else if matches!(first.as_str(), "node" | "nodes" | "no") {
+            positional.remove(0);
+        } else if crate::resource::registry().iter().any(|d| {
+            d.kind != "Node"
+                && !matches!(first.as_str(), "node" | "nodes" | "no")
+                && (d.gvr.resource == first
+                    || d.kind.eq_ignore_ascii_case(&first)
+                    || d.aliases.contains(&first.as_str()))
+        }) {
+            bail!("error: taint is only supported for nodes, got \"{first}\"");
+        }
     }
-    let (nodes, taints): (Vec<String>, Vec<String>) = positional
+    let (mut nodes, taints): (Vec<String>, Vec<String>) = positional
         .into_iter()
         .partition(|a| !a.contains('=') && !a.contains(':') && !a.ends_with('-'));
-    // Validate everything before mutating any node: previously an
-    // invalid taint spec errored only after earlier nodes in the
-    // list had already been tainted, and `taint node1` with no
-    // taint (or no node) silently succeeded.
-    if nodes.is_empty() || nodes.iter().any(|n| n.is_empty()) {
+    let select = args.all || opts.selector.is_some();
+    if nodes.is_empty() && !select {
         bail!("error: You must specify a node name.");
+    }
+    if !nodes.is_empty() && select {
+        bail!("error: --all/selector and node names cannot be specified together");
     }
     if taints.is_empty() {
         bail!("error: at least one taint update is required");
     }
-    for taint in &taints {
-        parse_taint_arg(taint)?;
-    }
+    validate_taint_ops(&taints)?;
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
+    if nodes.is_empty() {
+        let objects = filter_objects(opts, client.list(&def.gvr, None).await?);
+        nodes = objects.iter().map(|o| obj_name(o).to_string()).collect();
+        if nodes.is_empty() {
+            bail!("error: no resources found");
+        }
+    }
     for node in &nodes {
-        let mut obj = client.get(&def.gvr, None, node).await?;
-        let mut current: Vec<Value> = if crate::types::Node::parse(&obj).spec.taints.is_some() {
-            obj["spec"]["taints"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        if node.is_empty() {
+            bail!("error: You must specify a node name.");
+        }
+        let obj = client.get(&def.gvr, None, node).await?;
+        let original: Vec<Value> = obj
+            .pointer("/spec/taints")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut current = original.clone();
         apply_taints(&mut current, &taints, args.overwrite)?;
-        obj["spec"]["taints"] = json!(current);
-        let replaced = replace_maybe_dry(opts, &client, &def, None, node, obj).await?;
-        result_line(&def, &replaced, &dry_verb(opts, "tainted"), opts);
+        // #143: strategic-merge PATCH spec.taints, not full PUT
+        // (kubelet races / patch-only RBAC).
+        let patch = taint_patch(&original, &current);
+        let patched = if is_client_dry(opts) {
+            let mut preview = obj;
+            crate::kubectl::kustomize::strategic_merge(&mut preview, &patch);
+            preview
+        } else {
+            let path = def.gvr.object_path(None, node);
+            let path = if is_server_dry(opts) {
+                format!("{path}?dryRun=All")
+            } else {
+                path
+            };
+            client
+                .patch_typed(
+                    &path,
+                    "application/strategic-merge-patch+json",
+                    serde_json::to_vec(&patch)?,
+                )
+                .await?
+        };
+        result_line(&def, &patched, &dry_verb(opts, "tainted"), opts);
+    }
+    Ok(())
+}
+
+/// Strategic-merge patch for spec.taints: the new list plus
+/// `$patch: delete` entries for removed taints (a plain list
+/// would merge and keep removals alive).
+pub(crate) fn taint_patch(original: &[Value], current: &[Value]) -> Value {
+    let key_effect = |t: &Value| {
+        let parsed = crate::types::Taint::parse(t);
+        (
+            parsed.key.unwrap_or("").to_string(),
+            parsed.effect.unwrap_or("").to_string(),
+        )
+    };
+    let mut list = current.to_vec();
+    for old in original {
+        if !current.iter().any(|c| key_effect(c) == key_effect(old)) {
+            let (key, effect) = key_effect(old);
+            list.push(json!({"key": key, "effect": effect, "$patch": "delete"}));
+        }
+    }
+    json!({"spec": {"taints": list}})
+}
+
+/// Reject conflicting add+remove of the same taint key/effect
+/// in one invocation (#143), and validate every spec up front.
+pub(crate) fn validate_taint_ops(taints: &[String]) -> Result<()> {
+    let ops: Vec<TaintOp> = taints
+        .iter()
+        .map(|t| parse_taint_arg(t))
+        .collect::<Result<_>>()?;
+    for op in &ops {
+        if let TaintOp::Add { key, effect, .. } = op
+            && ops.iter().any(|other| {
+                matches!(other, TaintOp::Remove { key: rk, effect: re }
+                    if rk == key && re.as_deref().map(|e| e == effect).unwrap_or(true))
+            })
+        {
+            bail!("error: conflicting taint add and remove for key \"{key}\"");
+        }
     }
     Ok(())
 }
@@ -792,5 +873,45 @@ mod tests {
         let d = csr_condition(false, "2026-12-18T00:00:00Z");
         assert_eq!(d["type"], "Denied");
         assert_eq!(d["status"], "True");
+    }
+
+    #[test]
+    fn taint_conflicts_and_type_143() {
+        assert!(validate_taint_ops(&["k=v:NoSchedule".into(), "k:NoSchedule-".into()]).is_err());
+        assert!(validate_taint_ops(&["k=v:NoSchedule".into(), "k-".into()]).is_err());
+        assert!(validate_taint_ops(&["k=v:NoSchedule".into(), "k:NoExecute-".into()]).is_ok());
+        // Wrong resource type rejected at parse validation.
+        assert!(
+            parse_args_for(
+                "taint",
+                &["pod".into(), "web".into(), "k=v:NoSchedule".into()]
+            )
+            .is_err()
+        );
+        // Selector form needs no node name.
+        assert!(
+            parse_args_for(
+                "taint",
+                &[
+                    "nodes".into(),
+                    "-l".into(),
+                    "role=gpu".into(),
+                    "k=v:NoSchedule".into()
+                ]
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_args_for(
+                "taint",
+                &["nodes".into(), "--all".into(), "k=v:NoSchedule".into()]
+            )
+            .is_ok()
+        );
+        let patch = taint_patch(
+            &[json!({"key": "k", "value": "v", "effect": "NoSchedule"})],
+            &[],
+        );
+        assert_eq!(patch["spec"]["taints"][0]["$patch"], "delete");
     }
 }
