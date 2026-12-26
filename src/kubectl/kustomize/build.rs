@@ -3,12 +3,21 @@
 
 use super::*;
 
+/// A Component kustomization whose transformers (patches,
+/// images, replacements, replicas, generators, labels, ...)
+/// apply to the whole parent build, not just its own
+/// resources (#145). Applied in listed order before the
+/// parent's own pipeline.
+pub(crate) struct KustomizeComponent {
+    pub kust: Value,
+    pub dir: std::path::PathBuf,
+}
+
 /// Accumulators filled by `kustomize_load_components_resources`.
 #[derive(Default)]
 pub(crate) struct KustomizeLoad {
     pub docs: Vec<Value>,
-    pub component_annotations: serde_json::Map<String, Value>,
-    pub component_labels: Vec<Value>,
+    pub components: Vec<KustomizeComponent>,
 }
 
 pub(crate) fn kustomize_load_components_resources(
@@ -20,55 +29,75 @@ pub(crate) fn kustomize_load_components_resources(
     check_contained: &dyn Fn(&std::path::Path) -> Result<()>,
     load: &mut KustomizeLoad,
 ) -> Result<()> {
-    let KustomizeLoad {
-        docs,
-        component_annotations,
-        component_labels,
-    } = load;
-    // components: directories with kind: Component kustomizations;
-    // their resources/patches merge into this build.
+    if depth > 16 {
+        bail!("error: kustomization nesting too deep (cycle?)");
+    }
+    // components: directories with kind: Component
+    // kustomizations. Their resources merge into this build
+    // raw; their transformers are deferred and applied to
+    // every accumulated resource (parent included) by the
+    // caller (#145), instead of building in isolation.
     if let Some(components) = kust.get("components").and_then(|v| v.as_array()) {
         for component in components {
-            if let Some(rel) = component.as_str() {
-                // Directory refs are relative (../base is fine);
-                // an absolute path would pull an arbitrary
-                // directory's resources/generated secrets into
-                // the build, outside the load restrictor.
-                if std::path::Path::new(rel).is_absolute() {
+            let Some(rel) = component.as_str() else {
+                continue;
+            };
+            // Directory refs are relative (../base is fine);
+            // an absolute path would pull an arbitrary
+            // directory's resources/generated secrets into
+            // the build, outside the load restrictor.
+            if std::path::Path::new(rel).is_absolute() {
+                bail!(
+                    "error: component path must be relative: {}",
+                    crate::ui::clean_text(rel)
+                );
+            }
+            let path = dir.join(rel);
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if !visited.insert(canonical.clone()) {
+                bail!("error: kustomization cycle at {}", path.display());
+            }
+            let kust_path = ["kustomization.yaml", "kustomization.yml", "Kustomization"]
+                .iter()
+                .map(|n| path.join(n))
+                .find(|p| p.exists())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("error: no kustomization file in {}", path.display())
+                })?;
+            let comp_kust: Value = crate::yaml::from_str(&read_kustomize_text(&kust_path)?)?;
+            // Component files must stay under the root or the
+            // component's own directory.
+            let own_dir = canonical.clone();
+            let comp_check = |file: &std::path::Path| -> Result<()> {
+                let canon = file
+                    .canonicalize()
+                    .map_err(|e| anyhow::anyhow!("error: {}: {e}", file.display()))?;
+                if !canon.starts_with(root) && !canon.starts_with(&own_dir) {
                     bail!(
-                        "error: component path must be relative: {}",
-                        crate::ui::clean_text(rel)
+                        "error: {} is outside the kustomization root {}",
+                        file.display(),
+                        root.display()
                     );
                 }
-                let path = dir.join(rel);
-                // Component fields (commonAnnotations etc.) apply to
-                // the whole build, not just component resources.
-                if let Some(comp_kust) =
-                    ["kustomization.yaml", "kustomization.yml", "Kustomization"]
-                        .iter()
-                        .map(|n| path.join(n))
-                        .find(|p| p.exists())
-                        .and_then(|p| read_kustomize_text(&p).ok())
-                        .and_then(|text| crate::yaml::from_str::<Value>(&text).ok())
-                {
-                    if let Some(ann) = comp_kust
-                        .get("commonAnnotations")
-                        .and_then(|v| v.as_object())
-                    {
-                        for (k, v) in ann {
-                            component_annotations.insert(k.clone(), v.clone());
-                        }
-                    }
-                    if let Some(labels) = comp_kust.get("commonLabels").and_then(|v| v.as_object())
-                    {
-                        component_labels.push(json!({"pairs": labels, "includeSelectors": true, "includeTemplates": true}));
-                    }
-                    if let Some(labels) = comp_kust.get("labels").and_then(|v| v.as_array()) {
-                        component_labels.extend(labels.iter().cloned());
-                    }
-                }
-                docs.extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
-            }
+                Ok(())
+            };
+            // Nested components load (and defer) first, so
+            // their transformers run before this component's.
+            let loaded = kustomize_load_components_resources(
+                &comp_kust,
+                &path,
+                root,
+                visited,
+                depth + 1,
+                &comp_check,
+                load,
+            );
+            visited.remove(&canonical);
+            loaded?;
+            load.components.push(KustomizeComponent {
+                kust: comp_kust,
+                dir: path,
+            });
         }
     }
     if let Some(resources) = kust.get("resources").and_then(|v| v.as_array()) {
@@ -84,13 +113,14 @@ pub(crate) fn kustomize_load_components_resources(
             }
             let path = dir.join(rel);
             if path.is_dir() {
-                docs.extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
+                load.docs
+                    .extend(kustomize_build_inner(&path, root, visited, depth + 1)?);
             } else {
                 check_contained(&path)?;
                 let text = read_kustomize_text(&path)?;
                 for value in crate::yaml::from_str_multiple::<Value>(&text)? {
                     if !value.is_null() {
-                        docs.push(value);
+                        load.docs.push(value);
                     }
                 }
             }
@@ -99,10 +129,50 @@ pub(crate) fn kustomize_load_components_resources(
     Ok(())
 }
 
+/// One kustomization's transform pipeline over the whole
+/// accumulated doc set: name/namespace/label/image
+/// transforms, generators, replacements, annotations +
+/// patches, replicas/vars/sort. Used for the parent
+/// kustomization and, before it, each Component (#145).
+pub(crate) fn kustomize_apply_pipeline(
+    kust: &Value,
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    docs: &mut Vec<Value>,
+) -> Result<()> {
+    let own_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let check_contained = |path: &std::path::Path| -> Result<()> {
+        let canon = path
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("error: {}: {e}", path.display()))?;
+        if !canon.starts_with(root) && !canon.starts_with(&own_dir) {
+            bail!(
+                "error: {} is outside the kustomization root {}",
+                path.display(),
+                root.display()
+            );
+        }
+        Ok(())
+    };
+    let (prefix, suffix, namespace) = kustomize_apply_transforms(kust, docs);
+    kustomize_generators(
+        kust,
+        dir,
+        &check_contained,
+        docs,
+        &prefix,
+        &suffix,
+        namespace.as_deref(),
+    )?;
+    kustomize_replacements(kust, docs)?;
+    kustomize_annotations_patches(kust, dir, &check_contained, docs, &prefix, &suffix)?;
+    kustomize_replicas_vars_sort(kust, docs, &prefix, &suffix);
+    Ok(())
+}
+
 pub(crate) fn kustomize_apply_transforms(
     kust: &Value,
     docs: &mut [Value],
-    component_labels: &[Value],
 ) -> (String, String, Option<String>) {
     let prefix = kust
         .get("namePrefix")
@@ -113,11 +183,33 @@ pub(crate) fn kustomize_apply_transforms(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let namespace = kust.get("namespace").and_then(|v| v.as_str());
+    // Cluster-scoped custom kinds declared by CRDs in the
+    // build itself, for the namespace transform (#145).
+    let cluster_kinds: std::collections::HashSet<String> = docs
+        .iter()
+        .filter(|doc| {
+            doc.get("kind").and_then(|v| v.as_str()) == Some("CustomResourceDefinition")
+                && doc.pointer("/spec/scope").and_then(|v| v.as_str()) == Some("Cluster")
+        })
+        .filter_map(|doc| {
+            doc.pointer("/spec/names/kind")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .collect();
     // Name mapping for reference rewriting after prefix/suffix.
+    // Namespace and CRD names are never prefixed/suffixed
+    // (a CRD name is <plural>.<group>), so they are excluded.
     let name_mapping: Vec<(String, String)> = if prefix.is_empty() && suffix.is_empty() {
         Vec::new()
     } else {
         docs.iter()
+            .filter(|doc| {
+                !matches!(
+                    doc.get("kind").and_then(|v| v.as_str()),
+                    Some("Namespace" | "CustomResourceDefinition")
+                )
+            })
             .filter_map(|doc| {
                 doc.pointer("/metadata/name")
                     .and_then(|v| v.as_str())
@@ -126,7 +218,7 @@ pub(crate) fn kustomize_apply_transforms(
             .collect()
     };
     for doc in docs.iter_mut() {
-        kustomize_transform_doc(doc, kust, component_labels);
+        kustomize_transform_doc(doc, kust, &cluster_kinds);
     }
     if !name_mapping.is_empty() {
         kustomize_rewrite_refs(docs, &name_mapping);
@@ -138,7 +230,41 @@ pub(crate) fn kustomize_apply_transforms(
     )
 }
 
-fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Value]) {
+/// Well-known cluster-scoped kinds: the `namespace:`
+/// transform must not stamp metadata.namespace on them
+/// (#145). Custom kinds come from CRDs in the build.
+fn kustomize_cluster_scoped(kind: &str, cluster_kinds: &std::collections::HashSet<String>) -> bool {
+    cluster_kinds.contains(kind)
+        || matches!(
+            kind,
+            "Namespace"
+                | "Node"
+                | "PersistentVolume"
+                | "StorageClass"
+                | "ClusterRole"
+                | "ClusterRoleBinding"
+                | "CustomResourceDefinition"
+                | "APIService"
+                | "IngressClass"
+                | "MutatingWebhookConfiguration"
+                | "ValidatingWebhookConfiguration"
+                | "PriorityClass"
+                | "CSIDriver"
+                | "CSINode"
+                | "RuntimeClass"
+                | "PodSecurityPolicy"
+                | "FlowSchema"
+                | "PriorityLevelConfiguration"
+                | "VolumeAttachment"
+                | "ClusterTrustBundle"
+        )
+}
+
+fn kustomize_transform_doc(
+    doc: &mut Value,
+    kust: &Value,
+    cluster_kinds: &std::collections::HashSet<String>,
+) {
     let prefix = kust
         .get("namePrefix")
         .and_then(|v| v.as_str())
@@ -151,15 +277,30 @@ fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Va
     let common_labels = kust.get("commonLabels").and_then(|v| v.as_object());
     let images = kust.get("images").and_then(|v| v.as_array());
     for doc in std::iter::once(doc) {
-        if let Some(name) = doc
-            .pointer("/metadata/name")
+        let kind = doc
+            .get("kind")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .unwrap_or("")
+            .to_string();
+        // namePrefix/nameSuffix never rename a Namespace or a
+        // CRD (<plural>.<group> would break); namespace:
+        // never lands on cluster-scoped kinds (#145).
+        if !matches!(kind.as_str(), "Namespace" | "CustomResourceDefinition")
+            && let Some(name) = doc
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
         {
             doc["metadata"]["name"] = Value::String(format!("{prefix}{name}{suffix}"));
         }
         if let Some(ns) = namespace {
-            doc["metadata"]["namespace"] = Value::String(ns.into());
+            if kustomize_cluster_scoped(&kind, cluster_kinds) {
+                if let Some(meta) = doc.get_mut("metadata").and_then(|v| v.as_object_mut()) {
+                    meta.remove("namespace");
+                }
+            } else {
+                doc["metadata"]["namespace"] = Value::String(ns.into());
+            }
         }
         if let Some(labels) = common_labels {
             for (k, v) in labels {
@@ -180,7 +321,7 @@ fn kustomize_transform_doc(doc: &mut Value, kust: &Value, component_labels: &[Va
             }
         }
         // Modern labels: [{pairs, includeSelectors, includeTemplates}]
-        let mut label_sets: Vec<Value> = component_labels.to_vec();
+        let mut label_sets: Vec<Value> = Vec::new();
         if let Some(labels) = kust.get("labels").and_then(|v| v.as_array()) {
             label_sets.extend(labels.iter().cloned());
         }
@@ -284,7 +425,7 @@ fn kustomize_rewrite_refs(docs: &mut [Value], name_mapping: &[(String, String)])
                     for (key, v) in map.iter_mut() {
                         match key.as_str() {
                             "configMap" | "secret" | "configMapRef" | "secretRef"
-                            | "configMapKeyRef" | "secretKeyRef" => {
+                            | "configMapKeyRef" | "secretKeyRef" | "roleRef" => {
                                 if let Some(Value::String(name)) = v.get_mut("name") {
                                     for (old, new) in mapping {
                                         if name == old {
@@ -333,7 +474,9 @@ pub(crate) fn kustomize_generators(
     suffix: &str,
     namespace: Option<&str>,
 ) -> Result<()> {
-    let mut generated_names: Vec<(String, String)> = Vec::new();
+    // (kind, base/old name, final name): ConfigMap refs and
+    // Secret refs rewrite through separate maps (#145).
+    let mut generated_names: Vec<(String, String, String)> = Vec::new();
     let ctx = KustomizeGenCtx {
         kust,
         dir,
@@ -349,36 +492,88 @@ pub(crate) fn kustomize_generators(
     ] {
         kustomize_generator_kind(&ctx, docs, field, kind, &mut generated_names)?;
     }
-    // Rewrite references to generated configs (envFrom, volumes).
+    // Rewrite references to generated configs. Only actual
+    // ConfigMap/Secret reference fields are touched (#145):
+    // a Deployment/container/volume/port/env var that merely
+    // shares the generator's base name keeps its name.
     if !generated_names.is_empty() {
-        fn rewrite_refs(value: &mut Value, mapping: &[(String, String)]) {
-            match value {
-                Value::Object(map) => {
-                    for key in ["name", "configMap", "secretName"] {
-                        if let Some(Value::String(current)) = map.get_mut(key) {
-                            for (old, new) in mapping {
-                                if current == old {
-                                    *current = new.clone();
-                                }
-                            }
-                        }
-                    }
-                    for v in map.values_mut() {
-                        rewrite_refs(v, mapping);
+        fn rewrite_refs(value: &mut Value, cm: &[(String, String)], sec: &[(String, String)]) {
+            fn swap(name: &mut String, mapping: &[(String, String)]) {
+                for (old, new) in mapping {
+                    if name == old {
+                        *name = new.clone();
                     }
                 }
-                Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_refs(v, mapping)),
+            }
+            match value {
+                Value::Object(map) => {
+                    for (key, v) in map.iter_mut() {
+                        match key.as_str() {
+                            // volumes[].configMap, envFrom
+                            // configMapRef, env valueFrom
+                            // configMapKeyRef, projected sources.
+                            "configMap" | "configMapRef" | "configMapKeyRef" => {
+                                if let Some(Value::String(name)) = v.get_mut("name") {
+                                    swap(name, cm);
+                                }
+                            }
+                            // volumes[].secret(.secretName),
+                            // envFrom secretRef, secretKeyRef,
+                            // projected secret source (.name).
+                            "secret" | "secretRef" | "secretKeyRef" => {
+                                if let Some(Value::String(name)) = v.get_mut("name") {
+                                    swap(name, sec);
+                                }
+                                if let Some(Value::String(name)) = v.get_mut("secretName") {
+                                    swap(name, sec);
+                                }
+                            }
+                            // ingress tls[].secretName etc.
+                            "secretName" => {
+                                if let Value::String(name) = v {
+                                    swap(name, sec);
+                                }
+                            }
+                            "configMapName" => {
+                                if let Value::String(name) = v {
+                                    swap(name, cm);
+                                }
+                            }
+                            "imagePullSecrets" => {
+                                if let Value::Array(items) = v {
+                                    for item in items {
+                                        if let Some(Value::String(name)) = item.get_mut("name") {
+                                            swap(name, sec);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        rewrite_refs(v, cm, sec);
+                    }
+                }
+                Value::Array(arr) => arr.iter_mut().for_each(|v| rewrite_refs(v, cm, sec)),
                 _ => {}
             }
         }
-        for doc in docs.iter_mut() {
-            // Don't rewrite the generated objects' own names twice:
-            // they already carry the final name.
-            let is_generated = generated_names
+        let map_for = |kind: &str| -> Vec<(String, String)> {
+            generated_names
                 .iter()
-                .any(|(_, new)| obj_name(doc) == new.as_str());
+                .filter(|(k, _, _)| k == kind)
+                .map(|(_, old, new)| (old.clone(), new.clone()))
+                .collect()
+        };
+        let (cm_map, sec_map) = (map_for("ConfigMap"), map_for("Secret"));
+        for doc in docs.iter_mut() {
+            // Don't rewrite the generated objects themselves:
+            // they already carry the final name.
+            let is_generated = generated_names.iter().any(|(kind, _, new)| {
+                doc.get("kind").and_then(|v| v.as_str()) == Some(kind.as_str())
+                    && obj_name(doc) == new.as_str()
+            });
             if !is_generated {
-                rewrite_refs(doc, &generated_names);
+                rewrite_refs(doc, &cm_map, &sec_map);
             }
         }
     }
@@ -401,7 +596,7 @@ fn kustomize_generator_kind(
     docs: &mut Vec<Value>,
     field: &str,
     kind: &str,
-    generated_names: &mut Vec<(String, String)>,
+    generated_names: &mut Vec<(String, String, String)>,
 ) -> Result<()> {
     if let Some(generators) = ctx.kust.get(field).and_then(|v| v.as_array()) {
         for generator in generators {
@@ -416,7 +611,7 @@ fn kustomize_generator_one(
     generator: &Value,
     docs: &mut Vec<Value>,
     kind: &str,
-    generated_names: &mut Vec<(String, String)>,
+    generated_names: &mut Vec<(String, String, String)>,
 ) -> Result<()> {
     let (kust, dir, check_contained) = (ctx.kust, ctx.dir, ctx.check_contained);
     let (prefix, suffix, namespace) = (ctx.prefix, ctx.suffix, ctx.namespace);
@@ -488,7 +683,7 @@ fn kustomize_generator_one(
     }
     // generatorOptions + per-generator options labels/annotations.
     kustomize_generator_apply_options(&mut obj, kust, generator);
-    generated_names.push((name.to_string(), final_name.clone()));
+    generated_names.push((kind.to_string(), name.to_string(), final_name.clone()));
     if matches!(behavior, "merge" | "replace")
         && let Some(idx) = existing_idx
     {
@@ -507,7 +702,7 @@ fn kustomize_generator_one(
             }
         }
         if old_name != final_name {
-            generated_names.push((old_name, final_name.clone()));
+            generated_names.push((kind.to_string(), old_name, final_name.clone()));
         }
         docs[idx] = obj;
     } else {
@@ -820,13 +1015,26 @@ fn replacement_apply_target(target: &Value, value: &Value, docs: &mut [Value]) -
 /// `replicas: [{name, count}]`, `vars: [{name, objref, fieldref}]`
 /// (`$(VAR)` substitution), and `sortOptions: {order: legacy|fifo}`
 /// (#119). Called after patches/replacements.
-pub(crate) fn kustomize_replicas_vars_sort(kust: &Value, docs: &mut [Value]) {
-    kustomize_replicas(kust, docs);
-    kustomize_vars(kust, docs);
+pub(crate) fn kustomize_replicas_vars_sort(
+    kust: &Value,
+    docs: &mut [Value],
+    prefix: &str,
+    suffix: &str,
+) {
+    kustomize_replicas(kust, docs, prefix, suffix);
+    kustomize_vars(kust, docs, prefix, suffix);
     kustomize_sort_legacy(kust, docs);
 }
 
-fn kustomize_replicas(kust: &Value, docs: &mut [Value]) {
+/// Exact identity, allowing for this kustomization's own
+/// namePrefix/nameSuffix already applied to the doc (#145).
+/// Never substring/prefix matching: `web` is not `web-worker`.
+fn kustomize_name_is(doc: &Value, name: &str, prefix: &str, suffix: &str) -> bool {
+    let actual = obj_name(doc);
+    actual == name || actual == format!("{prefix}{name}{suffix}")
+}
+
+fn kustomize_replicas(kust: &Value, docs: &mut [Value], prefix: &str, suffix: &str) {
     if let Some(replicas) = kust.get("replicas").and_then(|v| v.as_array()) {
         for entry in replicas {
             let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
@@ -836,11 +1044,14 @@ fn kustomize_replicas(kust: &Value, docs: &mut [Value]) {
                 continue;
             };
             for doc in docs.iter_mut() {
-                let actual = obj_name(doc).to_string();
-                if actual == name
-                    || actual.ends_with(&format!("-{name}"))
-                    || actual.starts_with(&format!("{name}-"))
-                {
+                // Only scalable workloads carry spec.replicas;
+                // a same-named Service/ConfigMap must not be
+                // mutated (#145).
+                let scalable = matches!(
+                    doc.get("kind").and_then(|v| v.as_str()),
+                    Some("Deployment" | "ReplicaSet" | "StatefulSet" | "ReplicationController")
+                );
+                if scalable && kustomize_name_is(doc, name, prefix, suffix) {
                     doc["spec"]["replicas"] = json!(count);
                 }
             }
@@ -848,7 +1059,7 @@ fn kustomize_replicas(kust: &Value, docs: &mut [Value]) {
     }
 }
 
-fn kustomize_vars(kust: &Value, docs: &mut [Value]) {
+fn kustomize_vars(kust: &Value, docs: &mut [Value], prefix: &str, suffix: &str) {
     if let Some(vars) = kust.get("vars").and_then(|v| v.as_array()) {
         let mut substitutions: Vec<(String, String)> = Vec::new();
         for var in vars {
@@ -868,12 +1079,7 @@ fn kustomize_vars(kust: &Value, docs: &mut [Value]) {
                     kind.map(|k| doc.get("kind").and_then(|v| v.as_str()) == Some(k))
                         .unwrap_or(true)
                         && obj_name_want
-                            .map(|n| {
-                                let actual = obj_name(doc);
-                                actual == n
-                                    || actual.ends_with(&format!("-{n}"))
-                                    || actual.starts_with(&format!("{n}-"))
-                            })
+                            .map(|n| kustomize_name_is(doc, n, prefix, suffix))
                             .unwrap_or(true)
                 })
                 .and_then(|doc| get_field_path(doc, field))
@@ -1012,24 +1218,20 @@ pub(crate) fn kustomize_annotations_patches(
     kust: &Value,
     dir: &std::path::Path,
     check_contained: &dyn Fn(&std::path::Path) -> Result<()>,
-    docs: &mut [Value],
-    component_annotations: &serde_json::Map<String, Value>,
+    docs: &mut Vec<Value>,
+    prefix: &str,
+    suffix: &str,
 ) -> Result<()> {
-    // commonAnnotations (own + components), incl. pod template.
+    // commonAnnotations, incl. pod template. (Component
+    // annotations arrive via the component's own pipeline.)
+    if let Some(annotations) = kust.get("commonAnnotations").and_then(|v| v.as_object())
+        && !annotations.is_empty()
     {
-        let mut annotations = component_annotations.clone();
-        if let Some(own) = kust.get("commonAnnotations").and_then(|v| v.as_object()) {
-            for (k, v) in own {
-                annotations.insert(k.clone(), v.clone());
-            }
-        }
-        if !annotations.is_empty() {
-            for doc in docs.iter_mut() {
-                for (k, v) in &annotations {
-                    doc["metadata"]["annotations"][k] = v.clone();
-                    if doc.pointer("/spec/template/metadata").is_some() {
-                        doc["spec"]["template"]["metadata"]["annotations"][k] = v.clone();
-                    }
+        for doc in docs.iter_mut() {
+            for (k, v) in annotations {
+                doc["metadata"]["annotations"][k] = v.clone();
+                if doc.pointer("/spec/template/metadata").is_some() {
+                    doc["spec"]["template"]["metadata"]["annotations"][k] = v.clone();
                 }
             }
         }
@@ -1060,43 +1262,86 @@ pub(crate) fn kustomize_annotations_patches(
                 .to_string()
         };
         let target = spec.get("target");
-        let matches = |doc: &Value| -> bool {
-            let Some(target) = target else {
-                // No target: patch doc itself names kind/name.
-                return true;
-            };
-            kustomize_target_matches(target, doc)
-        };
-        // JSON6902 patch is a list of ops.
+        // JSON6902 patch is a list of ops; it has no identity
+        // of its own, so without a target it matches nothing
+        // (never every resource).
         if let Ok(ops) = crate::yaml::from_str::<Value>(&patch_text)
             && ops.is_array()
         {
-            for doc in docs.iter_mut() {
-                if matches(doc) {
-                    apply_json6902(doc, &ops);
+            if let Some(target) = target {
+                for doc in docs.iter_mut() {
+                    if kustomize_target_matches(target, doc) {
+                        apply_json6902(doc, &ops);
+                    }
                 }
             }
             continue;
         }
         if let Ok(patch_doc) = crate::yaml::from_str::<Value>(&patch_text) {
-            for doc in docs.iter_mut() {
-                let patch_kind = patch_doc.get("kind").and_then(|v| v.as_str());
-                let patch_name = patch_doc.pointer("/metadata/name").and_then(|v| v.as_str());
-                let identity_ok = target.is_some()
-                    || (doc.get("kind").and_then(|v| v.as_str()) == patch_kind
-                        && patch_name
-                            .map(|n| obj_name(doc).contains(n))
-                            .unwrap_or(true));
-                if matches(doc) && identity_ok {
-                    let saved_name = doc
-                        .pointer("/metadata/name")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    strategic_merge(doc, &patch_doc);
-                    // A strategic-merge patch names its target; it must
-                    // not clobber a namePrefix/nameSuffix already applied.
-                    if let Some(saved) = saved_name {
-                        doc["metadata"]["name"] = Value::String(saved);
+            let patch_kind = patch_doc.get("kind").and_then(|v| v.as_str());
+            let patch_api = patch_doc.get("apiVersion").and_then(|v| v.as_str());
+            let patch_name = patch_doc.pointer("/metadata/name").and_then(|v| v.as_str());
+            // Identity: an explicit target selector, or exact
+            // kind+name (allowing this kustomization's own
+            // prefix/suffix). Substring matching patched
+            // `api-worker`/`web-api` when aiming at `api` (#145).
+            let identity_ok = |doc: &Value| -> bool {
+                if let Some(target) = target {
+                    return kustomize_target_matches(target, doc);
+                }
+                doc.get("kind").and_then(|v| v.as_str()) == patch_kind
+                    && patch_api
+                        .map(|api| doc.get("apiVersion").and_then(|v| v.as_str()) == Some(api))
+                        .unwrap_or(true)
+                    && patch_name
+                        .map(|n| kustomize_name_is(doc, n, prefix, suffix))
+                        .unwrap_or(false)
+            };
+            match patch_doc.get("$patch").and_then(|v| v.as_str()) {
+                // Top-level $patch: delete removes the resource.
+                Some("delete") => docs.retain(|doc| !identity_ok(doc)),
+                Some("replace") => {
+                    for doc in docs.iter_mut() {
+                        if identity_ok(doc) {
+                            let saved_name = doc
+                                .pointer("/metadata/name")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let saved_ns = doc
+                                .pointer("/metadata/namespace")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let mut replacement = patch_doc.clone();
+                            if let Some(map) = replacement.as_object_mut() {
+                                map.remove("$patch");
+                            }
+                            if let Some(name) = saved_name {
+                                replacement["metadata"]["name"] = Value::String(name);
+                            }
+                            if replacement.pointer("/metadata/namespace").is_none()
+                                && let Some(ns) = saved_ns
+                            {
+                                replacement["metadata"]["namespace"] = Value::String(ns);
+                            }
+                            *doc = replacement;
+                        }
+                    }
+                }
+                _ => {
+                    for doc in docs.iter_mut() {
+                        if identity_ok(doc) {
+                            let saved_name = doc
+                                .pointer("/metadata/name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            strategic_merge(doc, &patch_doc);
+                            // A strategic-merge patch names its
+                            // target; it must not clobber a
+                            // namePrefix/nameSuffix already applied.
+                            if let Some(saved) = saved_name {
+                                doc["metadata"]["name"] = Value::String(saved);
+                            }
+                        }
                     }
                 }
             }
@@ -1257,7 +1502,7 @@ mod tests {
             json!({"kind": "Service", "metadata": {"name": "web-svc"}}),
             json!({"kind": "Namespace", "metadata": {"name": "prod"}}),
         ];
-        kustomize_replicas_vars_sort(&kust, &mut docs);
+        kustomize_replicas_vars_sort(&kust, &mut docs, "", "");
         assert_eq!(docs[0]["kind"], "Namespace");
         assert_eq!(docs[1]["kind"], "Service");
         assert_eq!(docs[2].pointer("/spec/replicas").unwrap(), 3);
@@ -1302,5 +1547,356 @@ mod tests {
         assert_eq!(cms.len(), 1);
         assert_eq!(cms[0]["data"], json!({"Z": "9"}));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn kust145_dir() -> crate::fsutil::TempDir {
+        crate::fsutil::private_temp_dir("kube-oxide-kust145").unwrap()
+    }
+
+    #[test]
+    fn generator_ref_rewriting_only_ref_fields_145() {
+        let root = kust145_dir();
+        std::fs::write(
+            root.path().join("all.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: app}
+spec:
+  template:
+    spec:
+      imagePullSecrets: [{name: app}]
+      containers:
+      - name: app
+        image: nginx
+        ports: [{name: app, containerPort: 80}]
+        envFrom:
+        - configMapRef: {name: app}
+        - secretRef: {name: app}
+        env:
+        - name: app
+          valueFrom: {configMapKeyRef: {name: app, key: A}}
+        - name: B
+          valueFrom: {secretKeyRef: {name: app, key: B}}
+        volumeMounts: [{name: app, mountPath: /cfg}]
+      volumes:
+      - name: app
+        configMap: {name: app}
+      - name: sec
+        secret: {secretName: app}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: app}
+spec:
+  ports: [{name: app, port: 80}]
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("kustomization.yaml"),
+            "\
+resources: [all.yaml]
+configMapGenerator:
+- name: app
+  literals: [A=1]
+secretGenerator:
+- name: app
+  literals: [B=2]
+",
+        )
+        .unwrap();
+        let docs = kustomize_build(root.path()).unwrap();
+        let dep = docs.iter().find(|d| d["kind"] == "Deployment").unwrap();
+        let svc = docs.iter().find(|d| d["kind"] == "Service").unwrap();
+        let cm = docs.iter().find(|d| d["kind"] == "ConfigMap").unwrap();
+        let sec = docs.iter().find(|d| d["kind"] == "Secret").unwrap();
+        // Unrelated "name" fields are not corrupted.
+        assert_eq!(dep["metadata"]["name"], "app");
+        assert_eq!(svc["metadata"]["name"], "app");
+        let pod = dep.pointer("/spec/template/spec").unwrap();
+        assert_eq!(pod["containers"][0]["name"], "app");
+        assert_eq!(pod["containers"][0]["ports"][0]["name"], "app");
+        assert_eq!(pod["containers"][0]["env"][0]["name"], "app");
+        assert_eq!(pod["containers"][0]["volumeMounts"][0]["name"], "app");
+        assert_eq!(pod["volumes"][0]["name"], "app");
+        assert_eq!(svc["spec"]["ports"][0]["name"], "app");
+        // Actual refs point at the generated (hashed) objects,
+        // ConfigMap refs at the CM, Secret refs at the Secret.
+        let cm_name = cm["metadata"]["name"].as_str().unwrap();
+        let sec_name = sec["metadata"]["name"].as_str().unwrap();
+        assert!(cm_name.starts_with("app-") && sec_name.starts_with("app-"));
+        assert_ne!(cm_name, sec_name);
+        assert_eq!(
+            pod["containers"][0]["envFrom"][0]["configMapRef"]["name"],
+            cm_name
+        );
+        assert_eq!(
+            pod["containers"][0]["envFrom"][1]["secretRef"]["name"],
+            sec_name
+        );
+        assert_eq!(
+            pod["containers"][0]["env"][0]["valueFrom"]["configMapKeyRef"]["name"],
+            cm_name
+        );
+        assert_eq!(
+            pod["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["name"],
+            sec_name
+        );
+        assert_eq!(pod["volumes"][0]["configMap"]["name"], cm_name);
+        assert_eq!(pod["volumes"][1]["secret"]["secretName"], sec_name);
+        assert_eq!(pod["imagePullSecrets"][0]["name"], sec_name);
+    }
+
+    #[test]
+    fn cluster_scoped_namespace_and_prefix_145() {
+        let root = kust145_dir();
+        std::fs::write(
+            root.path().join("all.yaml"),
+            "\
+apiVersion: v1
+kind: Namespace
+metadata: {name: team}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: foos.example.com}
+spec: {group: example.com, scope: Cluster, names: {kind: Foo, plural: foos}}
+---
+apiVersion: example.com/v1
+kind: Foo
+metadata: {name: one}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: admin}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("kustomization.yaml"),
+            "\
+resources: [all.yaml]
+namespace: prod
+namePrefix: x-
+",
+        )
+        .unwrap();
+        let docs = kustomize_build(root.path()).unwrap();
+        let get = |kind: &str| docs.iter().find(|d| d["kind"] == kind).unwrap();
+        assert_eq!(get("Namespace")["metadata"]["name"], "team");
+        assert!(get("Namespace").pointer("/metadata/namespace").is_none());
+        assert_eq!(
+            get("CustomResourceDefinition")["metadata"]["name"],
+            "foos.example.com"
+        );
+        assert!(
+            get("CustomResourceDefinition")
+                .pointer("/metadata/namespace")
+                .is_none()
+        );
+        // CRD-declared cluster-scoped kind: no namespace.
+        assert!(
+            get("Foo").pointer("/metadata/namespace").is_none(),
+            "{docs:?}"
+        );
+        assert_eq!(get("ClusterRole")["metadata"]["name"], "x-admin");
+        assert!(get("ClusterRole").pointer("/metadata/namespace").is_none());
+        assert_eq!(get("Deployment")["metadata"]["name"], "x-web");
+        assert_eq!(get("Deployment")["metadata"]["namespace"], "prod");
+    }
+
+    #[test]
+    fn targetless_patch_exact_and_delete_145() {
+        let root = kust145_dir();
+        std::fs::write(
+            root.path().join("all.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec: {replicas: 1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api-worker}
+spec: {replicas: 1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-api}
+spec: {replicas: 1}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("patch.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec: {replicas: 5}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("delete.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-api}
+$patch: delete
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("kustomization.yaml"),
+            "\
+resources: [all.yaml]
+namePrefix: x-
+patchesStrategicMerge: [patch.yaml, delete.yaml]
+",
+        )
+        .unwrap();
+        let docs = kustomize_build(root.path()).unwrap();
+        let names: Vec<_> = docs.iter().map(|d| obj_name(d).to_string()).collect();
+        assert_eq!(names, ["x-api", "x-api-worker"], "{docs:?}");
+        assert_eq!(docs[0]["spec"]["replicas"], 5);
+        assert_eq!(docs[1]["spec"]["replicas"], 1);
+    }
+
+    #[test]
+    fn replicas_only_workloads_145() {
+        let root = kust145_dir();
+        std::fs::write(
+            root.path().join("all.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec: {replicas: 1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-worker}
+spec: {replicas: 1}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+spec: {ports: [{port: 80}]}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: web}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("kustomization.yaml"),
+            "\
+resources: [all.yaml]
+replicas:
+- name: web
+  count: 3
+",
+        )
+        .unwrap();
+        let docs = kustomize_build(root.path()).unwrap();
+        let dep = docs
+            .iter()
+            .find(|d| d["kind"] == "Deployment" && obj_name(d) == "web")
+            .unwrap();
+        assert_eq!(dep["spec"]["replicas"], 3);
+        let worker = docs.iter().find(|d| obj_name(d) == "web-worker").unwrap();
+        assert_eq!(worker["spec"]["replicas"], 1);
+        for kind in ["Service", "ConfigMap"] {
+            let doc = docs.iter().find(|d| d["kind"] == kind).unwrap();
+            assert!(doc.pointer("/spec/replicas").is_none(), "{kind}: {doc:?}");
+        }
+    }
+
+    #[test]
+    fn component_transformers_apply_to_parent_145() {
+        let root = kust145_dir();
+        std::fs::create_dir_all(root.path().join("app")).unwrap();
+        std::fs::create_dir_all(root.path().join("comp")).unwrap();
+        std::fs::write(
+            root.path().join("app/deploy.yaml"),
+            "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  replicas: 1
+  template: {spec: {containers: [{name: web, image: nginx:1}]}}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("app/kustomization.yaml"),
+            "\
+resources: [deploy.yaml]
+components: [../comp]
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("comp/cm.yaml"),
+            "\
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: extra}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("comp/kustomization.yaml"),
+            "\
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources: [cm.yaml]
+images:
+- name: nginx
+  newTag: '2'
+patches:
+- target: {kind: Deployment, name: web}
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: {name: web}
+    spec: {paused: true}
+replacements:
+- source: {value: from-component}
+  targets:
+  - select: {kind: Deployment, name: web}
+    fieldPaths: [metadata.annotations.comp]
+    options: {create: true}
+replicas:
+- name: web
+  count: 5
+",
+        )
+        .unwrap();
+        let docs = kustomize_build(&root.path().join("app")).unwrap();
+        let dep = docs.iter().find(|d| d["kind"] == "Deployment").unwrap();
+        assert_eq!(dep["spec"]["replicas"], 5, "{docs:?}");
+        assert_eq!(dep["spec"]["paused"], true);
+        assert_eq!(
+            dep.pointer("/spec/template/spec/containers/0/image")
+                .unwrap(),
+            "nginx:2"
+        );
+        assert_eq!(
+            dep.pointer("/metadata/annotations/comp").unwrap(),
+            "from-component"
+        );
+        assert!(
+            docs.iter()
+                .any(|d| d["kind"] == "ConfigMap" && obj_name(d) == "extra")
+        );
     }
 }

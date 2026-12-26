@@ -198,8 +198,7 @@ pub(crate) fn kustomize_build_inner(
     )?;
     let KustomizeLoad {
         mut docs,
-        component_annotations,
-        component_labels,
+        components,
     } = load;
     if docs.len() > 100_000 {
         bail!(
@@ -207,26 +206,13 @@ pub(crate) fn kustomize_build_inner(
             docs.len()
         );
     }
-    let (prefix, suffix, namespace) =
-        kustomize_apply_transforms(&kust, &mut docs, &component_labels);
-    kustomize_generators(
-        &kust,
-        dir,
-        &check_contained,
-        &mut docs,
-        &prefix,
-        &suffix,
-        namespace.as_deref(),
-    )?;
-    kustomize_replacements(&kust, &mut docs)?;
-    kustomize_annotations_patches(
-        &kust,
-        dir,
-        &check_contained,
-        &mut docs,
-        &component_annotations,
-    )?;
-    kustomize_replicas_vars_sort(&kust, &mut docs);
+    // Component transformers apply to the whole accumulated
+    // build (parent resources included), in listed order,
+    // before this kustomization's own pipeline (#145).
+    for component in &components {
+        kustomize_apply_pipeline(&component.kust, &component.dir, root, &mut docs)?;
+    }
+    kustomize_apply_pipeline(&kust, dir, root, &mut docs)?;
     visited.remove(&canonical);
     Ok(docs)
 }
