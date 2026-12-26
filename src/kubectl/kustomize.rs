@@ -401,6 +401,43 @@ pub(crate) fn parse_port(value: &str, flag: &str) -> Result<i64> {
     Ok(port)
 }
 
+/// Container name for `create` generators (#137): deployment
+/// containers are named after the image basename upstream
+/// (`--image=ghcr.io/org/busybox:1.36` -> `busybox`), other
+/// kinds after the resource name.
+pub(crate) fn create_container_name(kind: &str, name: &str, image: &str) -> String {
+    if !matches!(kind, "deployment" | "deploy") {
+        return name.to_string();
+    }
+    let base = image
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let sanitized: String = base
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches('-');
+    if sanitized.is_empty() {
+        name.to_string()
+    } else {
+        sanitized.to_string()
+    }
+}
+
 pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result<()> {
     // create svc clusterip|nodeport|loadbalancer|externalname NAME
     let (svc_subtype, name_idx) = if matches!(kind, "service" | "svc")
@@ -431,7 +468,10 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
     } else {
         connect_optional_client_dry(opts).await?
     };
-    let mut container = json!({"name": name, "image": flags.image});
+    let mut container = json!({
+        "name": create_container_name(kind, &name, &flags.image),
+        "image": flags.image
+    });
     if let Some(port) = flags.port_flag
         && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
     {
@@ -725,6 +765,27 @@ fn create_workload_manifest(spec: WorkloadSpec<'_>) -> (&'static str, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_deploy_container_name_from_image_137() {
+        // #137 exact: deployment container is the image
+        // basename, not the deployment name.
+        assert_eq!(
+            create_container_name("deploy", "web", "ghcr.io/org/busybox:1.36"),
+            "busybox"
+        );
+        assert_eq!(
+            create_container_name("deployment", "web", "busybox@sha256:abc"),
+            "busybox"
+        );
+        assert_eq!(
+            create_container_name("deployment", "web", "reg.example:5000/My_App.Server:v1"),
+            "my-app-server"
+        );
+        // Other kinds keep the resource name.
+        assert_eq!(create_container_name("job", "web", "busybox:1"), "web");
+    }
+
     #[test]
     fn field_paths_and_merge() {
         let mut doc = serde_json::json!({"spec":{"containers":[{"name":"a","image":"x:1"}]}});

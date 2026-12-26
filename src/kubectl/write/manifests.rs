@@ -584,13 +584,31 @@ pub(crate) fn check_manifest_namespace(
     Ok(())
 }
 
-pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
+/// `deployment.apps/web created (dry run)` (#137): non-core
+/// kinds are group-qualified like upstream result lines.
+pub(crate) fn result_line_text(
+    def: &ResourceDef,
+    obj: &Value,
+    verb: &str,
+    output: Option<&str>,
+) -> Option<String> {
     // Kind/name can come from discovery or a malformed object:
     // never let them inject terminal escapes into result lines.
-    let kind = crate::ui::clean_text(&def.kind.to_lowercase());
+    let kind = crate::ui::clean_text(&qualified_kind(def));
     let name = crate::ui::clean_text(obj_name(obj));
+    match output {
+        Some("name") => Some(format!("{kind}/{name}")),
+        Some("json" | "yaml") => None,
+        _ => Some(format!("{kind}/{name} {verb}")),
+    }
+}
+
+pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
+    if let Some(line) = result_line_text(def, obj, verb, opts.output.as_deref()) {
+        println!("{line}");
+        return;
+    }
     match opts.output.as_deref() {
-        Some("name") => println!("{kind}/{name}"),
         Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
         Some("yaml") => {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -600,7 +618,7 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
             }
             print!("{}", crate::yaml::to_string(obj).unwrap_or_default())
         }
-        _ => println!("{kind}/{name} {verb}"),
+        _ => unreachable!("result_line_text covers non-json/yaml"),
     }
 }
 
@@ -782,6 +800,25 @@ mod tests {
         let mut base = json!({"a": {"x": 1, "y": 2}, "b": 3});
         apply_merge_patch(&mut base, &json!({"a": {"y": null, "z": 4}, "b": [1]}));
         assert_eq!(base, json!({"a": {"x": 1, "z": 4}, "b": [1]}));
+    }
+
+    #[test]
+    fn result_line_qualifies_group_137() {
+        let def = ResourceDef {
+            gvr: Gvr::new("apps", "v1", "deployments"),
+            kind: "Deployment".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        let obj = json!({"metadata": {"name": "web"}});
+        assert_eq!(
+            result_line_text(&def, &obj, "created (dry run)", None).as_deref(),
+            Some("deployment.apps/web created (dry run)")
+        );
+        assert_eq!(
+            result_line_text(&def, &obj, "created", Some("name")).as_deref(),
+            Some("deployment.apps/web")
+        );
     }
 
     #[test]
