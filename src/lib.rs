@@ -16,16 +16,27 @@
 //!
 //! # Install
 //!
+//! Homebrew (installs the tool-name symlinks for you):
+//!
 //! ```sh
-//! cargo install kube-oxide
+//! brew tap sahilmgandhi/tap
+//! brew install kube-oxide
 //! ```
 //!
-//! That installs one `kube-oxide` multicall binary. Run tools as
-//! `kube-oxide k9s|kubectl|helm|krew ...`, or symlink it to the
-//! tool names below (`k9s-oxide`, `k9so`, ...) and invoke those
-//! directly. Release tarballs, Homebrew, and Docker install the
-//! symlinks for you. Or build from source with
-//! `cargo build --release`.
+//! Cargo (Rust 1.101 or newer) installs one multicall binary;
+//! add the tool-name symlinks yourself:
+//!
+//! ```sh
+//! cargo install kube-oxide
+//! for n in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+//!   ln -sf ~/.cargo/bin/kube-oxide ~/.cargo/bin/$n
+//! done
+//! ```
+//!
+//! (Without the symlinks, the same binary also accepts the
+//! selector form `kube-oxide k9s|kubectl|helm|krew ...`.)
+//! Release tarballs include the symlinks. Or build from source
+//! with `cargo build --release`.
 //!
 //! | Tool (symlink name) | Short | What it is |
 //! |---|---|---|
@@ -46,22 +57,18 @@
 //! No cluster handy? Demo mode runs against built-in fake data:
 //!
 //! ```sh
-//! kube-oxide k9s --demo -A
+//! k9so --demo -A
 //! ```
 //!
 //! Against a real cluster everything uses your kubeconfig, same
 //! as kubectl:
 //!
 //! ```sh
-//! kube-oxide k9s -A                         # all namespaces
-//! kube-oxide kubectl get pods -A
-//! kube-oxide helm template my-release ./chart
-//! kube-oxide krew search ctx
+//! k9so -A                                   # all namespaces
+//! kubectl-oxide get pods -A
+//! helm-oxide template my-release ./chart
+//! krew-oxide search ctx
 //! ```
-//!
-//! (With the release-tarball/Homebrew/Docker symlinks installed,
-//! those are `k9s-oxide -A`, `kubectl-oxide get pods -A`, and so
-//! on.)
 //!
 //! `k9s-oxide --readonly` is worth knowing about. It turns off
 //! everything that changes the cluster: delete, scale, edit,
