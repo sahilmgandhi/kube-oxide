@@ -227,6 +227,7 @@ pub enum Action {
     SwitchContext(String),
     CycleContext(i32),
     /// Restart a workload row directly from :workloads (k9s #4401).
+    #[allow(dead_code)]
     WorkloadRestart {
         resource: String,
         namespace: String,
@@ -513,15 +514,14 @@ mod tests {
         assert!(matches!(app.mode, Mode::ConfirmAction { .. }));
         let action = app.on_key(key(KeyCode::Char('y')));
         assert_eq!(action, Action::Mutate(Mutation::Kill));
-        // Restart not available on pods.
+        // Ctrl-r is read-only Refresh on every view (#153)
         let ctrl_r = KeyEvent {
             code: KeyCode::Char('r'),
             modifiers: KeyModifiers::CONTROL,
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         };
-        assert_eq!(app.on_key(ctrl_r), Action::None);
-        assert!(app.status.contains("not available"));
+        assert_eq!(app.on_key(ctrl_r), Action::Load);
     }
 
     #[test]

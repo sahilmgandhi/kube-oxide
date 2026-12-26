@@ -226,10 +226,9 @@ fn typed_val(raw: &str) -> Value {
             if !raw.is_empty()
                 && raw.chars().all(|c| c.is_ascii_digit())
                 && (raw == "0" || !raw.starts_with('0'))
+                && let Ok(i) = raw.parse::<i64>()
             {
-                if let Ok(i) = raw.parse::<i64>() {
-                    return serde_json::json!(i);
-                }
+                return serde_json::json!(i);
             }
             Value::String(raw.to_string())
         }

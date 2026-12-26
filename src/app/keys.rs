@@ -50,18 +50,8 @@ impl App {
             }
             KeyCode::Char('k') if ctrl => return self.request_delete(),
             KeyCode::Char('r') if ctrl => {
-                if let Some((resource, namespace, name)) = self.workload_target() {
-                    if self.readonly {
-                        self.status = "read-only mode: restart disabled".into();
-                        return Action::None;
-                    }
-                    return Action::WorkloadRestart {
-                        resource,
-                        namespace,
-                        name,
-                    };
-                }
-                return self.request_mutation(Mutation::Restart);
+                // Ctrl-r is read-only Refresh on every view (#153)
+                return Action::Load;
             }
             KeyCode::Char('s') if ctrl => return Action::ScreenDump,
             _ => {}
@@ -693,7 +683,13 @@ impl App {
                 }
                 self.status = "rollback works on deployments".into();
             }
-            KeyCode::Char('r') => return Some(Action::Load),
+            KeyCode::Char('r') => {
+                if self.workload_target().is_some() {
+                    // r on restartable workloads opens Restart confirmation (#153)
+                    return Some(self.confirm_mutation(Mutation::Restart));
+                }
+                return Some(Action::Load);
+            }
             KeyCode::Char('S') => {
                 let cols = self.columns().len();
                 if cols > 0 {
