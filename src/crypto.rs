@@ -101,21 +101,24 @@ mod tests {
         params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
         let cert = params.self_signed(&key_pair).unwrap();
 
-        let server_config = rustls::ServerConfig::builder_with_provider(crate::crypto::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
-                rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
-            )
-            .unwrap();
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(crate::crypto::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+                    rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
             let acceptor = acceptor.clone();
             if let Ok(mut tls) = acceptor.accept(stream).await {
                 let mut buf = [0u8; 1024];
@@ -124,17 +127,18 @@ mod tests {
             }
         });
 
-        let client_config = rustls::ClientConfig::builder_with_provider(crate::crypto::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(
-                {
+        let client_config =
+            rustls::ClientConfig::builder_with_provider(crate::crypto::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates({
                     let mut roots = rustls::RootCertStore::empty();
-                    roots.add(rustls::pki_types::CertificateDer::from(cert.der().to_vec())).unwrap();
                     roots
-                }
-            )
-            .with_no_client_auth();
+                        .add(rustls::pki_types::CertificateDer::from(cert.der().to_vec()))
+                        .unwrap();
+                    roots
+                })
+                .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
         let addr = format!("127.0.0.1:{port}");
         let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
