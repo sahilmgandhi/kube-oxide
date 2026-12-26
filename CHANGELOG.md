@@ -7,6 +7,61 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [1.2.0] - 2026-12-25
+
+### Added
+
+- Homebrew tap: `brew tap sahilmgandhi/tap && brew install
+  kube-oxide` installs the binary plus the tool-name symlinks.
+- `scripts/release.sh --fips` builds the FIPS variant as part
+  of a release, and the FIPS build now has a TLS handshake test
+  and a dependency-graph audit in `scripts/pre-release.sh`.
+
+### Fixed
+
+- kubectl-oxide: eight standard global flags (`--request-timeout`,
+  `--v`/`-v`, `--certificate-authority`, `--client-certificate`,
+  `--client-key`, `--as-uid`, `--cache-dir`, `--tls-server-name`)
+  were rejected with exit code 2; they now parse before and after
+  the subcommand and actually apply (#126). `debug -i` waits for
+  the ephemeral container to start before attaching,
+  `debug --copy-to` no longer carries `ephemeralContainers` into
+  the clone, kustomize replacements honor target
+  `delimiter`/`index`, `events -A` shows the NAMESPACE column,
+  and `config set` creates missing cluster/user entries (#132).
+- Security: a backslash before a variable in a TUI plugin command
+  (`\$IMAGE`) could break out into arbitrary shell execution;
+  quoting is now correct in every shell frame, heredocs included
+  (#127). `helm verify` rejects expired signatures and keys
+  (EXPSIG/EXPKEYSIG) instead of falling back to stderr text
+  (#128).
+- helm-oxide: `status -o json|yaml` emits an object, not an
+  array; a piped `(semver ...).Compare` works; `derivePassword`
+  with the `maximum` charset matches Sprig; `create` accepts
+  absolute paths (#131). Template fixes for real-world charts:
+  `toYaml` quoting (including `"true"`/`"false"` and multiline
+  strings), `kindIs "invalid" nil`, `tpl` root aliasing, and
+  `fromYaml` reading the first document (#130).
+- SBOM: `scripts/sbom.py` now lists the resolved dependency
+  graph (no optional/FIPS crates in the default SBOM) and emits
+  valid SPDX `OR` license expressions instead of `/` (#133).
+
+### Changed
+
+- README: Homebrew install instructions, screenshot gallery,
+  docs.rs badge, and links to the upstream kubectl, Helm, and
+  Krew projects. Crates.io keywords swap `terminal` for `helm`.
+- `AGENTS.md` gains the engineering invariants and pre-push
+  checklist distilled from issues #1-134 (#134), and the README
+  states the Rust 1.101+ requirement plainly (#129).
+
+### Known issues
+
+- Docker images still pin Rust 1.100.1, below the MSRV, until
+  Docker Hub publishes an official 1.101 image (#129).
+- Some functions and files have regrown past the size limits
+  from issue #87; a scoped refactor is still owed.
+
 ## [1.1.0] - 2026-12-25
 
 ### Changed
