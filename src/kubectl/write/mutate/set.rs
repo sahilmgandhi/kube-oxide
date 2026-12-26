@@ -236,22 +236,33 @@ fn set_serviceaccount_patch(def: &ResourceDef, service_account: &Option<String>)
     }
 }
 
-fn set_image(obj: &mut Value, pod_spec_ptr: &str, pairs: &[String]) -> Result<()> {
+pub(crate) fn set_image(obj: &mut Value, pod_spec_ptr: &str, pairs: &[String]) -> Result<()> {
     for pair in pairs {
         let Some((container, image)) = pair.split_once('=') else {
             bail!("error: invalid set image update \"{pair}\" (CONTAINER=IMAGE)");
         };
-        if let Some(containers) = obj
-            .pointer_mut(&format!("{pod_spec_ptr}/containers"))
-            .and_then(|v| v.as_array_mut())
-        {
-            for c in containers.iter_mut() {
-                if (container == "*" || crate::types::Container::parse(c).name == Some(container))
-                    && let Some(obj) = c.as_object_mut()
-                {
-                    obj.insert("image".into(), Value::String(image.into()));
+        // #137: a named container that matches nothing (in
+        // containers or initContainers) is an error, not a
+        // silent rc=0 "image updated" that changed nothing.
+        let mut matched = false;
+        for list in ["containers", "initContainers"] {
+            if let Some(containers) = obj
+                .pointer_mut(&format!("{pod_spec_ptr}/{list}"))
+                .and_then(|v| v.as_array_mut())
+            {
+                for c in containers.iter_mut() {
+                    if container == "*" || crate::types::Container::parse(c).name == Some(container)
+                    {
+                        matched = true;
+                        if let Some(obj) = c.as_object_mut() {
+                            obj.insert("image".into(), Value::String(image.into()));
+                        }
+                    }
                 }
             }
+        }
+        if container != "*" && !matched {
+            bail!("error: unable to find container named \"{container}\"");
         }
     }
     Ok(())
