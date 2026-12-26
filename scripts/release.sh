@@ -133,7 +133,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
       fi
     fi
     # One multicall binary (#86); the eight tool names are symlinks.
-    for name in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+    for name in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
       ln -s kube-oxide "$stage/$name"
     done
     if [ "$FIPS" = 1 ]; then
@@ -142,7 +142,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
       TAR_NAME="kube-oxide_${VERSION}_${target}.tar.gz"
     fi
     COPYFILE_DISABLE=1 tar -czf "dist/$TAR_NAME" \
-      -C "$stage" kube-oxide k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
+      -C "$stage" kube-oxide k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
   else
     echo "skip $target (rustup target add $target)"
   fi

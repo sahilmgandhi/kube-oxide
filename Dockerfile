@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 RUN useradd -m kube-oxide
 # One multicall binary (#86); the eight tool names are symlinks to it.
 COPY --from=build /src/target/release/kube-oxide /usr/local/bin/
-RUN for name in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do \
+RUN for name in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do \
       ln -s kube-oxide "/usr/local/bin/$name"; \
     done
 USER kube-oxide

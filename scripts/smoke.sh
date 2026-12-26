@@ -38,7 +38,7 @@ if [ ! -x "$BINDIR/kube-oxide" ]; then
   echo "FAIL kube-oxide missing/not executable in $BINDIR" >&2
   fail=1
 fi
-for bin in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+for bin in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
   if [ -x "$BINDIR/kube-oxide" ] && { [ -L "$BINDIR/$bin" ] || [ ! -e "$BINDIR/$bin" ]; }; then
     ln -sf kube-oxide "$BINDIR/$bin"
   fi
@@ -49,7 +49,7 @@ for bin in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
 done
 
 check "k9s-oxide version"    "$BINDIR/k9s-oxide" version
-check "k9so version"         "$BINDIR/k9so" version
+check "k9s-o version"        "$BINDIR/k9s-o" version
 check "kubectl-oxide version" "$BINDIR/kubectl-oxide" version --client
 check "ko-ctl help"          "$BINDIR/ko-ctl" --help
 check "helm-oxide version"   "$BINDIR/helm-oxide" version

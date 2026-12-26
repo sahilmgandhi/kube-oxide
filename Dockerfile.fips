@@ -26,7 +26,7 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
 RUN useradd -m kube-oxide
 COPY --from=build /src/target/release/kube-oxide /usr/local/bin/
-RUN for name in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do \
+RUN for name in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do \
       ln -s kube-oxide "/usr/local/bin/$name"; \
     done
 USER kube-oxide

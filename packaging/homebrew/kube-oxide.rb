@@ -9,7 +9,7 @@ class KubeOxide < Formula
   def install
     system "cargo", "install", *std_cargo_args
     # One multicall binary (#86); the eight tool names are symlinks.
-    %w[k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o].each do |name|
+    %w[k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o].each do |name|
       bin.install_symlink bin/"kube-oxide" => name
     end
   end
