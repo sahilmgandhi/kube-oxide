@@ -32,10 +32,94 @@ pub(crate) fn ephemeral_container_started(pod: &Value, name: &str) -> bool {
 /// Strip fields Kubernetes rejects on Pod create from a
 /// `--copy-to` clone: prior ephemeral containers cannot be set
 /// on create (#132).
+#[cfg(test)]
 pub(crate) fn strip_debug_copy_forbidden(pod: &mut Value) {
     if let Some(spec) = pod.get_mut("spec").and_then(|s| s.as_object_mut()) {
         spec.remove("ephemeralContainers");
     }
+}
+
+/// Debug profiles (#144): only `sysadmin` is privileged.
+pub(crate) fn debug_profile(args: &DebugArgs) -> Result<&str> {
+    match args.profile.as_deref() {
+        None => Ok("legacy"),
+        Some(p @ ("legacy" | "general" | "baseline" | "restricted" | "sysadmin")) => Ok(p),
+        Some(other) => bail!(
+            "error: invalid --profile \"{other}\" (want legacy, general, baseline, restricted, or sysadmin)"
+        ),
+    }
+}
+
+/// securityContext for the debug container under a profile.
+pub(crate) fn debug_security_context(profile: &str) -> Option<Value> {
+    match profile {
+        "sysadmin" => Some(json!({"privileged": true})),
+        "baseline" | "restricted" => Some(json!({
+            "allowPrivilegeEscalation": false,
+            "capabilities": {"drop": ["ALL"]},
+            "runAsNonRoot": true,
+            "seccompProfile": {"type": "RuntimeDefault"},
+        })),
+        _ => None,
+    }
+}
+
+/// Prepare a `--copy-to` clone (#144): labels always stripped
+/// (Service/ReplicaSet selectors must not match the copy),
+/// `spec.nodeName` cleared unless `--same-node`, and non-legacy
+/// profiles also drop probes/annotations/initContainers.
+pub(crate) fn prepare_debug_copy(pod: &mut Value, profile: &str, same_node: bool) {
+    if let Some(meta) = pod.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        meta.remove("labels");
+        if profile != "legacy" {
+            meta.remove("annotations");
+        }
+    }
+    if let Some(spec) = pod.get_mut("spec").and_then(|v| v.as_object_mut()) {
+        spec.remove("ephemeralContainers");
+        if !same_node {
+            spec.remove("nodeName");
+        }
+        if profile != "legacy" {
+            spec.remove("initContainers");
+        }
+    }
+    if profile != "legacy"
+        && let Some(containers) = pod
+            .pointer_mut("/spec/containers")
+            .and_then(|c| c.as_array_mut())
+    {
+        for c in containers {
+            if let Some(obj) = c.as_object_mut() {
+                obj.remove("livenessProbe");
+                obj.remove("readinessProbe");
+                obj.remove("startupProbe");
+            }
+        }
+    }
+}
+
+/// Ephemeral container spec: `-c` names the new container,
+/// only `--target` sets targetContainerName (#144).
+pub(crate) fn ephemeral_container_spec(
+    args: &DebugArgs,
+    debug_name: &str,
+    image: &str,
+    command: &[String],
+    profile: &str,
+) -> Value {
+    let mut ephemeral = json!({
+        "name": debug_name,
+        "image": image, "command": command,
+        "stdin": args.stdin || args.tty, "tty": args.tty
+    });
+    if let Some(target) = &args.target {
+        ephemeral["targetContainerName"] = json!(target);
+    }
+    if let Some(sc) = debug_security_context(profile) {
+        ephemeral["securityContext"] = sc;
+    }
+    ephemeral
 }
 
 pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
@@ -62,8 +146,13 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
     if let Some(node) = target.strip_prefix("node/") {
         return debug_node(opts, &client, args, node, image, command).await;
     }
+    debug_profile(args)?;
     let (ns, pod_name) = resolve_pod(&client, opts, &target).await?;
-    let debug_name = format!("debugger-{}", now_unix() % 100000);
+    // -c/--container names the new debug container (#144).
+    let debug_name = args
+        .container
+        .clone()
+        .unwrap_or_else(|| format!("debugger-{}", now_unix() % 100000));
     // --copy-to: clone the pod with an added debug container
     // instead of an ephemeral container (#122).
     if args.copy_to.is_some() {
@@ -121,7 +210,16 @@ async fn debug_node(
     let ns = scope_ns(opts, client, &def)
         .unwrap_or("default")
         .to_string();
+    let profile = debug_profile(args)?;
+    let container_name = args.container.clone().unwrap_or_else(|| "debugger".into());
     let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
+    let mut container = json!({"name": container_name, "image": image,
+        "command": command, "stdin": args.stdin || args.tty, "tty": args.tty,
+        "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]});
+    // Privileged only under --profile=sysadmin (#144).
+    if let Some(sc) = debug_security_context(profile) {
+        container["securityContext"] = sc;
+    }
     let pod = json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": name, "namespace": ns},
@@ -129,17 +227,14 @@ async fn debug_node(
             "hostNetwork": true, "hostPID": true, "hostIPC": true,
             "nodeName": node, "restartPolicy": "Never",
             "tolerations": [{"operator": "Exists"}],
-            "containers": [{"name": "debugger", "image": image,
-                "command": command, "stdin": args.stdin || args.tty, "tty": args.tty,
-                "securityContext": {"privileged": true},
-                "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}],
+            "containers": [container],
             "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
         }
     });
     client.create(&def.gvr, Some(&ns), pod).await?;
-    println!("Creating debugging pod {name} with container debugger on node {node}.");
+    println!("Creating debugging pod {name} with container {container_name} on node {node}.");
     if args.stdin || args.tty {
-        debug_wait_attach(client, &def, args, &ns, &name, "debugger").await?;
+        debug_wait_attach(client, &def, args, &ns, &name, &container_name).await?;
     } else {
         println!("Attach with: kubectl-oxide attach {name} -n {ns} -it");
     }
@@ -177,14 +272,18 @@ async fn debug_copy(
         meta.insert("name".into(), json!(copy_to));
         meta.insert("namespace".into(), json!(ns));
     }
-    strip_debug_copy_forbidden(&mut pod);
-    if args.share_processes {
+    let profile = debug_profile(args)?;
+    prepare_debug_copy(&mut pod, profile, args.same_node);
+    if args.share_processes || profile == "sysadmin" {
         pod["spec"]["shareProcessNamespace"] = json!(true);
     }
-    let container = json!({
+    let mut container = json!({
         "name": debug_name, "image": image, "command": command,
         "stdin": args.stdin || args.tty, "tty": args.tty,
     });
+    if let Some(sc) = debug_security_context(profile) {
+        container["securityContext"] = sc;
+    }
     match pod
         .pointer_mut("/spec/containers")
         .and_then(|c| c.as_array_mut())
@@ -209,16 +308,8 @@ async fn debug_ephemeral(
     image: String,
     command: Vec<String>,
 ) -> Result<()> {
-    // Ephemeral container on a pod.
-    let mut ephemeral = json!({
-        "name": debug_name,
-        "image": image, "command": command,
-        "stdin": args.stdin || args.tty, "tty": args.tty
-    });
-    // -c/--target selects the container whose namespaces to share.
-    if let Some(target_container) = args.target.clone().or_else(|| args.container.clone()) {
-        ephemeral["targetContainerName"] = json!(target_container);
-    }
+    let profile = debug_profile(args)?;
+    let ephemeral = ephemeral_container_spec(args, debug_name, &image, &command, profile);
     let patch = json!({"spec": {"ephemeralContainers": [ephemeral]}});
     let path = format!(
         "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",

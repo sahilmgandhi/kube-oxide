@@ -323,6 +323,32 @@ fn typed_clap_parse() {
     assert!(GetArgs::try_parse_from(["get", "--bogus"]).is_err());
     let l = LogsArgs::try_parse_from(["logs", "pod", "-c", "main", "--follow"]).unwrap();
     assert!(l.follow);
+    // #144 flags parse.
+    let l = LogsArgs::try_parse_from([
+        "logs",
+        "-l",
+        "app=web",
+        "--ignore-errors",
+        "--max-log-requests=3",
+    ])
+    .unwrap();
+    assert!(l.ignore_errors);
+    assert_eq!(l.max_log_requests.as_deref(), Some("3"));
+    let d = DebugArgs::try_parse_from([
+        "debug",
+        "pod/app",
+        "-c",
+        "dbg",
+        "--target=app",
+        "--profile=sysadmin",
+        "--same-node",
+        "--copy-to=copy",
+    ])
+    .unwrap();
+    assert_eq!(d.container.as_deref(), Some("dbg"));
+    assert_eq!(d.target.as_deref(), Some("app"));
+    assert_eq!(d.profile.as_deref(), Some("sysadmin"));
+    assert!(d.same_node);
     let e = ExecArgs::try_parse_from(["exec", "pod", "-it", "--", "ls"]).unwrap();
     assert!(e.stdin && e.tty);
     assert_eq!(e.command_args, ["ls"]);

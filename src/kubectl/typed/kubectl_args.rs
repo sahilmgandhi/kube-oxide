@@ -734,6 +734,10 @@ typed_args!(LogsArgs, "kubectl-oxide logs", CommonArgs, |o| {
     since_time: Option<String> = v(o, &["--since-time"]),
     #[arg(long = "limit-bytes")]
     limit_bytes: Option<String> = v(o, &["--limit-bytes"]),
+    #[arg(long = "ignore-errors")]
+    ignore_errors: bool = b(o, &["--ignore-errors"]),
+    #[arg(long = "max-log-requests")]
+    max_log_requests: Option<String> = v(o, &["--max-log-requests"]),
     #[arg(skip)]
     pod: Option<String> = pos(o).into_iter().next(),
     args: Vec<String> = pos(o),
@@ -777,6 +781,10 @@ typed_args!(DebugArgs, "kubectl-oxide debug", CommonArgs, |o| {
     target: Option<String> = v(o, &["--target"]),
     #[arg(long = "share-processes")]
     share_processes: bool = b(o, &["--share-processes"]),
+    #[arg(long)]
+    profile: Option<String> = v(o, &["--profile"]),
+    #[arg(long = "same-node")]
+    same_node: bool = b(o, &["--same-node"]),
     #[arg(short, long)]
     container: Option<String> = v(o, &["-c", "--container"]),
     #[arg(short = 'i', long)]
