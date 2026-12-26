@@ -279,11 +279,55 @@ pub(crate) async fn cmd_auth(opts: &GlobalOpts) -> Result<()> {
     unreachable!("auth_dispatch dispatch")
 }
 
+/// Additive union for `auth reconcile` (#143): upstream keeps
+/// existing extra rules/subjects unless --remove-extra-* is set.
+/// Desired entries win on exact duplicates; extras are appended.
+pub(crate) fn reconcile_desired(
+    existing: &Value,
+    desired: &Value,
+    remove_extra_permissions: bool,
+    remove_extra_subjects: bool,
+) -> Value {
+    let mut out = desired.clone();
+    for (field, remove) in [
+        ("rules", remove_extra_permissions),
+        ("subjects", remove_extra_subjects),
+    ] {
+        if remove {
+            continue;
+        }
+        let mut merged: Vec<Value> = out
+            .get(field)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(extra) = existing.get(field).and_then(|v| v.as_array()) {
+            for entry in extra {
+                if !merged.contains(entry) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+        if !merged.is_empty() || out.get(field).is_some() {
+            out[field] = Value::Array(merged);
+        }
+    }
+    out
+}
+
 /// `auth reconcile -f FILE`: ensure RBAC objects from the file
-/// exist with exactly the file's rules/subjects, creating or
-/// updating (extra permissions/subjects are removed by the
-/// replace; --remove-extra-* accepted for compatibility) (#122).
+/// exist, creating or updating. Additive by default (#143):
+/// extra live rules/subjects survive unless --remove-extra-*;
+/// --dry-run=client never mutates, =server sends dryRun=All.
 pub(crate) async fn cmd_auth_reconcile(opts: &GlobalOpts, client: &KubeClient) -> Result<()> {
+    let (remove_permissions, remove_subjects) = match &opts.typed {
+        super::typed::TypedCommand::Auth(super::typed::AuthCommand::Reconcile(a)) => {
+            (a.remove_extra_permissions, a.remove_extra_subjects)
+        }
+        _ => (false, false),
+    };
+    let client_dry = super::write::is_client_dry(opts);
+    let server_dry = super::write::is_server_dry(opts);
     let manifests = load_manifests_async(opts).await?;
     if manifests.is_empty() {
         bail!("error: no objects passed to auth reconcile");
@@ -302,35 +346,63 @@ pub(crate) async fn cmd_auth_reconcile(opts: &GlobalOpts, client: &KubeClient) -
         if name.is_empty() {
             bail!("error: {kind} object has no metadata.name");
         }
+        let verb = |v: &str| {
+            if opts.dry_run.is_some() {
+                format!("{v} (dry run)")
+            } else {
+                v.to_string()
+            }
+        };
+        let print_line = |v: &str| {
+            println!(
+                "{}/{} {}",
+                crate::ui::clean_text(&def.kind.to_lowercase()),
+                crate::ui::clean_text(&name),
+                verb(v)
+            );
+        };
         match client.get(&def.gvr, ns.as_deref(), &name).await {
             Ok(existing) => {
-                // roleRef is immutable: a changed roleRef needs
-                // delete + recreate.
                 let role_ref_changed =
                     obj.get("roleRef") != existing.get("roleRef") && obj.get("roleRef").is_some();
+                let mut desired =
+                    reconcile_desired(&existing, obj, remove_permissions, remove_subjects);
+                if let Some(ns) = &ns {
+                    desired["metadata"]["namespace"] = Value::String(ns.clone());
+                }
+                if client_dry {
+                    print_line("reconciled");
+                    continue;
+                }
                 if role_ref_changed {
-                    client.delete(&def.gvr, ns.as_deref(), &name).await?;
+                    // roleRef is immutable: delete + recreate.
+                    // Server dry-run can only validate the delete;
+                    // the create would conflict with the live
+                    // object, so it is not sent.
+                    let mut path = def.gvr.object_path(ns.as_deref(), &name);
+                    if server_dry {
+                        path = format!("{path}?dryRun=All");
+                    }
+                    client
+                        .raw_request(
+                            "DELETE",
+                            &path,
+                            Some(json!({"kind": "DeleteOptions", "apiVersion": "v1"})),
+                        )
+                        .await?;
+                    if server_dry {
+                        print_line("reconciled");
+                        continue;
+                    }
                     for _ in 0..60 {
                         if client.get(&def.gvr, ns.as_deref(), &name).await.is_err() {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
-                    let mut desired = obj.clone();
-                    if let Some(ns) = &ns {
-                        desired["metadata"]["namespace"] = Value::String(ns.clone());
-                    }
                     client.create(&def.gvr, ns.as_deref(), desired).await?;
-                    println!(
-                        "{}/{} reconciled",
-                        crate::ui::clean_text(&def.kind.to_lowercase()),
-                        crate::ui::clean_text(&name)
-                    );
+                    print_line("reconciled");
                     continue;
-                }
-                let mut desired = obj.clone();
-                if let Some(ns) = &ns {
-                    desired["metadata"]["namespace"] = Value::String(ns.clone());
                 }
                 if let Some(rv) = crate::types::KubeObject::parse(&existing)
                     .metadata
@@ -338,26 +410,42 @@ pub(crate) async fn cmd_auth_reconcile(opts: &GlobalOpts, client: &KubeClient) -
                 {
                     desired["metadata"]["resourceVersion"] = Value::String(rv.to_string());
                 }
-                client
-                    .replace(&def.gvr, ns.as_deref(), &name, desired)
-                    .await?;
-                println!(
-                    "{}/{} reconciled",
-                    crate::ui::clean_text(&def.kind.to_lowercase()),
-                    crate::ui::clean_text(&name)
-                );
+                if server_dry {
+                    client
+                        .raw_request(
+                            "PUT",
+                            &format!("{}?dryRun=All", def.gvr.object_path(ns.as_deref(), &name)),
+                            Some(desired),
+                        )
+                        .await?;
+                } else {
+                    client
+                        .replace(&def.gvr, ns.as_deref(), &name, desired)
+                        .await?;
+                }
+                print_line("reconciled");
             }
             Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => {
                 let mut desired = obj.clone();
                 if let Some(ns) = &ns {
                     desired["metadata"]["namespace"] = Value::String(ns.clone());
                 }
-                client.create(&def.gvr, ns.as_deref(), desired).await?;
-                println!(
-                    "{}/{} created",
-                    crate::ui::clean_text(&def.kind.to_lowercase()),
-                    crate::ui::clean_text(&name)
-                );
+                if client_dry {
+                    print_line("created");
+                    continue;
+                }
+                if server_dry {
+                    client
+                        .raw_request(
+                            "POST",
+                            &format!("{}?dryRun=All", def.gvr.collection_path(ns.as_deref())),
+                            Some(desired),
+                        )
+                        .await?;
+                } else {
+                    client.create(&def.gvr, ns.as_deref(), desired).await?;
+                }
+                print_line("created");
             }
             Err(e) => return Err(e),
         }
@@ -856,5 +944,51 @@ mod whoami_tests {
         let review = t::SelfSubjectReview::parse(&resp);
         let rows = whoami_rows(&review.status.user_info);
         assert!(rows.iter().all(|r| r[0] != "UID"), "{rows:?}");
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests_143 {
+    use super::*;
+
+    #[test]
+    fn reconcile_additive_by_default_143() {
+        let existing = json!({"kind": "Role", "rules": [
+            {"verbs": ["get"], "resources": ["pods"]},
+            {"verbs": ["list"], "resources": ["secrets"]}]});
+        let desired = json!({"kind": "Role", "rules": [
+            {"verbs": ["get"], "resources": ["pods"]}]});
+        assert_eq!(
+            reconcile_desired(&existing, &desired, false, false)["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            reconcile_desired(&existing, &desired, true, false)["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let existing = json!({"kind": "ClusterRoleBinding", "subjects": [
+            {"kind": "User", "name": "admin"}, {"kind": "User", "name": "bob"}]});
+        let desired = json!({"kind": "ClusterRoleBinding", "subjects": [
+            {"kind": "User", "name": "bob"}]});
+        assert_eq!(
+            reconcile_desired(&existing, &desired, false, false)["subjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            reconcile_desired(&existing, &desired, false, true)["subjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
