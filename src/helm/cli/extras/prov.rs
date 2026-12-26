@@ -77,8 +77,9 @@ pub(crate) fn find_in_path(program: &str) -> Option<PathBuf> {
 /// Parse `gpg --status-fd` lines for proof of a valid
 /// signature: requires `[GNUPG:] VALIDSIG <fingerprint>` and a
 /// non-empty signer from `GOODSIG`, and rejects bad/error/
-/// revoked-key signatures. The fingerprint comes from VALIDSIG,
-/// not the spoofable human-readable stderr text (#108).
+/// revoked-key/expired signatures and expired keys. The
+/// fingerprint comes from VALIDSIG, not the spoofable
+/// human-readable stderr text (#108, #128).
 pub(crate) fn parse_gpg_status(stderr: &str) -> Option<(String, String)> {
     let mut signer = String::new();
     let mut fingerprint = String::new();
@@ -95,25 +96,13 @@ pub(crate) fn parse_gpg_status(stderr: &str) -> Option<(String, String)> {
                 let _keyid = parts.next();
                 signer = parts.next().unwrap_or_default().trim().to_string();
             }
-            Some("BADSIG" | "ERRSIG" | "REVKEYSIG") => return None,
+            Some("BADSIG" | "ERRSIG" | "REVKEYSIG" | "EXPSIG" | "EXPKEYSIG") => return None,
             _ => {}
         }
     }
-    if signer.is_empty() {
-        // Fall back to the human-readable line for the signer
-        // name only; VALIDSIG above is the actual proof.
-        signer = stderr
-            .lines()
-            .find_map(|line| line.split("Good signature from ").nth(1))
-            .map(|rest| {
-                rest.trim()
-                    .trim_end_matches("[unknown]")
-                    .trim()
-                    .trim_matches('"')
-                    .to_string()
-            })
-            .unwrap_or_default();
-    }
+    // No human-readable stderr fallback: an expired signature
+    // emits VALIDSIG and `Good signature from ... [expired]`
+    // but no GOODSIG, and must not verify (#128).
     let fingerprint_ok =
         fingerprint.len() >= 16 && fingerprint.chars().all(|c| c.is_ascii_hexdigit());
     if signer.is_empty() || !fingerprint_ok {
@@ -175,7 +164,7 @@ pub(crate) fn gpg_verify_prov(
     }
     let (signer, fingerprint) = parse_gpg_status(&stderr).ok_or_else(|| {
         anyhow::anyhow!(
-            "Error: GPG signature verification failed: no valid signature              (missing VALIDSIG status)"
+            "Error: GPG signature verification failed: no valid signature (missing VALIDSIG status)"
         )
     })?;
     let body = String::from_utf8(output.stdout)

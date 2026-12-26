@@ -441,6 +441,31 @@ fn gpg_status_requires_validsig() {
 }
 
 #[test]
+fn gpg_status_rejects_expired_signature_and_key() {
+    // #128: expired signatures/keys emit VALIDSIG and a
+    // human-readable "Good signature from ... [expired]" line
+    // but no GOODSIG; neither may verify.
+    let validsig = "[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-22 0\n";
+    let human = "gpg: Good signature from \"Expired <e@x>\" [expired]\n";
+    for status in ["EXPSIG", "EXPKEYSIG"] {
+        let stderr = format!("[GNUPG:] {status} ABC123 Expired <e@x>\n{validsig}{human}");
+        assert!(parse_gpg_status(&stderr).is_none(), "{status}: {stderr}");
+        // The explicit expired status rejects even if a
+        // GOODSIG line is also present, in either order.
+        let with_goodsig = format!(
+            "[GNUPG:] GOODSIG ABC123 Expired <e@x>\n{validsig}[GNUPG:] {status} ABC123 Expired <e@x>\n"
+        );
+        assert!(
+            parse_gpg_status(&with_goodsig).is_none(),
+            "{status} with GOODSIG: {with_goodsig}"
+        );
+    }
+    // VALIDSIG without GOODSIG is not proof, even with the
+    // human-readable line (no stderr fallback).
+    assert!(parse_gpg_status(&format!("{validsig}{human}")).is_none());
+}
+
+#[test]
 fn gpg_unsigned_literal_packet_rejected() {
     // Exact #108 repro with real gpg when available: an
     // unsigned --store literal packet wrapped in dummy signed-
