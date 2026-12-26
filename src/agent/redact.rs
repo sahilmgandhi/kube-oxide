@@ -93,25 +93,45 @@ pub(crate) fn contains_ascii_ci(text: &str, needle: &str) -> bool {
 /// block or flow style: `kind: Secret`, `"kind" : 'Secret'`,
 /// `- {kind: Secret, ...}`), return its raw value text.
 pub(crate) fn yaml_entry_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    // Iterative over flow segments (`{a: 1, kind: Secret, ...}`):
-    // recursing per `, ` let a long comma-filled string field
-    // overflow the stack during redaction.
-    let rest = line.trim().trim_start_matches(['-', '{', ' ', '\t']);
-    let mut segment = rest;
+    // Iterative over flow segments (`{a: 1,kind: Secret,...}`):
+    // recursing per separator let a long comma-filled string
+    // field overflow the stack during redaction. Compact JSON
+    // separates on `,` with no following space (#135).
+    let mut segment = line.trim();
+    let quoted = [format!("\"{key}\""), format!("'{key}'")];
     loop {
-        for candidate in [key, &format!("\"{key}\""), &format!("'{key}'")] {
-            if let Some(after) = segment
-                .get(..candidate.len())
-                .filter(|prefix| prefix.eq_ignore_ascii_case(candidate))
-                .map(|_| &segment[candidate.len()..])
-            {
-                let after = after.trim_start_matches([' ', '\t']);
-                if let Some(value) = after.strip_prefix(':') {
-                    return Some(value.trim().trim_end_matches([',', '}']).trim());
+        // A segment may carry a text prefix before the flow
+        // mapping opens (`error: {kind:Secret,...}`): also try
+        // what follows the first `{`/`[`. Search only a bounded
+        // prefix window: scanning the whole remainder per flow
+        // segment is quadratic on a long comma-filled field.
+        let mut end = segment.len().min(256);
+        while !segment.is_char_boundary(end) {
+            end -= 1;
+        }
+        let window = &segment[..end];
+        let opened = window
+            .find(['{', '['])
+            .map(|idx| &segment[idx + 1..])
+            .unwrap_or("");
+        for start in [segment, opened] {
+            let start = start.trim_start_matches(['-', '{', '[', ' ', '\t']);
+            for candidate in [key, &quoted[0], &quoted[1]] {
+                if let Some(after) = start
+                    .get(..candidate.len())
+                    .filter(|prefix| prefix.eq_ignore_ascii_case(candidate))
+                    .map(|_| &start[candidate.len()..])
+                {
+                    let after = after.trim_start_matches([' ', '\t']);
+                    if let Some(value) = after.strip_prefix(':') {
+                        // Flow value ends at the next separator.
+                        let value = value.split([',', '}', ']']).next().unwrap_or("");
+                        return Some(value.trim());
+                    }
                 }
             }
         }
-        segment = &segment[segment.find(", ")? + 2..];
+        segment = &segment[segment.find(',')? + 1..];
     }
 }
 
@@ -145,12 +165,18 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
         return true;
     }
     let trimmed = text.trim_start();
-    if text.len() <= EMBED_PARSE_MAX
-        && (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-        && contains_secret_manifest(&parsed)
-    {
-        return true;
+    // JSON manifest, possibly behind a text prefix (an Event
+    // message like `Failed applying {"kind":"Secret",...}`,
+    // #135): stream-parse the first JSON value at each `{`/`[`
+    // offset, bounded so a brace-filled field cannot make
+    // redaction quadratic without limit.
+    for (idx, _) in text.match_indices(['{', '[']).take(64) {
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(parsed)) = stream.next()
+            && contains_secret_manifest(&parsed)
+        {
+            return true;
+        }
     }
     // Parse as YAML (all documents) rather than only scanning
     // lines: anchors/merge keys/tags/escapes resolve to the
@@ -193,7 +219,8 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
             .trim()
             .trim_matches(['"', '\''])
             .eq_ignore_ascii_case("secret")
-        && (contains_ascii_ci(trimmed, "data:") || contains_ascii_ci(trimmed, "stringdata:"))
+        && (yaml_entry_value(trimmed, "data").is_some()
+            || yaml_entry_value(trimmed, "stringData").is_some())
     {
         return true;
     }

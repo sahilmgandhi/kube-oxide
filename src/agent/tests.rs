@@ -24,6 +24,11 @@ fn embedded_secret_manifest_shapes() {
         "{\"kind\":\"secret\",\"data\":{\"token\":\"abc\"}}",
         // Fully \u-escaped: no literal keyword survives.
         "{\"\\u006bind\":\"\\u0053ecret\",\"\\u0064ata\":{\"password\":\"hunter2\"}}",
+        // #135: prefixed compact JSON (Event message shape) and
+        // prefixed flow YAML; prefix must not skip the scan.
+        "Failed applying {\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"k\":\"c2VjcmV0\"}}",
+        "error: {kind:Secret,data:{k:dmFs}}",
+        "Failed applying [{\"kind\":\"Secret\",\"data\":{\"k\":\"c2VjcmV0\"}}] retrying",
     ] {
         assert!(embeds_secret_manifest(text), "{text:?}");
     }
@@ -216,6 +221,15 @@ async fn events_messages_redacted() {
     });
     clean_with_known(&mut event, false, Some("Event"));
     assert!(!event.to_string().contains("hunter2"), "{event}");
+    // #135 exact shape: prefixed compact JSON in Event.message.
+    let mut event = json!({
+        "metadata": {"name": "e2", "namespace": "df-k9s"},
+        "type": "Warning", "reason": "Failed",
+        "message": "Failed applying {\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"evKey\":\"c2VjcmV0LWluLWV2ZW50\"}}",
+        "involvedObject": {"kind": "Secret", "name": "real-sec"}
+    });
+    clean_with_known(&mut event, false, Some("Event"));
+    assert_eq!(event["message"], "<redacted embedded Secret>");
     let agent = demo_agent();
     let events = agent.events(None, false).await.unwrap();
     assert!(events["count"].as_u64().unwrap() >= 1);
