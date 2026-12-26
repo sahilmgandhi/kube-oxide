@@ -37,7 +37,14 @@ pub(crate) async fn krew_cmd_install(
         if !valid_name(&name) {
             bail!("error: manifest has no valid metadata.name");
         }
-        return krew_install_manifest(root, &name, None, &manifest, archive_path.as_deref()).await;
+        return krew_install_manifest(
+            root,
+            &name,
+            Some("detached"),
+            &manifest,
+            archive_path.as_deref(),
+        )
+        .await;
     }
     let mut plugin_args: Vec<String> = args.to_vec();
     if plugin_args.is_empty() && !std::io::stdin().is_terminal() {
@@ -276,7 +283,9 @@ pub(crate) async fn krew_install_manifest(
     )?;
     eprintln!("Installed plugin: {name}");
     if archive_path.is_none() {
-        eprintln!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
+        eprintln!(
+            "WARNING: You installed plugin \"{name}\" from the krew-index plugin repository."
+        );
         eprintln!("These plugins are not audited for security by the Krew maintainers.");
     }
     print_krew_caveats(manifest);

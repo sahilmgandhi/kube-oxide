@@ -62,10 +62,11 @@ async fn krew_index_a(
                                         false
                                     } else {
                                         in_origin
-                                            && t
-                                                .trim_start()
+                                            && t.trim_start()
                                                 .strip_prefix("url")
-                                                .map(|rest| rest.is_empty() || rest.starts_with('='))
+                                                .map(|rest| {
+                                                    rest.is_empty() || rest.starts_with('=')
+                                                })
                                                 .unwrap_or(false)
                                     }
                                 })
@@ -289,10 +290,8 @@ pub(crate) async fn krew_cmd_search(
     let installed_canonical: std::collections::BTreeSet<String> = installed
         .iter()
         .filter_map(|name| {
-            krew_receipt(root, name).and_then(|r| {
-                r.source_index()
-                    .map(|idx| format!("{idx}/{name}"))
-            })
+            krew_receipt(root, name)
+                .and_then(|r| r.source_index().map(|idx| format!("{idx}/{name}")))
         })
         .collect();
     let installed_default: std::collections::BTreeSet<String> = installed

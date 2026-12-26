@@ -224,8 +224,9 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             println!("OPTION            VALUE");
             println!("GitTag            v{}", env!("CARGO_PKG_VERSION"));
             println!("GitCommit         ");
-            let default_index_uri = std::env::var("KREW_DEFAULT_INDEX_URI")
-                .unwrap_or_else(|_| "https://github.com/kubernetes-sigs/krew-index.git".to_string());
+            let default_index_uri = std::env::var("KREW_DEFAULT_INDEX_URI").unwrap_or_else(|_| {
+                "https://github.com/kubernetes-sigs/krew-index.git".to_string()
+            });
             println!("IndexURI          {}", default_index_uri);
             let (os, arch) = krew_os_arch();
             println!("DetectedPlatform  {os}/{arch}");
