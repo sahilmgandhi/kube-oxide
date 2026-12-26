@@ -140,7 +140,9 @@ mod tests {
             "v1",
             "deployments"
         )));
-        assert!(!prune_allowlisted(&Gvr::new("", "v1", "secrets")));
+        // Upstream default allowlist includes Secrets/Pods (#142).
+        assert!(prune_allowlisted(&Gvr::new("", "v1", "secrets")));
+        assert!(prune_allowlisted(&Gvr::new("", "v1", "pods")));
         assert!(!prune_allowlisted(&Gvr::new("", "v1", "namespaces")));
     }
 

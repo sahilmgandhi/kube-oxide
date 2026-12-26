@@ -310,6 +310,13 @@ typed_args!(ApplyArgs, "kubectl-oxide apply", CommonArgs, |o| {
     server_side: bool = b(o, &["--server-side"]),
     #[arg(long)]
     prune: bool = b(o, &["--prune"]),
+    /// `--all` with `--prune`: prune without a label selector
+    /// (still only last-applied objects, #142).
+    #[arg(long)]
+    all: bool = b(o, &["--all"]),
+    /// `--prune-allowlist group/version/kind,...` (repeatable).
+    #[arg(long = "prune-allowlist")]
+    prune_allowlist: Vec<String> = vs(o, "--prune-allowlist"),
     #[arg(long = "force-conflicts")]
     force_conflicts: bool = b(o, &["--force-conflicts"]),
     #[arg(short = 'R', long)]
@@ -450,6 +457,13 @@ typed_args!(DiffArgs, "kubectl-oxide diff", CommonArgs, |o| {
     recursive: bool = b(o, &["--recursive", "-R"]),
     #[arg(short, long)]
     kustomize: Option<String> = v(o, &["-k", "--kustomize"]),
+    /// Server-side apply dry-run for the merged object (#142).
+    #[arg(long = "server-side")]
+    server_side: bool = b(o, &["--server-side"]),
+    #[arg(long = "force-conflicts")]
+    force_conflicts: bool = b(o, &["--force-conflicts"]),
+    #[arg(long = "field-manager")]
+    field_manager: Option<String> = v(o, &["--field-manager"]),
     args: Vec<String> = pos(o),
 });
 

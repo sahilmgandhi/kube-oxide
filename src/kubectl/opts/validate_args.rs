@@ -248,14 +248,38 @@ fn validate_args_c(command: &str, opts: &GlobalOpts) -> Result<bool> {
             if kustomize.is_none() && opts.filename.is_empty() {
                 bail!("error: must specify one of -f and -k");
             }
+            // #142 flag combinations, rejected before connecting.
+            if opts.has("--force-conflicts") && !opts.has("--server-side") {
+                bail!("error: --force-conflicts requires --server-side");
+            }
+            if opts.has("--server-side") && opts.has("--force") {
+                bail!("error: --force cannot be used with --server-side");
+            }
+            if opts.has("--server-side")
+                && matches!(opts.dry_run.as_deref(), Some("client" | "true"))
+            {
+                bail!("error: --dry-run=client cannot be used with --server-side");
+            }
+            if opts.has("--all") && !opts.has("--prune") {
+                bail!("error: --all must be used with --prune");
+            }
+            let prune_allowlist = opts.flag_all("--prune-allowlist");
+            if !prune_allowlist.is_empty() && !opts.has("--prune") {
+                bail!("error: --prune-allowlist must be used with --prune");
+            }
+            parse_prune_allowlist(&prune_allowlist)?;
             if opts.has("--prune")
+                && !opts.has("--all")
                 && opts
                     .selector
                     .as_deref()
                     .map(|s| s.trim().is_empty())
                     .unwrap_or(true)
             {
-                bail!("error: --prune requires a non-empty -l/--selector");
+                bail!("error: --prune requires a non-empty -l/--selector or --all");
+            }
+            if flag("--field-manager").as_deref() == Some("") {
+                bail!("error: --field-manager must not be empty");
             }
         }
         "delete" => {
@@ -289,6 +313,12 @@ fn validate_args_c(command: &str, opts: &GlobalOpts) -> Result<bool> {
             let kustomize = validate_filename_options(opts, &pos, false)?;
             if kustomize.is_none() && opts.filename.is_empty() {
                 bail!("error: must specify one of -f and -k");
+            }
+            if opts.has("--force-conflicts") && !opts.has("--server-side") {
+                bail!("error: --force-conflicts requires --server-side");
+            }
+            if flag("--field-manager").as_deref() == Some("") {
+                bail!("error: --field-manager must not be empty");
             }
         }
         "patch" => {

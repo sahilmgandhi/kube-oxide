@@ -615,7 +615,7 @@ fn help_usage_cmd_a(cmd: &str) -> Option<Option<&'static str>> {
             "create -f FILE | create namespace|configmap|secret|serviceaccount|deployment|job|cronjob|service|token NAME [flags]"
         }
         "apply" => {
-            "apply -f FILE|-k DIR [--server-side] [--prune -l selector] [--force-conflicts] [-R] [--dry-run=client|server]"
+            "apply -f FILE|-k DIR [--server-side] [--prune -l selector|--prune --all] [--prune-allowlist group/version/kind] [--force] [--force-conflicts] [--field-manager NAME] [-R] [--dry-run=client|server]"
         }
         "delete" => {
             "delete TYPE NAME... | delete -f FILE|-|DIR|URL|GLOB [-R] | delete -k DIR [--all] [-l selector] [--cascade background|foreground|orphan] [--wait[=false]] [--timeout DURATION] [--force] [--grace-period N] [-o name|json|yaml|jsonpath=...] [--ignore-not-found] [--dry-run=client|server]"
@@ -636,7 +636,9 @@ fn help_usage_cmd_a(cmd: &str) -> Option<Option<&'static str>> {
         }
         "autoscale" => "autoscale TYPE NAME --min N --max N [--cpu-percent N]",
         "wait" => "wait TYPE NAME --for=condition=Ready|delete|jsonpath=... [--timeout S]",
-        "diff" => "diff -f FILE",
+        "diff" => {
+            "diff -f FILE|-k DIR [-R] [--server-side] [--force-conflicts] [--field-manager NAME]"
+        }
         "label" => "label TYPE NAME KEY=VALUE... [--overwrite]",
         "annotate" => "annotate TYPE NAME KEY=VALUE... [--overwrite]",
         "logs" => {

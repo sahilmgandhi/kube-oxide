@@ -43,7 +43,9 @@ pub(crate) use write::*;
 
 // Crate-internal API preserved from the monolithic module (#90).
 pub(crate) use crate::util::{base64_encode, sha256_hex};
-pub(crate) use describe::{describe_kubectl, three_way_patch};
+pub(crate) use describe::{
+    apply_strategic_patch, describe_kubectl, strategic_to_merge_patch, three_way_patch,
+};
 pub(crate) use get::parse_type_names;
 pub(crate) use helpers::{jsonpath, jsonpath_values, selector_matches};
 pub(crate) use kustomize::go_template;

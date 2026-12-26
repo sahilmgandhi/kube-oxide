@@ -79,6 +79,7 @@ const POSITIONALS_VALUE_FLAGS: &[&str] = &[
     "--tls-server-name",
     "--proxy-url",
     "--field-manager",
+    "--prune-allowlist",
     "--api-group",
     "--verbs",
     "--categories",
