@@ -128,7 +128,9 @@ fn normalize_yaml_numbers_to_f64(v: Value) -> Value {
                 .collect();
             Value::Object(m)
         }
-        Value::Array(arr) => Value::Array(arr.into_iter().map(normalize_yaml_numbers_to_f64).collect()),
+        Value::Array(arr) => {
+            Value::Array(arr.into_iter().map(normalize_yaml_numbers_to_f64).collect())
+        }
         other => other,
     }
 }

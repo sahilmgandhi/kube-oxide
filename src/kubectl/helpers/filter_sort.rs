@@ -160,7 +160,6 @@ pub(crate) fn filter_objects(opts: &GlobalOpts, objects: Vec<Value>) -> Vec<Valu
             // Server-side fieldSelector filtering already applied in
             // get_target; local fallback only when not passed server-side (#146).
             if let Some(fs) = &opts.field_selector
-                
                 && !field_matches(fs, obj)
             {
                 return false;

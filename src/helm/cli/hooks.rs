@@ -263,28 +263,58 @@ pub(crate) fn sort_apply_objects(objects: &mut [Value]) {
 }
 
 fn obj_kind(object: &Value) -> String {
-    object.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string()
+    object
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// InstallOrder rank per upstream kind_sorter.go (#147).
 fn install_order_rank(kind: &str) -> usize {
     const ORDER: &[&str] = &[
-        "Namespace", "ServiceAccount", "Secret", "ConfigMap", "CustomResourceDefinition",
-        "ClusterRole", "Role", "ClusterRoleBinding", "RoleBinding", "Service", "Deployment",
-        "Ingress", "ValidatingWebhookConfiguration",
+        "Namespace",
+        "ServiceAccount",
+        "Secret",
+        "ConfigMap",
+        "CustomResourceDefinition",
+        "ClusterRole",
+        "Role",
+        "ClusterRoleBinding",
+        "RoleBinding",
+        "Service",
+        "Deployment",
+        "Ingress",
+        "ValidatingWebhookConfiguration",
     ];
-    ORDER.iter().position(|k| k.eq_ignore_ascii_case(kind)).unwrap_or(usize::MAX)
+    ORDER
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(kind))
+        .unwrap_or(usize::MAX)
 }
 
 /// UninstallOrder rank per upstream kind_sorter.go (#147).
 #[allow(dead_code)]
 fn uninstall_order_rank(kind: &str) -> usize {
     const ORDER: &[&str] = &[
-        "ValidatingWebhookConfiguration", "Ingress", "Service", "Deployment",
-        "ClusterRoleBinding", "RoleBinding", "ClusterRole", "Role", "CustomResourceDefinition",
-        "ConfigMap", "Secret", "ServiceAccount", "Namespace",
+        "ValidatingWebhookConfiguration",
+        "Ingress",
+        "Service",
+        "Deployment",
+        "ClusterRoleBinding",
+        "RoleBinding",
+        "ClusterRole",
+        "Role",
+        "CustomResourceDefinition",
+        "ConfigMap",
+        "Secret",
+        "ServiceAccount",
+        "Namespace",
     ];
-    ORDER.iter().position(|k| k.eq_ignore_ascii_case(kind)).unwrap_or(usize::MAX)
+    ORDER
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(kind))
+        .unwrap_or(usize::MAX)
 }
 
 /// CRDs are install-only in Helm: an existing CRD is never upgraded

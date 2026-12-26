@@ -382,7 +382,11 @@ fn krew_extract_archive(
 
 fn sniff_archive_format(bytes: &[u8], uri: &str) -> &'static str {
     // Sniff magic bytes first (#157); fall back to extension only.
-    if bytes.len() >= 4 && &bytes[0..2] == b"PK" && (bytes[2] == 3 || bytes[2] == 5) && bytes[3] == 4 {
+    if bytes.len() >= 4
+        && &bytes[0..2] == b"PK"
+        && (bytes[2] == 3 || bytes[2] == 5)
+        && bytes[3] == 4
+    {
         return "zip";
     }
     if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
