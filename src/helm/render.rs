@@ -272,6 +272,7 @@ impl Renderer {
             SAVED_FRAMES.with(|f| f.borrow_mut().clear());
             SCOPES.with(|scopes| scopes.borrow_mut().clear());
             SAVED_SCOPES.with(|saved| saved.borrow_mut().clear());
+            ROOT_ALIAS_STACK.with(|s| s.borrow_mut().clear());
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
@@ -292,12 +293,11 @@ impl Renderer {
         // thread-local override instead of Rc::make_mut on the
         // shared root, which deep-cloned every value per file
         // (#107 perf).
-        let saved_template = if top {
-            set_template_override(ctx.get("Template").cloned())
-        } else {
-            None
-        };
+        let saved_template = Some(set_template_override(ctx.get("Template").cloned()));
         let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(Rc::clone(&effective)));
+        if !top {
+            push_root_alias(ctx_abs.as_deref());
+        }
         // variables are scoped to one template file; save/restore for tpl
         let (saved, mark) = begin_frame();
         if !top {
@@ -308,7 +308,7 @@ impl Renderer {
                 register_alias("$", abs);
             }
         }
-        CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs));
+        CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs.clone()));
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
@@ -333,10 +333,11 @@ impl Renderer {
             remove_alias_paths(|p| p == "$");
             end_frame(saved, mark);
         }
-        ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
-        if top {
-            set_template_override(saved_template);
+        if !top {
+            pop_root_alias(ctx_abs.as_deref());
         }
+        ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        set_template_override(saved_template.flatten());
         FLOW.with(|f| f.set(saved_flow));
         RANGE_DEPTH.with(|d| d.set(saved_range_depth));
         RENDER_DEPTH.with(|d| d.set(d.get() - 1));
@@ -814,8 +815,16 @@ impl Renderer {
                     return Ok(cur);
                 }
                 if !fields.is_empty() {
-                    // Method call with arguments:
-                    // `(semver "1.2.3").Compare (semver "1.2.4")`.
+                    // Method call with arguments, possibly piped:
+                    // `(semver "1.2.3").Compare (semver "1.2.4") | quote`.
+                    let stages = split_pipeline(expr);
+                    if stages.len() > 1 {
+                        let mut value = self.eval(stages[0].trim(), ctx, root)?;
+                        for stage in &stages[1..] {
+                            value = self.eval_call(stage.trim(), ctx, root, Some(value))?;
+                        }
+                        return Ok(value);
+                    }
                     return self.eval_call(expr, ctx, root, None);
                 }
                 bail!("error: unexpected {rest:?} after parenthesized pipeline");

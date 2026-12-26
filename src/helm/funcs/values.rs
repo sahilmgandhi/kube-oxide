@@ -527,7 +527,6 @@ pub(crate) fn to_yaml_helm(value: &Value) -> String {
         }
         let needs_quote = s != s.trim()
             || s.chars().any(|c| c.is_control())
-            || s.contains('"')
             || s.contains(": ")
             || s.contains(" #")
             || s.ends_with(':')
@@ -560,7 +559,10 @@ pub(crate) fn to_yaml_helm(value: &Value) -> String {
             if s.chars().any(|c| c.is_control() && c != '\n') {
                 return format!("{:?}", s);
             }
-            return format!("'{}'", s.replace('\'', "''"));
+            if s.contains('"') || s.contains("{{") {
+                return format!("'{}'", s.replace('\'', "''"));
+            }
+            return serde_json::to_string(s).unwrap_or_else(|_| format!("{:?}", s));
         }
         s.to_string()
     }
@@ -663,6 +665,14 @@ pub(crate) fn to_yaml_helm(value: &Value) -> String {
                         }
                     }
                 }
+            }
+            Value::String(s) if s.contains('\n') => {
+                out.push_str(&" ".repeat(indent));
+                match block_scalar(s, indent + 2) {
+                    Some(block) => out.push_str(&block),
+                    None => out.push_str(&format!("{:?}", s)),
+                }
+                out.push('\n');
             }
             other => {
                 out.push_str(&" ".repeat(indent));

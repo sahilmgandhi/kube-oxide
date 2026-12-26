@@ -765,7 +765,8 @@ impl Renderer {
             "kindIs" => Ok(Value::Bool(match value_to_string(&arg(0)).as_str() {
                 "map" => last.is_object(),
                 "slice" => last.is_array(),
-                "string" => last.is_string(),
+                "string" => last.is_string() || sentinel_bytes(&last).is_some(),
+                "invalid" => last.is_null(),
                 "bool" => last.is_boolean(),
                 "int" | "int64" => {
                     matches!(&last, Value::Number(n) if !n.is_f64())
@@ -966,7 +967,9 @@ impl Renderer {
                 // Helm's fromYaml tolerates errors by returning
                 // {"Error": msg}; a non-map document is an error
                 // too (it unmarshals into map[string]interface{}).
-                match crate::yaml::from_str::<Value>(&value_to_string(&last)) {
+                match crate::yaml::from_str_multiple::<Value>(&value_to_string(&last))
+                    .map(|docs| docs.into_iter().next().unwrap_or(Value::Null))
+                {
                     Ok(Value::Object(map)) => Ok(Value::Object(map)),
                     Ok(Value::Null) => Ok(json!({})),
                     Ok(other) => {

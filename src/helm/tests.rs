@@ -1478,7 +1478,7 @@ fn issues_111_116_template_repros() {
     let out = render(r#"{{ tpl (toYaml (dict "a" "{{ 1 }}")) . }}"#).unwrap();
     assert!(out.contains("a: '1'"), "{out}");
     let out = render(r#"{{ toYaml (dict "a" "say \"hi\"") }}"#).unwrap();
-    assert!(out.contains(r#"a: 'say "hi"'"#), "{out}");
+    assert!(out.contains(r#"a: say "hi""#), "{out}");
     // #113: toString nil is "<nil>".
     assert_eq!(render(r#"{{ toString nil }}"#).unwrap(), "<nil>");
     // #116: round argument order is value, places[, roundOn].
@@ -1650,4 +1650,61 @@ fn issues_113_114_chart_repros() {
         .to_string();
     assert!(err.contains("library charts are not installable"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issues_130_131_template_regressions() {
+    // #131 piped method call on parenthesized receiver.
+    assert_eq!(
+        render(r#"{{ (semver "1.2.3").Compare (semver "1.2.4") | quote }}"#).unwrap(),
+        "\"-1\""
+    );
+    assert_eq!(
+        render(r#"{{ (semver "1.2.3").SetPrerelease "rc.1" | quote }}"#).unwrap(),
+        "\"1.2.3-rc.1\""
+    );
+    // #130 toYaml quoting / block scalars.
+    assert_eq!(render(r#"{{ "true" | toYaml }}"#).unwrap(), "\"true\"");
+    assert_eq!(render(r#"{{ "false" | toYaml }}"#).unwrap(), "\"false\"");
+    assert_eq!(
+        render("{{ \"x\\ny\\n\" | toYaml }}").unwrap(),
+        "|\n  x\n  y"
+    );
+    assert_eq!(
+        render(r#"{{ "foo \"bar\"" | toYaml }}"#).unwrap(),
+        "foo \"bar\""
+    );
+    // #130 kindIs invalid / sentinel string.
+    assert_eq!(render(r#"{{ kindIs "invalid" nil }}"#).unwrap(), "true");
+    assert_eq!(
+        render(r#"{{ kindIs "invalid" .Values.missing }}"#).unwrap(),
+        "true"
+    );
+    assert_eq!(render(r#"{{ kindIs "invalid" 0 }}"#).unwrap(), "false");
+    assert_eq!(
+        render(r#"{{ kindIs "string" (b64dec "/w==") }}"#).unwrap(),
+        "true"
+    );
+    // #130 fromYaml trailing / multi-doc: first document wins.
+    assert_eq!(
+        render("{{ fromYaml \"a: 1\\n---\\n\" | toJson }}").unwrap(),
+        "{\"a\":1}"
+    );
+    assert_eq!(
+        render("{{ fromYaml \"a: 1\\n---\\nb: 2\\n\" | toJson }}").unwrap(),
+        "{\"a\":1}"
+    );
+    // #130 tpl $.root nested include.
+    let out = render_with_defines(
+        r#"{{ include "wrap" (dict "auth" (dict "x" 1) "root" .) }}"#,
+        &[
+            ("tok", "{{ if .Values.d.a }}ok{{ end }}"),
+            (
+                "wrap",
+                r#"{{ with .auth }}{{ tpl "{{ include \"tok\" . }}" $.root }}{{ end }}"#,
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(out, "ok");
 }
