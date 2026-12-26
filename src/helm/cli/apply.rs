@@ -257,11 +257,48 @@ pub(crate) fn context_namespace(opts: &GlobalOpts) -> Option<String> {
         .clone()
 }
 
+/// Update an existing object with a 3-way merge patch (#147)
+/// instead of a full PUT: live-only fields (Service
+/// clusterIP/nodePort, HPA replicas, webhook injections)
+/// survive, and unchanged immutable fields are a no-op.
+/// `original` is the previous release's manifest object, when
+/// known. An empty patch sends nothing.
+pub(crate) async fn helm_patch_existing(
+    client: &crate::client::KubeClient,
+    def: &crate::resource::ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+    object: &Value,
+    original: Option<&Value>,
+    live: &Value,
+) -> Result<()> {
+    let patch = helm_three_way_patch(original, object, live);
+    if patch.as_object().is_some_and(|m| m.is_empty()) {
+        return Ok(());
+    }
+    send_client_apply_patch(client, def, ns, name, live, &patch, "helm", false).await?;
+    Ok(())
+}
+
+/// Previous-manifest objects by identity key, for 3-way patch
+/// originals and newly-added-resource ownership checks (#147).
+pub(crate) fn manifest_object_map(
+    manifest: &str,
+    namespace: &str,
+) -> std::collections::HashMap<String, Value> {
+    helm_apply_manifests(&[("manifest".into(), manifest.to_string())])
+        .into_iter()
+        .filter(|object| hook_events(object).is_empty())
+        .map(|object| (object_key(&object, namespace), object))
+        .collect()
+}
+
 pub(crate) async fn helm_prune(
     client: &crate::client::KubeClient,
     old_manifest: &str,
     new_manifests: &[(String, String)],
     namespace: &str,
+    release_name: &str,
 ) {
     let key = |object: &Value| {
         let object = crate::types::KubeObject::parse(object);
@@ -276,7 +313,9 @@ pub(crate) async fn helm_prune(
         .iter()
         .map(&key)
         .collect();
-    for object in helm_apply_manifests(&[("manifest".into(), old_manifest.to_string())]) {
+    let mut objects = helm_apply_manifests(&[("manifest".into(), old_manifest.to_string())]);
+    sort_uninstall_objects(&mut objects);
+    for object in objects {
         if new_keys.contains(&key(&object)) || resource_policy_keep(&object) {
             continue;
         }
@@ -288,7 +327,13 @@ pub(crate) async fn helm_prune(
             } else {
                 None
             });
-            let _ = client.delete(&def.gvr, obj_ns, name).await;
+            // Never prune an object another release/operator
+            // owns now (#147).
+            if let Ok(Some(live)) = get_existing(client, &def, obj_ns, name).await
+                && verify_ownership(&live, release_name, namespace)
+            {
+                let _ = client.delete(&def.gvr, obj_ns, name).await;
+            }
         }
     }
 }
@@ -303,9 +348,11 @@ pub(crate) async fn helm_atomic_rollback(
     client: &crate::client::KubeClient,
     created: &[Value],
     previous: Option<&crate::types::HelmRelease>,
+    current_manifest: &str,
     release_name: &str,
     namespace: &str,
 ) -> Result<()> {
+    let current_objects = manifest_object_map(current_manifest, namespace);
     let previous_objects = previous
         .map(|prev| helm_apply_manifests(&[("manifest".into(), prev.manifest().to_string())]));
     let mut first_error: Option<anyhow::Error> = None;
@@ -320,14 +367,21 @@ pub(crate) async fn helm_atomic_rollback(
                 stamp_ownership(&mut object, release_name, namespace);
                 let name = obj_name(&object).to_string();
                 let obj_ns = object_namespace(&object, def.namespaced, namespace);
-                match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-                    Ok(existing_obj) => {
-                        stamp_resource_version(&mut object, &existing_obj);
-                        client
-                            .replace(&def.gvr, obj_ns.as_deref(), &name, object)
-                            .await?;
+                match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
+                    Some(existing_obj) => {
+                        let original = current_objects.get(&object_key(&object, namespace));
+                        helm_patch_existing(
+                            client,
+                            &def,
+                            obj_ns.as_deref(),
+                            &name,
+                            &object,
+                            original,
+                            &existing_obj,
+                        )
+                        .await?;
                     }
-                    Err(_) => {
+                    None => {
                         client.create(&def.gvr, obj_ns.as_deref(), object).await?;
                     }
                 }
@@ -346,7 +400,15 @@ pub(crate) async fn helm_atomic_rollback(
             let def = def_for_object(client, &object).await?;
             let name = obj_name(&object);
             let obj_ns = object_namespace(&object, def.namespaced, namespace);
-            client.delete(&def.gvr, obj_ns.as_deref(), name).await
+            // Only delete what this release owns (#147); a
+            // just-created object was stamped on create, but a
+            // racing takeover must not be deleted.
+            match get_existing(client, &def, obj_ns.as_deref(), name).await? {
+                Some(live) if verify_ownership(&live, release_name, namespace) => {
+                    client.delete(&def.gvr, obj_ns.as_deref(), name).await
+                }
+                _ => Ok(()),
+            }
         }
         .await;
         if let Err(error) = result
@@ -425,8 +487,8 @@ pub(crate) async fn helm_run_one_hook(
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
-    match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-        Ok(existing) => {
+    match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
+        Some(existing) => {
             // Jobs are immutable; delete+recreate existing hook jobs.
             if kind == "Job" {
                 let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
@@ -444,14 +506,19 @@ pub(crate) async fn helm_run_one_hook(
                     .create(&def.gvr, obj_ns.as_deref(), object.clone())
                     .await?;
             } else {
-                let mut updated = object.clone();
-                stamp_resource_version(&mut updated, &existing);
-                client
-                    .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
-                    .await?;
+                helm_patch_existing(
+                    client,
+                    &def,
+                    obj_ns.as_deref(),
+                    &name,
+                    &object,
+                    None,
+                    &existing,
+                )
+                .await?;
             }
         }
-        Err(_) => {
+        None => {
             client
                 .create(&def.gvr, obj_ns.as_deref(), object.clone())
                 .await?;

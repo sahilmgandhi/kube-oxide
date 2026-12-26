@@ -151,6 +151,8 @@ helm_chart_args!(HelmInstallArgs, "helm-oxide install", |o| {
     cleanup_on_fail: bool = b(o, &["--cleanup-on-fail"]),
     #[arg(long)]
     force: bool = b(o, &["--force"]),
+    #[arg(long = "take-ownership")]
+    take_ownership: bool = b(o, &["--take-ownership"]),
     #[arg(long = "history-max")]
     history_max: Option<String> = v(o, &["--history-max"]),
     #[arg(long)]
@@ -194,6 +196,8 @@ helm_chart_args!(HelmUpgradeArgs, "helm-oxide upgrade", |o| {
     cleanup_on_fail: bool = b(o, &["--cleanup-on-fail"]),
     #[arg(long)]
     force: bool = b(o, &["--force"]),
+    #[arg(long = "take-ownership")]
+    take_ownership: bool = b(o, &["--take-ownership"]),
     #[arg(long = "history-max")]
     history_max: Option<String> = v(o, &["--history-max"]),
     #[arg(long)]
@@ -891,6 +895,13 @@ impl HelmCommand {
             Self::Install(a) => a.cleanup_on_fail,
             Self::Upgrade(a) => a.cleanup_on_fail,
             Self::Rollback(a) => a.cleanup_on_fail,
+            _ => false,
+        }
+    }
+    pub fn take_ownership(&self) -> bool {
+        match self {
+            Self::Install(a) => a.take_ownership,
+            Self::Upgrade(a) => a.take_ownership,
             _ => false,
         }
     }

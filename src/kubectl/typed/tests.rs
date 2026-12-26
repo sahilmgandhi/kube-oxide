@@ -370,6 +370,17 @@ fn typed_clap_parse() {
     assert_eq!(t.show_only, ["templates/a.yaml"]);
     let i = HelmInstallArgs::try_parse_from(["install", "rel", "chart", "--wait"]).unwrap();
     assert!(i.wait);
+    // #147: --take-ownership on install and upgrade.
+    assert!(
+        HelmInstallArgs::try_parse_from(["install", "rel", "chart", "--take-ownership"])
+            .unwrap()
+            .take_ownership
+    );
+    assert!(
+        HelmUpgradeArgs::try_parse_from(["upgrade", "rel", "chart", "--take-ownership"])
+            .unwrap()
+            .take_ownership
+    );
     let k = KrewInstallArgs::try_parse_from(["install", "tree"]).unwrap();
     assert_eq!(k.plugins, ["tree"]);
     assert!(HelmListArgs::try_parse_from(["list", "-q"]).unwrap().short);

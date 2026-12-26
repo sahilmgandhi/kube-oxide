@@ -488,20 +488,30 @@ pub(crate) async fn helm_rollback_release(
         helm_run_stored_hooks(client, &rolled, "pre-rollback", namespace, hook_timeout).await?;
     }
     let manifest = rolled.manifest().to_string();
-    for mut object in helm_apply_manifests(&[("manifest".into(), manifest.clone())]) {
+    let current_objects = manifest_object_map(latest.manifest(), namespace);
+    let mut rollback_objects = helm_apply_manifests(&[("manifest".into(), manifest.clone())]);
+    sort_apply_objects(&mut rollback_objects);
+    for mut object in rollback_objects {
         let def = def_for_object(client, &object).await?;
         ensure_object_namespace(&mut object, def.namespaced, namespace);
         stamp_ownership(&mut object, release_name, namespace);
         let name = obj_name(&object).to_string();
         let obj_ns = object_namespace(&object, def.namespaced, namespace);
-        match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-            Ok(existing_obj) => {
-                stamp_resource_version(&mut object, &existing_obj);
-                client
-                    .replace(&def.gvr, obj_ns.as_deref(), &name, object.clone())
-                    .await?;
+        match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
+            Some(existing_obj) => {
+                let original = current_objects.get(&object_key(&object, namespace));
+                helm_patch_existing(
+                    client,
+                    &def,
+                    obj_ns.as_deref(),
+                    &name,
+                    &object,
+                    original,
+                    &existing_obj,
+                )
+                .await?;
             }
-            Err(_) => {
+            None => {
                 client
                     .create(&def.gvr, obj_ns.as_deref(), object.clone())
                     .await?;
@@ -514,6 +524,7 @@ pub(crate) async fn helm_rollback_release(
         &current_manifest,
         &[("manifest".into(), manifest.clone())],
         namespace,
+        release_name,
     )
     .await;
     let mut prev = latest.clone();

@@ -46,17 +46,33 @@ pub(crate) async fn helm_cmd_uninstall(
         }
     };
     let mut deleted: Vec<(crate::resource::Gvr, Option<String>, String)> = Vec::new();
-    for object in objects.iter().rev() {
+    let mut objects = objects;
+    sort_uninstall_objects(&mut objects);
+    for object in &objects {
         if resource_policy_keep(object) {
             continue;
         }
         if let Ok(def) = def_for_object(&client, object).await {
             let name = obj_name(object);
             let obj_ns = object_namespace(object, def.namespaced, &release_namespace);
-            let _ = client
-                .delete_with_policy(&def.gvr, obj_ns.as_deref(), name, propagation)
-                .await;
-            deleted.push((def.gvr.clone(), obj_ns, name.to_string()));
+            // Skip objects another release/operator owns now,
+            // and ones already gone (#147).
+            match get_existing(&client, &def, obj_ns.as_deref(), name).await {
+                Ok(Some(live)) if verify_ownership(&live, &release_name, &release_namespace) => {
+                    let _ = client
+                        .delete_with_policy(&def.gvr, obj_ns.as_deref(), name, propagation)
+                        .await;
+                    deleted.push((def.gvr.clone(), obj_ns, name.to_string()));
+                }
+                Ok(Some(_)) => {
+                    eprintln!(
+                        "warning: skipping delete of {}/{name}: not owned by release {release_name}",
+                        object_kind(object)
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     if opts.typed.helm().wait() {

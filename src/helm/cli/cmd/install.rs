@@ -323,9 +323,14 @@ async fn helm_install_apply(
             for object in created.iter().rev() {
                 if let Ok(def) = def_for_object(client, object).await {
                     let obj_ns = object_namespace(object, def.namespaced, namespace);
-                    let _ = client
-                        .delete(&def.gvr, obj_ns.as_deref(), obj_name(object))
-                        .await;
+                    if let Ok(Some(live)) =
+                        get_existing(client, &def, obj_ns.as_deref(), obj_name(object)).await
+                        && verify_ownership(&live, release_name, namespace)
+                    {
+                        let _ = client
+                            .delete(&def.gvr, obj_ns.as_deref(), obj_name(object))
+                            .await;
+                    }
                 }
             }
         }
@@ -335,8 +340,15 @@ async fn helm_install_apply(
             } else {
                 None
             };
-            if let Err(rollback_error) =
-                helm_atomic_rollback(client, &created, previous, release_name, namespace).await
+            if let Err(rollback_error) = helm_atomic_rollback(
+                client,
+                &created,
+                previous,
+                &helm_install_manifest_parts("", manifests).1,
+                release_name,
+                namespace,
+            )
+            .await
             {
                 bail!("{error} (atomic rollback also failed: {rollback_error})");
             }
@@ -345,7 +357,7 @@ async fn helm_install_apply(
     }
     // prune resources removed since the previous revision
     if let Some(prev) = &latest {
-        helm_prune(client, prev.manifest(), manifests, namespace).await;
+        helm_prune(client, prev.manifest(), manifests, namespace, release_name).await;
     }
     // mark previous superseded
     if let Some(mut prev) = latest.clone() {
@@ -376,6 +388,12 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
     let created = &mut *ctx.created;
     let mut apply_objects = helm_apply_manifests(manifests);
     sort_apply_objects(&mut apply_objects);
+    // Previous revision objects: 3-way patch originals, and
+    // the set exempt from newly-added ownership checks (#147).
+    let previous_objects = latest
+        .as_ref()
+        .map(|prev| manifest_object_map(prev.manifest(), namespace))
+        .unwrap_or_default();
     for mut object in apply_objects {
         // test/delete/rollback hooks do not run on install/upgrade;
         // `upgrade --install` on a new release is an install (#73)
@@ -402,8 +420,19 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         {
             let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
         }
-        match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-            Ok(existing_obj) => {
+        match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
+            Some(existing_obj) => {
+                // Ownership (#147): install, and newly added
+                // objects on upgrade, must not silently take
+                // over objects another release/operator owns.
+                let previous = previous_objects.get(&object_key(&object, namespace));
+                // The release Namespace itself is exempt: it
+                // may have just been made by --create-namespace.
+                let own_namespace = object_kind(&object) == "Namespace" && name == namespace;
+                if previous.is_none() && !own_namespace && !opts.typed.helm().take_ownership() {
+                    check_ownership(&existing_obj, release_name, namespace)
+                        .map_err(|e| anyhow::anyhow!("Error: {e}"))?;
+                }
                 if opts.typed.helm().force() {
                     // --force: delete and recreate.
                     client.delete(&def.gvr, obj_ns.as_deref(), &name).await?;
@@ -422,14 +451,19 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
                         .await?;
                     created.push(object.clone());
                 } else {
-                    let mut updated = object.clone();
-                    stamp_resource_version(&mut updated, &existing_obj);
-                    client
-                        .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
-                        .await?;
+                    helm_patch_existing(
+                        client,
+                        &def,
+                        obj_ns.as_deref(),
+                        &name,
+                        &object,
+                        previous,
+                        &existing_obj,
+                    )
+                    .await?;
                 }
             }
-            Err(_) => {
+            None => {
                 client
                     .create(&def.gvr, obj_ns.as_deref(), object.clone())
                     .await?;
@@ -520,61 +554,43 @@ async fn helm_install_wait(
     manifests: &[(String, String)],
     atomic: bool,
 ) -> Result<()> {
-    if wait_enabled(opts.typed.helm().wait(), atomic) || opts.typed.helm().wait_for_jobs() {
-        let timeout = parse_timeout_secs(opts.typed.helm().timeout());
-        let deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(timeout))
-            .unwrap_or_else(std::time::Instant::now);
-        loop {
-            let mut ready = true;
-            for object in helm_apply_manifests(manifests) {
-                let kind = object_kind(&object);
-                if !hook_events(&object).is_empty() {
-                    continue;
-                }
-                if kind == "Job" && opts.typed.helm().wait_for_jobs() {
-                    let name = obj_name(&object);
-                    let def = def_for_object(client, &object).await?;
-                    let obj_ns = object_namespace(&object, def.namespaced, namespace);
-                    let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
-                    let succeeded = live
-                        .pointer("/status/succeeded")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let failed = live
-                        .pointer("/status/failed")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    if failed > 0 {
-                        bail!("Error: job {name} failed");
-                    }
-                    if succeeded < 1 {
-                        ready = false;
-                    }
-                    continue;
-                }
-                if kind != "Deployment" {
-                    continue;
-                }
-                let name = obj_name(&object);
-                let def = def_for_object(client, &object).await?;
-                let obj_ns = object_namespace(&object, def.namespaced, namespace);
-                let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
-                let live = crate::types::Deployment::parse(&live);
-                let want = live.spec.replicas.unwrap_or(1);
-                let have = live.status.ready_replicas.unwrap_or(0);
-                if have < want {
-                    ready = false;
-                }
+    let wait = wait_enabled(opts.typed.helm().wait(), atomic);
+    let wait_for_jobs = opts.typed.helm().wait_for_jobs();
+    if !wait && !wait_for_jobs {
+        return Ok(());
+    }
+    let timeout = parse_timeout_secs(opts.typed.helm().timeout());
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(timeout))
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        let mut ready = true;
+        for object in helm_apply_manifests(manifests) {
+            if !hook_events(&object).is_empty() {
+                continue;
             }
-            if ready {
-                break;
+            // --wait-for-jobs alone waits only for Jobs;
+            // --wait/--atomic check every kind (#147).
+            if !wait && object_kind(&object) != "Job" {
+                continue;
             }
-            if std::time::Instant::now() > deadline {
-                bail!("Error: timed out waiting for the condition");
+            let name = obj_name(&object);
+            let def = def_for_object(client, &object).await?;
+            let obj_ns = object_namespace(&object, def.namespaced, namespace);
+            let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
+            match resource_readiness(&live, wait_for_jobs) {
+                Readiness::Ready => {}
+                Readiness::NotReady => ready = false,
+                Readiness::Failed(message) => bail!("Error: {message}"),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        if ready {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("Error: timed out waiting for the condition");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
     Ok(())
 }

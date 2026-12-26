@@ -44,18 +44,6 @@ pub(crate) fn ensure_object_namespace(object: &mut Value, namespaced: bool, name
     }
 }
 
-/// Copy the live object's resourceVersion onto an update, so
-/// replace does not conflict.
-pub(crate) fn stamp_resource_version(object: &mut Value, existing: &Value) {
-    object["metadata"]["resourceVersion"] = match crate::types::KubeObject::parse(existing)
-        .metadata
-        .resource_version
-    {
-        Some(rv) => json!(rv),
-        None => Value::Null,
-    };
-}
-
 pub(crate) fn object_kind(object: &Value) -> &str {
     crate::types::KubeObject::parse(object).kind.unwrap_or("")
 }
@@ -239,82 +227,411 @@ pub(crate) fn hook_runs_for(object: &Value, operation: &str) -> bool {
     hooks.iter().any(|h| wanted.contains(&h.as_str()))
 }
 
-/// Sort apply order: phase, then hook-weight ascending, then name
-/// (Helm sorts hooks by weight, then kind/name for determinism).
+/// Upstream `InstallOrder` (kind_sorter.go): earlier kinds are
+/// applied first; unknown kinds (CRs) go last, alphabetical.
+const INSTALL_ORDER: &[&str] = &[
+    "Namespace",
+    "NetworkPolicy",
+    "ResourceQuota",
+    "LimitRange",
+    "PodSecurityPolicy",
+    "PodDisruptionBudget",
+    "ServiceAccount",
+    "Secret",
+    "SecretList",
+    "ConfigMap",
+    "StorageClass",
+    "PersistentVolume",
+    "PersistentVolumeClaim",
+    "CustomResourceDefinition",
+    "ClusterRole",
+    "ClusterRoleList",
+    "ClusterRoleBinding",
+    "ClusterRoleBindingList",
+    "Role",
+    "RoleList",
+    "RoleBinding",
+    "RoleBindingList",
+    "Service",
+    "DaemonSet",
+    "Pod",
+    "ReplicationController",
+    "ReplicaSet",
+    "Deployment",
+    "DeploymentConfig",
+    "HorizontalPodAutoscaler",
+    "StatefulSet",
+    "Job",
+    "CronJob",
+    "IngressClass",
+    "Ingress",
+    "APIService",
+    "ValidatingWebhookConfiguration",
+    "MutatingWebhookConfiguration",
+];
+
+/// Upstream `UninstallOrder` (kind_sorter.go): webhooks,
+/// ingresses and workloads go before RBAC, ConfigMaps and
+/// Namespaces; unknown kinds go last, alphabetical.
+const UNINSTALL_ORDER: &[&str] = &[
+    "MutatingWebhookConfiguration",
+    "ValidatingWebhookConfiguration",
+    "APIService",
+    "Ingress",
+    "IngressClass",
+    "CronJob",
+    "Job",
+    "StatefulSet",
+    "HorizontalPodAutoscaler",
+    "DeploymentConfig",
+    "Deployment",
+    "ReplicaSet",
+    "ReplicationController",
+    "Pod",
+    "DaemonSet",
+    "Service",
+    "RoleBindingList",
+    "RoleBinding",
+    "RoleList",
+    "Role",
+    "ClusterRoleBindingList",
+    "ClusterRoleBinding",
+    "ClusterRoleList",
+    "ClusterRole",
+    "CustomResourceDefinition",
+    "PersistentVolumeClaim",
+    "PersistentVolume",
+    "StorageClass",
+    "ConfigMap",
+    "SecretList",
+    "Secret",
+    "ServiceAccount",
+    "PodDisruptionBudget",
+    "PodSecurityPolicy",
+    "LimitRange",
+    "ResourceQuota",
+    "NetworkPolicy",
+    "Namespace",
+];
+
+fn kind_rank(order: &[&str], kind: &str) -> Option<usize> {
+    order.iter().position(|k| *k == kind)
+}
+
+/// `lessByKind` from kind_sorter.go: known kinds by table rank,
+/// unknown kinds last (alphabetical by kind), then name.
+fn kind_cmp(order: &[&str], a: &Value, b: &Value) -> std::cmp::Ordering {
+    let (ka, kb) = (object_kind(a), object_kind(b));
+    match (kind_rank(order, ka), kind_rank(order, kb)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => ka.cmp(kb),
+    }
+    .then_with(|| obj_name(a).cmp(obj_name(b)))
+}
+
+/// Sort apply order (#147): pre-hooks, regular resources by
+/// `InstallOrder`, post-hooks; hooks by weight, then kind/name.
 pub(crate) fn sort_apply_objects(objects: &mut [Value]) {
     objects.sort_by(|a, b| {
-        hook_phase(a)
-            .cmp(&hook_phase(b))
-            .then_with(|| hook_weight(a).cmp(&hook_weight(b)))
-            .then_with(|| obj_name(a).cmp(obj_name(b)))
+        hook_phase(a).cmp(&hook_phase(b)).then_with(|| {
+            if hook_events(a).is_empty() && hook_events(b).is_empty() {
+                kind_cmp(INSTALL_ORDER, a, b)
+            } else {
+                hook_weight(a)
+                    .cmp(&hook_weight(b))
+                    .then_with(|| kind_cmp(INSTALL_ORDER, a, b))
+            }
+        })
     });
-    // Non-hook objects sort by InstallOrder kind rank then name (#147).
-    objects.sort_by(|a, b| {
-        let ha = hook_events(a).is_empty();
-        let hb = hook_events(b).is_empty();
-        if ha && hb {
-            install_order_rank(&obj_kind(a))
-                .cmp(&install_order_rank(&obj_kind(b)))
-                .then_with(|| obj_name(a).cmp(obj_name(b)))
-        } else {
-            std::cmp::Ordering::Equal
+}
+
+/// Sort uninstall/prune deletion order by `UninstallOrder` (#147).
+pub(crate) fn sort_uninstall_objects(objects: &mut [Value]) {
+    objects.sort_by(|a, b| kind_cmp(UNINSTALL_ORDER, a, b));
+}
+
+/// Ownership metadata errors for `existing` against this release
+/// (upstream `checkOwnership`, validate.go). Empty = owned.
+fn ownership_errors(existing: &Value, release_name: &str, release_namespace: &str) -> Vec<String> {
+    let meta = crate::types::KubeObject::parse(existing).metadata;
+    let mut errors = Vec::new();
+    if meta.label("app.kubernetes.io/managed-by") != Some("Helm") {
+        errors.push(
+            "label validation error: missing key \"app.kubernetes.io/managed-by\": \
+             must be set to \"Helm\""
+                .to_string(),
+        );
+    }
+    if meta.annotation("meta.helm.sh/release-name") != Some(release_name) {
+        errors.push(format!(
+            "annotation validation error: missing key \"meta.helm.sh/release-name\": \
+             must be set to \"{release_name}\""
+        ));
+    }
+    if meta.annotation("meta.helm.sh/release-namespace") != Some(release_namespace) {
+        errors.push(format!(
+            "annotation validation error: missing key \"meta.helm.sh/release-namespace\": \
+             must be set to \"{release_namespace}\""
+        ));
+    }
+    errors
+}
+
+/// Reject importing a pre-existing object not owned by this
+/// release (#147, upstream `existingResourceConflict`), unless
+/// `--take-ownership`. Error wording matches upstream.
+pub(crate) fn check_ownership(
+    existing: &Value,
+    release_name: &str,
+    release_namespace: &str,
+) -> Result<(), String> {
+    let errors = ownership_errors(existing, release_name, release_namespace);
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let kind = object_kind(existing);
+    let name = obj_name(existing);
+    Err(format!(
+        "{kind} \"{name}\" in namespace \"{release_namespace}\" exists and cannot be \
+         imported into the current release: invalid ownership metadata; {}",
+        errors.join("; ")
+    ))
+}
+
+/// May this release delete `existing`? Only objects it owns
+/// (#147, upstream `verifyOwnershipBeforeDelete`).
+pub(crate) fn verify_ownership(
+    existing: &Value,
+    release_name: &str,
+    release_namespace: &str,
+) -> bool {
+    ownership_errors(existing, release_name, release_namespace).is_empty()
+}
+
+/// Strip server-owned fields/status so they never enter a patch.
+fn strip_server_fields(object: &Value) -> Value {
+    let mut object = object.clone();
+    if let Some(map) = object.as_object_mut() {
+        map.remove("status");
+    }
+    if let Some(meta) = object.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        for key in [
+            "uid",
+            "resourceVersion",
+            "creationTimestamp",
+            "generation",
+            "managedFields",
+            "selfLink",
+        ] {
+            meta.remove(key);
         }
-    });
-}
-
-fn obj_kind(object: &Value) -> String {
+    }
     object
-        .get("kind")
-        .and_then(|k| k.as_str())
-        .unwrap_or("")
-        .to_string()
 }
 
-/// InstallOrder rank per upstream kind_sorter.go (#147).
-fn install_order_rank(kind: &str) -> usize {
-    const ORDER: &[&str] = &[
-        "Namespace",
-        "ServiceAccount",
-        "Secret",
-        "ConfigMap",
-        "CustomResourceDefinition",
-        "ClusterRole",
-        "Role",
-        "ClusterRoleBinding",
-        "RoleBinding",
-        "Service",
-        "Deployment",
-        "Ingress",
-        "ValidatingWebhookConfiguration",
-    ];
-    ORDER
-        .iter()
-        .position(|k| k.eq_ignore_ascii_case(kind))
-        .unwrap_or(usize::MAX)
+/// 3-way merge patch for a Helm update (#147): previous stored
+/// manifest vs new manifest, against live state. Fields only
+/// live (Service clusterIP/nodePort, HPA replicas, webhook
+/// injections) are omitted, so they survive; an unchanged
+/// Job/PVC patches to a metadata-only/no-op instead of failing
+/// on immutable fields. With no previous manifest (new object
+/// on upgrade / take-ownership) the original is empty, so the
+/// patch carries the full desired state as a merge.
+pub(crate) fn helm_three_way_patch(
+    original: Option<&Value>,
+    modified: &Value,
+    live: &Value,
+) -> Value {
+    let original = original
+        .map(strip_server_fields)
+        .unwrap_or_else(|| json!({}));
+    let modified = strip_server_fields(modified);
+    let live = strip_server_fields(live);
+    let mut patch = three_way_patch(&original, &modified, &live);
+    if let Some(map) = patch.as_object_mut() {
+        map.remove("status");
+        if let Some(meta) = map.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            for key in [
+                "uid",
+                "resourceVersion",
+                "creationTimestamp",
+                "generation",
+                "managedFields",
+                "selfLink",
+            ] {
+                meta.remove(key);
+            }
+            if meta.is_empty() {
+                map.remove("metadata");
+            }
+        }
+    }
+    patch
 }
 
-/// UninstallOrder rank per upstream kind_sorter.go (#147).
-#[allow(dead_code)]
-fn uninstall_order_rank(kind: &str) -> usize {
-    const ORDER: &[&str] = &[
-        "ValidatingWebhookConfiguration",
-        "Ingress",
-        "Service",
-        "Deployment",
-        "ClusterRoleBinding",
-        "RoleBinding",
-        "ClusterRole",
-        "Role",
-        "CustomResourceDefinition",
-        "ConfigMap",
-        "Secret",
-        "ServiceAccount",
-        "Namespace",
-    ];
-    ORDER
-        .iter()
-        .position(|k| k.eq_ignore_ascii_case(kind))
-        .unwrap_or(usize::MAX)
+/// `--wait` readiness of one live object (#147, upstream
+/// `ReadyChecker.IsReady`, ready.go).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    NotReady,
+    Failed(String),
+}
+
+fn status_i64(object: &Value, path: &str) -> i64 {
+    object.pointer(path).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+fn observed_current(object: &Value) -> bool {
+    let generation = status_i64(object, "/metadata/generation");
+    generation == 0 || status_i64(object, "/status/observedGeneration") >= generation
+}
+
+fn condition_true(object: &Value, condition: &str) -> bool {
+    object
+        .pointer("/status/conditions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|conditions| {
+            conditions.iter().any(|c| {
+                c.get("type").and_then(|v| v.as_str()) == Some(condition)
+                    && c.get("status").and_then(|v| v.as_str()) == Some("True")
+            })
+        })
+}
+
+pub(crate) fn resource_readiness(live: &Value, wait_for_jobs: bool) -> Readiness {
+    use Readiness::{Failed, NotReady, Ready};
+    let want = live
+        .pointer("/spec/replicas")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
+    match object_kind(live) {
+        "Pod" => match live.pointer("/status/phase").and_then(|v| v.as_str()) {
+            Some("Succeeded") => Ready,
+            Some("Failed") => Failed(format!("pod {} failed", obj_name(live))),
+            Some("Running") if condition_true(live, "Ready") => Ready,
+            _ => NotReady,
+        },
+        "Job" => {
+            if !wait_for_jobs {
+                return Ready;
+            }
+            let completions = live
+                .pointer("/spec/completions")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1);
+            let backoff_limit = live
+                .pointer("/spec/backoffLimit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(6);
+            if condition_true(live, "Complete")
+                || status_i64(live, "/status/succeeded") >= completions
+            {
+                Ready
+            } else if status_i64(live, "/status/failed") > backoff_limit {
+                Failed(format!("job {} failed", obj_name(live)))
+            } else {
+                NotReady
+            }
+        }
+        "Deployment" => {
+            if live.pointer("/spec/paused").and_then(|v| v.as_bool()) == Some(true) || want == 0 {
+                return Ready;
+            }
+            if observed_current(live)
+                && status_i64(live, "/status/updatedReplicas") >= want
+                && status_i64(live, "/status/availableReplicas") >= want
+                && status_i64(live, "/status/readyReplicas") >= want
+            {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        "StatefulSet" => {
+            let rolling = live
+                .pointer("/spec/updateStrategy/type")
+                .and_then(|v| v.as_str())
+                != Some("OnDelete");
+            let revisions_match = !rolling
+                || live.pointer("/status/currentRevision")
+                    == live.pointer("/status/updateRevision");
+            if observed_current(live)
+                && status_i64(live, "/status/readyReplicas") >= want
+                && (!rolling || status_i64(live, "/status/updatedReplicas") >= want)
+                && revisions_match
+            {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        "DaemonSet" => {
+            let desired = status_i64(live, "/status/desiredNumberScheduled");
+            if observed_current(live)
+                && status_i64(live, "/status/numberReady") >= desired
+                && status_i64(live, "/status/updatedNumberScheduled") >= desired
+            {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        "ReplicaSet" | "ReplicationController" => {
+            if observed_current(live) && status_i64(live, "/status/readyReplicas") >= want {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        "Service" => {
+            let service_type = live
+                .pointer("/spec/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ClusterIP");
+            if service_type == "ExternalName" {
+                return Ready;
+            }
+            let cluster_ip = live
+                .pointer("/spec/clusterIP")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if cluster_ip.is_empty() || cluster_ip == "None" {
+                // Headless services are ready once created.
+                return if cluster_ip == "None" {
+                    Ready
+                } else {
+                    NotReady
+                };
+            }
+            if service_type == "LoadBalancer"
+                && live
+                    .pointer("/status/loadBalancer/ingress")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|ingress| ingress.is_empty())
+            {
+                return NotReady;
+            }
+            Ready
+        }
+        "PersistentVolumeClaim" => {
+            if live.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Bound") {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        "CustomResourceDefinition" => {
+            if condition_true(live, "Established") {
+                Ready
+            } else {
+                NotReady
+            }
+        }
+        _ => Ready,
+    }
 }
 
 /// CRDs are install-only in Helm: an existing CRD is never upgraded
@@ -433,6 +750,169 @@ mod tests {
         let docs = split_manifest_docs("kind: A\n---# note\nkind: B\n");
         assert_eq!(docs.len(), 2, "{docs:?}");
         assert!(docs[1].contains("# note") && docs[1].contains("kind: B"));
+    }
+
+    #[test]
+    fn install_uninstall_kind_order_147() {
+        let mk = |kind: &str, name: &str| json!({"kind": kind, "metadata": {"name": name}});
+        let mut objects = vec![
+            mk("ValidatingWebhookConfiguration", "a-hook"),
+            mk("Deployment", "app"),
+            mk("ConfigMap", "a-cm"),
+            mk("ServiceAccount", "z-sa"),
+            mk("Namespace", "z-ns"),
+            mk("Service", "z-svc"),
+            mk("CustomResourceDefinition", "crds"),
+            mk("Widget", "w"),
+        ];
+        sort_apply_objects(&mut objects);
+        let kinds: Vec<&str> = objects
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "Namespace",
+                "ServiceAccount",
+                "ConfigMap",
+                "CustomResourceDefinition",
+                "Service",
+                "Deployment",
+                "ValidatingWebhookConfiguration",
+                "Widget"
+            ]
+        );
+        sort_uninstall_objects(&mut objects);
+        let kinds: Vec<&str> = objects
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds.first(), Some(&"ValidatingWebhookConfiguration"));
+        assert_eq!(kinds[kinds.len() - 2], "Namespace"); // unknown Widget last
+        assert!(
+            kinds.iter().position(|k| *k == "Deployment")
+                < kinds.iter().position(|k| *k == "ServiceAccount")
+        );
+    }
+
+    #[test]
+    fn ownership_validation_147() {
+        let plain = json!({"kind":"ConfigMap","metadata":{"name":"shared"}});
+        let err = check_ownership(&plain, "rel", "team-a").unwrap_err();
+        assert!(
+            err.contains("cannot be imported into the current release"),
+            "{err}"
+        );
+        assert!(!verify_ownership(&plain, "rel", "team-a"));
+        let mut owned = plain.clone();
+        stamp_ownership(&mut owned, "rel", "team-a");
+        assert!(check_ownership(&owned, "rel", "team-a").is_ok());
+        assert!(verify_ownership(&owned, "rel", "team-a"));
+        assert!(check_ownership(&owned, "other", "team-a").is_err());
+        assert!(!verify_ownership(&owned, "other", "team-a"));
+    }
+
+    #[test]
+    fn three_way_patch_preserves_live_fields_147() {
+        // Service: clusterIP/nodePort allocated live, absent from
+        // both manifests -> patch must not unset them.
+        let orig = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"s"},"spec":{"ports":[{"port":80}]}});
+        let mut modified = orig.clone();
+        modified["spec"]["ports"][0]["targetPort"] = json!(8080);
+        let live = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"s","resourceVersion":"9"},"spec":{"clusterIP":"10.0.0.1","clusterIPs":["10.0.0.1"],"ports":[{"port":80,"nodePort":30080}]}});
+        let patch = helm_three_way_patch(Some(&orig), &modified, &live);
+        assert!(patch.pointer("/spec/clusterIP").is_none(), "{patch}");
+        assert_eq!(
+            patch.pointer("/spec/ports/0/targetPort"),
+            Some(&json!(8080))
+        );
+        // Unchanged Job: no spec in patch (immutable fields safe).
+        let job = json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"j"},"spec":{"template":{"spec":{"containers":[{"name":"c","image":"busybox"}]}}}});
+        let patch = helm_three_way_patch(Some(&job), &job, &job);
+        assert!(patch.get("spec").is_none(), "{patch}");
+        // HPA replicas live-only: preserved (absent from patch).
+        let dep = json!({"kind":"Deployment","metadata":{"name":"d"},"spec":{"template":{}}});
+        let mut live = dep.clone();
+        live["spec"]["replicas"] = json!(5);
+        let patch = helm_three_way_patch(Some(&dep), &dep, &live);
+        assert!(patch.pointer("/spec/replicas").is_none(), "{patch}");
+    }
+
+    #[test]
+    fn readiness_checks_147() {
+        // Deployment: old RS ready but generation not observed /
+        // new RS not updated -> not ready (broken upgrade case).
+        let dep = json!({"kind":"Deployment","metadata":{"name":"d","generation":2},"spec":{"replicas":1},"status":{"observedGeneration":1,"readyReplicas":1,"availableReplicas":1,"updatedReplicas":0}});
+        assert_eq!(resource_readiness(&dep, false), Readiness::NotReady);
+        let dep = json!({"kind":"Deployment","metadata":{"name":"d","generation":2},"spec":{"replicas":1},"status":{"observedGeneration":2,"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1}});
+        assert_eq!(resource_readiness(&dep, false), Readiness::Ready);
+        // StatefulSet/DaemonSet/PVC/Service/CRD/Pod.
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"StatefulSet","metadata":{"generation":1},"spec":{"replicas":2},"status":{"observedGeneration":1,"readyReplicas":1,"updatedReplicas":2}}),
+                false
+            ),
+            Readiness::NotReady
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"DaemonSet","metadata":{"generation":1},"status":{"observedGeneration":1,"desiredNumberScheduled":3,"numberReady":3,"updatedNumberScheduled":3}}),
+                false
+            ),
+            Readiness::Ready
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"PersistentVolumeClaim","status":{"phase":"Pending"}}),
+                false
+            ),
+            Readiness::NotReady
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"PersistentVolumeClaim","status":{"phase":"Bound"}}),
+                false
+            ),
+            Readiness::Ready
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"Service","spec":{"type":"LoadBalancer","clusterIP":"10.0.0.1"},"status":{"loadBalancer":{"ingress":[]}}}),
+                false
+            ),
+            Readiness::NotReady
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"Service","spec":{"type":"ClusterIP","clusterIP":"10.0.0.1"}}),
+                false
+            ),
+            Readiness::Ready
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"CustomResourceDefinition","status":{"conditions":[{"type":"Established","status":"True"}]}}),
+                false
+            ),
+            Readiness::Ready
+        );
+        assert_eq!(
+            resource_readiness(
+                &json!({"kind":"Pod","status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}]}}),
+                false
+            ),
+            Readiness::NotReady
+        );
+        // Job: failed within backoffLimit still retrying; completions>1.
+        let job = json!({"kind":"Job","spec":{"completions":2,"backoffLimit":3},"status":{"failed":1,"succeeded":1}});
+        assert_eq!(resource_readiness(&job, true), Readiness::NotReady);
+        let job =
+            json!({"kind":"Job","spec":{"completions":1,"backoffLimit":0},"status":{"failed":1}});
+        assert!(matches!(
+            resource_readiness(&job, true),
+            Readiness::Failed(_)
+        ));
     }
 
     #[test]

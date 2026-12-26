@@ -504,10 +504,10 @@ fn help_usage_helm(sub: &str) -> Option<&'static str> {
         "lint" => "helm lint CHART [-f VALUES] [--set K=V] [--strict] [--with-subcharts] [--quiet]",
         "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
         "install" => {
-            "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
+            "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--take-ownership] [--history-max N]"
         }
         "upgrade" => {
-            "helm upgrade RELEASE CHART [--install] [--reuse-values] [--reset-values] [--reset-then-reuse-values] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
+            "helm upgrade RELEASE CHART [--install] [--reuse-values] [--reset-values] [--reset-then-reuse-values] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--take-ownership] [--history-max N]"
         }
         "uninstall" => {
             "helm uninstall RELEASE [-n NS] [--keep-history] [--description TEXT] [--cascade background|foreground|orphan] [--wait] [--timeout S] [--no-hooks] [--dry-run]"
