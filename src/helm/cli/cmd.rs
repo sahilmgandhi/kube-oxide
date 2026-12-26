@@ -330,12 +330,13 @@ async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &
                 .await;
         }
     }
-    if let Some(max) = opts.typed.helm().history_max() {
-        let max: usize = max
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{max}\""))?;
-        helm_prune_history(&client, namespace, &release_name, max).await?;
-    }
+    // Default --history-max=10 (HELM_MAX_HISTORY overrides) (#148).
+    let max_arg = opts.typed.helm().history_max();
+    let max: usize = match max_arg {
+        Some(m) => m.parse().map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{m}\""))?,
+        None => std::env::var("HELM_MAX_HISTORY").ok().and_then(|v| v.parse().ok()).unwrap_or(10),
+    };
+    helm_prune_history(&client, namespace, &release_name, max).await?;
     println!("Rollback was a success! Happy Helming!");
     Ok(())
 }
