@@ -2,6 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
+[![docs.rs](https://docs.rs/kube-oxide/badge.svg)](https://docs.rs/kube-oxide)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/sahilmgandhi/kube-oxide/blob/master/LICENSE)
 
 The Kubernetes tools you use every day, rewritten in Rust:
@@ -45,7 +46,25 @@ helm/krew have their own entry points and dispatch
 
 ![Pods view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pods.svg)
 
+<details>
+<summary>More screenshots: pulse, describe, logs</summary>
+
+![Pulse view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/pulse.svg)
+![Describe view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/describe.svg)
+![Logs view](https://raw.githubusercontent.com/sahilmgandhi/kube-oxide/master/docs/images/logs.svg)
+
+</details>
+
 ## Install
+
+Homebrew (macOS/Linux, installs the tool-name symlinks for you):
+
+```sh
+brew tap sahilmgandhi/tap
+brew install kube-oxide
+```
+
+Cargo (Rust 1.101 or newer):
 
 ```sh
 cargo install kube-oxide
@@ -54,9 +73,11 @@ cargo install kube-oxide
 That installs one `kube-oxide` multicall binary: run tools as
 `kube-oxide k9s|kubectl|helm|krew ...`, or symlink it to the names
 above (`k9s-oxide`, `k9so`, ...) and invoke those directly.
-Release tarballs, Homebrew, and Docker install the symlinks for you.
-Or build from source with `cargo build --release` (Rust 1.101 or newer;
-Homebrew builds need a `rust` formula at 1.101+ too).
+
+Prebuilt tarballs are on the
+[GitHub releases page](https://github.com/sahilmgandhi/kube-oxide/releases)
+(they include the symlinks). Or build from source with
+`cargo build --release`.
 
 ## Try it
 
@@ -76,7 +97,7 @@ kube-oxide helm template my-release ./chart
 kube-oxide krew search ctx
 ```
 
-(With the release-tarball/Homebrew/Docker symlinks installed, those
+(With the release-tarball/Homebrew symlinks installed, those
 are `k9s-oxide -A`, `kubectl-oxide get pods -A`, and so on.)
 
 `k9s-oxide --readonly` is worth knowing about. It turns off
