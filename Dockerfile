@@ -1,4 +1,6 @@
-# Pinned toolchain (>= MSRV 1.95 in Cargo.toml); bump deliberately.
+# Pinned toolchain. MSRV is 1.101 (Cargo.toml) but Docker Hub
+# has no rust:1.101 image yet, so this pin is below MSRV and the
+# Docker build fails until it lands; bump both Dockerfiles then.
 FROM rust:1.100.1-slim-bookworm@sha256:2894403668800b13e1f4fb1bc7ef3e24698c7521f25881f689eca511ee1a961e AS build
 WORKDIR /src
 COPY . .

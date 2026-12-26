@@ -55,7 +55,8 @@ That installs one `kube-oxide` multicall binary: run tools as
 `kube-oxide k9s|kubectl|helm|krew ...`, or symlink it to the names
 above (`k9s-oxide`, `k9so`, ...) and invoke those directly.
 Release tarballs, Homebrew, and Docker install the symlinks for you.
-Or build from source with `cargo build --release`.
+Or build from source with `cargo build --release` (Rust 1.101 or newer;
+Homebrew builds need a `rust` formula at 1.101+ too).
 
 ## Try it
 
