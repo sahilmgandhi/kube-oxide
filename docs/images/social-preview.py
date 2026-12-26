@@ -70,7 +70,7 @@ def main() -> None:
 
     # Right-hand card: what else rides along, no unverified stats.
     draw.rounded_rectangle([760, 96, 1208, 544], radius=16, fill=CARD, outline=BORDER)
-    draw.text((800, 132), "$ kube-oxide k9s -A", font=mono, fill=GREEN)
+    draw.text((800, 132), "$ k9so -A", font=mono, fill=GREEN)
     lines = [
         "one multicall binary",
         "ms-scale startup",

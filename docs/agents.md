@@ -6,8 +6,9 @@ errors are JSON on stderr with a non-zero exit code, and global
 flags (`-A`, `-n`, `--demo`, `--write`) work before or after the
 subcommand.
 
-Examples use the `k9s-oxide` symlink name; with a plain
-`cargo install`, run them as `kube-oxide k9s <command>`.
+Examples use the `k9s-oxide` symlink name (Homebrew and the
+release tarballs install it; after `cargo install`, add the
+symlinks as shown in the README install section).
 
 ```sh
 k9s-oxide resources                    # kinds, aliases, GVRs

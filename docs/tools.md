@@ -1,6 +1,6 @@
 # Extra tools
 
-Via `kubectl-oxide` (`ko-ctl <tool>`, or `kube-oxide kubectl <tool>`),
+Via `kubectl-oxide` (`ko-ctl <tool>`),
 in the same single `kube-oxide` binary as `helm-oxide` (`h-o`) and
 `krew-oxide` (`k-o`) — those names are symlinks to it:
 
