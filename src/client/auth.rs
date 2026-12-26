@@ -166,10 +166,28 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
         // happened to be embedded in the cluster URL.
         let server = config.cluster_url.to_string();
         let server = server.split(['?', '#']).next().unwrap_or(&server);
+        let mut cluster = serde_json::json!({
+            "server": crate::util::strip_url_userinfo(server),
+            "insecure-skip-tls-verify": config.accept_invalid_certs,
+        });
+        if let Some(certs) = &config.root_cert {
+            let joined: Vec<u8> = certs.concat();
+            if !joined.is_empty() {
+                cluster["certificate-authority-data"] =
+                    Value::String(crate::util::base64_encode(&joined));
+            }
+        }
+        if let Some(proxy) = &config.proxy_url {
+            cluster["proxy-url"] =
+                Value::String(crate::util::strip_url_userinfo(&proxy.to_string()));
+        }
         let info = serde_json::json!({
             "kind": "ExecCredential",
             "apiVersion": exec.api_version.clone().unwrap_or_else(|| "client.authentication.k8s.io/v1".into()),
-            "spec": {"cluster": {"server": crate::util::strip_url_userinfo(server)}}
+            "spec": {
+                "interactive": std::io::IsTerminal::is_terminal(&std::io::stdin()),
+                "cluster": cluster,
+            }
         });
         cmd.env("KUBERNETES_EXEC_INFO", info.to_string());
     }
@@ -267,6 +285,27 @@ pub(crate) fn load_kubeconfig_files(
         // directory, never the cwd (an untrusted checkout must
         // not supply the auth plugin binary).
         if let Some(dir) = std::path::Path::new(file).parent() {
+            // Relative cert/key/token paths resolve against this
+            // file's directory, not cwd (#146).
+            let resolve = |slot: &mut Option<String>| {
+                if let Some(path) = slot.as_deref()
+                    && std::path::Path::new(path).is_relative()
+                {
+                    *slot = Some(dir.join(path).to_string_lossy().into_owned());
+                }
+            };
+            for cluster in &mut kc.clusters {
+                if let Some(c) = &mut cluster.cluster {
+                    resolve(&mut c.certificate_authority);
+                }
+            }
+            for auth in &mut kc.auth_infos {
+                if let Some(a) = &mut auth.auth_info {
+                    resolve(&mut a.client_certificate);
+                    resolve(&mut a.client_key);
+                    resolve(&mut a.token_file);
+                }
+            }
             for auth in &mut kc.auth_infos {
                 if let Some(exec) = auth.auth_info.as_mut().and_then(|a| a.exec.as_mut())
                     && let Some(command) = &exec.command
@@ -296,7 +335,7 @@ pub(crate) fn load_kubeconfig_files(
                         base.contexts.push(context);
                     }
                 }
-                if base.current_context.is_none() {
+                if base.current_context.as_deref().is_none_or(|c| c.is_empty()) {
                     base.current_context = kc.current_context;
                 }
             }

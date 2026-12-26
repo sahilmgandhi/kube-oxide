@@ -19,29 +19,34 @@ pub(crate) fn redact_kubeconfig(value: &mut Value) {
                     .collect();
                 if norm == "certificateauthoritydata" {
                     *v = Value::String("DATA+OMITTED".into());
-                } else if matches!(norm.as_str(), "exec" | "authprovider")
-                    || [
-                        "token",
-                        "password",
-                        "passwd",
-                        "secret",
-                        "privatekey",
-                        "apikey",
-                        "clientkeydata",
-                        "clientcertificatedata",
-                        "credential",
-                        "authorization",
-                        "bearer",
-                        "keydata",
-                        "accesskey",
-                        "passphrase",
-                        "session",
-                        "cookie",
-                        "signature",
-                        "private",
-                    ]
-                    .iter()
-                    .any(|needle| norm.contains(needle))
+                } else if matches!(
+                    norm.as_str(),
+                    "clientcertificate" | "clientkey" | "certificateauthority" | "tokenfile"
+                ) {
+                    // Path fields are not secrets; upstream shows
+                    // them (only *-data/token/password redact, #146).
+                } else if [
+                    "token",
+                    "password",
+                    "passwd",
+                    "secret",
+                    "privatekey",
+                    "apikey",
+                    "clientkeydata",
+                    "clientcertificatedata",
+                    "credential",
+                    "authorization",
+                    "bearer",
+                    "keydata",
+                    "accesskey",
+                    "passphrase",
+                    "session",
+                    "cookie",
+                    "signature",
+                    "private",
+                ]
+                .iter()
+                .any(|needle| norm.contains(needle))
                     || matches!(norm.as_str(), "key" | "cert" | "auth" | "pwd")
                 {
                     *v = Value::String("REDACTED".into());
@@ -122,9 +127,14 @@ pub(crate) fn config_cmd_view(
     Ok(())
 }
 
-fn config_view_minify(_opts: &GlobalOpts, view: &mut Value) {
+fn config_view_minify(opts: &GlobalOpts, view: &mut Value) {
     let typed = crate::types::Kubeconfig::parse(view);
-    let current = typed.current_context.clone().unwrap_or_default();
+    let current = opts
+        .context
+        .clone()
+        .filter(|c| !c.is_empty())
+        .or_else(|| typed.current_context.clone())
+        .unwrap_or_default();
     let ctx = view["contexts"].as_array().and_then(|arr| {
         arr.iter()
             .find(|c| config_entry_name(c).as_deref() == Some(&current))
@@ -189,15 +199,19 @@ fn config_view_flatten(opts: &GlobalOpts, view: &mut Value) {
                         // Capped: cert/key files are small; a
                         // kubeconfig pointing at a huge file
                         // must not OOM `config view --flatten`.
-                        let bytes = crate::fsutil::read_bytes_capped(
-                            std::path::Path::new(&file),
-                            4 * 1024 * 1024,
-                        )
-                        .or_else(|| {
+                        // Owning kubeconfig dir first; cwd never
+                        // wins for a relative path (#146). Absolute
+                        // paths read directly.
+                        let bytes = if std::path::Path::new(&file).is_absolute() {
+                            crate::fsutil::read_bytes_capped(
+                                std::path::Path::new(&file),
+                                4 * 1024 * 1024,
+                            )
+                        } else {
                             dirs.iter().find_map(|d| {
                                 crate::fsutil::read_bytes_capped(&d.join(&file), 4 * 1024 * 1024)
                             })
-                        });
+                        };
                         if let Some(bytes) = bytes {
                             map.remove(file_key);
                             map.insert(data_key.into(), Value::String(base64_encode(&bytes)));
@@ -529,6 +543,8 @@ mod redact_tests {
             assert!(!text.contains(leaked), "leaked {leaked}: {text}");
         }
         assert!(text.contains("https://host:6443/k8s"), "{text}");
+        // exec structure/paths stay visible (#146).
+        assert!(text.contains("\"aws\""), "{text}");
         assert!(text.contains("DATA+OMITTED"), "{text}");
     }
 
