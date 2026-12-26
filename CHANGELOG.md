@@ -7,7 +7,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-25
 
 ### Changed
 
@@ -15,6 +15,10 @@ release whose version has no section here.
   `h-o`/`k-o`. Installs create the `k9s-o` symlink; existing
   `k9so` symlinks and the `kube-oxide k9so` selector still work
   as a legacy alias.
+- Examples everywhere (README, site, crate docs) now lead with
+  the symlink names (`k9s-o`, `kubectl-oxide`, `helm-oxide`,
+  `krew-oxide`); `cargo install` instructions include creating
+  the symlinks. Site updated for SEO with verified commands.
 
 ## [1.2.0] - 2026-12-25
 
