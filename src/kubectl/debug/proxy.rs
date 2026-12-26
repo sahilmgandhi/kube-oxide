@@ -1,31 +1,74 @@
 use super::*;
 
-/// Parse and authorize one `kubectl proxy` request. Returns
-/// (method, path, JSON body) or (status, error). The proxy holds
-/// cluster credentials, so: localhost Host only (DNS rebinding),
-/// no Origin / cross-site fetch metadata (CSRF), allowlisted
-/// methods, path-absolute API paths only, no chunked/duplicate-
-/// Content-Length smuggling shapes, and a non-JSON body is
-/// rejected instead of being silently dropped before forwarding
-/// an empty mutation upstream.
+/// Parse and authorize one `kubectl proxy` request (#144).
+/// The proxy holds cluster credentials, so: localhost Host
+/// only (DNS rebinding), no Origin / cross-site fetch
+/// metadata (CSRF), allowlisted methods, path-absolute API
+/// paths only, no duplicate-Content-Length / chunked+length
+/// smuggling shapes. Bodies (JSON, YAML, SSA) and chunked
+/// encoding forward verbatim.
+pub(crate) struct ProxyRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+/// Decode an HTTP chunked body (capped), rejecting malformed
+/// chunk sizes / missing terminator (#144).
+pub(crate) fn decode_chunked(body: &[u8]) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err((400, "bad chunked body"));
+        };
+        let size_str = std::str::from_utf8(&rest[..nl]).map_err(|_| (400, "bad chunked body"))?;
+        let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| (400, "bad chunked body"))?;
+        rest = &rest[nl + 2..];
+        if size == 0 {
+            // Optional trailers end with an empty line.
+            if rest.is_empty()
+                || rest.starts_with(b"\r\n")
+                || rest.windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Ok(out);
+            }
+            return Err((400, "bad chunked body"));
+        }
+        if out.len() + size > 10 * 1024 * 1024 || rest.len() < size + 2 {
+            return Err((400, "bad chunked body"));
+        }
+        out.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err((400, "bad chunked body"));
+        }
+        rest = &rest[size + 2..];
+    }
+}
+
 pub(crate) fn parse_proxy_request(
-    request: &str,
-) -> std::result::Result<(String, String, Option<Value>), (u16, &'static str)> {
-    let (header_block, body) = match request.split_once("\r\n\r\n") {
-        Some((h, b)) => (h, b),
-        None => (request, ""),
+    request: &[u8],
+) -> std::result::Result<ProxyRequest, (u16, &'static str)> {
+    let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err((400, "bad request"));
     };
+    let header_block =
+        std::str::from_utf8(&request[..header_end]).map_err(|_| (400, "bad request"))?;
+    let raw_body = &request[header_end + 4..];
     let mut lines = header_block.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
-    // Exactly `METHOD path HTTP/1.x`: extra tokens or a bogus
-    // version are request-smuggling shapes, not a proxy client.
     if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) || parts.next().is_some() {
         return Err((400, "bad request line"));
     }
-    if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
         return Err((405, "method not allowed"));
     }
     if crate::client::validate_api_path(path).is_err() {
@@ -33,19 +76,28 @@ pub(crate) fn parse_proxy_request(
     }
     let mut hosts: Vec<String> = Vec::new();
     let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Err((400, "bad header"));
         };
         let name = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        let value_lower = value.to_ascii_lowercase();
         match name.as_str() {
-            "host" => hosts.push(value),
+            "host" => hosts.push(value_lower),
             "origin" => return Err((403, "forbidden origin")),
-            "sec-fetch-site" if !matches!(value.as_str(), "same-origin" | "none") => {
+            "sec-fetch-site" if !matches!(value_lower.as_str(), "same-origin" | "none") => {
                 return Err((403, "forbidden origin"));
             }
-            "transfer-encoding" => return Err((400, "transfer-encoding not supported")),
+            "transfer-encoding" => {
+                if value_lower == "chunked" {
+                    chunked = true;
+                } else {
+                    return Err((400, "transfer-encoding not supported"));
+                }
+            }
             "content-length" => {
                 let parsed = value
                     .parse::<usize>()
@@ -56,6 +108,9 @@ pub(crate) fn parse_proxy_request(
                 }
                 content_length = parsed;
             }
+            // Preserve content negotiation verbatim (#144):
+            // YAML/SSA patch content types, Accept for watches.
+            "content-type" | "accept" => headers.push((name, value)),
             _ => {}
         }
     }
@@ -71,19 +126,25 @@ pub(crate) fn parse_proxy_request(
     if !host_ok {
         return Err((403, "forbidden host"));
     }
-    // The body must be exactly the declared length: a client
-    // that disconnects mid-body (or sends bytes with no
-    // Content-Length at all) must not have a truncated mutation
-    // forwarded as if it were complete.
-    if body.len() != content_length.unwrap_or(0) {
-        return Err((400, "body length does not match content-length"));
+    if chunked && content_length.is_some() {
+        return Err((400, "chunked with content-length"));
     }
-    let body_json = if body.is_empty() {
-        None
+    // Non-JSON bodies forward verbatim (#144); length must
+    // match exactly so truncated mutations never forward.
+    let body = if chunked {
+        decode_chunked(raw_body)?
     } else {
-        Some(serde_json::from_str(body).map_err(|_| (400, "body must be JSON"))?)
+        if raw_body.len() != content_length.unwrap_or(0) {
+            return Err((400, "body length does not match content-length"));
+        }
+        raw_body.to_vec()
     };
-    Ok((method.to_string(), path.to_string(), body_json))
+    Ok(ProxyRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        body,
+        headers,
+    })
 }
 
 /// Concurrent `kubectl proxy` connections. Without a cap, a
@@ -348,16 +409,11 @@ fn proxy_spawn(
 ) {
     let client = client.clone();
     let mut socket = socket;
-    let client = client.clone();
     tokio::spawn(async move {
-        // Held for the whole connection; released on drop.
         let _permit = permit;
-        use tokio::io::AsyncReadExt;
-        // Read the whole request: headers, then Content-Length
-        // body bytes. A single 16 KiB read truncated large or
-        // split-across-packets requests (#66). Header cap
-        // 1 MiB, body cap 10 MiB, and a read deadline so a
-        // slow-loris client cannot pin a task forever.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Read headers, then Content-Length or chunked body
+        // (#66/#144). Caps + deadline vs slow-loris.
         let read_request = async {
             let mut raw: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 16384];
@@ -375,19 +431,35 @@ fn proxy_spawn(
             };
             if let Some(header_end) = header_end {
                 let headers = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
-                let content_length: usize = headers
+                let chunked = headers
                     .lines()
-                    .find_map(|line| line.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse().ok())
-                    .filter(|n| *n <= 10 * 1024 * 1024)
-                    .unwrap_or(0);
-                while raw.len() < header_end + content_length {
-                    match socket.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    .any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
+                if chunked {
+                    // Read until the terminating 0-chunk.
+                    while raw.len() <= 11 * 1024 * 1024
+                        && !raw[header_end..].windows(5).any(|w| w == b"\r\n0\r\n")
+                        && !raw[header_end..].starts_with(b"0\r\n")
+                    {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
                     }
+                } else {
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .filter(|n| *n <= 10 * 1024 * 1024)
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_length {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    raw.truncate(header_end + content_length);
                 }
-                raw.truncate(header_end + content_length);
             }
             raw
         };
@@ -395,8 +467,7 @@ fn proxy_spawn(
             Ok(raw) => raw,
             Err(_) => return,
         };
-        let request = String::from_utf8_lossy(&raw).to_string();
-        let (method, path, body_json) = match parse_proxy_request(&request) {
+        let parsed = match parse_proxy_request(&raw) {
             Ok(parsed) => parsed,
             Err((status, error)) => {
                 let payload = serde_json::json!({"error": error}).to_string();
@@ -404,7 +475,7 @@ fn proxy_spawn(
                 return;
             }
         };
-        let path = match proxy_map_path(&path, &api_prefix, &reject_paths) {
+        let path = match proxy_map_path(&parsed.path, &api_prefix, &reject_paths) {
             Ok(mapped) => mapped,
             Err((status, error)) => {
                 let payload = serde_json::json!({"error": error}).to_string();
@@ -412,31 +483,73 @@ fn proxy_spawn(
                 return;
             }
         };
-        // Upstream deadline: a hung apiserver (or a watch
-        // request, which this buffered proxy cannot stream)
-        // must not pin the connection permit forever. On
-        // timeout a mutation may still have landed, hence
-        // 504 (outcome unknown), not 500.
-        match tokio::time::timeout(
+        // Deadline covers establishing the upstream response,
+        // not streaming its body: watches stay open (#144).
+        let response = match tokio::time::timeout(
             PROXY_UPSTREAM_TIMEOUT,
-            client.raw_request(&method, &path, body_json),
+            client.proxy_request(&parsed.method, &path, &parsed.headers, parsed.body),
         )
         .await
         {
-            Ok(Ok(value)) => {
-                let payload = serde_json::to_string(&value).unwrap_or_default();
-                write_proxy_response(&mut socket, 200, &payload).await;
-            }
+            Ok(Ok(response)) => response,
             Ok(Err(e)) => {
                 let payload = serde_json::json!({"error": format!("{e}")}).to_string();
                 write_proxy_response(&mut socket, 500, &payload).await;
+                return;
             }
             Err(_) => {
                 let payload =
                     serde_json::json!({"error": "upstream request timed out"}).to_string();
                 write_proxy_response(&mut socket, 504, &payload).await;
+                return;
+            }
+        };
+        // Stream status + Content-Type + body verbatim,
+        // chunked, so watch responses flow (#144).
+        let (parts, mut body) = response.into_parts();
+        let status = parts.status.as_u16();
+        let reason = parts.status.canonical_reason().unwrap_or("");
+        let content_type = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        if tokio::time::timeout(PROXY_WRITE_TIMEOUT, socket.write_all(head.as_bytes()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if parsed.method != "HEAD" {
+            use http_body_util::BodyExt;
+            while let Some(Ok(frame)) = body.frame().await {
+                {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        let chunk_head = format!("{:x}\r\n", data.len());
+                        let write = async {
+                            socket.write_all(chunk_head.as_bytes()).await?;
+                            socket.write_all(&data).await?;
+                            socket.write_all(b"\r\n").await?;
+                            socket.flush().await
+                        };
+                        if tokio::time::timeout(PROXY_WRITE_TIMEOUT, write)
+                            .await
+                            .map(|r| r.is_err())
+                            .unwrap_or(true)
+                        {
+                            return;
+                        }
+                    }
+                }
             }
         }
+        let _ = tokio::time::timeout(PROXY_WRITE_TIMEOUT, socket.write_all(b"0\r\n\r\n")).await;
     });
 }
 

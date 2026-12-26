@@ -320,6 +320,8 @@ pub(crate) fn parse_raw_method(method: &str) -> Result<Method> {
         "PUT" => Method::PUT,
         "PATCH" => Method::PATCH,
         "DELETE" => Method::DELETE,
+        "HEAD" => Method::HEAD,
+        "OPTIONS" => Method::OPTIONS,
         other => return Err(anyhow!("error: unsupported HTTP method \"{other}\"")),
     })
 }

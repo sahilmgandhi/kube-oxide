@@ -233,6 +233,29 @@ impl KubeClient {
         Ok(value)
     }
 
+    /// Raw proxy request (#144): forwards method, path,
+    /// selected headers, and body bytes verbatim (YAML/SSA
+    /// patches, HEAD/OPTIONS) and returns the raw response so
+    /// status, Content-Type, and streaming (watch) bodies are
+    /// preserved instead of buffered JSON.
+    pub async fn proxy_request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<http::Response<kube::client::Body>> {
+        validate_api_path(path)?;
+        let method = parse_raw_method(method)?;
+        let mut builder = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let req = builder.body(kube::client::Body::from(body))?;
+        let res = self.client.send(req).await?;
+        Ok(res)
+    }
+
     pub(crate) async fn request_json(
         &self,
         method: Method,
