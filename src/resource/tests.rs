@@ -120,6 +120,14 @@ fn renderer_fixtures() {
             "SCHEDULE",
             "0 2 * * *",
         ),
+    ];
+    check_renderer_cases(cases, now);
+}
+
+#[test]
+fn renderer_fixtures_more() {
+    let now = parse_rfc3339_unix("2026-12-14T04:00:00Z").unwrap();
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
         (
             "jobs",
             json!({"metadata": {"name": "migrate", "namespace": "default",
@@ -183,6 +191,10 @@ fn renderer_fixtures() {
             "Ready",
         ),
     ];
+    check_renderer_cases(cases, now);
+}
+
+fn check_renderer_cases(cases: Vec<(&str, Value, &str, &str)>, now: i64) {
     for (resource, obj, column, expected) in cases {
         let def = registry()
             .into_iter()

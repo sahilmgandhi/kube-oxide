@@ -210,51 +210,7 @@ fn prepare_help(tool: CliTool, args: &mut [String]) -> Result<(), i32> {
                 || args[0].starts_with('-')
                 || KNOWN_COMMANDS.contains(&args[0].as_str()))
         {
-            // Leading globals may precede the command word
-            // (`-n default get --help` is get help, not root
-            // help, #105): skip flags and their values.
-            let mut topic: Vec<String> = Vec::new();
-            if let Some(name) = tool.implied_command() {
-                topic.push(name.to_string());
-            }
-            let mut i = 0;
-            while i < args.len() {
-                let arg = &args[i];
-                if arg == "--" {
-                    break;
-                }
-                if arg.starts_with('-') && arg != "-" {
-                    let flag = arg.split('=').next().unwrap_or("");
-                    let optional_value = match flag {
-                        "--color" => Some(&["always", "never", "auto"][..]),
-                        "--dry-run" => Some(&["client", "server", "none", "true", "false"][..]),
-                        _ => None,
-                    };
-                    i += 1;
-                    if VALUE_GLOBALS.contains(&flag) && !arg.contains('=') {
-                        match optional_value {
-                            Some(values) => {
-                                if args.get(i).is_some_and(|v| values.contains(&v.as_str())) {
-                                    i += 1;
-                                }
-                            }
-                            None => i += 1,
-                        }
-                    }
-                    continue;
-                }
-                topic.push(arg.clone());
-                // helm registry login / plugin list: 3 levels.
-                let max = if matches!(topic[0].as_str(), "helm" | "krew") {
-                    3
-                } else {
-                    1
-                };
-                if topic.len() == max {
-                    break;
-                }
-                i += 1;
-            }
+            let topic = help_topic_scan(tool, args);
             return Err(
                 if print_help_for(&topic) || (topic.len() == 3 && print_help_for(&topic[..2])) {
                     0
@@ -264,30 +220,82 @@ fn prepare_help(tool: CliTool, args: &mut [String]) -> Result<(), i32> {
                 },
             );
         }
-        // `--version`/`-v` alone: helm/krew map it to their
-        // `version` subcommand; kubectl prints its own. The
-        // `kubectl-oxide helm --version` form maps likewise.
-        match tool {
-            CliTool::Helm | CliTool::Krew
-                if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-v") =>
-            {
-                args[0] = "version".into();
-            }
-            CliTool::Kubectl
-                if args.len() == 2
-                    && matches!(args[0].as_str(), "helm" | "krew")
-                    && matches!(args[1].as_str(), "--version" | "-v") =>
-            {
-                args[1] = "version".into();
-            }
-            CliTool::Kubectl
-                if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-v") =>
-            {
-                println!("kubectl-oxide {}", env!("CARGO_PKG_VERSION"));
-                return Err(0);
-            }
-            _ => {}
+        prepare_version(tool, args)?;
+    }
+    Ok(())
+}
+
+fn help_topic_scan(tool: CliTool, args: &[String]) -> Vec<String> {
+    // Leading globals may precede the command word
+    // (`-n default get --help` is get help, not root
+    // help, #105): skip flags and their values.
+    let mut topic: Vec<String> = Vec::new();
+    if let Some(name) = tool.implied_command() {
+        topic.push(name.to_string());
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
         }
+        if arg.starts_with('-') && arg != "-" {
+            let flag = arg.split('=').next().unwrap_or("");
+            let optional_value = match flag {
+                "--color" => Some(&["always", "never", "auto"][..]),
+                "--dry-run" => Some(&["client", "server", "none", "true", "false"][..]),
+                _ => None,
+            };
+            i += 1;
+            if VALUE_GLOBALS.contains(&flag) && !arg.contains('=') {
+                match optional_value {
+                    Some(values) => {
+                        if args.get(i).is_some_and(|v| values.contains(&v.as_str())) {
+                            i += 1;
+                        }
+                    }
+                    None => i += 1,
+                }
+            }
+            continue;
+        }
+        topic.push(arg.clone());
+        // helm registry login / plugin list: 3 levels.
+        let max = if matches!(topic[0].as_str(), "helm" | "krew") {
+            3
+        } else {
+            1
+        };
+        if topic.len() == max {
+            break;
+        }
+        i += 1;
+    }
+    topic
+}
+
+fn prepare_version(tool: CliTool, args: &mut [String]) -> Result<(), i32> {
+    // `--version`/`-v` alone: helm/krew map it to their
+    // `version` subcommand; kubectl prints its own. The
+    // `kubectl-oxide helm --version` form maps likewise.
+    match tool {
+        CliTool::Helm | CliTool::Krew
+            if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-v") =>
+        {
+            args[0] = "version".into();
+        }
+        CliTool::Kubectl
+            if args.len() == 2
+                && matches!(args[0].as_str(), "helm" | "krew")
+                && matches!(args[1].as_str(), "--version" | "-v") =>
+        {
+            args[1] = "version".into();
+        }
+        CliTool::Kubectl if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-v") => {
+            println!("kubectl-oxide {}", env!("CARGO_PKG_VERSION"));
+            return Err(0);
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -469,111 +477,130 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             Some(None) => return true,
             None => return false,
         },
-        [cmd, sub] if cmd == "helm" => match sub.as_str() {
-            "template" => {
-                "helm template [RELEASE] CHART [--generate-name] [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
-            }
-            "lint" => {
-                "helm lint CHART [-f VALUES] [--set K=V] [--strict] [--with-subcharts] [--quiet]"
-            }
-            "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
-            "install" => {
-                "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
-            }
-            "upgrade" => {
-                "helm upgrade RELEASE CHART [--install] [--reuse-values] [--reset-values] [--reset-then-reuse-values] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
-            }
-            "uninstall" => {
-                "helm uninstall RELEASE [-n NS] [--keep-history] [--description TEXT] [--cascade background|foreground|orphan] [--wait] [--timeout S] [--no-hooks] [--dry-run]"
-            }
-            "list" | "ls" => {
-                "helm list [-n NS] [-A] [-a] [-f REGEX] [-d] [-m N] [--offset N] [-r] [--pending|--failed|--deployed|--superseded|--uninstalled] [-o json|yaml]"
-            }
-            "history" => "helm history RELEASE [-n NS] [--max N] [-o json|yaml]",
-            "status" => {
-                "helm status RELEASE [-n NS] [--revision N] [--show-desc] [--show-resources] [-o json|yaml]"
-            }
-            "get" => {
-                "helm get manifest|values|notes|hooks|metadata|all RELEASE [--all] [--revision N] [-o json|yaml]"
-            }
-            "rollback" => {
-                "helm rollback RELEASE [REVISION] [--no-hooks] [--cleanup-on-fail] [--recreate-pods] [--wait] [--force] [--history-max N] [--timeout S]"
-            }
-            "repo" => {
-                "helm repo add NAME URL [--force-update] [--username U] [--password P] [--plain-http] | list | update | remove NAME | index DIR [--url URL] [--merge FILE]"
-            }
-            "search" => {
-                "helm search repo KEYWORD [--versions] [--version V] [--regexp] [--devel] [-o json|yaml]"
-            }
-            "package" => {
-                "helm package CHART [-d DIR] [--version V] [--app-version V] [--dependency-update]"
-            }
-            "pull" => {
-                "helm pull CHART [--version V] [-d DIR] [--untar] [--untardir DIR] [--plain-http] [--username U] [--password P]"
-            }
-            "create" => "helm create NAME",
-            "env" => "helm env",
-            "dependency" | "dependencies" => "helm dependency list|update|build CHART",
-            "test" => "helm test RELEASE [-n NS] [--filter name=TEST] [--logs] [--timeout S]",
-            "registry" => {
-                "helm registry login|logout HOST [-u USER] [-p PASSWORD] [--password-stdin] [--plain-http] [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
-            }
-            "plugin" => "helm plugin list | install SOURCE | uninstall NAME... | update [NAME...]",
-            "verify" => "helm verify CHART.tgz [--keyring FILE]",
-            "version" => "helm version [--short] [--template TEMPLATE]",
-            "completion" => "helm completion bash|zsh|fish",
-            "help" => "helm help [subcommand]",
-            _ => return false,
+        [cmd, sub] if cmd == "helm" => match help_usage_helm(sub) {
+            Some(usage) => usage,
+            None => return false,
         },
-        [cmd, sub, nested] if cmd == "helm" => match (sub.as_str(), nested.as_str()) {
-            ("registry", "login") => {
-                "helm registry login HOST [-u USER] [-p PASSWORD] [--password-stdin] [--plain-http] [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
-            }
-            ("registry", "logout") => {
-                "helm registry logout HOST [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
-            }
-            ("plugin", "list") => "helm plugin list",
-            ("plugin", "install") => "helm plugin install SOURCE",
-            ("plugin", "uninstall") => "helm plugin uninstall NAME...",
-            ("plugin", "update") => "helm plugin update [NAME...]",
-            ("repo", "add") => {
-                "helm repo add NAME URL [--force-update] [--username U] [--password P] [--plain-http]"
-            }
-            ("repo", "index") => "helm repo index DIR [--url URL] [--merge FILE]",
-            ("repo", "list") => "helm repo list",
-            ("repo", "update") => "helm repo update [REPO...]",
-            ("repo", "remove") => "helm repo remove NAME...",
-            ("dependency", "list") => "helm dependency list [CHART]",
-            ("dependency", "update") => {
-                "helm dependency update [CHART] [--skip-refresh] [--verify] [--username U] [--password P] [--keyring FILE]"
-            }
-            ("dependency", "build") => {
-                "helm dependency build [CHART] [--skip-refresh] [--verify] [--username U] [--password P] [--keyring FILE]"
-            }
-            ("search", "repo") => {
-                "helm search repo [KEYWORD] [--versions] [--version V] [--regexp] [--devel] [-o json|yaml]"
-            }
-            ("search", "hub") => "helm search hub [KEYWORD] [-o json|yaml]",
-            _ => return false,
+        [cmd, sub, nested] if cmd == "helm" => match help_usage_helm_nested(sub, nested) {
+            Some(usage) => usage,
+            None => return false,
         },
-        [cmd, sub] if cmd == "krew" => match sub.as_str() {
-            "index" => "krew index list | add NAME URL | remove NAME",
-            "update" => "krew update",
-            "search" => "krew search [KEYWORD]",
-            "info" => "krew info PLUGIN",
-            "list" => "krew list",
-            "install" => "krew install PLUGIN",
-            "uninstall" => "krew uninstall PLUGIN",
-            "upgrade" => "krew upgrade [PLUGIN...]",
-            "version" => "krew version",
-            "help" => "krew help [subcommand]",
-            _ => return false,
+        [cmd, sub] if cmd == "krew" => match help_usage_krew(sub) {
+            Some(usage) => usage,
+            None => return false,
         },
         _ => return false,
     };
     println!("Usage: {usage}");
     println!("\nGlobal flags may appear before or after the command. Unknown flags are errors.");
     true
+}
+
+fn help_usage_helm(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "template" => {
+            "helm template [RELEASE] CHART [--generate-name] [-f VALUES] [--set K=V] [--show-only FILE] [--output-dir DIR] [--include-crds] [--skip-tests] [--version V] [--kube-version V]"
+        }
+        "lint" => "helm lint CHART [-f VALUES] [--set K=V] [--strict] [--with-subcharts] [--quiet]",
+        "show" => "helm show chart|values|readme|crds|all CHART [--version V]",
+        "install" => {
+            "helm install RELEASE CHART [-n NS] [--create-namespace] [--generate-name] [--replace] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
+        }
+        "upgrade" => {
+            "helm upgrade RELEASE CHART [--install] [--reuse-values] [--reset-values] [--reset-then-reuse-values] [-f VALUES] [--set K=V] [--wait] [--wait-for-jobs] [--atomic] [--timeout S] [--dry-run] [--no-hooks] [--skip-crds] [--description TEXT] [--post-renderer CMD] [--cleanup-on-fail] [--force] [--history-max N]"
+        }
+        "uninstall" => {
+            "helm uninstall RELEASE [-n NS] [--keep-history] [--description TEXT] [--cascade background|foreground|orphan] [--wait] [--timeout S] [--no-hooks] [--dry-run]"
+        }
+        "list" | "ls" => {
+            "helm list [-n NS] [-A] [-a] [-f REGEX] [-d] [-m N] [--offset N] [-r] [--pending|--failed|--deployed|--superseded|--uninstalled] [-o json|yaml]"
+        }
+        "history" => "helm history RELEASE [-n NS] [--max N] [-o json|yaml]",
+        "status" => {
+            "helm status RELEASE [-n NS] [--revision N] [--show-desc] [--show-resources] [-o json|yaml]"
+        }
+        "get" => {
+            "helm get manifest|values|notes|hooks|metadata|all RELEASE [--all] [--revision N] [-o json|yaml]"
+        }
+        "rollback" => {
+            "helm rollback RELEASE [REVISION] [--no-hooks] [--cleanup-on-fail] [--recreate-pods] [--wait] [--force] [--history-max N] [--timeout S]"
+        }
+        "repo" => {
+            "helm repo add NAME URL [--force-update] [--username U] [--password P] [--plain-http] | list | update | remove NAME | index DIR [--url URL] [--merge FILE]"
+        }
+        "search" => {
+            "helm search repo KEYWORD [--versions] [--version V] [--regexp] [--devel] [-o json|yaml]"
+        }
+        "package" => {
+            "helm package CHART [-d DIR] [--version V] [--app-version V] [--dependency-update]"
+        }
+        "pull" => {
+            "helm pull CHART [--version V] [-d DIR] [--untar] [--untardir DIR] [--plain-http] [--username U] [--password P]"
+        }
+        "create" => "helm create NAME",
+        "env" => "helm env",
+        "dependency" | "dependencies" => "helm dependency list|update|build CHART",
+        "test" => "helm test RELEASE [-n NS] [--filter name=TEST] [--logs] [--timeout S]",
+        "registry" => {
+            "helm registry login|logout HOST [-u USER] [-p PASSWORD] [--password-stdin] [--plain-http] [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
+        }
+        "plugin" => "helm plugin list | install SOURCE | uninstall NAME... | update [NAME...]",
+        "verify" => "helm verify CHART.tgz [--keyring FILE]",
+        "version" => "helm version [--short] [--template TEMPLATE]",
+        "completion" => "helm completion bash|zsh|fish",
+        "help" => "helm help [subcommand]",
+        _ => return None,
+    })
+}
+
+fn help_usage_helm_nested(sub: &str, nested: &str) -> Option<&'static str> {
+    Some(match (sub, nested) {
+        ("registry", "login") => {
+            "helm registry login HOST [-u USER] [-p PASSWORD] [--password-stdin] [--plain-http] [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
+        }
+        ("registry", "logout") => {
+            "helm registry logout HOST [--insecure] [--ca-file FILE] [--cert-file FILE] [--key-file FILE]"
+        }
+        ("plugin", "list") => "helm plugin list",
+        ("plugin", "install") => "helm plugin install SOURCE",
+        ("plugin", "uninstall") => "helm plugin uninstall NAME...",
+        ("plugin", "update") => "helm plugin update [NAME...]",
+        ("repo", "add") => {
+            "helm repo add NAME URL [--force-update] [--username U] [--password P] [--plain-http]"
+        }
+        ("repo", "index") => "helm repo index DIR [--url URL] [--merge FILE]",
+        ("repo", "list") => "helm repo list",
+        ("repo", "update") => "helm repo update [REPO...]",
+        ("repo", "remove") => "helm repo remove NAME...",
+        ("dependency", "list") => "helm dependency list [CHART]",
+        ("dependency", "update") => {
+            "helm dependency update [CHART] [--skip-refresh] [--verify] [--username U] [--password P] [--keyring FILE]"
+        }
+        ("dependency", "build") => {
+            "helm dependency build [CHART] [--skip-refresh] [--verify] [--username U] [--password P] [--keyring FILE]"
+        }
+        ("search", "repo") => {
+            "helm search repo [KEYWORD] [--versions] [--version V] [--regexp] [--devel] [-o json|yaml]"
+        }
+        ("search", "hub") => "helm search hub [KEYWORD] [-o json|yaml]",
+        _ => return None,
+    })
+}
+
+fn help_usage_krew(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "index" => "krew index list | add NAME URL | remove NAME",
+        "update" => "krew update",
+        "search" => "krew search [KEYWORD]",
+        "info" => "krew info PLUGIN",
+        "list" => "krew list",
+        "install" => "krew install PLUGIN",
+        "uninstall" => "krew uninstall PLUGIN",
+        "upgrade" => "krew upgrade [PLUGIN...]",
+        "version" => "krew version",
+        "help" => "krew help [subcommand]",
+        _ => return None,
+    })
 }
 
 fn help_usage_cmd_a(cmd: &str) -> Option<Option<&'static str>> {

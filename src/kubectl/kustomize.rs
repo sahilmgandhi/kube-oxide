@@ -422,6 +422,74 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
     // Invalid generator flags error instead of silently defaulting
     // (a typo'd --port must not expose port 80, a missing --image
     // must not deploy nginx).
+    let flags = parse_create_workload_flags(kind, args, &svc_subtype)?;
+    // `create job --from=cronjob/...` must read the CronJob, so
+    // it connects even under --dry-run=client (like kubectl);
+    // every other generator previews fully offline (#51/#106).
+    let client = if kind == "job" && args.from.is_some() {
+        Some(connect(opts).await?)
+    } else {
+        connect_optional_client_dry(opts).await?
+    };
+    let mut container = json!({"name": name, "image": flags.image});
+    if let Some(port) = flags.port_flag
+        && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
+    {
+        container["ports"] = json!([{"containerPort": port}]);
+    }
+    if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
+        && !args.command_args.is_empty()
+    {
+        container["command"] = json!(args.command_args);
+    }
+    // create job NAME --from=cronjob/CJ: copy the CronJob's jobTemplate.
+    if create_job_from_cronjob(opts, kind, args, &client, &name).await? {
+        return Ok(());
+    }
+    let (resource, obj) = create_workload_manifest(WorkloadSpec {
+        kind,
+        name: &name,
+        container,
+        replicas: flags.replicas,
+        schedule: &flags.schedule,
+        tcp_ports: &flags.tcp_ports,
+        svc_subtype: &svc_subtype,
+        port: flags.port,
+        node_port: flags.node_port,
+        args,
+    });
+    let def = resolve_def_optional(client.as_ref(), resource).await?;
+    let ns = scope_ns_optional(opts, client.as_ref(), &def);
+    let created =
+        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
+    result_line(
+        &def,
+        &created,
+        if opts.dry_run.is_some() {
+            "created (dry run)"
+        } else {
+            "created"
+        },
+        opts,
+    );
+    Ok(())
+}
+
+struct CreateWorkloadFlags {
+    image: String,
+    replicas: i64,
+    port_flag: Option<i64>,
+    port: i64,
+    schedule: String,
+    node_port: Option<i64>,
+    tcp_ports: Vec<(i64, i64)>,
+}
+
+fn parse_create_workload_flags(
+    kind: &str,
+    args: &super::typed::CreateArgs,
+    svc_subtype: &str,
+) -> Result<CreateWorkloadFlags> {
     let image = match &args.image {
         Some(image) if !image.is_empty() => image.clone(),
         _ if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
@@ -473,56 +541,15 @@ pub(crate) async fn cmd_create_workload(opts: &GlobalOpts, kind: &str) -> Result
         };
         tcp_ports.push((p, target));
     }
-    // `create job --from=cronjob/...` must read the CronJob, so
-    // it connects even under --dry-run=client (like kubectl);
-    // every other generator previews fully offline (#51/#106).
-    let client = if kind == "job" && args.from.is_some() {
-        Some(connect(opts).await?)
-    } else {
-        connect_optional_client_dry(opts).await?
-    };
-    let mut container = json!({"name": name, "image": image});
-    if let Some(port) = port_flag
-        && matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
-    {
-        container["ports"] = json!([{"containerPort": port}]);
-    }
-    if matches!(kind, "deployment" | "deploy" | "job" | "cronjob" | "cj")
-        && !args.command_args.is_empty()
-    {
-        container["command"] = json!(args.command_args);
-    }
-    // create job NAME --from=cronjob/CJ: copy the CronJob's jobTemplate.
-    if create_job_from_cronjob(opts, kind, args, &client, &name).await? {
-        return Ok(());
-    }
-    let (resource, obj) = create_workload_manifest(WorkloadSpec {
-        kind,
-        name: &name,
-        container,
+    Ok(CreateWorkloadFlags {
+        image,
         replicas,
-        schedule: &schedule,
-        tcp_ports: &tcp_ports,
-        svc_subtype: &svc_subtype,
+        port_flag,
         port,
+        schedule,
         node_port,
-        args,
-    });
-    let def = resolve_def_optional(client.as_ref(), resource).await?;
-    let ns = scope_ns_optional(opts, client.as_ref(), &def);
-    let created =
-        create_maybe_dry_optional(opts, client.as_ref(), &def, ns.as_deref(), obj).await?;
-    result_line(
-        &def,
-        &created,
-        if opts.dry_run.is_some() {
-            "created (dry run)"
-        } else {
-            "created"
-        },
-        opts,
-    );
-    Ok(())
+        tcp_ports,
+    })
 }
 
 async fn create_job_from_cronjob(

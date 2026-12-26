@@ -425,32 +425,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ));
 
-    let header = Row::new(
-        columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let label = if app.effective_sort().map(|(col, _)| col) == keep.get(i).copied() {
-                    format!(
-                        "{c}{}",
-                        if app.effective_sort().is_some_and(|(_, rev)| rev) {
-                            "↓"
-                        } else {
-                            "↑"
-                        }
-                    )
-                } else {
-                    c.clone()
-                };
-                Cell::from(clean_text(&label))
-            })
-            .collect::<Vec<_>>(),
-    )
-    .style(
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
+    let header = table_header(app, &columns, &keep);
 
     let now = now_unix();
     let rows: Vec<Row> = if let Some((_, synthetic)) = &app.synthetic {
@@ -475,22 +450,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         draw_table_rows(app, &columns, &keep, now)
     };
 
-    let widths: Vec<Constraint> = columns
-        .iter()
-        .map(|c| match c.as_str() {
-            "NAME" => Constraint::Min(20),
-            "NAMESPACE" => Constraint::Length(15),
-            "MESSAGE" | "ISSUE" => Constraint::Min(42),
-            "PATH" | "XRAY" => Constraint::Min(30),
-            "OBJECT" | "IMAGE" | "POD" => Constraint::Min(20),
-            "RESOURCE" => Constraint::Min(22),
-            "LEVEL" => Constraint::Length(12),
-            "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
-            "STATUS" => Constraint::Min(18),
-            "CPU" | "MEM" => Constraint::Length(10),
-            _ => Constraint::Length(14),
-        })
-        .collect();
+    let widths = table_widths(&columns);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -508,6 +468,54 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     }
     frame.render_stateful_widget(table, area, &mut state);
     app.table_offset.set(state.offset());
+}
+
+fn table_header(app: &App, columns: &[String], keep: &[usize]) -> Row<'static> {
+    Row::new(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let label = if app.effective_sort().map(|(col, _)| col) == keep.get(i).copied() {
+                    format!(
+                        "{c}{}",
+                        if app.effective_sort().is_some_and(|(_, rev)| rev) {
+                            "↓"
+                        } else {
+                            "↑"
+                        }
+                    )
+                } else {
+                    c.clone()
+                };
+                Cell::from(clean_text(&label))
+            })
+            .collect::<Vec<_>>(),
+    )
+    .style(
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn table_widths(columns: &[String]) -> Vec<Constraint> {
+    columns
+        .iter()
+        .map(|c| match c.as_str() {
+            "NAME" => Constraint::Min(20),
+            "NAMESPACE" => Constraint::Length(15),
+            "MESSAGE" | "ISSUE" => Constraint::Min(42),
+            "PATH" | "XRAY" => Constraint::Min(30),
+            "OBJECT" | "IMAGE" | "POD" => Constraint::Min(20),
+            "RESOURCE" => Constraint::Min(22),
+            "LEVEL" => Constraint::Length(12),
+            "AGE" | "READY" | "RESTARTS" => Constraint::Length(10),
+            "STATUS" => Constraint::Min(18),
+            "CPU" | "MEM" => Constraint::Length(10),
+            _ => Constraint::Length(14),
+        })
+        .collect()
 }
 
 fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> Vec<Row<'static>> {
@@ -681,13 +689,17 @@ fn draw_crumbs(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn footer_prompt(prefix: String, input: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(prefix, Style::default().fg(accent())),
+        Span::raw(clean_text(input)),
+        Span::styled("▌", Style::default().fg(accent())),
+    ])
+}
+
 fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
-        Mode::Command { input } => Line::from(vec![
-            Span::styled(":", Style::default().fg(accent())),
-            Span::raw(clean_text(input)),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
+        Mode::Command { input } => footer_prompt(":".into(), input),
         Mode::Filter { input } => {
             // Invalid regex must be visible in the prompt, not
             // swallowed until Esc (#123).
@@ -704,34 +716,21 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             }
             Line::from(spans)
         }
-        Mode::Scale { input, current, .. } => Line::from(vec![
-            Span::styled(
-                if current.is_empty() {
-                    "Scale replicas: ".to_string()
-                } else {
-                    clean_text(&format!("Scale replicas (current {current}): "))
-                },
-                Style::default().fg(accent()),
-            ),
-            Span::raw(clean_text(input)),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
-        Mode::Prompt { label, input, .. } => Line::from(vec![
-            Span::styled(
-                clean_text(&format!("{label}: ")),
-                Style::default().fg(accent()),
-            ),
-            Span::raw(clean_text(input)),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
-        Mode::PortForward { input, hint, .. } => Line::from(vec![
-            Span::styled(
-                clean_text(&format!("Port-forward local:remote [{hint}]: ")),
-                Style::default().fg(accent()),
-            ),
-            Span::raw(clean_text(input)),
-            Span::styled("▌", Style::default().fg(accent())),
-        ]),
+        Mode::Scale { input, current, .. } => footer_prompt(
+            if current.is_empty() {
+                "Scale replicas: ".to_string()
+            } else {
+                clean_text(&format!("Scale replicas (current {current}): "))
+            },
+            input,
+        ),
+        Mode::Prompt { label, input, .. } => {
+            footer_prompt(clean_text(&format!("{label}: ")), input)
+        }
+        Mode::PortForward { input, hint, .. } => footer_prompt(
+            clean_text(&format!("Port-forward local:remote [{hint}]: ")),
+            input,
+        ),
         Mode::Text {
             title,
             searching,
@@ -744,11 +743,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(dim()),
                 ))
             } else if *searching {
-                Line::from(vec![
-                    Span::styled("/", Style::default().fg(accent())),
-                    Span::raw(clean_text(search)),
-                    Span::styled("▌", Style::default().fg(accent())),
-                ])
+                footer_prompt("/".into(), search)
             } else {
                 Line::from(Span::styled(
                     "<esc/q> back <j/k> scroll </> search <n/N> next/prev <m> managedFields <x> decode <Y> copy",
@@ -763,11 +758,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             ..
         } => {
             if *searching {
-                Line::from(vec![
-                    Span::styled("/", Style::default().fg(accent())),
-                    Span::raw(clean_text(search)),
-                    Span::styled("▌", Style::default().fg(accent())),
-                ])
+                footer_prompt("/".into(), search)
             } else {
                 Line::from(Span::styled(
                     if *follow {

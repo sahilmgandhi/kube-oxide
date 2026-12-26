@@ -334,6 +334,13 @@ fn get_filename_delete_output_and_api_resources_flags_parse() {
     ] {
         assert!(parse("delete", args).is_err(), "delete {args:?}");
     }
+}
+
+#[test]
+fn delete_output_and_api_resources_flags_parse() {
+    let parse = |cmd: &str, args: &[&str]| {
+        parse_args_for(cmd, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
     // delete -o: object formats, but not wide (upstream).
     for fmt in [
         "name",

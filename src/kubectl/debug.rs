@@ -60,131 +60,155 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         command
     };
     if let Some(node) = target.strip_prefix("node/") {
-        if node.is_empty() {
-            // An empty nodeName would let the scheduler place this
-            // privileged host pod on any node.
-            bail!("error: You must specify a node name.");
-        }
-        // Node debug pod like kubectl debug node/X, in the
-        // -n/context namespace (not hardcoded default).
-        let def = resolve_def(&client, "pods").await?;
-        let ns = scope_ns(opts, &client, &def)
-            .unwrap_or("default")
-            .to_string();
-        let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
-        let pod = json!({
-            "apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "namespace": ns},
-            "spec": {
-                "hostNetwork": true, "hostPID": true, "hostIPC": true,
-                "nodeName": node, "restartPolicy": "Never",
-                "tolerations": [{"operator": "Exists"}],
-                "containers": [{"name": "debugger", "image": image,
-                    "command": command, "stdin": args.stdin || args.tty, "tty": args.tty,
-                    "securityContext": {"privileged": true},
-                    "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}],
-                "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
-            }
-        });
-        client.create(&def.gvr, Some(&ns), pod).await?;
-        println!("Creating debugging pod {name} with container debugger on node {node}.");
-        if args.stdin || args.tty {
-            // Wait briefly for the pod to start, then attach
-            // honoring -i/-t (#118).
-            for _ in 0..60 {
-                if let Ok(p) = client.get(&def.gvr, Some(&ns), &name).await
-                    && p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            let attached = client
-                .attach_with(
-                    &ns,
-                    &name,
-                    Some("debugger"),
-                    args.stdin || args.tty,
-                    args.tty,
-                )
-                .await?;
-            let code = run_attached(attached, args.stdin || args.tty, args.tty).await?;
-            if code != 0 {
-                return Err(crate::util::ExitError(code).into());
-            }
-        } else {
-            println!("Attach with: kubectl-oxide attach {name} -n {ns} -it");
-        }
-        println!("Delete when done: kubectl-oxide delete pod {name} -n {ns}");
-        return Ok(());
+        return debug_node(opts, &client, args, node, image, command).await;
     }
     let (ns, pod_name) = resolve_pod(&client, opts, &target).await?;
     let debug_name = format!("debugger-{}", now_unix() % 100000);
     // --copy-to: clone the pod with an added debug container
     // instead of an ephemeral container (#122).
-    if let Some(copy_to) = &args.copy_to {
-        let def = resolve_def(&client, "pods").await?;
-        let mut pod = client.get(&def.gvr, Some(&ns), &pod_name).await?;
-        if let Some(map) = pod.as_object_mut() {
-            map.remove("status");
-        }
-        if let Some(meta) = pod.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-            for key in [
-                "resourceVersion",
-                "uid",
-                "creationTimestamp",
-                "managedFields",
-                "ownerReferences",
-                "generateName",
-                "deletionTimestamp",
-            ] {
-                meta.remove(key);
-            }
-            meta.insert("name".into(), json!(copy_to));
-            meta.insert("namespace".into(), json!(ns));
-        }
-        strip_debug_copy_forbidden(&mut pod);
-        if args.share_processes {
-            pod["spec"]["shareProcessNamespace"] = json!(true);
-        }
-        let container = json!({
-            "name": debug_name, "image": image, "command": command,
-            "stdin": args.stdin || args.tty, "tty": args.tty,
-        });
-        match pod
-            .pointer_mut("/spec/containers")
-            .and_then(|c| c.as_array_mut())
-        {
-            Some(containers) => containers.push(container),
-            None => pod["spec"]["containers"] = json!([container]),
-        }
-        client.create(&def.gvr, Some(&ns), pod).await?;
-        println!("Creating debugging pod {copy_to} with container {debug_name}.");
-        if args.stdin || args.tty {
-            for _ in 0..60 {
-                if let Ok(p) = client.get(&def.gvr, Some(&ns), copy_to).await
-                    && p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            let attached = client
-                .attach_with(
-                    &ns,
-                    copy_to,
-                    Some(&debug_name),
-                    args.stdin || args.tty,
-                    args.tty,
-                )
-                .await?;
-            let code = run_attached(attached, args.stdin || args.tty, args.tty).await?;
-            if code != 0 {
-                return Err(crate::util::ExitError(code).into());
-            }
-        }
-        return Ok(());
+    if args.copy_to.is_some() {
+        return debug_copy(&client, args, &ns, &pod_name, &debug_name, image, command).await;
     }
+    debug_ephemeral(&client, args, &ns, &pod_name, &debug_name, image, command).await
+}
+
+type DebugArgs = super::typed::DebugArgs;
+
+/// Wait briefly for the pod to report Running, then attach
+/// honoring -i/-t (#118).
+async fn debug_wait_attach(
+    client: &KubeClient,
+    def: &ResourceDef,
+    args: &DebugArgs,
+    ns: &str,
+    pod: &str,
+    container: &str,
+) -> Result<()> {
+    for _ in 0..60 {
+        if let Ok(p) = client.get(&def.gvr, Some(ns), pod).await
+            && p.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let attached = client
+        .attach_with(ns, pod, Some(container), args.stdin || args.tty, args.tty)
+        .await?;
+    let code = run_attached(attached, args.stdin || args.tty, args.tty).await?;
+    if code != 0 {
+        return Err(crate::util::ExitError(code).into());
+    }
+    Ok(())
+}
+
+async fn debug_node(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    args: &DebugArgs,
+    node: &str,
+    image: String,
+    command: Vec<String>,
+) -> Result<()> {
+    if node.is_empty() {
+        // An empty nodeName would let the scheduler place this
+        // privileged host pod on any node.
+        bail!("error: You must specify a node name.");
+    }
+    // Node debug pod like kubectl debug node/X, in the
+    // -n/context namespace (not hardcoded default).
+    let def = resolve_def(client, "pods").await?;
+    let ns = scope_ns(opts, client, &def)
+        .unwrap_or("default")
+        .to_string();
+    let name = format!("node-debugger-{}-{:x}", node, now_unix() % 0xffffff);
+    let pod = json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": ns},
+        "spec": {
+            "hostNetwork": true, "hostPID": true, "hostIPC": true,
+            "nodeName": node, "restartPolicy": "Never",
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{"name": "debugger", "image": image,
+                "command": command, "stdin": args.stdin || args.tty, "tty": args.tty,
+                "securityContext": {"privileged": true},
+                "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}],
+            "volumes": [{"name": "host-root", "hostPath": {"path": "/"}}]
+        }
+    });
+    client.create(&def.gvr, Some(&ns), pod).await?;
+    println!("Creating debugging pod {name} with container debugger on node {node}.");
+    if args.stdin || args.tty {
+        debug_wait_attach(client, &def, args, &ns, &name, "debugger").await?;
+    } else {
+        println!("Attach with: kubectl-oxide attach {name} -n {ns} -it");
+    }
+    println!("Delete when done: kubectl-oxide delete pod {name} -n {ns}");
+    Ok(())
+}
+
+async fn debug_copy(
+    client: &KubeClient,
+    args: &DebugArgs,
+    ns: &str,
+    pod_name: &str,
+    debug_name: &str,
+    image: String,
+    command: Vec<String>,
+) -> Result<()> {
+    let copy_to = args.copy_to.as_deref().unwrap_or_default();
+    let def = resolve_def(client, "pods").await?;
+    let mut pod = client.get(&def.gvr, Some(ns), pod_name).await?;
+    if let Some(map) = pod.as_object_mut() {
+        map.remove("status");
+    }
+    if let Some(meta) = pod.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        for key in [
+            "resourceVersion",
+            "uid",
+            "creationTimestamp",
+            "managedFields",
+            "ownerReferences",
+            "generateName",
+            "deletionTimestamp",
+        ] {
+            meta.remove(key);
+        }
+        meta.insert("name".into(), json!(copy_to));
+        meta.insert("namespace".into(), json!(ns));
+    }
+    strip_debug_copy_forbidden(&mut pod);
+    if args.share_processes {
+        pod["spec"]["shareProcessNamespace"] = json!(true);
+    }
+    let container = json!({
+        "name": debug_name, "image": image, "command": command,
+        "stdin": args.stdin || args.tty, "tty": args.tty,
+    });
+    match pod
+        .pointer_mut("/spec/containers")
+        .and_then(|c| c.as_array_mut())
+    {
+        Some(containers) => containers.push(container),
+        None => pod["spec"]["containers"] = json!([container]),
+    }
+    client.create(&def.gvr, Some(ns), pod).await?;
+    println!("Creating debugging pod {copy_to} with container {debug_name}.");
+    if args.stdin || args.tty {
+        debug_wait_attach(client, &def, args, ns, copy_to, debug_name).await?;
+    }
+    Ok(())
+}
+
+async fn debug_ephemeral(
+    client: &KubeClient,
+    args: &DebugArgs,
+    ns: &str,
+    pod_name: &str,
+    debug_name: &str,
+    image: String,
+    command: Vec<String>,
+) -> Result<()> {
     // Ephemeral container on a pod.
     let mut ephemeral = json!({
         "name": debug_name,
@@ -198,8 +222,8 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
     let patch = json!({"spec": {"ephemeralContainers": [ephemeral]}});
     let path = format!(
         "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",
-        crate::resource::encode_segment(&ns),
-        crate::resource::encode_segment(&pod_name)
+        crate::resource::encode_segment(ns),
+        crate::resource::encode_segment(pod_name)
     );
     client
         .patch_typed(
@@ -212,47 +236,58 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         "Targeting container \"{debug_name}\". If you don't see a command prompt, try pressing enter."
     );
     if args.stdin || args.tty {
-        // Wait for the kubelet to start the ephemeral container
-        // before attaching: attaching immediately races it and
-        // fails "container debugger-... not found" (#132).
-        let def = resolve_def(&client, "pods").await?;
-        for _ in 0..60 {
-            if let Ok(pod) = client.get(&def.gvr, Some(&ns), &pod_name).await
-                && ephemeral_container_started(&pod, &debug_name)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        debug_ephemeral_attach(client, args, ns, pod_name, debug_name).await?;
+    }
+    Ok(())
+}
+
+async fn debug_ephemeral_attach(
+    client: &KubeClient,
+    args: &DebugArgs,
+    ns: &str,
+    pod_name: &str,
+    debug_name: &str,
+) -> Result<()> {
+    // Wait for the kubelet to start the ephemeral container
+    // before attaching: attaching immediately races it and
+    // fails "container debugger-... not found" (#132).
+    let def = resolve_def(client, "pods").await?;
+    for _ in 0..60 {
+        if let Ok(pod) = client.get(&def.gvr, Some(ns), pod_name).await
+            && ephemeral_container_started(&pod, debug_name)
+        {
+            break;
         }
-        // Attach, honoring -i/-t; retry while it starts (#118).
-        let mut last_err = None;
-        for _ in 0..60 {
-            match client
-                .attach_with(
-                    &ns,
-                    &pod_name,
-                    Some(&debug_name),
-                    args.stdin || args.tty,
-                    args.tty,
-                )
-                .await
-            {
-                Ok(attached) => {
-                    let code = run_attached(attached, args.stdin || args.tty, args.tty).await?;
-                    if code != 0 {
-                        return Err(crate::util::ExitError(code).into());
-                    }
-                    return Ok(());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // Attach, honoring -i/-t; retry while it starts (#118).
+    let mut last_err = None;
+    for _ in 0..60 {
+        match client
+            .attach_with(
+                ns,
+                pod_name,
+                Some(debug_name),
+                args.stdin || args.tty,
+                args.tty,
+            )
+            .await
+        {
+            Ok(attached) => {
+                let code = run_attached(attached, args.stdin || args.tty, args.tty).await?;
+                if code != 0 {
+                    return Err(crate::util::ExitError(code).into());
                 }
-                Err(e) => {
-                    last_err = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
+    }
+    if let Some(e) = last_err {
+        return Err(e);
     }
     Ok(())
 }

@@ -69,36 +69,7 @@ fn config_load(
     paths: &[String],
 ) -> Result<(String, Value, Value, Option<String>, String)> {
     let path = paths.first().cloned().unwrap_or_default();
-    // Merge all KUBECONFIG files like kubectl (first definition wins).
-    let mut config = json!({});
-    let mut per_file: Vec<(String, Value)> = Vec::new();
-    for file_path in paths {
-        let file_config = load_kubeconfig(file_path)?;
-        if let Some(map) = file_config.as_object() {
-            for (key, value) in map {
-                if ["clusters", "contexts", "users"].contains(&key.as_str()) {
-                    let existing = config
-                        .as_object_mut()
-                        .unwrap()
-                        .entry(key.clone())
-                        .or_insert_with(|| json!([]));
-                    if let (Some(existing), Some(incoming)) =
-                        (existing.as_array_mut(), value.as_array())
-                    {
-                        for entry in incoming {
-                            let name = config_entry_name(entry);
-                            if !existing.iter().any(|e| config_entry_name(e) == name) {
-                                existing.push(entry.clone());
-                            }
-                        }
-                    }
-                } else if config.get(key).is_none() {
-                    config[key] = value.clone();
-                }
-            }
-        }
-        per_file.push((file_path.clone(), file_config));
-    }
+    let (mut config, per_file) = config_merge_files(paths)?;
     // Mutations go to the file defining the entry, else the first file;
     // reload that file alone so merged entries aren't duplicated into it.
     let mutating = matches!(
@@ -193,6 +164,40 @@ fn config_load(
         }
     }
     Ok((path, config, merged, merged_current, save_path))
+}
+
+fn config_merge_files(paths: &[String]) -> Result<(Value, Vec<(String, Value)>)> {
+    // Merge all KUBECONFIG files like kubectl (first definition wins).
+    let mut config = json!({});
+    let mut per_file: Vec<(String, Value)> = Vec::new();
+    for file_path in paths {
+        let file_config = load_kubeconfig(file_path)?;
+        if let Some(map) = file_config.as_object() {
+            for (key, value) in map {
+                if ["clusters", "contexts", "users"].contains(&key.as_str()) {
+                    let existing = config
+                        .as_object_mut()
+                        .unwrap()
+                        .entry(key.clone())
+                        .or_insert_with(|| json!([]));
+                    if let (Some(existing), Some(incoming)) =
+                        (existing.as_array_mut(), value.as_array())
+                    {
+                        for entry in incoming {
+                            let name = config_entry_name(entry);
+                            if !existing.iter().any(|e| config_entry_name(e) == name) {
+                                existing.push(entry.clone());
+                            }
+                        }
+                    }
+                } else if config.get(key).is_none() {
+                    config[key] = value.clone();
+                }
+            }
+        }
+        per_file.push((file_path.clone(), file_config));
+    }
+    Ok((config, per_file))
 }
 
 /// Loaded kubeconfig state shared by the `config` subcommand
@@ -330,87 +335,7 @@ fn cmd_config_c(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
     let config = &mut *ctx.config;
     let save_config = |config: &Value| save_kubeconfig(save_path, config);
     match sub {
-        "unset" => {
-            let key = pos.get(1).cloned().unwrap_or_default();
-            if key.is_empty() || pos.len() > 2 {
-                bail!("error: you must specify a property to unset");
-            }
-            // current-context, contexts.NAME, clusters.NAME, users.NAME
-            if key == "current-context" {
-                if paths.len() > 1 {
-                    // Remove from every file defining it, or a later
-                    // file's value resurfaces in the merged view.
-                    for file_path in paths {
-                        let mut file_config = load_kubeconfig(file_path)?;
-                        if let Some(map) = file_config.as_object_mut()
-                            && map.remove("current-context").is_some()
-                        {
-                            save_kubeconfig(file_path, &file_config)?;
-                        }
-                    }
-                } else {
-                    if let Some(map) = config.as_object_mut() {
-                        map.remove("current-context");
-                    }
-                    save_config(config)?;
-                }
-            } else if let Some((section, rest)) = key.split_once('.')
-                && ["contexts", "clusters", "users"].contains(&section)
-            {
-                // contexts.NAME[.property]: entry names may
-                // contain dots; a trailing known property means
-                // unset just that field (#122).
-                let singular = section.trim_end_matches('s');
-                let known: &[&str] = match section {
-                    "contexts" => &["namespace", "cluster", "user"],
-                    "clusters" => &[
-                        "server",
-                        "certificate-authority",
-                        "certificate-authority-data",
-                        "insecure-skip-tls-verify",
-                        "proxy-url",
-                        "tls-server-name",
-                    ],
-                    _ => &[
-                        "token",
-                        "username",
-                        "client-certificate",
-                        "client-certificate-data",
-                        "client-key",
-                        "client-key-data",
-                    ],
-                };
-                let (name, property) = match rest.rsplit_once('.') {
-                    Some((name, prop))
-                        if known.contains(&prop) && config_entry_exists(merged, section, name) =>
-                    {
-                        (name.to_string(), Some(prop.to_string()))
-                    }
-                    _ => (rest.to_string(), None),
-                };
-                if !config_entry_exists(merged, section, &name) {
-                    bail!("error: no {section} entry exists with the name \"{name}\"");
-                }
-                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                    if let Some(property) = property {
-                        for entry in arr.iter_mut() {
-                            if config_entry_name(entry).as_deref() == Some(name.as_str())
-                                && let Some(inner) =
-                                    entry.get_mut(singular).and_then(|v| v.as_object_mut())
-                            {
-                                inner.remove(&property);
-                            }
-                        }
-                    } else {
-                        arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
-                    }
-                }
-                save_config(config)?;
-            } else {
-                bail!("error: unknown property \"{key}\"");
-            }
-            println!("Property \"{}\" unset.", crate::ui::clean_text(&key));
-        }
+        "unset" => config_cmd_unset(pos, paths, merged, save_path, config)?,
         "get-clusters" => {
             println!("NAME");
             if let Some(arr) = config.get("clusters").and_then(|v| v.as_array()) {
@@ -455,76 +380,174 @@ fn cmd_config_c(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
                 crate::ui::clean_text(save_path)
             );
         }
-        "set" => {
-            // config set PROPERTY VALUE, e.g.
-            // contexts.NAME.namespace VALUE / current-context VALUE
-            let property = pos.get(1).cloned().unwrap_or_default();
-            let value = pos.get(2).cloned().unwrap_or_default();
-            if property.is_empty() || pos.len() > 3 {
-                bail!("error: usage: config set PROPERTY VALUE");
-            }
-            if property == "current-context" {
-                config["current-context"] = Value::String(value);
-            } else if let Some((section, rest)) = property.split_once('.')
-                && ["contexts", "clusters", "users"].contains(&section)
-            {
-                let singular = section.trim_end_matches('s');
-                let (name, field) = rest
-                    .rsplit_once('.')
-                    .ok_or_else(|| anyhow::anyhow!("error: unknown property \"{property}\""))?;
-                // Like upstream, `config set` creates a missing
-                // entry (#132); the merged_entry fallback below
-                // builds it. Also creates it in the save file if
-                // it was merged from another file.
-                if config
-                    .get(section)
-                    .and_then(|v| v.as_array())
-                    .is_none_or(|arr| {
-                        !arr.iter()
-                            .any(|c| config_entry_name(c).as_deref() == Some(name))
-                    })
-                {
-                    let merged_entry = merged
-                        .get(section)
-                        .and_then(|v| v.as_array())
-                        .and_then(|arr| {
-                            arr.iter()
-                                .find(|c| config_entry_name(c).as_deref() == Some(name))
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| json!({"name": name, singular: {}}));
-                    if config.get(section).and_then(|v| v.as_array()).is_none() {
-                        config[section] = json!([]);
-                    }
-                    if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                        arr.push(merged_entry);
-                    }
-                }
-                if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-                    for entry in arr.iter_mut() {
-                        if config_entry_name(entry).as_deref() == Some(name) {
-                            if entry.get(singular).is_none() {
-                                entry[singular] = json!({});
-                            }
-                            entry[singular][field] = if value == "true" {
-                                json!(true)
-                            } else if value == "false" {
-                                json!(false)
-                            } else {
-                                Value::String(value.clone())
-                            };
-                        }
-                    }
-                }
-            } else {
-                bail!("error: unknown property \"{property}\"");
-            }
-            save_config(config)?;
-            println!("Property \"{}\" set.", crate::ui::clean_text(&property));
-        }
+        "set" => config_cmd_set(pos, merged, save_path, config)?,
         other => bail!("error: unknown config subcommand \"{other}\""),
     }
     Ok(true)
+}
+
+fn config_cmd_unset(
+    pos: &[String],
+    paths: &[String],
+    merged: &Value,
+    save_path: &str,
+    config: &mut Value,
+) -> Result<()> {
+    let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    let key = pos.get(1).cloned().unwrap_or_default();
+    if key.is_empty() || pos.len() > 2 {
+        bail!("error: you must specify a property to unset");
+    }
+    // current-context, contexts.NAME, clusters.NAME, users.NAME
+    if key == "current-context" {
+        if paths.len() > 1 {
+            // Remove from every file defining it, or a later
+            // file's value resurfaces in the merged view.
+            for file_path in paths {
+                let mut file_config = load_kubeconfig(file_path)?;
+                if let Some(map) = file_config.as_object_mut()
+                    && map.remove("current-context").is_some()
+                {
+                    save_kubeconfig(file_path, &file_config)?;
+                }
+            }
+        } else {
+            if let Some(map) = config.as_object_mut() {
+                map.remove("current-context");
+            }
+            save_config(config)?;
+        }
+    } else if let Some((section, rest)) = key.split_once('.')
+        && ["contexts", "clusters", "users"].contains(&section)
+    {
+        // contexts.NAME[.property]: entry names may
+        // contain dots; a trailing known property means
+        // unset just that field (#122).
+        let singular = section.trim_end_matches('s');
+        let known: &[&str] = match section {
+            "contexts" => &["namespace", "cluster", "user"],
+            "clusters" => &[
+                "server",
+                "certificate-authority",
+                "certificate-authority-data",
+                "insecure-skip-tls-verify",
+                "proxy-url",
+                "tls-server-name",
+            ],
+            _ => &[
+                "token",
+                "username",
+                "client-certificate",
+                "client-certificate-data",
+                "client-key",
+                "client-key-data",
+            ],
+        };
+        let (name, property) = match rest.rsplit_once('.') {
+            Some((name, prop))
+                if known.contains(&prop) && config_entry_exists(merged, section, name) =>
+            {
+                (name.to_string(), Some(prop.to_string()))
+            }
+            _ => (rest.to_string(), None),
+        };
+        if !config_entry_exists(merged, section, &name) {
+            bail!("error: no {section} entry exists with the name \"{name}\"");
+        }
+        if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+            if let Some(property) = property {
+                for entry in arr.iter_mut() {
+                    if config_entry_name(entry).as_deref() == Some(name.as_str())
+                        && let Some(inner) = entry.get_mut(singular).and_then(|v| v.as_object_mut())
+                    {
+                        inner.remove(&property);
+                    }
+                }
+            } else {
+                arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
+            }
+        }
+        save_config(config)?;
+    } else {
+        bail!("error: unknown property \"{key}\"");
+    }
+    println!("Property \"{}\" unset.", crate::ui::clean_text(&key));
+    Ok(())
+}
+
+fn config_cmd_set(
+    pos: &[String],
+    merged: &Value,
+    save_path: &str,
+    config: &mut Value,
+) -> Result<()> {
+    let save_config = |config: &Value| save_kubeconfig(save_path, config);
+    // config set PROPERTY VALUE, e.g.
+    // contexts.NAME.namespace VALUE / current-context VALUE
+    let property = pos.get(1).cloned().unwrap_or_default();
+    let value = pos.get(2).cloned().unwrap_or_default();
+    if property.is_empty() || pos.len() > 3 {
+        bail!("error: usage: config set PROPERTY VALUE");
+    }
+    if property == "current-context" {
+        config["current-context"] = Value::String(value);
+    } else if let Some((section, rest)) = property.split_once('.')
+        && ["contexts", "clusters", "users"].contains(&section)
+    {
+        let singular = section.trim_end_matches('s');
+        let (name, field) = rest
+            .rsplit_once('.')
+            .ok_or_else(|| anyhow::anyhow!("error: unknown property \"{property}\""))?;
+        // Like upstream, `config set` creates a missing
+        // entry (#132); the merged_entry fallback below
+        // builds it. Also creates it in the save file if
+        // it was merged from another file.
+        if config
+            .get(section)
+            .and_then(|v| v.as_array())
+            .is_none_or(|arr| {
+                !arr.iter()
+                    .any(|c| config_entry_name(c).as_deref() == Some(name))
+            })
+        {
+            let merged_entry = merged
+                .get(section)
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| config_entry_name(c).as_deref() == Some(name))
+                        .cloned()
+                })
+                .unwrap_or_else(|| json!({"name": name, singular: {}}));
+            if config.get(section).and_then(|v| v.as_array()).is_none() {
+                config[section] = json!([]);
+            }
+            if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+                arr.push(merged_entry);
+            }
+        }
+        if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
+            for entry in arr.iter_mut() {
+                if config_entry_name(entry).as_deref() == Some(name) {
+                    if entry.get(singular).is_none() {
+                        entry[singular] = json!({});
+                    }
+                    entry[singular][field] = if value == "true" {
+                        json!(true)
+                    } else if value == "false" {
+                        json!(false)
+                    } else {
+                        Value::String(value.clone())
+                    };
+                }
+            }
+        }
+    } else {
+        bail!("error: unknown property \"{property}\"");
+    }
+    save_config(config)?;
+    println!("Property \"{}\" set.", crate::ui::clean_text(&property));
+    Ok(())
 }
 
 pub(crate) const KUBECTL_COMMANDS: &[&str] = &[

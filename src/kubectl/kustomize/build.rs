@@ -429,16 +429,7 @@ fn kustomize_generator_one(
         .get("behavior")
         .and_then(|v| v.as_str())
         .unwrap_or("create");
-    let existing_idx = docs.iter().position(|doc| {
-        doc.get("kind").and_then(|v| v.as_str()) == Some(kind) && {
-            let actual = obj_name(doc);
-            actual == name
-                || actual == format!("{prefix}{name}{suffix}")
-                || actual.starts_with(&format!("{name}-"))
-                || actual.contains(&format!("-{name}-"))
-                || actual.ends_with(&format!("-{name}"))
-        }
-    });
+    let existing_idx = kustomize_generator_existing(docs, kind, name, prefix, suffix);
     if behavior == "create" && generator.get("behavior").is_some() && existing_idx.is_some() {
         bail!("error: {kind} {name} already exists (behavior: create)");
     }
@@ -446,23 +437,7 @@ fn kustomize_generator_one(
         && let Some(idx) = existing_idx
         && let Some(existing_data) = docs[idx].get("data").and_then(|v| v.as_object()).cloned()
     {
-        let mut merged = serde_json::Map::new();
-        for (k, v) in existing_data {
-            // Secret data is base64 on the wire; merge in plain.
-            let plain = if kind == "Secret" {
-                v.as_str()
-                    .and_then(crate::util::base64_decode)
-                    .map(String::from_utf8_lossy_owned)
-                    .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
-            } else {
-                v.as_str().unwrap_or("").to_string()
-            };
-            merged.insert(k, Value::String(plain));
-        }
-        for (k, v) in data {
-            merged.insert(k, v);
-        }
-        data = merged;
+        data = kustomize_generator_merge_data(kind, existing_data, data);
     }
     // Kustomize hash suffix: SHA-256 of the JSON encoding
     // {"data":{...},"kind":K,"name":""[,"type":T]} (secret
@@ -494,34 +469,8 @@ fn kustomize_generator_one(
     let final_name = if disable_hash {
         format!("{prefix}{name}{suffix}")
     } else {
-        let mut sorted_data = serde_json::Map::new();
         let source = if kind == "Secret" { &encoded } else { &data };
-        let mut keys: Vec<&String> = source.keys().collect();
-        keys.sort();
-        for key in keys {
-            sorted_data.insert(key.clone(), source[key].clone());
-        }
-        let mut hash_obj = serde_json::Map::new();
-        hash_obj.insert("data".into(), Value::Object(sorted_data));
-        hash_obj.insert("kind".into(), json!(kind));
-        hash_obj.insert("name".into(), json!(""));
-        if kind == "Secret" {
-            hash_obj.insert("type".into(), json!(secret_type));
-        }
-        let hash_input = serde_json::to_string(&Value::Object(hash_obj)).unwrap_or_default();
-        let hex = sha256_hex(hash_input.as_bytes());
-        let suffix_hash: String = hex
-            .chars()
-            .take(10)
-            .map(|c| match c {
-                '0' => 'g',
-                '1' => 'h',
-                '3' => 'k',
-                'a' => 'm',
-                'e' => 't',
-                other => other,
-            })
-            .collect();
+        let suffix_hash = kustomize_generator_hash_suffix(kind, &secret_type, source);
         format!("{prefix}{name}{suffix}-{suffix_hash}")
     };
     let mut obj = json!({
@@ -538,18 +487,7 @@ fn kustomize_generator_one(
         obj["data"] = Value::Object(data);
     }
     // generatorOptions + per-generator options labels/annotations.
-    for options in [kust.get("generatorOptions"), generator.get("options")]
-        .into_iter()
-        .flatten()
-    {
-        for (field, meta) in [("labels", "labels"), ("annotations", "annotations")] {
-            if let Some(pairs) = options.get(field).and_then(|v| v.as_object()) {
-                for (k, v) in pairs {
-                    obj["metadata"][meta][k] = v.clone();
-                }
-            }
-        }
-    }
+    kustomize_generator_apply_options(&mut obj, kust, generator);
     generated_names.push((name.to_string(), final_name.clone()));
     if matches!(behavior, "merge" | "replace")
         && let Some(idx) = existing_idx
@@ -576,6 +514,97 @@ fn kustomize_generator_one(
         docs.push(obj);
     }
     Ok(())
+}
+
+fn kustomize_generator_existing(
+    docs: &[Value],
+    kind: &str,
+    name: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<usize> {
+    docs.iter().position(|doc| {
+        doc.get("kind").and_then(|v| v.as_str()) == Some(kind) && {
+            let actual = obj_name(doc);
+            actual == name
+                || actual == format!("{prefix}{name}{suffix}")
+                || actual.starts_with(&format!("{name}-"))
+                || actual.contains(&format!("-{name}-"))
+                || actual.ends_with(&format!("-{name}"))
+        }
+    })
+}
+
+fn kustomize_generator_merge_data(
+    kind: &str,
+    existing_data: serde_json::Map<String, Value>,
+    data: serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut merged = serde_json::Map::new();
+    for (k, v) in existing_data {
+        // Secret data is base64 on the wire; merge in plain.
+        let plain = if kind == "Secret" {
+            v.as_str()
+                .and_then(crate::util::base64_decode)
+                .map(String::from_utf8_lossy_owned)
+                .unwrap_or_else(|| v.as_str().unwrap_or("").to_string())
+        } else {
+            v.as_str().unwrap_or("").to_string()
+        };
+        merged.insert(k, Value::String(plain));
+    }
+    for (k, v) in data {
+        merged.insert(k, v);
+    }
+    merged
+}
+
+fn kustomize_generator_hash_suffix(
+    kind: &str,
+    secret_type: &str,
+    source: &serde_json::Map<String, Value>,
+) -> String {
+    let mut sorted_data = serde_json::Map::new();
+    let mut keys: Vec<&String> = source.keys().collect();
+    keys.sort();
+    for key in keys {
+        sorted_data.insert(key.clone(), source[key].clone());
+    }
+    let mut hash_obj = serde_json::Map::new();
+    hash_obj.insert("data".into(), Value::Object(sorted_data));
+    hash_obj.insert("kind".into(), json!(kind));
+    hash_obj.insert("name".into(), json!(""));
+    if kind == "Secret" {
+        hash_obj.insert("type".into(), json!(secret_type));
+    }
+    let hash_input = serde_json::to_string(&Value::Object(hash_obj)).unwrap_or_default();
+    let hex = sha256_hex(hash_input.as_bytes());
+    hex.chars()
+        .take(10)
+        .map(|c| match c {
+            '0' => 'g',
+            '1' => 'h',
+            '3' => 'k',
+            'a' => 'm',
+            'e' => 't',
+            other => other,
+        })
+        .collect()
+}
+
+fn kustomize_generator_apply_options(obj: &mut Value, kust: &Value, generator: &Value) {
+    for options in [kust.get("generatorOptions"), generator.get("options")]
+        .into_iter()
+        .flatten()
+    {
+        for (field, meta) in [("labels", "labels"), ("annotations", "annotations")] {
+            if let Some(pairs) = options.get(field).and_then(|v| v.as_object()) {
+                for (k, v) in pairs {
+                    obj["metadata"][meta][k] = v.clone();
+                }
+            }
+        }
+    }
 }
 
 fn kustomize_generator_data(
@@ -632,155 +661,159 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
     // selectors (name is exact modulo namePrefix/hash renaming);
     // source.options delimiter/index and target.options.create
     // are honored (#119).
-    let select_matches = |select: Option<&Value>, doc: &Value| -> bool {
-        let Some(select) = select else { return true };
-        // Reuse target matching, but name here is not a regex:
-        // strip it and check separately.
-        let mut probe = select.clone();
-        let name = probe
-            .as_object_mut()
-            .and_then(|m| m.remove("name"))
-            .and_then(|v| v.as_str().map(str::to_string));
-        if !kustomize_target_matches(&probe, doc) {
-            return false;
-        }
-        match name {
-            None => true,
-            Some(n) => {
-                let actual = obj_name(doc);
-                actual == n
-                    || actual.ends_with(&format!("-{n}"))
-                    || actual.starts_with(&format!("{n}-"))
-                    || actual.contains(&format!("-{n}-"))
-            }
-        }
-    };
     if let Some(replacements) = kust.get("replacements").and_then(|v| v.as_array()) {
         for replacement in replacements {
-            let source = replacement.get("source");
-            let source_value = source.and_then(|src| {
-                let field = src
-                    .get("fieldPath")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("metadata.name");
-                let mut value = if let Some(value) = src.get("value") {
-                    Some(value.clone())
-                } else {
-                    docs.iter()
-                        .find(|doc| select_matches(Some(src), doc))
-                        .and_then(|doc| get_field_path(doc, field).cloned())
-                }?;
-                // options: {delimiter, index} picks one piece of a
-                // delimited string (or one array element).
-                if let Some(options) = src.get("options") {
-                    if let Some(delimiter) = options.get("delimiter").and_then(|v| v.as_str())
-                        && let Some(text) = value.as_str()
-                        && !delimiter.is_empty()
-                    {
-                        let parts: Vec<&str> = text.split(delimiter).collect();
-                        let index = options.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let idx = if index < 0 {
-                            parts.len() as i64 + index
-                        } else {
-                            index
-                        };
-                        value = Value::String(
-                            parts
-                                .get(idx as usize)
-                                .map(|s| s.to_string())
-                                .unwrap_or_default(),
-                        );
-                    } else if let Some(index) = options.get("index").and_then(|v| v.as_i64())
-                        && let Some(arr) = value.as_array()
-                    {
-                        let idx = if index < 0 {
-                            arr.len() as i64 + index
-                        } else {
-                            index
-                        };
-                        value = arr.get(idx as usize).cloned().unwrap_or(Value::Null);
-                    }
-                }
-                Some(value)
-            });
+            let source_value = replacement_source_value(replacement.get("source"), docs);
             if let (Some(value), Some(targets)) = (
                 source_value,
                 replacement.get("targets").and_then(|v| v.as_array()),
             ) {
                 for target in targets {
-                    let select = target.get("select");
-                    let create = target
-                        .pointer("/options/create")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let field_paths: Vec<String> = target
-                        .get("fieldPaths")
-                        .and_then(|v| v.as_array())
-                        .map(|paths| {
-                            paths
-                                .iter()
-                                .filter_map(|p| p.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_else(|| vec!["metadata.name".into()]);
-                    for doc in docs.iter_mut() {
-                        if select_matches(select, doc) {
-                            for field in &field_paths {
-                                if field.trim().is_empty() {
-                                    continue;
-                                }
-                                // Without create:true a missing
-                                // field is left alone (upstream
-                                // errors; silently inventing the
-                                // field is the bug in #119).
-                                if !create && get_field_path(doc, field).is_none() {
-                                    continue;
-                                }
-                                // targets[].options.{delimiter,index}:
-                                // replace only one delimited piece
-                                // (or array element) of the existing
-                                // value, e.g. image tag in
-                                // repo/app:v1 -> repo/app:v2 (#132).
-                                let mut new_value = value.clone();
-                                let delimiter = target
-                                    .pointer("/options/delimiter")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|d| !d.is_empty());
-                                let index =
-                                    target.pointer("/options/index").and_then(|v| v.as_i64());
-                                if let Some(existing) = get_field_path(doc, field).cloned() {
-                                    if let (Some(delimiter), Some(text), Some(replacement)) =
-                                        (delimiter, existing.as_str(), value.as_str())
-                                    {
-                                        let mut parts: Vec<&str> = text.split(delimiter).collect();
-                                        let idx = resolve_index(index.unwrap_or(0), parts.len());
-                                        let Some(slot) = idx.and_then(|i| parts.get_mut(i)) else {
-                                            bail!(
-                                                "replacements: target index {} out of range for {field}",
-                                                index.unwrap_or(0)
-                                            );
-                                        };
-                                        *slot = replacement;
-                                        new_value = Value::String(parts.join(delimiter));
-                                    } else if let (Some(index), Some(arr)) =
-                                        (index, existing.as_array())
-                                    {
-                                        let mut arr = arr.clone();
-                                        let idx = resolve_index(index, arr.len());
-                                        let Some(slot) = idx.and_then(|i| arr.get_mut(i)) else {
-                                            bail!(
-                                                "replacements: target index {index} out of range for {field}"
-                                            );
-                                        };
-                                        *slot = value.clone();
-                                        new_value = Value::Array(arr);
-                                    }
-                                }
-                                set_field_path(doc, field, new_value);
-                            }
-                        }
+                    replacement_apply_target(target, &value, docs)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn replacement_select_matches(select: Option<&Value>, doc: &Value) -> bool {
+    let Some(select) = select else { return true };
+    // Reuse target matching, but name here is not a regex:
+    // strip it and check separately.
+    let mut probe = select.clone();
+    let name = probe
+        .as_object_mut()
+        .and_then(|m| m.remove("name"))
+        .and_then(|v| v.as_str().map(str::to_string));
+    if !kustomize_target_matches(&probe, doc) {
+        return false;
+    }
+    match name {
+        None => true,
+        Some(n) => {
+            let actual = obj_name(doc);
+            actual == n
+                || actual.ends_with(&format!("-{n}"))
+                || actual.starts_with(&format!("{n}-"))
+                || actual.contains(&format!("-{n}-"))
+        }
+    }
+}
+
+fn replacement_source_value(source: Option<&Value>, docs: &[Value]) -> Option<Value> {
+    source.and_then(|src| {
+        let field = src
+            .get("fieldPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("metadata.name");
+        let mut value = if let Some(value) = src.get("value") {
+            Some(value.clone())
+        } else {
+            docs.iter()
+                .find(|doc| replacement_select_matches(Some(src), doc))
+                .and_then(|doc| get_field_path(doc, field).cloned())
+        }?;
+        // options: {delimiter, index} picks one piece of a
+        // delimited string (or one array element).
+        if let Some(options) = src.get("options") {
+            if let Some(delimiter) = options.get("delimiter").and_then(|v| v.as_str())
+                && let Some(text) = value.as_str()
+                && !delimiter.is_empty()
+            {
+                let parts: Vec<&str> = text.split(delimiter).collect();
+                let index = options.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+                let idx = if index < 0 {
+                    parts.len() as i64 + index
+                } else {
+                    index
+                };
+                value = Value::String(
+                    parts
+                        .get(idx as usize)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                );
+            } else if let Some(index) = options.get("index").and_then(|v| v.as_i64())
+                && let Some(arr) = value.as_array()
+            {
+                let idx = if index < 0 {
+                    arr.len() as i64 + index
+                } else {
+                    index
+                };
+                value = arr.get(idx as usize).cloned().unwrap_or(Value::Null);
+            }
+        }
+        Some(value)
+    })
+}
+
+fn replacement_apply_target(target: &Value, value: &Value, docs: &mut [Value]) -> Result<()> {
+    let select = target.get("select");
+    let create = target
+        .pointer("/options/create")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let field_paths: Vec<String> = target
+        .get("fieldPaths")
+        .and_then(|v| v.as_array())
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(|p| p.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["metadata.name".into()]);
+    for doc in docs.iter_mut() {
+        if replacement_select_matches(select, doc) {
+            for field in &field_paths {
+                if field.trim().is_empty() {
+                    continue;
+                }
+                // Without create:true a missing
+                // field is left alone (upstream
+                // errors; silently inventing the
+                // field is the bug in #119).
+                if !create && get_field_path(doc, field).is_none() {
+                    continue;
+                }
+                // targets[].options.{delimiter,index}:
+                // replace only one delimited piece
+                // (or array element) of the existing
+                // value, e.g. image tag in
+                // repo/app:v1 -> repo/app:v2 (#132).
+                let mut new_value = value.clone();
+                let delimiter = target
+                    .pointer("/options/delimiter")
+                    .and_then(|v| v.as_str())
+                    .filter(|d| !d.is_empty());
+                let index = target.pointer("/options/index").and_then(|v| v.as_i64());
+                if let Some(existing) = get_field_path(doc, field).cloned() {
+                    if let (Some(delimiter), Some(text), Some(replacement)) =
+                        (delimiter, existing.as_str(), value.as_str())
+                    {
+                        let mut parts: Vec<&str> = text.split(delimiter).collect();
+                        let idx = resolve_index(index.unwrap_or(0), parts.len());
+                        let Some(slot) = idx.and_then(|i| parts.get_mut(i)) else {
+                            bail!(
+                                "replacements: target index {} out of range for {field}",
+                                index.unwrap_or(0)
+                            );
+                        };
+                        *slot = replacement;
+                        new_value = Value::String(parts.join(delimiter));
+                    } else if let (Some(index), Some(arr)) = (index, existing.as_array()) {
+                        let mut arr = arr.clone();
+                        let idx = resolve_index(index, arr.len());
+                        let Some(slot) = idx.and_then(|i| arr.get_mut(i)) else {
+                            bail!("replacements: target index {index} out of range for {field}");
+                        };
+                        *slot = value.clone();
+                        new_value = Value::Array(arr);
                     }
                 }
+                set_field_path(doc, field, new_value);
             }
         }
     }
@@ -791,6 +824,12 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
 /// (`$(VAR)` substitution), and `sortOptions: {order: legacy|fifo}`
 /// (#119). Called after patches/replacements.
 pub(crate) fn kustomize_replicas_vars_sort(kust: &Value, docs: &mut [Value]) {
+    kustomize_replicas(kust, docs);
+    kustomize_vars(kust, docs);
+    kustomize_sort_legacy(kust, docs);
+}
+
+fn kustomize_replicas(kust: &Value, docs: &mut [Value]) {
     if let Some(replicas) = kust.get("replicas").and_then(|v| v.as_array()) {
         for entry in replicas {
             let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
@@ -810,6 +849,9 @@ pub(crate) fn kustomize_replicas_vars_sort(kust: &Value, docs: &mut [Value]) {
             }
         }
     }
+}
+
+fn kustomize_vars(kust: &Value, docs: &mut [Value]) {
     if let Some(vars) = kust.get("vars").and_then(|v| v.as_array()) {
         let mut substitutions: Vec<(String, String)> = Vec::new();
         for var in vars {
@@ -863,6 +905,9 @@ pub(crate) fn kustomize_replicas_vars_sort(kust: &Value, docs: &mut [Value]) {
             }
         }
     }
+}
+
+fn kustomize_sort_legacy(kust: &Value, docs: &mut [Value]) {
     // sortOptions.order: legacy = kustomize's kind ordering;
     // fifo (and absent) keep build order.
     if kust.pointer("/sortOptions/order").and_then(|v| v.as_str()) == Some("legacy") {

@@ -132,6 +132,12 @@ fn builtin_schema_audit_manifests() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn builtin_schema_audit_valid_manifests() {
+    let pod =
+        |spec: Value| json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":spec});
     // Valid manifests for every bundled kind pass strict.
     let valid: Vec<(Value, &str)> = vec![
         (

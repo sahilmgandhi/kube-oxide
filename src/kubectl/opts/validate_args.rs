@@ -378,76 +378,7 @@ fn validate_args_d(command: &str, opts: &GlobalOpts) -> Result<bool> {
             duration_flag("--timeout")?;
             int_flag("--to-revision", 0, i64::MAX)?;
         }
-        "set" => {
-            let rest = &pos[1.min(pos.len())..];
-            if rest.is_empty() {
-                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
-            }
-            let after_type: Vec<String> = match rest[0].split_once('/') {
-                Some((_, name)) => {
-                    let mut v = vec![name.to_string()];
-                    v.extend_from_slice(&rest[1..]);
-                    v
-                }
-                None => rest[1..].to_vec(),
-            };
-            let (names, pairs): (Vec<&String>, Vec<&String>) = after_type
-                .iter()
-                .partition(|a| !a.contains('=') && !a.ends_with('-'));
-            if names.is_empty() {
-                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
-            }
-            if sub == "resources" {
-                if pairs.is_empty() && flag("--limits").is_none() && flag("--requests").is_none() {
-                    bail!("error: set resources requires --limits and/or --requests");
-                }
-                for name in ["--limits", "--requests"] {
-                    if let Some(spec) = flag(name)
-                        && spec.split(',').any(|pair| {
-                            pair.split_once('=')
-                                .is_none_or(|(k, v)| k.is_empty() || v.is_empty())
-                        })
-                    {
-                        bail!("error: invalid {name} value \"{spec}\" (cpu=500m,memory=512Mi)");
-                    }
-                }
-            } else if sub == "env" {
-                // `set env TYPE NAME --from=configmap/NAME`
-                // (or secret/NAME) needs no KEY=VALUE pairs
-                // (#122); pairs may accompany --from.
-                if let Some(from) = flag("--from") {
-                    let valid = from.split_once('/').is_some_and(|(kind, name)| {
-                        matches!(kind, "configmap" | "cm" | "secret") && !name.is_empty()
-                    });
-                    if !valid {
-                        bail!("error: --from must be configmap/NAME or secret/NAME");
-                    }
-                } else if pairs.is_empty() {
-                    bail!("error: usage: set env TYPE NAME KEY=VALUE...|--from=configmap/NAME");
-                }
-            } else if sub == "subject" {
-                // `set subject rolebinding NAME --user=alice`
-                // (also --group/--serviceaccount): the subjects
-                // are flags, not KEY=VALUE pairs (#122).
-                if !pairs.is_empty() {
-                    bail!("error: usage: set subject TYPE NAME --user/--group/--serviceaccount");
-                }
-                if opts.user.is_none()
-                    && flag("--group").is_none()
-                    && flag("--serviceaccount").is_none()
-                {
-                    bail!("error: set subject requires --user/--group/--serviceaccount");
-                }
-            } else if matches!(sub, "serviceaccount" | "sa") {
-                // `set serviceaccount TYPE NAME SA`: the SA is
-                // the last positional, not a KEY=VALUE pair.
-                if names.len() != 2 || !pairs.is_empty() {
-                    bail!("error: usage: set serviceaccount TYPE NAME SERVICEACCOUNT");
-                }
-            } else if pairs.is_empty() {
-                bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
-            }
-        }
+        "set" => validate_set_args(opts, &pos, sub)?,
         "expose" => {
             type_names(1, "expose TYPE NAME --port P")?;
             if int_flag("--port", 1, 65535)?.is_none() {
@@ -465,6 +396,76 @@ fn validate_args_d(command: &str, opts: &GlobalOpts) -> Result<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+fn validate_set_args(opts: &GlobalOpts, pos: &[String], sub: &str) -> Result<()> {
+    let flag = |name: &str| flag_value(&opts.rest, name);
+    let rest = &pos[1.min(pos.len())..];
+    if rest.is_empty() {
+        bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+    }
+    let after_type: Vec<String> = match rest[0].split_once('/') {
+        Some((_, name)) => {
+            let mut v = vec![name.to_string()];
+            v.extend_from_slice(&rest[1..]);
+            v
+        }
+        None => rest[1..].to_vec(),
+    };
+    let (names, pairs): (Vec<&String>, Vec<&String>) = after_type
+        .iter()
+        .partition(|a| !a.contains('=') && !a.ends_with('-'));
+    if names.is_empty() {
+        bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+    }
+    if sub == "resources" {
+        if pairs.is_empty() && flag("--limits").is_none() && flag("--requests").is_none() {
+            bail!("error: set resources requires --limits and/or --requests");
+        }
+        for name in ["--limits", "--requests"] {
+            if let Some(spec) = flag(name)
+                && spec.split(',').any(|pair| {
+                    pair.split_once('=')
+                        .is_none_or(|(k, v)| k.is_empty() || v.is_empty())
+                })
+            {
+                bail!("error: invalid {name} value \"{spec}\" (cpu=500m,memory=512Mi)");
+            }
+        }
+    } else if sub == "env" {
+        // `set env TYPE NAME --from=configmap/NAME`
+        // (or secret/NAME) needs no KEY=VALUE pairs
+        // (#122); pairs may accompany --from.
+        if let Some(from) = flag("--from") {
+            let valid = from.split_once('/').is_some_and(|(kind, name)| {
+                matches!(kind, "configmap" | "cm" | "secret") && !name.is_empty()
+            });
+            if !valid {
+                bail!("error: --from must be configmap/NAME or secret/NAME");
+            }
+        } else if pairs.is_empty() {
+            bail!("error: usage: set env TYPE NAME KEY=VALUE...|--from=configmap/NAME");
+        }
+    } else if sub == "subject" {
+        // `set subject rolebinding NAME --user=alice`
+        // (also --group/--serviceaccount): the subjects
+        // are flags, not KEY=VALUE pairs (#122).
+        if !pairs.is_empty() {
+            bail!("error: usage: set subject TYPE NAME --user/--group/--serviceaccount");
+        }
+        if opts.user.is_none() && flag("--group").is_none() && flag("--serviceaccount").is_none() {
+            bail!("error: set subject requires --user/--group/--serviceaccount");
+        }
+    } else if matches!(sub, "serviceaccount" | "sa") {
+        // `set serviceaccount TYPE NAME SA`: the SA is
+        // the last positional, not a KEY=VALUE pair.
+        if names.len() != 2 || !pairs.is_empty() {
+            bail!("error: usage: set serviceaccount TYPE NAME SERVICEACCOUNT");
+        }
+    } else if pairs.is_empty() {
+        bail!("error: usage: set {sub} TYPE NAME KEY=VALUE...");
+    }
+    Ok(())
 }
 
 fn validate_args_e(command: &str, opts: &GlobalOpts) -> Result<bool> {

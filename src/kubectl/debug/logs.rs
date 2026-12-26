@@ -284,6 +284,20 @@ pub(crate) async fn follow_logs_multi(
     Ok(())
 }
 
+/// Parsed `logs` flags shared by the single/multi/follow paths.
+struct LogsParams {
+    container: Option<String>,
+    tail: u32,
+    previous: bool,
+    follow: bool,
+    timestamps: bool,
+    since: Option<u64>,
+    since_time: Option<String>,
+    limit_bytes: Option<u64>,
+    all_containers: bool,
+    prefix: bool,
+}
+
 pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Logs(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -298,61 +312,78 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
-    let container = args.container.clone();
-    let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
-    let previous = args.previous;
-    let follow = args.follow;
-    let timestamps = args.timestamps;
-    let since = parse_logs_since(args.since.as_deref())?;
-    let since_time = validate_since_time(args.since_time.as_deref())?;
-    let limit_bytes = parse_logs_limit_bytes(args.limit_bytes.as_deref())?;
-    let all_containers = args.all_containers;
-    let prefix = args.prefix;
-    if all_containers && follow {
+    let params = LogsParams {
+        container: args.container.clone(),
+        tail: parse_logs_tail(args.tail.as_deref())?,
+        previous: args.previous,
+        follow: args.follow,
+        timestamps: args.timestamps,
+        since: parse_logs_since(args.since.as_deref())?,
+        since_time: validate_since_time(args.since_time.as_deref())?,
+        limit_bytes: parse_logs_limit_bytes(args.limit_bytes.as_deref())?,
+        all_containers: args.all_containers,
+        prefix: args.prefix,
+    };
+    if params.all_containers {
+        return logs_all_containers(&client, &ns, &pod, &params).await;
+    }
+    if params.follow {
+        return logs_follow(&client, &ns, &pod, &params).await;
+    }
+    logs_once(&client, &ns, &pod, &params).await
+}
+
+async fn logs_all_containers(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    params: &LogsParams,
+) -> Result<()> {
+    if params.all_containers && params.follow {
         let pod_obj = client
-            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .get(&Gvr::new("", "v1", "pods"), Some(ns), pod)
             .await?;
         let targets = pod_container_names(&pod_obj)
             .into_iter()
-            .map(|c| (pod.clone(), c))
+            .map(|c| (pod.to_string(), c))
             .collect();
         return follow_logs_multi(
-            &client,
-            &ns,
+            client,
+            ns,
             targets,
-            tail,
-            timestamps,
-            since,
-            since_time,
-            limit_bytes,
-            prefix,
+            params.tail,
+            params.timestamps,
+            params.since,
+            params.since_time.clone(),
+            params.limit_bytes,
+            params.prefix,
         )
         .await;
     }
-    if all_containers {
+    if params.all_containers {
         let pod_obj = client
-            .get(&Gvr::new("", "v1", "pods"), Some(&ns), &pod)
+            .get(&Gvr::new("", "v1", "pods"), Some(ns), pod)
             .await?;
         let containers: Vec<String> = pod_container_names(&pod_obj);
         for c in containers {
             let text = client
                 .pod_logs_full(
-                    &ns,
-                    &pod,
+                    ns,
+                    pod,
                     Some(&c),
-                    tail,
-                    previous,
-                    since,
-                    timestamps,
-                    since_time.as_deref(),
-                    limit_bytes,
+                    params.tail,
+                    params.previous,
+                    params.since,
+                    params.timestamps,
+                    params.since_time.as_deref(),
+                    params.limit_bytes,
                 )
                 .await?;
             for line in text.lines() {
-                if prefix {
+                if params.prefix {
                     println!(
                         "[pod/{}/{}] {}",
-                        crate::ui::clean_text(&pod),
+                        crate::ui::clean_text(pod),
                         crate::ui::clean_text(&c),
                         crate::ui::clean_for_terminal(line)
                     );
@@ -363,57 +394,62 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         }
         return Ok(());
     }
-    if follow {
-        let container = default_container(&client, &ns, &pod, container.clone()).await?;
-        use futures::StreamExt;
-        let stream = client
-            .pod_logs_stream_full(
-                &ns,
-                &pod,
-                container.as_deref(),
-                tail,
-                timestamps,
-                since,
-                crate::client::MAX_CLI_LOG_LINE_BYTES,
-                since_time.as_deref(),
-                limit_bytes,
-            )
-            .await?;
-        let mut lines = stream;
-        while let Some(line) = lines.next().await {
-            let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
-            if prefix {
-                println!(
-                    "[pod/{}/{}] {}",
-                    crate::ui::clean_text(&pod),
-                    crate::ui::clean_text(container.as_deref().unwrap_or("")),
-                    crate::ui::clean_for_terminal(&line)
-                );
-            } else {
-                println!("{}", crate::ui::clean_for_terminal(&line));
-            }
-        }
-        return Ok(());
-    }
-    let container = default_container(&client, &ns, &pod, container).await?;
-    let text = client
-        .pod_logs_full(
-            &ns,
-            &pod,
+    Ok(())
+}
+
+async fn logs_follow(client: &KubeClient, ns: &str, pod: &str, params: &LogsParams) -> Result<()> {
+    let container = default_container(client, ns, pod, params.container.clone()).await?;
+    use futures::StreamExt;
+    let stream = client
+        .pod_logs_stream_full(
+            ns,
+            pod,
             container.as_deref(),
-            tail,
-            previous,
-            since,
-            timestamps,
-            since_time.as_deref(),
-            limit_bytes,
+            params.tail,
+            params.timestamps,
+            params.since,
+            crate::client::MAX_CLI_LOG_LINE_BYTES,
+            params.since_time.as_deref(),
+            params.limit_bytes,
         )
         .await?;
-    if prefix {
+    let mut lines = stream;
+    while let Some(line) = lines.next().await {
+        let line = line.map_err(|e| anyhow::anyhow!("error: logs {ns}/{pod}: {e}"))?;
+        if params.prefix {
+            println!(
+                "[pod/{}/{}] {}",
+                crate::ui::clean_text(pod),
+                crate::ui::clean_text(container.as_deref().unwrap_or("")),
+                crate::ui::clean_for_terminal(&line)
+            );
+        } else {
+            println!("{}", crate::ui::clean_for_terminal(&line));
+        }
+    }
+    Ok(())
+}
+
+async fn logs_once(client: &KubeClient, ns: &str, pod: &str, params: &LogsParams) -> Result<()> {
+    let container = default_container(client, ns, pod, params.container.clone()).await?;
+    let text = client
+        .pod_logs_full(
+            ns,
+            pod,
+            container.as_deref(),
+            params.tail,
+            params.previous,
+            params.since,
+            params.timestamps,
+            params.since_time.as_deref(),
+            params.limit_bytes,
+        )
+        .await?;
+    if params.prefix {
         for line in text.lines() {
             println!(
                 "[pod/{}/{}] {}",
-                crate::ui::clean_text(&pod),
+                crate::ui::clean_text(pod),
                 crate::ui::clean_text(container.as_deref().unwrap_or("")),
                 crate::ui::clean_for_terminal(line)
             );

@@ -656,6 +656,13 @@ async fn mcp_lifecycle_gates_until_initialized() {
         );
     }
     assert_eq!(session.phase, McpPhase::Ready);
+}
+
+#[tokio::test]
+async fn mcp_lifecycle_ready_tools_and_unknown_methods() {
+    let mut agent = demo_agent();
+    agent.write = true;
+    let mut session = mcp_ready(&mut agent, "2025-06-18").await;
     let resp = mcp(
         &mut agent,
         &mut session,
@@ -881,6 +888,12 @@ async fn mcp_envelope_id_and_parse_errors() {
         assert_eq!(err_code(&resp), -32600, "{line}: {resp}");
         assert_eq!(resp["id"], Value::Null, "{line}: {resp}");
     }
+}
+
+#[tokio::test]
+async fn mcp_envelope_shape_and_params_errors() {
+    let mut agent = demo_agent();
+    let mut session = mcp_ready(&mut agent, "2025-06-18").await;
     // Envelope shape: wrong/missing jsonrpc, missing or
     // non-string method, unknown envelope field. A valid id
     // is echoed on the error.

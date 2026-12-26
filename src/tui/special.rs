@@ -239,6 +239,24 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         .unwrap_or(&app.def.kind)
         .to_string();
     let mut lines = vec![format!("{kind} {ns}/{name}")];
+    xray_children(runtime, &ns, &name, &kind, &mut lines).await;
+    xray_related(runtime, &root, &ns, &kind, &mut lines).await;
+    if lines.len() == 1 {
+        lines.push("  (no children found)".into());
+    }
+    app.synthetic = Some((
+        vec!["XRAY".into()],
+        lines.into_iter().map(|l| vec![l]).collect(),
+    ));
+}
+
+async fn xray_children(
+    runtime: &mut Runtime,
+    ns: &str,
+    name: &str,
+    kind: &str,
+    lines: &mut Vec<String>,
+) {
     // Children: pods/replicasets owned by or labeled for the root.
     for (group, version, resource, child_kind) in [
         ("apps", "v1", "replicasets", "ReplicaSet"),
@@ -250,7 +268,7 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
             group,
             version,
             resource,
-            if ns.is_empty() { None } else { Some(&ns) },
+            if ns.is_empty() { None } else { Some(ns) },
         )
         .await;
         for item in items {
@@ -260,10 +278,10 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
                 .map(|owners| {
                     owners
                         .iter()
-                        .any(|o| o.name == Some(name.as_str()) && o.kind.is_none_or(|k| k == kind))
+                        .any(|o| o.name == Some(name) && o.kind.is_none_or(|k| k == kind))
                 })
                 .unwrap_or(false);
-            let labeled = !name.is_empty() && obj_name(&item).starts_with(&name);
+            let labeled = !name.is_empty() && obj_name(&item).starts_with(name);
             // The root itself matches the prefix test (a Pod is
             // not its own child, #124).
             let is_root =
@@ -288,12 +306,21 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
             }
         }
     }
+}
+
+async fn xray_related(
+    runtime: &mut Runtime,
+    root: &serde_json::Value,
+    ns: &str,
+    kind: &str,
+    lines: &mut Vec<String>,
+) {
     // Service -> pods via selector; Ingress -> backend services;
     // Pod -> node/serviceaccount.
     if kind == "Service"
-        && let Some(Some(selector)) = t::Service::parse(&root).spec.selector
+        && let Some(Some(selector)) = t::Service::parse(root).spec.selector
     {
-        let pods = list_or_demo(runtime, "", "v1", "pods", Some(&ns)).await;
+        let pods = list_or_demo(runtime, "", "v1", "pods", Some(ns)).await;
         for pod in pods {
             let labels = t::KubeObject::parse(&pod).metadata.labels;
             let matches = labels.as_ref().is_some_and(|labels| {
@@ -311,7 +338,7 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         }
     }
     if kind == "Ingress"
-        && let Some(rules) = t::Ingress::parse(&root).spec.rules
+        && let Some(rules) = t::Ingress::parse(root).spec.rules
     {
         for rule in &rules {
             if let Some(paths) = rule.http.as_ref().and_then(|h| h.paths.as_ref()) {
@@ -329,7 +356,7 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         }
     }
     if kind == "Pod" {
-        let pod = t::Pod::parse(&root);
+        let pod = t::Pod::parse(root);
         if let Some(node) = pod.spec.node_name {
             lines.push(format!("  └─ Node {node}"));
         }
@@ -337,13 +364,6 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
             lines.push(format!("  └─ ServiceAccount {ns}/{sa}"));
         }
     }
-    if lines.len() == 1 {
-        lines.push("  (no children found)".into());
-    }
-    app.synthetic = Some((
-        vec!["XRAY".into()],
-        lines.into_iter().map(|l| vec![l]).collect(),
-    ));
 }
 
 pub(crate) async fn load_special_pulses(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {

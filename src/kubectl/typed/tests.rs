@@ -354,19 +354,20 @@ fn typed_clap_parse() {
             .minify
     );
 }
+macro_rules! parses {
+    ($($t:ty),* $(,)?) => {{
+        $(assert!(
+            <$t>::try_parse_from(["x"]).is_ok(),
+            "{}",
+            stringify!($t)
+        );)*
+    }};
+}
+
 #[test]
 fn typed_clap_parse_all_structs() {
     // Every typed struct is a valid clap Parser (no duplicate
     // short/long flags) and parses empty argv.
-    macro_rules! parses {
-        ($($t:ty),* $(,)?) => {{
-            $(assert!(
-                <$t>::try_parse_from(["x"]).is_ok(),
-                "{}",
-                stringify!($t)
-            );)*
-        }};
-    }
     parses!(
         AnnotateArgs,
         ApiResourcesArgs,
@@ -407,6 +408,12 @@ fn typed_clap_parse_all_structs() {
         ExplainArgs,
         ExposeArgs,
         GetArgs,
+    );
+}
+
+#[test]
+fn typed_clap_parse_helm_krew_structs() {
+    parses!(
         HelmCompletionArgs,
         HelmCreateArgs,
         HelmDependencyBuildArgs,

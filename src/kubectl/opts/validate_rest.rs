@@ -41,36 +41,7 @@ pub(crate) fn validate_create_args(opts: &GlobalOpts, pos: &[String]) -> Result<
     } else {
         1
     };
-    match kind {
-        "namespace"
-        | "ns"
-        | "configmap"
-        | "cm"
-        | "secret"
-        | "serviceaccount"
-        | "sa"
-        | "deployment"
-        | "deploy"
-        | "job"
-        | "cronjob"
-        | "cj"
-        | "service"
-        | "svc"
-        | "token"
-        | "ingress"
-        | "ing"
-        | "role"
-        | "clusterrole"
-        | "rolebinding"
-        | "clusterrolebinding"
-        | "quota"
-        | "resourcequota"
-        | "priorityclass"
-        | "pc"
-        | "pdb"
-        | "poddisruptionbudget" => {}
-        other => bail!("error: unknown create type \"{other}\""),
-    }
+    validate_create_kind(kind)?;
     if pos.get(name_idx).is_none() {
         bail!("error: You must specify a name.");
     }
@@ -135,6 +106,40 @@ pub(crate) fn validate_create_args(opts: &GlobalOpts, pos: &[String]) -> Result<
         if literal.split_once('=').is_none_or(|(k, _)| k.is_empty()) {
             bail!("error: invalid --from-literal value \"{literal}\" (key=value)");
         }
+    }
+    Ok(())
+}
+
+fn validate_create_kind(kind: &str) -> Result<()> {
+    match kind {
+        "namespace"
+        | "ns"
+        | "configmap"
+        | "cm"
+        | "secret"
+        | "serviceaccount"
+        | "sa"
+        | "deployment"
+        | "deploy"
+        | "job"
+        | "cronjob"
+        | "cj"
+        | "service"
+        | "svc"
+        | "token"
+        | "ingress"
+        | "ing"
+        | "role"
+        | "clusterrole"
+        | "rolebinding"
+        | "clusterrolebinding"
+        | "quota"
+        | "resourcequota"
+        | "priorityclass"
+        | "pc"
+        | "pdb"
+        | "poddisruptionbudget" => {}
+        other => bail!("error: unknown create type \"{other}\""),
     }
     Ok(())
 }
@@ -376,86 +381,8 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     {
         bail!("error: invalid --v value \"{level}\" (non-negative integer)");
     }
-    let used: &[(&str, bool)] = &[
-        ("-n/--namespace", opts.namespace.is_some()),
-        ("-A/--all-namespaces", opts.all_namespaces),
-        ("-o/--output", opts.output.is_some()),
-        ("-l/--selector", opts.selector.is_some()),
-        ("--field-selector", opts.field_selector.is_some()),
-        ("--sort-by", opts.sort_by.is_some()),
-        ("--show-labels", opts.show_labels),
-        ("--no-headers", opts.no_headers),
-        ("-w/--watch", opts.watch),
-        ("--show-managed-fields", opts.show_managed_fields),
-        ("--ignore-not-found", opts.ignore_not_found),
-        ("-f/--filename", !opts.filename.is_empty()),
-        ("--dry-run", opts.dry_run.is_some()),
-        ("--context", opts.context.is_some()),
-        ("--kubeconfig", opts.kubeconfig.is_some()),
-        ("--cluster", opts.cluster.is_some()),
-        ("--user", opts.user.is_some()),
-        ("--as", opts.impersonate.is_some()),
-        ("--as-group", !opts.impersonate_groups.is_empty()),
-        ("--token", opts.token.is_some()),
-        ("--token-file", opts.token_file.is_some()),
-        ("--server", opts.server.is_some()),
-        ("--request-timeout", opts.request_timeout.is_some()),
-        ("-v/--v", opts.verbosity.is_some()),
-        (
-            "--certificate-authority",
-            opts.certificate_authority.is_some(),
-        ),
-        ("--client-certificate", opts.client_certificate.is_some()),
-        ("--client-key", opts.client_key.is_some()),
-        ("--as-uid", opts.impersonate_uid.is_some()),
-        ("--cache-dir", opts.cache_dir.is_some()),
-        ("--tls-server-name", opts.tls_server_name.is_some()),
-    ];
-    // --dry-run is a per-command flag in kubectl, not a global:
-    // commands that cannot honor it must reject it rather than
-    // silently execute/mutate (exec, cp, config, debug, edit...).
-    if opts.dry_run.is_some() {
-        const DRY_RUN_OK: &[&str] = &[
-            "create",
-            "apply",
-            "delete",
-            "replace",
-            "patch",
-            "scale",
-            "rollout",
-            "set",
-            "expose",
-            "run",
-            "autoscale",
-            "label",
-            "annotate",
-            "cordon",
-            "uncordon",
-            "drain",
-            "taint",
-            "certificate",
-            "kustomize",
-            "helm",
-        ];
-        let sub = opts.rest.first().map(|s| s.as_str()).unwrap_or("");
-        let ignored_sub = (command == "rollout" && matches!(sub, "status" | "history"))
-            || (command == "create" && sub == "token")
-            // Helm subcommands that write local files/config and
-            // ignore --dry-run (repo add, package, pull, create,
-            // dependency update/build) must not silently execute.
-            || (command == "helm"
-                && matches!(
-                    sub,
-                    "repo" | "package" | "pull" | "create" | "plugin" | "registry"
-                        | "dependency" | "dependencies"
-                        // rollback/test mutate the cluster and do
-                        // not honor --dry-run yet.
-                        | "rollback" | "test"
-                ));
-        if !DRY_RUN_OK.contains(&command) || ignored_sub {
-            bail!("error: unknown flag: --dry-run for {command}");
-        }
-    }
+    let used = globals_used(opts);
+    validate_globals_dry_run(command, opts)?;
     // --filename/--watch are per-command flags in kubectl, not
     // globals: commands that cannot honor them must reject them
     // rather than silently ignore them (`logs --filename x`,
@@ -509,9 +436,96 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     let Some(allowed) = validate_globals_allowed(command) else {
         return Ok(());
     };
-    for (name, is_used) in used {
+    for (name, is_used) in &used {
         if *is_used && !allowed.contains(name) {
             bail!("error: flag {name} is not supported for {command}");
+        }
+    }
+    Ok(())
+}
+
+fn globals_used(opts: &GlobalOpts) -> [(&'static str, bool); 30] {
+    [
+        ("-n/--namespace", opts.namespace.is_some()),
+        ("-A/--all-namespaces", opts.all_namespaces),
+        ("-o/--output", opts.output.is_some()),
+        ("-l/--selector", opts.selector.is_some()),
+        ("--field-selector", opts.field_selector.is_some()),
+        ("--sort-by", opts.sort_by.is_some()),
+        ("--show-labels", opts.show_labels),
+        ("--no-headers", opts.no_headers),
+        ("-w/--watch", opts.watch),
+        ("--show-managed-fields", opts.show_managed_fields),
+        ("--ignore-not-found", opts.ignore_not_found),
+        ("-f/--filename", !opts.filename.is_empty()),
+        ("--dry-run", opts.dry_run.is_some()),
+        ("--context", opts.context.is_some()),
+        ("--kubeconfig", opts.kubeconfig.is_some()),
+        ("--cluster", opts.cluster.is_some()),
+        ("--user", opts.user.is_some()),
+        ("--as", opts.impersonate.is_some()),
+        ("--as-group", !opts.impersonate_groups.is_empty()),
+        ("--token", opts.token.is_some()),
+        ("--token-file", opts.token_file.is_some()),
+        ("--server", opts.server.is_some()),
+        ("--request-timeout", opts.request_timeout.is_some()),
+        ("-v/--v", opts.verbosity.is_some()),
+        (
+            "--certificate-authority",
+            opts.certificate_authority.is_some(),
+        ),
+        ("--client-certificate", opts.client_certificate.is_some()),
+        ("--client-key", opts.client_key.is_some()),
+        ("--as-uid", opts.impersonate_uid.is_some()),
+        ("--cache-dir", opts.cache_dir.is_some()),
+        ("--tls-server-name", opts.tls_server_name.is_some()),
+    ]
+}
+
+fn validate_globals_dry_run(command: &str, opts: &GlobalOpts) -> Result<()> {
+    // --dry-run is a per-command flag in kubectl, not a global:
+    // commands that cannot honor it must reject it rather than
+    // silently execute/mutate (exec, cp, config, debug, edit...).
+    if opts.dry_run.is_some() {
+        const DRY_RUN_OK: &[&str] = &[
+            "create",
+            "apply",
+            "delete",
+            "replace",
+            "patch",
+            "scale",
+            "rollout",
+            "set",
+            "expose",
+            "run",
+            "autoscale",
+            "label",
+            "annotate",
+            "cordon",
+            "uncordon",
+            "drain",
+            "taint",
+            "certificate",
+            "kustomize",
+            "helm",
+        ];
+        let sub = opts.rest.first().map(|s| s.as_str()).unwrap_or("");
+        let ignored_sub = (command == "rollout" && matches!(sub, "status" | "history"))
+            || (command == "create" && sub == "token")
+            // Helm subcommands that write local files/config and
+            // ignore --dry-run (repo add, package, pull, create,
+            // dependency update/build) must not silently execute.
+            || (command == "helm"
+                && matches!(
+                    sub,
+                    "repo" | "package" | "pull" | "create" | "plugin" | "registry"
+                        | "dependency" | "dependencies"
+                        // rollback/test mutate the cluster and do
+                        // not honor --dry-run yet.
+                        | "rollback" | "test"
+                ));
+        if !DRY_RUN_OK.contains(&command) || ignored_sub {
+            bail!("error: unknown flag: --dry-run for {command}");
         }
     }
     Ok(())
