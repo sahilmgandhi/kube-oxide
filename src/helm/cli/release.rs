@@ -3,40 +3,120 @@
 
 use super::*;
 
+/// Release storage driver (`HELM_DRIVER`, #148). Upstream
+/// Helm defaults to `secret`; `configmap` and `memory` are
+/// supported here too. `sql` (Postgres via
+/// `HELM_DRIVER_SQL_CONNECTION_STRING`) is recognized but not
+/// implemented — it errors loudly instead of silently reading
+/// Secrets (recorded in the README known gaps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelmDriver {
+    Secret,
+    ConfigMap,
+    Memory,
+    Sql,
+}
+
+pub(crate) fn helm_driver_from(value: Option<&str>) -> Result<HelmDriver> {
+    match value.map(str::trim).unwrap_or("") {
+        "" | "secret" => Ok(HelmDriver::Secret),
+        "configmap" => Ok(HelmDriver::ConfigMap),
+        "memory" => Ok(HelmDriver::Memory),
+        "sql" => Ok(HelmDriver::Sql),
+        other => bail!("Error: unknown storage driver \"{other}\""),
+    }
+}
+
+pub(crate) fn helm_driver() -> Result<HelmDriver> {
+    helm_driver_from(std::env::var("HELM_DRIVER").ok().as_deref())
+}
+
+/// Fail fast on an unknown/unsupported driver before connecting
+/// or mutating anything (#148).
+pub(crate) fn helm_validate_driver() -> Result<()> {
+    match helm_driver()? {
+        HelmDriver::Sql => bail!(
+            "Error: HELM_DRIVER=sql is not supported by helm-oxide \
+             (no Postgres release storage); use secret, configmap, or memory"
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn helm_driver_resource(driver: HelmDriver) -> Result<&'static str> {
+    match driver {
+        HelmDriver::Secret => Ok("secrets"),
+        HelmDriver::ConfigMap => Ok("configmaps"),
+        HelmDriver::Memory => bail!("Error: memory driver has no cluster resource"),
+        HelmDriver::Sql => bail!(
+            "Error: HELM_DRIVER=sql is not supported by helm-oxide \
+             (no Postgres release storage); use secret, configmap, or memory"
+        ),
+    }
+}
+
+/// Process-local `memory` driver store. Like upstream, it only
+/// lives for the process; each CLI invocation starts empty.
+fn helm_memory_store() -> &'static std::sync::Mutex<Vec<crate::types::HelmRelease>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<Vec<crate::types::HelmRelease>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 pub(crate) async fn helm_releases(
     client: &crate::client::KubeClient,
     namespace: Option<&str>,
 ) -> Result<Vec<crate::types::HelmRelease>> {
-    let def = resolve_def(client, "secrets").await?;
-    let secrets = client
+    let driver = helm_driver()?;
+    if driver == HelmDriver::Memory {
+        let mut releases: Vec<_> = helm_memory_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|r| namespace.is_none_or(|ns| r.namespace() == ns))
+            .cloned()
+            .collect();
+        releases.sort_by_key(|r| r.version());
+        return Ok(releases);
+    }
+    let def = resolve_def(client, helm_driver_resource(driver)?).await?;
+    let objects = client
         .list_label_selector(&def.gvr, namespace, "owner=helm")
         .await?;
-    let mut releases = Vec::new();
-    for secret in &secrets {
-        let secret = crate::types::Secret::parse(secret);
-        let data = secret.data_value("release").unwrap_or("");
-        // secret data is base64 of the payload string
-        let payload = String::from_utf8_lossy_owned(crate::helm::b64_decode(data));
-        if let Some(release) = crate::helm::decode_release_payload(payload.trim()) {
-            // Payload decoding stays in helm::crypto (Value);
-            // everything downstream is the typed release (#85).
-            let release = crate::types::HelmRelease::parse(&release);
-            let secret_name = secret.metadata.name.unwrap_or("");
-            let secret_ns = secret.metadata.namespace.unwrap_or("");
-            let label_owner = secret.metadata.label("owner").unwrap_or("");
-            let expected = format!(
-                "sh.helm.release.v1.{}.v{}",
-                release.name(),
-                release.version()
-            );
-            if label_owner == "helm" && secret_name == expected && secret_ns == release.namespace()
-            {
-                releases.push(release);
-            }
-        }
-    }
+    let mut releases: Vec<_> = objects
+        .iter()
+        .filter_map(|object| parse_helm_release_object(object, driver))
+        .collect();
     releases.sort_by_key(|r| r.version());
     Ok(releases)
+}
+
+/// Decode one stored release object (Secret or ConfigMap),
+/// verifying the owner label, object name, and namespace match
+/// the payload so a planted object cannot impersonate a release.
+pub(crate) fn parse_helm_release_object(
+    object: &Value,
+    driver: HelmDriver,
+) -> Option<crate::types::HelmRelease> {
+    let parsed = crate::types::Secret::parse(object);
+    let data = parsed.data_value("release").unwrap_or("");
+    // Secret data is base64 of the payload string; ConfigMap
+    // data is the payload string itself (upstream drivers).
+    let payload = match driver {
+        HelmDriver::ConfigMap => data.to_string(),
+        _ => String::from_utf8_lossy_owned(crate::helm::b64_decode(data)),
+    };
+    let release = crate::helm::decode_release_payload(payload.trim())?;
+    let release = crate::types::HelmRelease::parse(&release);
+    let expected = format!(
+        "sh.helm.release.v1.{}.v{}",
+        release.name(),
+        release.version()
+    );
+    (parsed.metadata.label("owner") == Some("helm")
+        && parsed.metadata.name == Some(expected.as_str())
+        && parsed.metadata.namespace == Some(release.namespace()))
+    .then_some(release)
 }
 
 pub(crate) fn helm_latest(
@@ -50,11 +130,69 @@ pub(crate) fn helm_latest(
         .cloned()
 }
 
-/// The release Secret as upstream Helm writes it: labels
+/// Pending statuses block a concurrent install/upgrade/rollback.
+pub(crate) fn helm_is_pending(status: &str) -> bool {
+    matches!(
+        status,
+        "pending-install" | "pending-upgrade" | "pending-rollback"
+    )
+}
+
+/// Upgrade baseline (#148): the last `deployed` revision, not a
+/// newer `failed` one. A release whose only revision failed
+/// (failed install) still upgrades from that revision.
+pub(crate) fn helm_upgrade_baseline(
+    releases: &[crate::types::HelmRelease],
+    name: &str,
+) -> Option<crate::types::HelmRelease> {
+    releases
+        .iter()
+        .filter(|r| r.name() == name && r.status() == "deployed")
+        .max_by_key(|r| r.version())
+        .cloned()
+        .or_else(|| {
+            releases
+                .iter()
+                .filter(|r| r.name() == name && r.status() == "failed")
+                .max_by_key(|r| r.version())
+                .cloned()
+        })
+}
+
+/// `--history-max` resolution (#148): flag wins, then
+/// `HELM_MAX_HISTORY`, then upstream's default of 10.
+/// 0 means unlimited.
+pub(crate) fn helm_history_max_from(arg: Option<&str>, env: Option<&str>) -> Result<usize> {
+    let parse = |raw: &str, what: &str| -> Result<usize> {
+        raw.trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v >= 0)
+            .map(|v| v as usize)
+            .ok_or_else(|| anyhow::anyhow!("Error: invalid {what} value \"{raw}\""))
+    };
+    match arg {
+        Some(raw) => parse(raw, "--history-max"),
+        None => match env.filter(|v| !v.trim().is_empty()) {
+            Some(raw) => parse(raw, "HELM_MAX_HISTORY"),
+            None => Ok(10),
+        },
+    }
+}
+
+pub(crate) fn helm_history_max(opts: &GlobalOpts) -> Result<usize> {
+    helm_history_max_from(
+        opts.typed.helm().history_max().as_deref(),
+        std::env::var("HELM_MAX_HISTORY").ok().as_deref(),
+    )
+}
+
+/// The release object as upstream Helm writes it: labels
 /// owner/name/status/version plus `modifiedAt` (unix seconds).
-pub(crate) fn helm_release_secret(
+pub(crate) fn helm_release_object(
     release: &crate::types::HelmRelease,
     modified_at: i64,
+    driver: HelmDriver,
 ) -> Result<Value> {
     let name = release.name();
     let namespace = release.namespace.as_deref().unwrap_or("default");
@@ -65,9 +203,17 @@ pub(crate) fn helm_release_secret(
         .and_then(|i| i.status.as_deref())
         .unwrap_or("deployed");
     let payload = crate::helm::release_payload(&serde_json::to_value(release)?);
-    Ok(json!({
+    let (kind, data, type_field) = match driver {
+        HelmDriver::ConfigMap => ("ConfigMap", payload, None),
+        _ => (
+            "Secret",
+            crate::helm::b64_encode(payload.as_bytes()),
+            Some("helm.sh/release.v1"),
+        ),
+    };
+    let mut object = json!({
         "apiVersion": "v1",
-        "kind": "Secret",
+        "kind": kind,
         "metadata": {
             "name": format!("sh.helm.release.v1.{name}.v{version}"),
             "namespace": namespace,
@@ -79,33 +225,147 @@ pub(crate) fn helm_release_secret(
                 "version": version.to_string(),
             }
         },
-        "type": "helm.sh/release.v1",
-        "data": {"release": crate::helm::b64_encode(payload.as_bytes())}
-    }))
+        "data": {"release": data}
+    });
+    if let Some(type_field) = type_field {
+        object["type"] = json!(type_field);
+    }
+    Ok(object)
 }
 
+/// Secret-driver object shape (test helper for the upstream
+/// round-trip test in kubectl::mod).
+#[cfg(test)]
+pub(crate) fn helm_release_secret(
+    release: &crate::types::HelmRelease,
+    modified_at: i64,
+) -> Result<Value> {
+    helm_release_object(release, modified_at, HelmDriver::Secret)
+}
+
+/// Store one release revision atomically (#148): `Create` for a
+/// new revision, in-place `Update` (PUT with the live
+/// resourceVersion) for a status change on an existing one.
+/// Never delete-then-create, so a failed write cannot lose the
+/// previous record.
 pub(crate) async fn helm_store_release(
     client: &crate::client::KubeClient,
     release: &crate::types::HelmRelease,
 ) -> Result<()> {
-    let name = release.name();
+    let driver = helm_driver()?;
+    if driver == HelmDriver::Memory {
+        let mut store = helm_memory_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match store.iter_mut().find(|r| {
+            r.name() == release.name()
+                && r.namespace() == release.namespace()
+                && r.version() == release.version()
+        }) {
+            Some(existing) => *existing = release.clone(),
+            None => store.push(release.clone()),
+        }
+        return Ok(());
+    }
     let namespace = release.namespace.as_deref().unwrap_or("default");
-    let version = release.version.unwrap_or(1);
-    let secret = helm_release_secret(release, crate::resource::now_unix())?;
-    let def = resolve_def(client, "secrets").await?;
-    let _ = client
-        .delete(
-            &def.gvr,
-            Some(namespace),
-            &format!("sh.helm.release.v1.{name}.v{version}"),
-        )
-        .await;
-    client.create(&def.gvr, Some(namespace), secret).await?;
+    let object_name = format!(
+        "sh.helm.release.v1.{}.v{}",
+        release.name(),
+        release.version.unwrap_or(1)
+    );
+    let mut object = helm_release_object(release, crate::resource::now_unix(), driver)?;
+    let def = resolve_def(client, helm_driver_resource(driver)?).await?;
+    match get_existing(client, &def, Some(namespace), &object_name).await? {
+        Some(live) => {
+            if let Some(rv) = live
+                .pointer("/metadata/resourceVersion")
+                .and_then(|v| v.as_str())
+            {
+                object["metadata"]["resourceVersion"] = json!(rv);
+            }
+            client
+                .replace(&def.gvr, Some(namespace), &object_name, object)
+                .await?;
+        }
+        None => {
+            client.create(&def.gvr, Some(namespace), object).await?;
+        }
+    }
     Ok(())
 }
 
-/// --history-max: delete oldest release Secrets beyond `max`
-/// (0 = unlimited, like Helm).
+/// Create-only store for a new `pending-*` revision (#148):
+/// if the revision record already exists, another operation
+/// won the race and this one must not overwrite it.
+pub(crate) async fn helm_create_release(
+    client: &crate::client::KubeClient,
+    release: &crate::types::HelmRelease,
+) -> Result<()> {
+    let driver = helm_driver()?;
+    if driver == HelmDriver::Memory {
+        let mut store = helm_memory_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if store.iter().any(|r| {
+            r.name() == release.name()
+                && r.namespace() == release.namespace()
+                && r.version() == release.version()
+        }) {
+            bail!("Error: another operation (install/upgrade/rollback) is in progress");
+        }
+        store.push(release.clone());
+        return Ok(());
+    }
+    let namespace = release.namespace.as_deref().unwrap_or("default");
+    let object = helm_release_object(release, crate::resource::now_unix(), driver)?;
+    let def = resolve_def(client, helm_driver_resource(driver)?).await?;
+    client
+        .create(&def.gvr, Some(namespace), object)
+        .await
+        .map_err(|e| {
+            let message = e.to_string();
+            if message.contains("already exists") || message.contains("AlreadyExists") {
+                anyhow::anyhow!(
+                    "Error: another operation (install/upgrade/rollback) is in progress"
+                )
+            } else {
+                e
+            }
+        })?;
+    Ok(())
+}
+
+/// Delete one stored release revision via the active driver.
+pub(crate) async fn helm_delete_release(
+    client: &crate::client::KubeClient,
+    namespace: &str,
+    release_name: &str,
+    version: u64,
+) -> Result<()> {
+    let driver = helm_driver()?;
+    if driver == HelmDriver::Memory {
+        helm_memory_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| {
+                !(r.name() == release_name && r.namespace() == namespace && r.version() == version)
+            });
+        return Ok(());
+    }
+    let def = resolve_def(client, helm_driver_resource(driver)?).await?;
+    client
+        .delete(
+            &def.gvr,
+            Some(namespace),
+            &format!("sh.helm.release.v1.{release_name}.v{version}"),
+        )
+        .await
+}
+
+/// --history-max: delete oldest release records beyond `max`
+/// (0 = unlimited, like Helm). The newest revision is always
+/// kept (`max >= 1` here), so a pending/failed latest revision
+/// is never pruned out from under its own operation.
 pub(crate) async fn helm_prune_history(
     client: &crate::client::KubeClient,
     namespace: &str,
@@ -125,15 +385,8 @@ pub(crate) async fn helm_prune_history(
     if versions.len() <= max {
         return Ok(());
     }
-    let def = resolve_def(client, "secrets").await?;
     for version in &versions[..versions.len() - max] {
-        let _ = client
-            .delete(
-                &def.gvr,
-                Some(namespace),
-                &format!("sh.helm.release.v1.{release_name}.v{version}"),
-            )
-            .await;
+        let _ = helm_delete_release(client, namespace, release_name, *version).await;
     }
     Ok(())
 }
@@ -402,42 +655,90 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
     Ok(values)
 }
 
+/// How an install/upgrade combines chart defaults, the
+/// previous release's values, and new user values (#148).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelmValuesMode {
+    /// Fresh install (or upgrade --install with no release).
+    Fresh,
+    /// Plain upgrade: no new user values preserves the
+    /// previous config; new user values reset to the new
+    /// chart's defaults plus those values (upstream).
+    PlainUpgrade,
+    /// `--reset-values`.
+    Reset,
+    /// `--reuse-values`: old chart defaults coalesced with the
+    /// old config, then new user values on top.
+    Reuse,
+    /// `--reset-then-reuse-values`: new chart defaults, old
+    /// config, then new user values.
+    ResetThenReuse,
+}
+
+/// Pure values decision (#148). `current` is the previous
+/// release's (chart default values, user config). Returns
+/// (render values, config to store). The stored config never
+/// bakes in chart defaults, so a later `--reuse-values` still
+/// sees the old defaults separately.
+pub(crate) fn helm_upgrade_values(
+    chart_values: &Value,
+    current: Option<(&Value, &Value)>,
+    mode: HelmValuesMode,
+    user_values: &Value,
+) -> (Value, Value) {
+    let merge = crate::helm::merge_values;
+    let user_empty = user_values.as_object().is_some_and(|o| o.is_empty());
+    match (mode, current) {
+        (HelmValuesMode::Reuse, Some((old_chart, old_config))) => (
+            merge(&merge(old_chart, old_config), user_values),
+            merge(old_config, user_values),
+        ),
+        (HelmValuesMode::ResetThenReuse, Some((_, old_config))) => (
+            merge(chart_values, &merge(old_config, user_values)),
+            merge(old_config, user_values),
+        ),
+        (HelmValuesMode::PlainUpgrade, Some((_, old_config))) if user_empty => {
+            (merge(chart_values, old_config), old_config.clone())
+        }
+        _ => (merge(chart_values, user_values), user_values.clone()),
+    }
+}
+
+/// Previous-release values carried into an upgrade render.
+#[derive(Clone)]
+pub(crate) struct HelmReuse {
+    pub mode: HelmValuesMode,
+    pub old_chart_values: Value,
+    pub old_config: Value,
+}
+
 /// #89: values files are blocking fs; async callers use this.
-/// Returns (render values, release config): config is the user
-/// overlay merged over any reused base, so `upgrade
-/// --reuse-values` persists the reused values instead of
-/// dropping them from the stored release (#115).
+/// Returns (render values, release config).
 pub(crate) async fn helm_values_async(
     opts: GlobalOpts,
     chart: crate::helm::Chart,
-    base: Option<Value>,
+    reuse: Option<HelmReuse>,
 ) -> Result<(Value, Value)> {
-    tokio::task::spawn_blocking(move || helm_values_with_base(&opts, &chart, base))
+    tokio::task::spawn_blocking(move || helm_values_with_reuse(&opts, &chart, reuse.as_ref()))
         .await
         .map_err(|e| anyhow::anyhow!("helm values task: {e}"))?
 }
 
-pub(crate) fn helm_values_with_base(
+pub(crate) fn helm_values_with_reuse(
     opts: &GlobalOpts,
     chart: &crate::helm::Chart,
-    base: Option<Value>,
+    reuse: Option<&HelmReuse>,
 ) -> Result<(Value, Value)> {
-    let mut values = chart.values.clone();
-    if let Some(base) = &base {
-        values = crate::helm::merge_values(&values, base);
-    }
     let user_values = helm_user_values(opts)?;
-    let config = match &base {
-        Some(base) => crate::helm::merge_values(base, &user_values),
-        None => user_values.clone(),
+    let (values, config) = match reuse {
+        Some(reuse) => helm_upgrade_values(
+            &chart.values,
+            Some((&reuse.old_chart_values, &reuse.old_config)),
+            reuse.mode,
+            &user_values,
+        ),
+        None => helm_upgrade_values(&chart.values, None, HelmValuesMode::Fresh, &user_values),
     };
-    if user_values
-        .as_object()
-        .map(|o| !o.is_empty())
-        .unwrap_or(true)
-    {
-        values = crate::helm::merge_values(&values, &user_values);
-    }
     if let Some(schema) = &chart.values_schema {
         // JSON Schema is arbitrary user data: Value by design.
         let definitions = schema
@@ -506,5 +807,130 @@ mod tests {
         let mut values = json!({});
         crate::helm::set_value_parsed(&mut values, r"a\.b", json!(1));
         assert_eq!(values, json!({"a.b": 1}));
+    }
+
+    #[test]
+    fn upgrade_values_modes_148() {
+        // #148 exact repro: install --set replicas=5, plain
+        // upgrade keeps 5; --reuse-values also keeps old chart
+        // defaults, --reset-then-reuse-values takes new ones.
+        let new_chart = json!({"replicas": 1, "shared": "new"});
+        let old_chart = json!({"replicas": 1, "shared": "old", "oldOnly": true});
+        let old_config = json!({"replicas": 5});
+        let current = Some((&old_chart, &old_config));
+        let (values, config) = helm_upgrade_values(
+            &new_chart,
+            current,
+            HelmValuesMode::PlainUpgrade,
+            &json!({}),
+        );
+        assert_eq!(values["replicas"], json!(5));
+        assert_eq!(config, old_config);
+        // Plain upgrade WITH new values resets to new defaults.
+        let (values, config) = helm_upgrade_values(
+            &new_chart,
+            current,
+            HelmValuesMode::PlainUpgrade,
+            &json!({"shared": "user"}),
+        );
+        assert_eq!(values["replicas"], json!(1));
+        assert_eq!(config, json!({"shared": "user"}));
+        let (values, config) =
+            helm_upgrade_values(&new_chart, current, HelmValuesMode::Reuse, &json!({}));
+        assert_eq!(values["shared"], json!("old"));
+        assert_eq!(values["oldOnly"], json!(true));
+        assert_eq!(values["replicas"], json!(5));
+        assert_eq!(config, old_config, "old defaults not baked into config");
+        let (values, _) = helm_upgrade_values(
+            &new_chart,
+            current,
+            HelmValuesMode::ResetThenReuse,
+            &json!({}),
+        );
+        assert_eq!(values["shared"], json!("new"));
+        assert!(values.get("oldOnly").is_none());
+        assert_eq!(values["replicas"], json!(5));
+        let (values, config) =
+            helm_upgrade_values(&new_chart, current, HelmValuesMode::Reset, &json!({}));
+        assert_eq!(values["replicas"], json!(1));
+        assert_eq!(config, json!({}));
+    }
+
+    #[test]
+    fn driver_parse_and_release_object_roundtrip_148() {
+        assert_eq!(helm_driver_from(None).unwrap(), HelmDriver::Secret);
+        assert_eq!(helm_driver_from(Some("")).unwrap(), HelmDriver::Secret);
+        assert_eq!(
+            helm_driver_from(Some("configmap")).unwrap(),
+            HelmDriver::ConfigMap
+        );
+        assert_eq!(
+            helm_driver_from(Some("memory")).unwrap(),
+            HelmDriver::Memory
+        );
+        assert_eq!(helm_driver_from(Some("sql")).unwrap(), HelmDriver::Sql);
+        assert!(helm_driver_from(Some("bogus")).is_err());
+        let release = crate::types::HelmRelease {
+            name: Some("web".into()),
+            namespace: Some("team-a".into()),
+            version: Some(2),
+            info: Some(crate::types::HelmReleaseInfo {
+                status: Some("failed".into()),
+                ..Default::default()
+            }),
+            config: Some(json!({"replicas": 5})),
+            ..Default::default()
+        };
+        for driver in [HelmDriver::Secret, HelmDriver::ConfigMap] {
+            let object = helm_release_object(&release, 123, driver).unwrap();
+            assert_eq!(
+                object["metadata"]["name"],
+                json!("sh.helm.release.v1.web.v2")
+            );
+            assert_eq!(object["metadata"]["labels"]["status"], json!("failed"));
+            let parsed = parse_helm_release_object(&object, driver).unwrap();
+            assert_eq!(parsed.name(), "web");
+            assert_eq!(parsed.version(), 2);
+            assert_eq!(parsed.status(), "failed");
+            assert_eq!(parsed.config, Some(json!({"replicas": 5})));
+        }
+        // ConfigMap payload is the raw b64(gzip) string, Secret
+        // payload is base64 of that string (upstream drivers).
+        let cm = helm_release_object(&release, 123, HelmDriver::ConfigMap).unwrap();
+        assert_eq!(cm["kind"], json!("ConfigMap"));
+        assert!(cm.get("type").is_none());
+        let payload = cm["data"]["release"].as_str().unwrap();
+        assert!(crate::helm::decode_release_payload(payload).is_some());
+    }
+
+    #[test]
+    fn baseline_pending_and_history_max_148() {
+        let rel = |version: u64, status: &str| crate::types::HelmRelease {
+            name: Some("web".into()),
+            namespace: Some("default".into()),
+            version: Some(version),
+            info: Some(crate::types::HelmReleaseInfo {
+                status: Some(status.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let releases = vec![rel(1, "deployed"), rel(2, "failed")];
+        assert_eq!(
+            helm_upgrade_baseline(&releases, "web").unwrap().version(),
+            1
+        );
+        let releases = vec![rel(1, "failed")];
+        assert_eq!(
+            helm_upgrade_baseline(&releases, "web").unwrap().version(),
+            1
+        );
+        assert!(helm_is_pending("pending-upgrade"));
+        assert!(!helm_is_pending("failed"));
+        assert_eq!(helm_history_max_from(None, None).unwrap(), 10);
+        assert_eq!(helm_history_max_from(None, Some("3")).unwrap(), 3);
+        assert_eq!(helm_history_max_from(Some("0"), Some("3")).unwrap(), 0);
+        assert!(helm_history_max_from(Some("-1"), None).is_err());
+        assert!(helm_history_max_from(None, Some("bogus")).is_err());
     }
 }

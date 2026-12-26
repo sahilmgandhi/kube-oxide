@@ -102,6 +102,21 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
         opts.typed.helm().api_versions(),
     );
     let sub = opts.typed.helm().subcommand().to_string();
+    if matches!(
+        sub.as_str(),
+        "install"
+            | "upgrade"
+            | "uninstall"
+            | "list"
+            | "ls"
+            | "history"
+            | "status"
+            | "get"
+            | "rollback"
+            | "test"
+    ) {
+        helm_validate_driver()?;
+    }
     let mut args: Vec<String> = opts.typed.helm().args().to_vec();
     // Plugin dispatch: a non-builtin first word is an installed
     // plugin (`helm <plugin> [args...]`, args verbatim from raw
@@ -267,6 +282,10 @@ async fn helm_dispatch_a(
                     "HELM_REPOSITORY_CONFIG=\"{}\"",
                     helm_repositories_file().display()
                 );
+                println!(
+                    "HELM_DRIVER=\"{}\"",
+                    std::env::var("HELM_DRIVER").unwrap_or_else(|_| "secret".into())
+                );
                 println!("HELM_DEBUG=\"{}\"", opts.debug);
                 println!("HELM_NAMESPACE=\"{namespace}\"");
                 Ok(())
@@ -281,6 +300,7 @@ async fn helm_dispatch_a(
 async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &str) -> Result<()> {
     let release_name = args.first().cloned().unwrap_or_default();
     let target: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let history_max = helm_history_max(opts)?;
     let client = connect(opts).await?;
     let rollback_result = helm_rollback_release(
         &client,
@@ -329,18 +349,7 @@ async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &
                 .await;
         }
     }
-    // Default --history-max=10 (HELM_MAX_HISTORY overrides) (#148).
-    let max_arg = opts.typed.helm().history_max();
-    let max: usize = match max_arg {
-        Some(m) => m
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{m}\""))?,
-        None => std::env::var("HELM_MAX_HISTORY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10),
-    };
-    helm_prune_history(&client, namespace, &release_name, max).await?;
+    helm_prune_history(&client, namespace, &release_name, history_max).await?;
     println!("Rollback was a success! Happy Helming!");
     Ok(())
 }

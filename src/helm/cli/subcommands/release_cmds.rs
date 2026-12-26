@@ -106,16 +106,14 @@ pub(crate) async fn helm_cmd_uninstall(
         );
         helm_store_release(&client, &kept).await?;
     } else {
-        let def = resolve_def(&client, "secrets").await?;
         for release in releases.iter().filter(|r| r.name() == release_name) {
-            let version = release.version.unwrap_or(1);
-            let _ = client
-                .delete(
-                    &def.gvr,
-                    Some(&release_namespace),
-                    &format!("sh.helm.release.v1.{release_name}.v{version}"),
-                )
-                .await;
+            let _ = helm_delete_release(
+                &client,
+                &release_namespace,
+                &release_name,
+                release.version.unwrap_or(1),
+            )
+            .await;
         }
     }
     if !opts.typed.helm().no_hooks() {

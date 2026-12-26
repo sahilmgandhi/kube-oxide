@@ -470,9 +470,23 @@ pub(crate) async fn helm_rollback_release(
     let Some(latest) = helm_latest(&releases, release_name) else {
         bail!("Error: release: not found");
     };
+    if helm_is_pending(latest.status()) {
+        bail!("Error: another operation (install/upgrade/rollback) is in progress");
+    }
     let revision = latest.version.unwrap_or(1);
+    // Target 0 = previous deployed/superseded revision, not a
+    // newer failed one (#148).
     let target = if target == 0 {
-        revision.saturating_sub(1)
+        releases
+            .iter()
+            .filter(|r| {
+                r.name() == release_name
+                    && r.version() < revision
+                    && matches!(r.status(), "deployed" | "superseded")
+            })
+            .map(|r| r.version())
+            .max()
+            .unwrap_or(0)
     } else {
         target
     };
@@ -483,9 +497,57 @@ pub(crate) async fn helm_rollback_release(
     else {
         bail!("Error: release: not found");
     };
+    // Record `pending-rollback` before hooks/apply (#148);
+    // failure updates it to `failed`, success to `deployed`.
+    rolled.version = Some(revision + 1);
+    rolled.set_status("pending-rollback");
+    rolled.set_info_description(format!("Rollback to {target} in progress"));
+    rolled.set_last_deployed(crate::util::now_rfc3339());
+    helm_create_release(client, &rolled).await?;
+    let result = helm_rollback_apply(
+        client,
+        namespace,
+        release_name,
+        &latest,
+        &rolled,
+        hook_timeout,
+        no_hooks,
+    )
+    .await;
+    if let Err(error) = result {
+        rolled.set_status("failed");
+        rolled.set_info_description(format!("rollback failed: {error}"));
+        rolled.set_last_deployed(crate::util::now_rfc3339());
+        let _ = helm_store_release(client, &rolled).await;
+        return Err(error);
+    }
+    // Supersede the previously deployed revision (which may
+    // not be `latest` when that revision failed).
+    if let Some(mut prev) = helm_upgrade_baseline(&releases, release_name)
+        && prev.status() == "deployed"
+    {
+        prev.set_status("superseded");
+        let _ = helm_store_release(client, &prev).await;
+    }
+    rolled.set_status("deployed");
+    rolled.set_info_description(format!("Rollback to {target}"));
+    rolled.set_last_deployed(crate::util::now_rfc3339());
+    helm_store_release(client, &rolled).await?;
+    Ok(())
+}
+
+async fn helm_rollback_apply(
+    client: &crate::client::KubeClient,
+    namespace: &str,
+    release_name: &str,
+    latest: &crate::types::HelmRelease,
+    rolled: &crate::types::HelmRelease,
+    hook_timeout: u64,
+    no_hooks: bool,
+) -> Result<()> {
     // pre/post-rollback hooks from the target revision (#82).
     if !no_hooks {
-        helm_run_stored_hooks(client, &rolled, "pre-rollback", namespace, hook_timeout).await?;
+        helm_run_stored_hooks(client, rolled, "pre-rollback", namespace, hook_timeout).await?;
     }
     let manifest = rolled.manifest().to_string();
     let current_objects = manifest_object_map(latest.manifest(), namespace);
@@ -527,16 +589,8 @@ pub(crate) async fn helm_rollback_release(
         release_name,
     )
     .await;
-    let mut prev = latest.clone();
-    prev.set_status("superseded");
-    let _ = helm_store_release(client, &prev).await;
-    rolled.version = Some(revision + 1);
-    rolled.set_status("deployed");
-    rolled.set_info_description(format!("Rollback to {target}"));
-    rolled.set_last_deployed(crate::util::now_rfc3339());
-    helm_store_release(client, &rolled).await?;
     if !no_hooks {
-        helm_run_stored_hooks(client, &rolled, "post-rollback", namespace, hook_timeout).await?;
+        helm_run_stored_hooks(client, rolled, "post-rollback", namespace, hook_timeout).await?;
     }
     Ok(())
 }

@@ -6,8 +6,18 @@ pub(crate) async fn helm_cmd_install(
     args: &[String],
     namespace: &str,
 ) -> Result<()> {
-    let (namespace, release_name, chart, client, latest, revision, manifests, notes, config) =
-        helm_install_render(opts, sub, args, namespace).await?;
+    let (
+        namespace,
+        release_name,
+        chart,
+        client,
+        baseline,
+        revision,
+        manifests,
+        notes,
+        config,
+        operation,
+    ) = helm_install_render(opts, sub, args, namespace).await?;
     let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests);
     if opts.dry_run.is_some() {
         println!("{manifest_text}");
@@ -16,31 +26,32 @@ pub(crate) async fn helm_cmd_install(
     // Past dry-run a client is guaranteed (offline is client
     // dry-run only).
     let client = client.expect("non-dry-run helm install has a client");
-    helm_install_prepare(opts, &client, &chart, &namespace).await?;
-    helm_install_apply(
-        opts,
-        &client,
-        &namespace,
-        &release_name,
-        &manifests,
-        &latest,
-        sub,
-    )
-    .await?;
-    let release = crate::types::HelmRelease {
+    let history_max = helm_history_max(opts)?;
+    helm_install_prepare_namespace(opts, &client, &namespace).await?;
+    let first_deployed = baseline
+        .as_ref()
+        .and_then(|r| r.info.as_ref())
+        .and_then(|i| i.first_deployed.clone())
+        .unwrap_or_else(crate::util::now_rfc3339);
+    // Record `pending-install`/`pending-upgrade` before apply
+    // (#148): a crash or failure leaves a visible record, and a
+    // concurrent operation fails instead of racing. The final
+    // status is an in-place update of this same revision.
+    let mut release = crate::types::HelmRelease {
         name: Some(release_name.clone()),
         namespace: Some(namespace.clone()),
         version: Some(revision),
         info: Some(crate::types::HelmReleaseInfo {
-            status: Some("deployed".into()),
-            description: Some(opts.typed.helm().description().unwrap_or_else(|| {
-                if revision > 1 {
-                    "Upgrade complete".into()
+            status: Some(format!("pending-{operation}")),
+            description: Some(format!(
+                "{} in progress",
+                if operation == "install" {
+                    "Install"
                 } else {
-                    "Install complete".into()
+                    "Upgrade"
                 }
-            })),
-            first_deployed: Some(crate::util::now_rfc3339()),
+            )),
+            first_deployed: Some(first_deployed),
             last_deployed: Some(crate::util::now_rfc3339()),
             // Upstream location; top-level `notes` below is
             // kept for older oxide readers.
@@ -75,19 +86,50 @@ pub(crate) async fn helm_cmd_install(
         hooks: Some(hook_entries),
         ..Default::default()
     };
+    helm_create_release(&client, &release).await?;
+    let apply_result = async {
+        helm_install_crds(opts, &client, &chart).await?;
+        helm_install_apply(
+            opts,
+            &client,
+            &namespace,
+            &release_name,
+            &manifests,
+            &baseline,
+            sub,
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = apply_result {
+        // Failed revisions stay recorded (#148) so
+        // `helm list --failed` / `helm uninstall` can see the
+        // orphaned resources.
+        release.set_status("failed");
+        release.set_info_description(format!("{operation} failed: {error}"));
+        release.set_last_deployed(crate::util::now_rfc3339());
+        let _ = helm_store_release(&client, &release).await;
+        return Err(error);
+    }
+    release.set_status("deployed");
+    release.set_info_description(opts.typed.helm().description().unwrap_or_else(|| {
+        if revision > 1 {
+            "Upgrade complete".into()
+        } else {
+            "Install complete".into()
+        }
+    }));
+    release.set_last_deployed(crate::util::now_rfc3339());
     helm_store_release(&client, &release).await?;
-    // Default --history-max=10 (HELM_MAX_HISTORY overrides) (#148).
-    let max_arg = opts.typed.helm().history_max();
-    let max: usize = match max_arg {
-        Some(m) => m
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{m}\""))?,
-        None => std::env::var("HELM_MAX_HISTORY")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10),
-    };
-    helm_prune_history(&client, &namespace, &release_name, max).await?;
+    // Supersede the previous deployed revision only now that
+    // the new one is deployed.
+    if let Some(mut prev) = baseline.clone()
+        && prev.status() == "deployed"
+    {
+        prev.set_status("superseded");
+        let _ = helm_store_release(&client, &prev).await;
+    }
+    helm_prune_history(&client, &namespace, &release_name, history_max).await?;
     println!("NAME: {release_name}");
     println!("LAST DEPLOYED: {}", crate::util::now_rfc3339());
     println!("NAMESPACE: {namespace}");
@@ -115,6 +157,7 @@ async fn helm_install_render(
     Vec<(String, String)>,
     String,
     Value,
+    &'static str,
 )> {
     let namespace = namespace.to_string();
     let (release_name, chart_path) = if opts.typed.helm().generate_name() && args.len() == 1 {
@@ -147,6 +190,13 @@ async fn helm_install_render(
         None => Vec::new(),
     };
     let latest = helm_latest(&existing, &release_name);
+    // A pending latest revision means another operation is
+    // already running against this release (#148).
+    if let Some(latest) = &latest
+        && helm_is_pending(latest.status())
+    {
+        bail!("Error: another operation (install/upgrade/rollback) is in progress");
+    }
     if opts.typed.helm().reset_values()
         && (opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values())
     {
@@ -154,19 +204,42 @@ async fn helm_install_render(
             "Error: --reset-values cannot be combined with --reuse-values/--reset-then-reuse-values"
         );
     }
-    let reuse_base =
-        if opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values() {
-            latest.as_ref().and_then(|r| r.config.clone())
-        } else {
-            None
-        };
-    let (values, config) = helm_values_async(opts.clone(), chart.clone(), reuse_base).await?;
     if sub == "install" && latest.is_some() && !opts.typed.helm().replace() {
         bail!("Error: cannot re-use a name that is still in use");
     }
-    if sub == "upgrade" && latest.is_none() && !opts.typed.helm().install_flag() {
+    // Baseline is the last deployed revision (#148), so a
+    // failed newer revision does not become the diff/prune/
+    // values base.
+    let baseline = helm_upgrade_baseline(&existing, &release_name);
+    if sub == "upgrade" && baseline.is_none() && !opts.typed.helm().install_flag() {
         bail!("Error: \"{release_name}\" has no deployed releases");
     }
+    let operation: &'static str = if sub == "upgrade" && baseline.is_some() {
+        "upgrade"
+    } else {
+        "install"
+    };
+    let mode = if opts.typed.helm().reset_values() {
+        HelmValuesMode::Reset
+    } else if opts.typed.helm().reuse_values() {
+        HelmValuesMode::Reuse
+    } else if opts.typed.helm().reset_then_reuse_values() {
+        HelmValuesMode::ResetThenReuse
+    } else if operation == "upgrade" {
+        HelmValuesMode::PlainUpgrade
+    } else {
+        HelmValuesMode::Fresh
+    };
+    let reuse = baseline.as_ref().map(|r| HelmReuse {
+        mode,
+        old_chart_values: r
+            .chart
+            .as_ref()
+            .and_then(|c| c.values.clone())
+            .unwrap_or_else(|| json!({})),
+        old_config: r.config.clone().unwrap_or_else(|| json!({})),
+    });
+    let (values, config) = helm_values_async(opts.clone(), chart.clone(), reuse).await?;
     let revision = latest.as_ref().map(|r| r.version()).unwrap_or(0) + 1;
     // Client dry-run renders offline (`lookup` returns {});
     // a real install/upgrade or `--dry-run=server` resolves
@@ -197,11 +270,12 @@ async fn helm_install_render(
         release_name,
         chart,
         client,
-        latest,
+        baseline,
         revision,
         manifests,
         notes,
         config,
+        operation,
     ))
 }
 
@@ -253,10 +327,12 @@ fn helm_install_manifest_parts(
     (hook_entries, manifest_text)
 }
 
-async fn helm_install_prepare(
+/// Namespace creation must precede the pending release record
+/// (stored in that namespace); CRD install runs after it, so a
+/// CRD failure is recorded as a failed revision (#148).
+async fn helm_install_prepare_namespace(
     opts: &GlobalOpts,
     client: &KubeClient,
-    chart: &crate::helm::Chart,
     namespace: &str,
 ) -> Result<()> {
     if opts.typed.helm().create_namespace() {
@@ -272,6 +348,14 @@ async fn helm_install_prepare(
             )
             .await;
     }
+    Ok(())
+}
+
+async fn helm_install_crds(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    chart: &crate::helm::Chart,
+) -> Result<()> {
     if opts.typed.helm().skip_crds() {
         return Ok(());
     }
@@ -296,7 +380,7 @@ async fn helm_install_apply(
     namespace: &str,
     release_name: &str,
     manifests: &[(String, String)],
-    latest: &Option<crate::types::HelmRelease>,
+    baseline: &Option<crate::types::HelmRelease>,
     sub: &str,
 ) -> Result<()> {
     // --atomic implies --wait; on apply failure or wait
@@ -311,7 +395,7 @@ async fn helm_install_apply(
         namespace,
         release_name,
         manifests,
-        latest,
+        baseline,
         sub,
         created: &mut created,
         atomic,
@@ -336,7 +420,7 @@ async fn helm_install_apply(
         }
         if atomic {
             let previous = if sub == "upgrade" {
-                latest.as_ref()
+                baseline.as_ref()
             } else {
                 None
             };
@@ -355,14 +439,11 @@ async fn helm_install_apply(
         }
         return Err(error);
     }
-    // prune resources removed since the previous revision
-    if let Some(prev) = &latest {
+    // Prune resources removed since the baseline revision.
+    // Superseding the baseline happens in the caller, after
+    // the new revision is recorded deployed (#148).
+    if let Some(prev) = baseline {
         helm_prune(client, prev.manifest(), manifests, namespace, release_name).await;
-    }
-    // mark previous superseded
-    if let Some(mut prev) = latest.clone() {
-        prev.set_status("superseded");
-        let _ = helm_store_release(client, &prev).await;
     }
     Ok(())
 }
@@ -375,7 +456,7 @@ struct HelmApplyCtx<'a> {
     namespace: &'a str,
     release_name: &'a str,
     manifests: &'a [(String, String)],
-    latest: &'a Option<crate::types::HelmRelease>,
+    baseline: &'a Option<crate::types::HelmRelease>,
     sub: &'a str,
     created: &'a mut Vec<Value>,
     atomic: bool,
@@ -384,29 +465,40 @@ struct HelmApplyCtx<'a> {
 async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
     let (opts, client, namespace, release_name) =
         (ctx.opts, ctx.client, ctx.namespace, ctx.release_name);
-    let (manifests, latest, sub, atomic) = (ctx.manifests, ctx.latest, ctx.sub, ctx.atomic);
+    let (manifests, baseline, sub, atomic) = (ctx.manifests, ctx.baseline, ctx.sub, ctx.atomic);
     let created = &mut *ctx.created;
     let mut apply_objects = helm_apply_manifests(manifests);
     sort_apply_objects(&mut apply_objects);
     // Previous revision objects: 3-way patch originals, and
     // the set exempt from newly-added ownership checks (#147).
-    let previous_objects = latest
+    let previous_objects = baseline
         .as_ref()
         .map(|prev| manifest_object_map(prev.manifest(), namespace))
         .unwrap_or_default();
+    // `hook-succeeded` cleanup is deferred to phase end
+    // (pre-hooks -> resources -> post-hooks), reverse order,
+    // so a later hook in the phase can still read objects an
+    // earlier hook created (#148).
+    let mut hook_cleanups: Vec<HookCleanup> = Vec::new();
+    let mut current_phase = 0u8;
     for mut object in apply_objects {
         // test/delete/rollback hooks do not run on install/upgrade;
         // `upgrade --install` on a new release is an install (#73)
-        let operation = if latest.is_none() { "install" } else { sub };
+        let operation = if baseline.is_none() { "install" } else { sub };
         if !hook_runs_for(&object, operation) {
             continue;
+        }
+        let phase = hook_phase(&object);
+        if phase != current_phase {
+            helm_flush_hook_cleanups(client, &mut hook_cleanups).await;
+            current_phase = phase;
         }
         if !hook_events(&object).is_empty() {
             if opts.typed.helm().no_hooks() {
                 continue;
             }
             let timeout = parse_timeout_secs(opts.typed.helm().timeout());
-            helm_run_one_hook(client, object, namespace, timeout).await?;
+            hook_cleanups.push(helm_run_one_hook(client, object, namespace, timeout).await?);
             continue;
         }
         let def = def_for_object(client, &object).await?;
@@ -414,12 +506,6 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         stamp_ownership(&mut object, release_name, namespace);
         let name = obj_name(&object).to_string();
         let obj_ns = object_namespace(&object, def.namespaced, namespace);
-        if hook_delete_policies(&object)
-            .iter()
-            .any(|p| p == "before-hook-creation")
-        {
-            let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
-        }
         match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
             Some(existing_obj) => {
                 // Ownership (#147): install, and newly added
@@ -476,6 +562,7 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
             }
         }
     }
+    helm_flush_hook_cleanups(client, &mut hook_cleanups).await;
     helm_install_wait(opts, client, namespace, manifests, atomic).await
 }
 
