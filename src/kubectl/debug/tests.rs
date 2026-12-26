@@ -547,3 +547,38 @@ fn proxy_prefix_and_reject_paths() {
         403
     );
 }
+
+#[test]
+fn ephemeral_container_started_states() {
+    let pod = |state: serde_json::Value| {
+        json!({"status": {"ephemeralContainerStatuses": [
+            {"name": "debugger-1", "state": state}]}})
+    };
+    assert!(!ephemeral_container_started(
+        &pod(json!({"waiting": {"reason": "ContainerCreating"}})),
+        "debugger-1"
+    ));
+    assert!(ephemeral_container_started(
+        &pod(json!({"running": {"startedAt": "2026-01-01T00:00:00Z"}})),
+        "debugger-1"
+    ));
+    assert!(ephemeral_container_started(
+        &pod(json!({"terminated": {"exitCode": 0}})),
+        "debugger-1"
+    ));
+    assert!(!ephemeral_container_started(&json!({}), "debugger-1"));
+    assert!(!ephemeral_container_started(
+        &pod(json!({"running": {}})),
+        "other"
+    ));
+}
+
+#[test]
+fn debug_copy_strips_ephemeral_containers() {
+    let mut pod = json!({"spec": {
+        "containers": [{"name": "app"}],
+        "ephemeralContainers": [{"name": "old-debugger"}]}});
+    strip_debug_copy_forbidden(&mut pod);
+    assert!(pod.pointer("/spec/ephemeralContainers").is_none());
+    assert!(pod.pointer("/spec/containers").is_some());
+}

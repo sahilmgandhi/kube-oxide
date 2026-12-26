@@ -89,6 +89,9 @@ pub fn resolve(argv0: &str, args: Vec<String>) -> Dispatch {
     if let Some((tool, name)) = selected {
         return Dispatch::Tool(tool, name, rest.to_vec());
     }
+    if args.len() == 2 && first == "help" && matches!(rest[0].as_str(), "-h" | "--help" | "help") {
+        return Dispatch::Usage;
+    }
     if args.len() == 1 {
         match first.as_str() {
             "-h" | "--help" | "help" => return Dispatch::Usage,
@@ -220,6 +223,13 @@ mod tests {
         assert_eq!(resolve("kube-oxide", vec![]), Dispatch::Usage);
         for arg in ["-h", "--help", "help"] {
             assert_eq!(resolve("kube-oxide", vec![arg.into()]), Dispatch::Usage);
+        }
+        // `help --help` is usage, not an unrecognized subcommand (#132).
+        for arg in ["-h", "--help", "help"] {
+            assert_eq!(
+                resolve("kube-oxide", vec!["help".into(), arg.into()]),
+                Dispatch::Usage
+            );
         }
         for arg in ["-V", "--version"] {
             assert_eq!(resolve("kube-oxide", vec![arg.into()]), Dispatch::Version);

@@ -391,6 +391,17 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         return print_objects(opts, &def, &events, false);
     }
     let now = now_unix();
+    let (headers, rows) = events_table(&events, opts.all_namespaces, now);
+    print_table(&headers, &rows, opts.no_headers);
+    Ok(())
+}
+
+/// Events table; `-A` prepends NAMESPACE like upstream (#132).
+pub(crate) fn events_table(
+    events: &[Value],
+    all_namespaces: bool,
+    now: i64,
+) -> (Vec<String>, Vec<Vec<String>>) {
     let rows: Vec<Vec<String>> = events
         .iter()
         .map(|e| {
@@ -420,25 +431,51 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
                 age
             };
             let (kind, name) = event.object();
-            vec![
+            let mut row = Vec::new();
+            if all_namespaces {
+                row.push(obj_namespace(e).to_string());
+            }
+            row.extend([
                 last,
                 event.type_.unwrap_or("").into(),
                 event.reason.unwrap_or("").into(),
                 format!("{}/{}", kind.unwrap_or(""), name.unwrap_or("")),
                 event.message().unwrap_or("").into(),
-            ]
+            ]);
+            row
         })
         .collect();
-    print_table(
-        &[
-            "LAST SEEN".into(),
-            "TYPE".into(),
-            "REASON".into(),
-            "OBJECT".into(),
-            "MESSAGE".into(),
-        ],
-        &rows,
-        opts.no_headers,
+    let mut headers: Vec<String> = Vec::new();
+    if all_namespaces {
+        headers.push("NAMESPACE".into());
+    }
+    headers.extend(
+        ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"]
+            .iter()
+            .map(|h| h.to_string()),
     );
-    Ok(())
+    (headers, rows)
+}
+
+#[cfg(test)]
+mod events_tests {
+    use super::*;
+
+    #[test]
+    fn events_table_namespace_column_only_all_namespaces() {
+        let events = vec![json!({
+            "metadata": {"name": "e1", "namespace": "prod"},
+            "type": "Warning", "reason": "BackOff",
+            "involvedObject": {"kind": "Pod", "name": "web"},
+            "message": "restarting",
+            "lastTimestamp": "2026-01-01T00:00:00Z"})];
+        let (headers, rows) = events_table(&events, true, 0);
+        assert_eq!(headers[0], "NAMESPACE");
+        assert_eq!(rows[0][0], "prod");
+        assert_eq!(headers.len(), rows[0].len());
+        let (headers, rows) = events_table(&events, false, 0);
+        assert_eq!(headers[0], "LAST SEEN");
+        assert_eq!(headers.len(), 5);
+        assert_eq!(rows[0].len(), 5);
+    }
 }

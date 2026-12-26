@@ -13,6 +13,31 @@ pub(crate) use proxy::*;
 #[cfg(test)]
 mod tests;
 
+/// True once the ephemeral container has started (running or
+/// already terminated); `waiting` (image pull / not yet known to
+/// the kubelet) means attaching would fail "container not found"
+/// (#132).
+pub(crate) fn ephemeral_container_started(pod: &Value, name: &str) -> bool {
+    pod.pointer("/status/ephemeralContainerStatuses")
+        .and_then(|v| v.as_array())
+        .is_some_and(|statuses| {
+            statuses.iter().any(|status| {
+                status.get("name").and_then(|v| v.as_str()) == Some(name)
+                    && (status.pointer("/state/running").is_some()
+                        || status.pointer("/state/terminated").is_some())
+            })
+        })
+}
+
+/// Strip fields Kubernetes rejects on Pod create from a
+/// `--copy-to` clone: prior ephemeral containers cannot be set
+/// on create (#132).
+pub(crate) fn strip_debug_copy_forbidden(pod: &mut Value) {
+    if let Some(spec) = pod.get_mut("spec").and_then(|s| s.as_object_mut()) {
+        spec.remove("ephemeralContainers");
+    }
+}
+
 pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Debug(args) = &opts.typed else {
         unreachable!("dispatch")
@@ -118,6 +143,7 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
             meta.insert("name".into(), json!(copy_to));
             meta.insert("namespace".into(), json!(ns));
         }
+        strip_debug_copy_forbidden(&mut pod);
         if args.share_processes {
             pod["spec"]["shareProcessNamespace"] = json!(true);
         }
@@ -186,8 +212,19 @@ pub(crate) async fn cmd_debug(opts: &GlobalOpts) -> Result<()> {
         "Targeting container \"{debug_name}\". If you don't see a command prompt, try pressing enter."
     );
     if args.stdin || args.tty {
-        // Attach to the ephemeral container we just created,
-        // honoring -i/-t; retry while it starts (#118).
+        // Wait for the kubelet to start the ephemeral container
+        // before attaching: attaching immediately races it and
+        // fails "container debugger-... not found" (#132).
+        let def = resolve_def(&client, "pods").await?;
+        for _ in 0..60 {
+            if let Ok(pod) = client.get(&def.gvr, Some(&ns), &pod_name).await
+                && ephemeral_container_started(&pod, &debug_name)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        // Attach, honoring -i/-t; retry while it starts (#118).
         let mut last_err = None;
         for _ in 0..60 {
             match client

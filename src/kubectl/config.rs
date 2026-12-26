@@ -472,11 +472,10 @@ fn cmd_config_c(ctx: &mut ConfigCmdCtx<'_>) -> Result<bool> {
                 let (name, field) = rest
                     .rsplit_once('.')
                     .ok_or_else(|| anyhow::anyhow!("error: unknown property \"{property}\""))?;
-                if !config_entry_exists(merged, section, name) {
-                    bail!("error: no {section} entry exists with the name \"{name}\"");
-                }
-                // Create the entry in the save file if it was
-                // merged from another file.
+                // Like upstream, `config set` creates a missing
+                // entry (#132); the merged_entry fallback below
+                // builds it. Also creates it in the save file if
+                // it was merged from another file.
                 if config
                     .get(section)
                     .and_then(|v| v.as_array())
@@ -1033,6 +1032,16 @@ mod tests {
         assert_eq!(
             cfg.pointer("/contexts/0/context/namespace"),
             Some(&json!("staging"))
+        );
+        // config set creates a missing entry like upstream (#132).
+        run(&["set", "clusters.newcluster.server", "https://10.0.0.1:6443"])
+            .await
+            .unwrap();
+        let cfg = load_kubeconfig(&kubeconfig).unwrap();
+        assert!(config_entry_exists(&cfg, "clusters", "newcluster"));
+        assert_eq!(
+            cfg.pointer("/clusters/1/cluster/server"),
+            Some(&json!("https://10.0.0.1:6443"))
         );
         run(&["get-clusters"]).await.unwrap();
         run(&["get-users"]).await.unwrap();
