@@ -235,7 +235,14 @@ async fn list_logs_delete_and_version() {
     assert_eq!(items[0]["metadata"]["name"], "web-abc");
 
     let logs = client
-        .pod_logs("default", "web-abc", Some("web"), 100, false, Some(300))
+        .pod_logs(
+            "default",
+            "web-abc",
+            Some("web"),
+            Some(100),
+            false,
+            Some(300),
+        )
         .await
         .unwrap();
     assert!(logs.contains("hello from web-abc"));
@@ -314,7 +321,7 @@ async fn watch_and_log_streams() {
             "default",
             "web-abc",
             Some("web"),
-            100,
+            Some(100),
             false,
             None,
             crate::client::MAX_CLI_LOG_LINE_BYTES,

@@ -462,7 +462,7 @@ pub(crate) async fn action_show_logs(
         } else if previous {
             if let Some(client) = &runtime.client {
                 let body = match client
-                    .pod_logs(&ns, &name, container.as_deref(), 500, true, None)
+                    .pod_logs(&ns, &name, container.as_deref(), Some(500), true, None)
                     .await
                 {
                     Ok(text) => text,
@@ -476,7 +476,7 @@ pub(crate) async fn action_show_logs(
                     &ns,
                     &name,
                     container.as_deref(),
-                    500,
+                    Some(500),
                     false,
                     None,
                     crate::client::MAX_LOG_LINE_BYTES,

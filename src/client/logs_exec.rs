@@ -10,7 +10,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         previous: bool,
         since_seconds: Option<u64>,
     ) -> Result<String> {
@@ -39,7 +39,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         previous: bool,
         since_seconds: Option<u64>,
         timestamps: bool,
@@ -70,7 +70,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         previous: bool,
         since_seconds: Option<u64>,
         timestamps: bool,
@@ -95,7 +95,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         previous: bool,
         since_seconds: Option<u64>,
         timestamps: bool,
@@ -124,7 +124,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         previous: bool,
         since_seconds: Option<u64>,
         timestamps: bool,
@@ -134,11 +134,16 @@ impl KubeClient {
         limit_bytes: Option<u64>,
     ) -> Result<String> {
         use futures::StreamExt;
+        // Omit tailLines when unset/-1 (#144): sending
+        // 4294967295 is not upstream behavior.
         let mut path = format!(
-            "/api/v1/namespaces/{}/pods/{}/log?tailLines={tail_lines}&timestamps={timestamps}",
+            "/api/v1/namespaces/{}/pods/{}/log?timestamps={timestamps}",
             encode_segment(namespace),
             encode_segment(pod)
         );
+        if let Some(tail) = tail_lines {
+            path.push_str(&format!("&tailLines={tail}"));
+        }
         if let Some(c) = container {
             path.push_str(&format!("&container={}", url_encode(c)));
         }
@@ -190,7 +195,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         timestamps: bool,
         since_seconds: Option<u64>,
         max_line_bytes: usize,
@@ -215,7 +220,7 @@ impl KubeClient {
         namespace: &str,
         pod: &str,
         container: Option<&str>,
-        tail_lines: u32,
+        tail_lines: Option<u32>,
         timestamps: bool,
         since_seconds: Option<u64>,
         max_line_bytes: usize,
@@ -223,10 +228,13 @@ impl KubeClient {
         limit_bytes: Option<u64>,
     ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
         let mut path = format!(
-            "/api/v1/namespaces/{}/pods/{}/log?follow=true&tailLines={tail_lines}&timestamps={timestamps}",
+            "/api/v1/namespaces/{}/pods/{}/log?follow=true&timestamps={timestamps}",
             encode_segment(namespace),
             encode_segment(pod)
         );
+        if let Some(tail) = tail_lines {
+            path.push_str(&format!("&tailLines={tail}"));
+        }
         if let Some(c) = container {
             path.push_str(&format!("&container={}", url_encode(c)));
         }

@@ -147,7 +147,10 @@ pub(crate) async fn helm_cmd_test(
             && kind == "Pod"
             && let Some(ns) = obj_ns.as_deref()
         {
-            match client.pod_logs(ns, &name, None, 100_000, false, None).await {
+            match client
+                .pod_logs(ns, &name, None, Some(100_000), false, None)
+                .await
+            {
                 Ok(logs) if !logs.is_empty() => {
                     print!("{}", crate::ui::clean_for_terminal(&logs));
                     if !logs.ends_with('\n') {

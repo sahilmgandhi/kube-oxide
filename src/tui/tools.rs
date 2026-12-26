@@ -74,7 +74,7 @@ pub(crate) async fn reload_logs(
                 &ns,
                 &name,
                 Some(container),
-                500,
+                Some(500),
                 timestamps,
                 since_seconds,
                 crate::client::MAX_LOG_LINE_BYTES,

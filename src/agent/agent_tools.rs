@@ -274,7 +274,14 @@ impl Agent {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no cluster connection"))?;
             client
-                .pod_logs(namespace, pod, container, tail, previous, since_seconds)
+                .pod_logs(
+                    namespace,
+                    pod,
+                    container,
+                    Some(tail),
+                    previous,
+                    since_seconds,
+                )
                 .await?
         };
         // Cap per-line length like the TUI log view.

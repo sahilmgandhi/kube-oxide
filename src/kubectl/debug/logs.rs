@@ -179,13 +179,50 @@ pub(crate) fn pod_main_container_names(pod: &Value) -> Vec<String> {
 
 /// `--tail`/`--since` validation: invalid values error instead of
 /// silently meaning "all logs" / "no since filter".
-pub(crate) fn parse_logs_tail(tail: Option<&str>) -> Result<u32> {
+/// Unset/`-1` = omit tailLines (#144), not u32::MAX.
+pub(crate) fn parse_logs_tail(tail: Option<&str>) -> Result<Option<u32>> {
     match tail {
-        None | Some("-1") => Ok(u32::MAX),
+        None | Some("-1") => Ok(None),
         Some(v) => v
             .parse::<u32>()
+            .map(Some)
             .map_err(|_| anyhow::anyhow!("error: invalid --tail value \"{v}\"")),
     }
+}
+
+/// Selector-mode tail: upstream defaults to 10 when unset;
+/// explicit `--tail=-1` still means all (#144).
+pub(crate) fn selector_logs_tail(tail: Option<&str>) -> Result<Option<u32>> {
+    if tail.is_none() {
+        Ok(Some(10))
+    } else {
+        parse_logs_tail(tail)
+    }
+}
+
+pub(crate) fn parse_max_log_requests(v: Option<&str>) -> Result<usize> {
+    match v {
+        None => Ok(5),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow::anyhow!("error: invalid --max-log-requests value \"{v}\"")),
+    }
+}
+
+/// Default container for a pod object: the
+/// `kubectl.kubernetes.io/default-container` annotation wins
+/// over containers[0] (#144).
+pub(crate) fn pod_default_container_name(pod: &Value) -> Option<String> {
+    let parsed = crate::types::Pod::parse(pod);
+    if let Some(name) = parsed
+        .metadata
+        .annotation("kubectl.kubernetes.io/default-container")
+    {
+        return Some(name.to_string());
+    }
+    pod_main_container_names(pod).into_iter().next()
 }
 
 pub(crate) fn parse_logs_since(since: Option<&str>) -> Result<Option<u64>> {
@@ -231,17 +268,27 @@ pub(crate) async fn follow_logs_multi(
     client: &KubeClient,
     ns: &str,
     targets: Vec<(String, String)>,
-    tail: u32,
+    tail: Option<u32>,
     timestamps: bool,
     since: Option<u64>,
     since_time: Option<String>,
     limit_bytes: Option<u64>,
     prefix: bool,
+    max_requests: Option<usize>,
+    ignore_errors: bool,
 ) -> Result<()> {
+    if let Some(max) = max_requests
+        && targets.len() > max
+    {
+        bail!(
+            "error: you are attempting to follow {} log streams, but the maximum allowed concurrency is {max}, use --max-log-requests to increase the limit",
+            targets.len()
+        );
+    }
     use futures::StreamExt;
     let mut tasks = Vec::new();
     for (pod, container) in targets {
-        let stream = client
+        let stream = match client
             .pod_logs_stream_full(
                 ns,
                 &pod,
@@ -253,7 +300,15 @@ pub(crate) async fn follow_logs_multi(
                 since_time.as_deref(),
                 limit_bytes,
             )
-            .await?;
+            .await
+        {
+            Ok(stream) => stream,
+            Err(e) if ignore_errors => {
+                eprintln!("error: logs {pod}/{container}: {e}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         tasks.push(tokio::spawn(async move {
             let mut lines = stream;
             while let Some(line) = lines.next().await {
@@ -272,14 +327,33 @@ pub(crate) async fn follow_logs_multi(
                     }
                     Err(e) => {
                         eprintln!("error: logs {pod}/{container}: {e}");
-                        break;
+                        return Err(e);
                     }
                 }
             }
+            Ok::<(), std::io::Error>(())
         }));
     }
+    let mut first_err = None;
     for task in tasks {
-        let _ = task.await;
+        match task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(std::io::Error::other(e.to_string()));
+                }
+            }
+        }
+    }
+    if let Some(e) = first_err
+        && !ignore_errors
+    {
+        return Err(e.into());
     }
     Ok(())
 }
@@ -287,7 +361,7 @@ pub(crate) async fn follow_logs_multi(
 /// Parsed `logs` flags shared by the single/multi/follow paths.
 struct LogsParams {
     container: Option<String>,
-    tail: u32,
+    tail: Option<u32>,
     previous: bool,
     follow: bool,
     timestamps: bool,
@@ -296,6 +370,7 @@ struct LogsParams {
     limit_bytes: Option<u64>,
     all_containers: bool,
     prefix: bool,
+    ignore_errors: bool,
 }
 
 pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
@@ -327,6 +402,7 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         limit_bytes: parse_logs_limit_bytes(args.limit_bytes.as_deref())?,
         all_containers: args.all_containers,
         prefix: args.prefix,
+        ignore_errors: args.ignore_errors,
     };
     if params.all_containers {
         return logs_all_containers(&client, &ns, &pod, &params).await;
@@ -361,6 +437,8 @@ async fn logs_all_containers(
             params.since_time.clone(),
             params.limit_bytes,
             params.prefix,
+            None,
+            params.ignore_errors,
         )
         .await;
     }
@@ -488,10 +566,15 @@ async fn cmd_logs_selector(
             })
             .to_string();
         let pods = client.list(&Gvr::new("", "v1", "pods"), Some(&ns)).await?;
-        let tail: u32 = parse_logs_tail(args.tail.as_deref())?;
+        let tail = selector_logs_tail(args.tail.as_deref())?;
         let all_containers = args.all_containers;
         let prefix = args.prefix;
-        let container = &args.container;
+        let positional_container = args.args.get(1).cloned();
+        if positional_container.is_some() && args.container.is_some() {
+            bail!("error: --container and positional container cannot both be set");
+        }
+        let container_owned = args.container.clone().or(positional_container);
+        let container = &container_owned;
         let previous = args.previous;
         let timestamps = args.timestamps;
         let since = parse_logs_since(args.since.as_deref())?;
@@ -510,7 +593,7 @@ async fn cmd_logs_selector(
                 } else if let Some(c) = container {
                     vec![c.clone()]
                 } else {
-                    pod_main_container_names(pod).into_iter().take(1).collect()
+                    pod_default_container_name(pod).into_iter().collect()
                 };
                 targets.extend(containers.into_iter().map(|c| (name.clone(), c)));
             }
@@ -524,6 +607,8 @@ async fn cmd_logs_selector(
                 since_time,
                 limit_bytes,
                 prefix,
+                Some(parse_max_log_requests(args.max_log_requests.as_deref())?),
+                args.ignore_errors,
             )
             .await;
         }
@@ -538,10 +623,13 @@ async fn cmd_logs_selector(
             } else if let Some(c) = &container {
                 vec![c.clone()]
             } else {
-                pod_main_container_names(&pod).into_iter().take(1).collect()
+                pod_default_container_name(&pod).into_iter().collect()
             };
             for c in containers {
-                let text = client
+                // Propagate API errors unless --ignore-errors
+                // (#144): silently exiting 0 hid 403/404 and
+                // invalid-container failures.
+                let text = match client
                     .pod_logs_full(
                         &ns,
                         &name,
@@ -554,7 +642,14 @@ async fn cmd_logs_selector(
                         limit_bytes,
                     )
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(text) => text,
+                    Err(e) if args.ignore_errors => {
+                        eprintln!("error: logs {name}/{c}: {e}");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 for line in text.lines() {
                     if prefix {
                         println!(
