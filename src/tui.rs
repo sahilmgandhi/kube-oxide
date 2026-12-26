@@ -688,6 +688,7 @@ async fn event_config_reload(
         // readOnly must hot-reload too: flipping it in config
         // is a lockdown action, not a restart-required one.
         // CLI --write/--readonly still win over config.
+        let was_readonly = app.readonly;
         app.readonly = if runtime.cli.write {
             false
         } else if runtime.cli.readonly {
@@ -695,21 +696,30 @@ async fn event_config_reload(
         } else {
             cfg.read_only
         };
-        // Lockdown must also redact an already-decoded Secret
-        // view left on screen (copy/dump would exfiltrate it).
+        // Lockdown must also redact a Secret/Helm-values view
+        // left on screen (copy/dump would exfiltrate it): on
+        // the transition to readonly, re-render any sourced
+        // text view redacted (decoded or not) and clear
+        // source-less text (Helm values, plugin output).
         if app.readonly
+            && (!was_readonly || matches!(&app.mode, Mode::Text { decoded: true, .. }))
             && let Mode::Text {
                 lines,
-                source: Some(source),
+                source,
                 decoded,
                 ..
             } = &mut app.mode
-            && *decoded
         {
             *decoded = false;
-            let obj = crate::app::display_obj_kind(source, true, false, Some(&app.def.kind));
-            let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
-            *lines = yaml.lines().map(|l| l.to_string()).collect();
+            *lines = match source {
+                Some(source) => {
+                    let obj =
+                        crate::app::display_obj_kind(source, true, false, Some(&app.def.kind));
+                    let yaml = crate::yaml::to_string(&obj).unwrap_or_else(|_| format!("{obj:#}"));
+                    yaml.lines().map(|l| l.to_string()).collect()
+                }
+                None => vec!["<redacted: read-only lockdown>".to_string()],
+            };
         }
         app.set_toast("config reloaded".into());
     }
