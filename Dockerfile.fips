@@ -8,10 +8,12 @@
 #
 #   docker build -f Dockerfile.fips -t kube-oxide:fips .
 # NOTE: pin below is still rust 1.100.1 (below MSRV 1.101;
-# no rust:1.101 image on Docker Hub yet) and its digest is the
-# -slim-bookworm digest, so this build is broken until the
-# 1.101 images land and both Dockerfiles are bumped.
-FROM rust:1.100.1-bookworm@sha256:2894403668800b13e1f4fb1bc7ef3e24698c7521f25881f689eca511ee1a961e AS build
+# no rust:1.101 image on Docker Hub yet), so this build stays
+# below MSRV until the 1.101 images land and both Dockerfiles
+# are bumped. The digest below is the full multi-arch
+# rust:1.100.1-bookworm index (verified via the registry
+# manifest list), not the slim variant.
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       cmake golang-go clang && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

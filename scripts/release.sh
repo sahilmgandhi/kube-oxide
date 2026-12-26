@@ -35,12 +35,13 @@ print(match.group(1).strip())
 PYEOF
 }
 
-PUBLISH=0; ALLOW_UNSIGNED=0
+PUBLISH=0; ALLOW_UNSIGNED=0; FIPS=0
 for arg in "$@"; do
   case "$arg" in
     --publish) PUBLISH=1 ;;
     --allow-unsigned) ALLOW_UNSIGNED=1 ;;
-    --help|-h) echo "usage: release.sh [--publish] [--allow-unsigned]"; exit 0 ;;
+    --fips) FIPS=1 ;;
+    --help|-h) echo "usage: release.sh [--publish] [--allow-unsigned] [--fips]"; exit 0 ;;
     *) echo "ERROR: unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -64,6 +65,9 @@ rm -rf dist
 mkdir -p dist
 cp "$NOTES_TMP/RELEASE_NOTES.md" dist/RELEASE_NOTES.md
 python3 scripts/sbom.py > dist/sbom.cdx.json
+if [ "$FIPS" = 1 ]; then
+  python3 scripts/sbom.py --fips > dist/sbom-fips.cdx.json
+fi
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
               x86_64-apple-darwin aarch64-apple-darwin; do
   if rustup target list --installed | grep -qx "$target"; then
@@ -74,12 +78,26 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
         echo "Install with: brew install zig && cargo install cargo-zigbuild --locked" >&2
         exit 1
       fi
-      cargo zigbuild --release --locked --target "$target"
+      if [ "$FIPS" = 1 ]; then
+        cargo zigbuild --release --locked --no-default-features --features fips --target "$target"
+      else
+        cargo zigbuild --release --locked --target "$target"
+      fi
     else
-      cargo build --release --locked --target "$target"
+      if [ "$FIPS" = 1 ]; then
+        cargo build --release --locked --no-default-features --features fips --target "$target"
+      else
+        cargo build --release --locked --target "$target"
+      fi
     fi
     stage="$(mktmp)"; track_tmp "$stage"
     cp "target/$target/release/kube-oxide" "$stage/"
+    # FIPS macOS builds ship the AWS-LC FIPS module dylib next to
+    # the binary so @executable_path resolves without DYLD_LIBRARY_PATH
+    if [ "$FIPS" = 1 ] && [[ "$target" == *apple-darwin* ]]; then
+      find "target/$target/release/build/aws-lc-fips-sys" -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
+        while IFS= read -r dylib; do cp -f "$dylib" "$stage/"; done || true
+    fi
     # Signed macOS: set APPLE_SIGNING_IDENTITY (Developer ID Application: ...)
     # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
     # NOTARY_PROFILE keychain profile) for notarization.
@@ -118,7 +136,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     for name in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
       ln -s kube-oxide "$stage/$name"
     done
-    COPYFILE_DISABLE=1 tar -czf "dist/kube-oxide_${VERSION}_${target}.tar.gz" \
+    if [ "$FIPS" = 1 ]; then
+      TAR_NAME="kube-oxide-fips_${VERSION}_${target}.tar.gz"
+    else
+      TAR_NAME="kube-oxide_${VERSION}_${target}.tar.gz"
+    fi
+    COPYFILE_DISABLE=1 tar -czf "dist/$TAR_NAME" \
       -C "$stage" kube-oxide k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
   else
     echo "skip $target (rustup target add $target)"
@@ -129,9 +152,15 @@ if ! compgen -G 'dist/*.tar.gz' >/dev/null; then
   echo "ERROR: no release tarballs built (no installed targets?)" >&2
   exit 1
 fi
-(cd dist && { ls -- *.tar.gz sbom.cdx.json | while read -r f; do
+(cd dist && {
+  files="*.tar.gz"
+  if [ "$FIPS" = 1 ]; then
+    files="$files sbom-fips.cdx.json"
+  fi
+  ls $files | while read -r f; do
     if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
-  done; } > SHA256SUMS)
+  done
+} > SHA256SUMS)
 # Provenance (#39): keyless cosign bundle over SHA256SUMS when
 # cosign is present. GitHub build-provenance attestations can
 # only be minted by a CI workflow (gh has no `attestation
