@@ -105,6 +105,22 @@ fn dependency_opts_and_origin_scoping() {
         "https://charts.example.com:8443/repo",
         "https://charts.example.com/repo/chart.tgz"
     ));
+    // Query/fragment cannot spoof the authority: the request
+    // host is evil.example, so repo creds must not follow.
+    for spoof in [
+        "https://evil.example?@charts.example.com/app-1.tgz",
+        "https://evil.example#@charts.example.com/app-1.tgz",
+        "https://evil.example?x=/@charts.example.com/app.tgz",
+    ] {
+        assert!(
+            !same_origin("https://charts.example.com/stable", spoof),
+            "{spoof}"
+        );
+    }
+    assert!(same_origin(
+        "https://user:pass@charts.example.com/stable",
+        "https://charts.example.com/stable/app.tgz?x=1"
+    ));
     // Chart.lock cleanup paths stay inside charts/: a crafted
     // name/version cannot delete a .tgz outside the chart.
     let charts = std::path::Path::new("/chart/charts");

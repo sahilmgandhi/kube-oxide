@@ -233,7 +233,10 @@ pub(crate) fn parse_dependency_opts(rest: &[String]) -> Result<DepOpts> {
 pub(crate) fn same_origin(a: &str, b: &str) -> bool {
     let origin = |url: &str| {
         url.split_once("://").map(|(scheme, rest)| {
-            let authority = rest.split('/').next().unwrap_or("");
+            // Authority ends at path, query, or fragment: a
+            // `?@host` suffix is query text, not userinfo, and
+            // must not spoof the origin credentials go to.
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             let authority = authority
                 .rsplit_once('@')
                 .map(|(_, host)| host)
