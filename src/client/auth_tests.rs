@@ -207,3 +207,30 @@ fn proxy_url_config_is_preserved() {
     config.proxy_url = Some("http://proxy.corp:3128".parse().unwrap());
     assert_eq!(config.proxy_url.unwrap().host(), Some("proxy.corp"));
 }
+
+#[test]
+fn exec_plugin_relative_command_resolves_to_kubeconfig_dir() {
+    // Relative exec path must not resolve against the cwd.
+    let dir = crate::fsutil::private_temp_dir("exec-relative-test").unwrap();
+    let path = dir.path().join("config");
+    std::fs::write(
+        &path,
+        "apiVersion: v1\nkind: Config\nusers:\n- name: u\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: ./bin/auth-plugin\n      interactiveMode: Never\n",
+    )
+    .unwrap();
+    let kc = load_kubeconfig_files(path.to_str().unwrap()).unwrap();
+    let command = kc.auth_infos[0]
+        .auth_info
+        .as_ref()
+        .unwrap()
+        .exec
+        .as_ref()
+        .unwrap()
+        .command
+        .clone()
+        .unwrap();
+    assert_eq!(
+        command,
+        dir.path().join("./bin/auth-plugin").to_string_lossy()
+    );
+}

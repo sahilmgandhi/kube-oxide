@@ -261,7 +261,23 @@ pub(crate) fn load_kubeconfig_files(
         .split(if cfg!(windows) { ';' } else { ':' })
         .filter(|f| !f.is_empty())
     {
-        let kc = Kubeconfig::read_from(file)?;
+        let mut kc = Kubeconfig::read_from(file)?;
+        // client-go semantics: a relative exec command with a
+        // path separator is relative to the kubeconfig file's
+        // directory, never the cwd (an untrusted checkout must
+        // not supply the auth plugin binary).
+        if let Some(dir) = std::path::Path::new(file).parent() {
+            for auth in &mut kc.auth_infos {
+                if let Some(exec) = auth.auth_info.as_mut().and_then(|a| a.exec.as_mut())
+                    && let Some(command) = &exec.command
+                {
+                    let cmd_path = std::path::Path::new(command);
+                    if cmd_path.is_relative() && command.contains(std::path::MAIN_SEPARATOR) {
+                        exec.command = Some(dir.join(cmd_path).to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
         match &mut merged {
             None => merged = Some(kc),
             Some(base) => {
