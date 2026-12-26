@@ -248,6 +248,43 @@ pub(crate) fn sort_apply_objects(objects: &mut [Value]) {
             .then_with(|| hook_weight(a).cmp(&hook_weight(b)))
             .then_with(|| obj_name(a).cmp(obj_name(b)))
     });
+    // Non-hook objects sort by InstallOrder kind rank then name (#147).
+    objects.sort_by(|a, b| {
+        let ha = hook_events(a).is_empty();
+        let hb = hook_events(b).is_empty();
+        if ha && hb {
+            install_order_rank(&obj_kind(a))
+                .cmp(&install_order_rank(&obj_kind(b)))
+                .then_with(|| obj_name(a).cmp(obj_name(b)))
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+}
+
+fn obj_kind(object: &Value) -> String {
+    object.get("kind").and_then(|k| k.as_str()).unwrap_or("").to_string()
+}
+
+/// InstallOrder rank per upstream kind_sorter.go (#147).
+fn install_order_rank(kind: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "Namespace", "ServiceAccount", "Secret", "ConfigMap", "CustomResourceDefinition",
+        "ClusterRole", "Role", "ClusterRoleBinding", "RoleBinding", "Service", "Deployment",
+        "Ingress", "ValidatingWebhookConfiguration",
+    ];
+    ORDER.iter().position(|k| k.eq_ignore_ascii_case(kind)).unwrap_or(usize::MAX)
+}
+
+/// UninstallOrder rank per upstream kind_sorter.go (#147).
+#[allow(dead_code)]
+fn uninstall_order_rank(kind: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "ValidatingWebhookConfiguration", "Ingress", "Service", "Deployment",
+        "ClusterRoleBinding", "RoleBinding", "ClusterRole", "Role", "CustomResourceDefinition",
+        "ConfigMap", "Secret", "ServiceAccount", "Namespace",
+    ];
+    ORDER.iter().position(|k| k.eq_ignore_ascii_case(kind)).unwrap_or(usize::MAX)
 }
 
 /// CRDs are install-only in Helm: an existing CRD is never upgraded
