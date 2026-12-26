@@ -49,6 +49,22 @@ KUBECTL_COMMANDS = [
      ["kubectl", "get", "deploy", "-A", "--context", "{ctx}"]),
     ("api-resources", ["kubectl", "api-resources", "--context", "{ctx}"],
      ["kubectl", "api-resources", "--context", "{ctx}"]),
+    ("api-resources -o wide", ["kubectl", "api-resources", "-o", "wide", "--context", "{ctx}"],
+     ["kubectl", "api-resources", "-o", "wide", "--context", "{ctx}"]),
+    ("get pods -A -o wide", ["kubectl", "get", "pods", "-A", "-o", "wide", "--context", "{ctx}"],
+     ["kubectl", "get", "pods", "-A", "-o", "wide", "--context", "{ctx}"]),
+    ("get pods -A -o json", ["kubectl", "get", "pods", "-A", "-o", "json", "--context", "{ctx}"],
+     ["kubectl", "get", "pods", "-A", "-o", "json", "--context", "{ctx}"]),
+    ("get all -A", ["kubectl", "get", "all", "-A", "--context", "{ctx}"],
+     ["kubectl", "get", "all", "-A", "--context", "{ctx}"]),
+    ("get events -A", ["kubectl", "get", "events", "-A", "--context", "{ctx}"],
+     ["kubectl", "get", "events", "-A", "--context", "{ctx}"]),
+    ("top nodes", ["kubectl", "top", "nodes", "--context", "{ctx}"],
+     ["kubectl", "top", "nodes", "--context", "{ctx}"]),
+    ("cold api-resources", ["kubectl", "api-resources", "--context", "{ctx}"],
+     ["kubectl", "api-resources", "--cached=false", "--context", "{ctx}"]),
+    ("warm api-resources", ["kubectl", "api-resources", "--context", "{ctx}"],
+     ["kubectl", "api-resources", "--cached=true", "--context", "{ctx}"]),
 ]
 HELM_COMMANDS = [
     ("helm list -A", ["helm", "list", "-A", "--kube-context", "{ctx}"],
@@ -145,20 +161,89 @@ def api_resource_set(output):
     return names
 
 
-def parity(label, oxide_out, upstream_out):
-    """Sanitized parity notes: counts/columns/sets, never names."""
-    notes = []
-    if label == "api-resources":
-        oxide_set = api_resource_set(oxide_out)
-        upstream_set = api_resource_set(upstream_out)
-        if oxide_set == upstream_set:
-            notes.append(f"api-resources set equal ({len(oxide_set)})")
+def table_records(output):
+    """Parse table output into lowercase header + whitespace-split rows."""
+    header = []
+    rows = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if not header:
+            header = [c.lower() for c in parts]
         else:
-            notes.append(
-                f"api-resources differ: oxide-only {len(oxide_set - upstream_set)}, "
-                f"upstream-only {len(upstream_set - oxide_set)}"
-            )
-        return notes
+            rows.append(parts)
+    return header, rows
+
+
+def field(row, header, name):
+    if name in header:
+        idx = header.index(name)
+        if idx < len(row):
+            return row[idx]
+    return ""
+
+
+def api_resource_records(output):
+    """Normalized (name, apigroup, namespaced, kind) records."""
+    header, rows = table_records(output)
+    records = set()
+    for row in rows:
+        records.add((
+            field(row, header, "name"),
+            field(row, header, "apigroup"),
+            field(row, header, "namespaced"),
+            field(row, header, "kind"),
+        ))
+    return records
+
+
+def server_version_from(output):
+    m = re.search(r"Server Version:\s*(\S+)", output)
+    return m.group(1) if m else None
+
+
+def json_item_count(output):
+    try:
+        obj = json.loads(output)
+        items = obj.get("items", [])
+        return len(items)
+    except ValueError:
+        return None
+
+
+def parity(label, oxide_out, upstream_out):
+    """Sanitized parity notes + ok flag: counts/columns/sets, never names."""
+    notes = []
+    ok = True
+    if label == "version":
+        oxide_v = server_version_from(oxide_out)
+        upstream_v = server_version_from(upstream_out)
+        if oxide_v and upstream_v:
+            notes.append(f"server version equal: {oxide_v == upstream_v}")
+            ok = oxide_v == upstream_v
+        else:
+            notes.append("server version not parseable")
+            ok = False
+        return notes, ok
+    if label == "api-resources" or label.endswith(" api-resources"):
+        oxide_records = api_resource_records(oxide_out)
+        upstream_records = api_resource_records(upstream_out)
+        notes.append(
+            f"api-resources records equal ({len(oxide_records)} records)"
+        )
+        ok = oxide_records == upstream_records
+        if not ok:
+            notes.append("api-resources records differ")
+        return notes, ok
+    if "-o json" in label:
+        oxide_count = json_item_count(oxide_out)
+        upstream_count = json_item_count(upstream_out)
+        notes.append(
+            f"json items oxide={oxide_count} upstream={upstream_count}"
+        )
+        ok = oxide_count == upstream_count and oxide_count is not None
+        return notes, ok
     oxide_rows, upstream_rows = row_count(oxide_out), row_count(upstream_out)
     notes.append(
         f"rows oxide={oxide_rows} upstream={upstream_rows}"
@@ -171,7 +256,8 @@ def parity(label, oxide_out, upstream_out):
             "columns equal" if oxide_cols == upstream_cols
             else f"columns differ oxide={oxide_cols} upstream={upstream_cols}"
         )
-    return notes
+    ok = oxide_rows == upstream_rows and oxide_cols == upstream_cols
+    return notes, ok
 
 
 def tool_version(argv):
@@ -273,7 +359,33 @@ def main(argv=None):
         elif "token" in config_out:
             auth_mode = "token"
 
+    _rc, crds_out, _err, _elapsed = run(
+        [args.kubectl, "get", "crds", "--context", args.context, "-o", "name"]
+    )
+    crds = len([l for l in crds_out.splitlines() if l.strip()])
+    helm_releases = None
+    if shutil.which(args.helm):
+        _rc, helm_out, _err, _elapsed = run(
+            [args.helm, "list", "-A", "--kube-context", args.context, "-q"]
+        )
+        helm_releases = len([l for l in helm_out.splitlines() if l.strip()])
+    cpu = "unknown"
+    if platform.system() == "Darwin":
+        _rc, cpu_out, _err, _elapsed = run(["sysctl", "-n", "machdep.cpu.brand_string"])
+        cpu = cpu_out.strip() or "unknown"
+    else:
+        try:
+            with open("/proc/cpuinfo") as handle:
+                for line in handle:
+                    if line.startswith("model name"):
+                        cpu = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass
     metadata = {
+        "crds": crds,
+        "helm_releases": helm_releases,
+        "cpu": cpu,
         "nodes": len([l for l in nodes_out.splitlines() if l.strip()]),
         "pods": len([l for l in pods_out.splitlines() if l.strip()]),
         "server_version": server_version,
@@ -287,11 +399,36 @@ def main(argv=None):
         "runs": args.runs,
     }
 
+    helm_dynamic = []
+    if shutil.which(args.helm):
+        _rc, helm_json_out, _err, _elapsed = run(
+            [args.helm, "list", "-A", "--kube-context", args.context, "-o", "json"]
+        )
+        try:
+            releases = json.loads(helm_json_out).get("items", [])
+        except ValueError:
+            releases = []
+        if releases:
+            first_release = releases[0].get("name", "")
+            if first_release:
+                helm_dynamic = [
+                    ("helm status (1 release)",
+                     ["helm", "status", first_release, "--kube-context", "{ctx}"],
+                     ["helm", "status", first_release, "--kube-context", "{ctx}"]),
+                    ("helm history (1 release)",
+                     ["helm", "history", first_release, "--kube-context", "{ctx}"],
+                     ["helm", "history", first_release, "--kube-context", "{ctx}"]),
+                ]
+    commands = list(commands) + helm_dynamic
     results = []
     for label, oxide_t, upstream_t in commands:
         upstream_bin = args.helm if label.startswith("helm") else args.kubectl
         oxide_argv = fill(oxide_t, args.oxide, True)
         upstream_argv = fill(upstream_t, upstream_bin, False)
+        if label == "cold api-resources":
+            cache_root = os.environ.get("KUBE_OXIDE_CACHE_DIR") or os.path.expanduser("~/.kube/cache")
+            discovery_dir = os.path.join(cache_root, "discovery")
+            shutil.rmtree(discovery_dir, ignore_errors=True)
         oxide_rc, oxide_out, oxide_err, _ = run(oxide_argv)
         upstream_rc, upstream_out, upstream_err, _ = run(upstream_argv)
         entry = {"command": label, "parity": [], "errors": []}
@@ -304,8 +441,16 @@ def main(argv=None):
                 f"upstream rc={upstream_rc}: "
                 f"{(upstream_err.strip().splitlines() or [''])[-1]}"
             )
+        if label == "top nodes" and (
+            "Metrics API not available" in (upstream_out + upstream_err)
+        ):
+            entry["skipped"] = "Metrics API not available"
+            results.append(entry)
+            continue
         if oxide_rc == 0 and upstream_rc == 0:
-            entry["parity"] = parity(label, oxide_out, upstream_out)
+            notes, parity_ok = parity(label, oxide_out, upstream_out)
+            entry["parity"] = notes
+            entry["parity_ok"] = parity_ok
             for key, cmd in (("oxide", oxide_argv), ("upstream", upstream_argv)):
                 median = hyperfine_median(cmd, args.runs)
                 rss = None
@@ -347,7 +492,9 @@ def main(argv=None):
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
             handle.write(text)
-    failed = any(entry["errors"] for entry in results)
+    failed = any(
+        entry["errors"] or not entry.get("parity_ok", True) for entry in results
+    )
     return 1 if failed else 0
 
 
