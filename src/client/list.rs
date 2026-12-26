@@ -175,11 +175,29 @@ impl KubeClient {
         namespace: Option<&str>,
         resource_version: &str,
     ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
-        let path = format!(
+        self.watch_stream_selectors(gvr, namespace, resource_version, None, None)
+            .await
+    }
+
+    pub async fn watch_stream_selectors(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        resource_version: &str,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<impl futures::Stream<Item = std::io::Result<String>> + Send + Unpin + 'static> {
+        let mut path = format!(
             "{}?watch=true&resourceVersion={}&allowWatchBookmarks=true",
             gvr.collection_path(namespace),
             url_encode(resource_version)
         );
+        if let Some(sel) = selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&labelSelector={}", url_encode(sel)));
+        }
+        if let Some(sel) = field_selector.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&fieldSelector={}", url_encode(sel)));
+        }
         let req = Request::builder()
             .method(Method::GET)
             .uri(&path)
@@ -275,11 +293,23 @@ impl KubeClient {
 
     /// Evict a pod (drain).
     pub async fn evict_pod(&self, namespace: &str, pod: &str) -> Result<()> {
-        let body = serde_json::json!({
+        self.evict_pod_grace(namespace, pod, None).await
+    }
+
+    pub async fn evict_pod_grace(
+        &self,
+        namespace: &str,
+        pod: &str,
+        grace_period: Option<i64>,
+    ) -> Result<()> {
+        let mut body = serde_json::json!({
             "kind": "Eviction",
             "apiVersion": "policy/v1",
             "metadata": {"name": pod, "namespace": namespace}
         });
+        if let Some(grace) = grace_period {
+            body["deleteOptions"] = serde_json::json!({"gracePeriodSeconds": grace});
+        }
         let path = format!(
             "/api/v1/namespaces/{}/pods/{}/eviction",
             encode_segment(namespace),

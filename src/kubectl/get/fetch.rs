@@ -414,9 +414,14 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
         first_type: true,
         any_objects: false,
         table_output,
+        collected: Vec::new(),
     };
     for (ty, names) in &targets {
         get_target(opts, &client, ty, names, &mut state).await?;
+    }
+    if multiple_types && !opts.watch && matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        // One v1/List document, not one per type (#146).
+        print_objects_mixed(opts, &state.collected, false)?;
     }
     if multiple_types
         && !state.any_objects
@@ -439,6 +444,7 @@ struct GetRunState {
     first_type: bool,
     any_objects: bool,
     table_output: bool,
+    collected: Vec<(ResourceDef, Value)>,
 }
 
 impl GetRunState {
@@ -472,14 +478,16 @@ async fn get_target(
     let mut objects = if let Some(objects) = prefetched {
         objects
     } else if names.is_empty() {
-        // Pass fieldSelector/labelSelector to the apiserver (#146)
-        if let Some(fs) = opts.field_selector.as_deref().filter(|s| !s.is_empty()) {
-            client.list_field_selector(&def.gvr, ns, fs).await?
-        } else if let Some(ls) = opts.selector.as_deref().filter(|s| !s.is_empty()) {
-            client.list_label_selector(&def.gvr, ns, ls).await?
-        } else {
-            client.list(&def.gvr, ns).await?
-        }
+        // Both selectors to the apiserver (#146); local
+        // filter_objects re-checks generically.
+        client
+            .list_json(
+                &def.gvr,
+                ns,
+                opts.selector.as_deref(),
+                opts.field_selector.as_deref(),
+            )
+            .await?
     } else {
         let mut found = Vec::new();
         for name in names {
@@ -518,10 +526,17 @@ async fn get_target(
         println!();
     }
     if will_print {
-        print_objects(opts, &def, &objects, names.len() == 1)?;
+        if multiple_types && !opts.watch && matches!(opts.output.as_deref(), Some("json" | "yaml"))
+        {
+            state
+                .collected
+                .extend(objects.iter().map(|o| (def.clone(), o.clone())));
+        } else {
+            print_objects(opts, &def, &objects, names.len() == 1)?;
+        }
     }
     if opts.watch {
-        watch_objects(client, opts, &def).await?;
+        watch_objects(client, opts, &def, names).await?;
     }
     Ok(())
 }
@@ -624,6 +639,7 @@ mod separator_tests {
             first_type: true,
             any_objects: false,
             table_output: true,
+            collected: Vec::new(),
         };
         let separators: Vec<bool> = [true, false, false, true, false]
             .iter()

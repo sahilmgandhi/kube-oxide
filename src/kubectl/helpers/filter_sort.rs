@@ -113,7 +113,6 @@ pub fn selector_matches(selector: &str, labels: &Value) -> bool {
 pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
     selector.split(',').all(|part| {
         let part = part.trim();
-        // Operators: !=, ==, = (value may itself contain '=').
         let (k, v, neg) = if let Some((k, v)) = part.split_once("!=") {
             (k, v, true)
         } else if let Some((k, v)) = part.split_once("==") {
@@ -121,29 +120,36 @@ pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
         } else if let Some((k, v)) = part.split_once('=') {
             (k, v, false)
         } else {
-            return false; // malformed part matches nothing
+            return false;
         };
-        // `metadata.name!=` would otherwise match every object in
-        // a delete.
-        if v.trim().is_empty() {
+        let v = v.trim();
+        // Generic dotted-path lookup (#146): any resource/field,
+        // not just Pod keys. Missing field matches only empty
+        // equality (spec.nodeName= = unscheduled); `!=` with a
+        // value on a missing field matches nothing (delete safety).
+        let pointer = format!(
+            "/{}",
+            k.trim()
+                .split('.')
+                .map(|seg| seg.replace('~', "~0").replace('/', "~1"))
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let actual = obj.pointer(&pointer);
+        let actual_str = match actual {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Bool(b)) => Some(b.to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::Null) | None => None,
+            Some(other) => Some(other.to_string()),
+        };
+        if neg && v.is_empty() {
             return false;
         }
-        let pod = crate::types::Pod::parse(obj);
-        let actual = match k.trim() {
-            "metadata.name" => pod.metadata.name,
-            "metadata.namespace" => pod.metadata.namespace,
-            "status.phase" => pod.status.phase,
-            "spec.nodeName" => pod.spec.node_name,
-            "spec.restartPolicy" => pod.spec.restart_policy,
-            "spec.serviceAccountName" => pod.spec.service_account_name,
-            "status.hostIP" => pod.status.host_ip,
-            "status.podIP" => pod.status.pod_ip,
-            "status.qosClass" => pod.status.qos_class,
-            _ => return false, // unknown key matches nothing
+        match actual_str {
+            Some(a) => (a == v) != neg,
+            None => !neg && v.is_empty(),
         }
-        .unwrap_or("")
-        .to_string();
-        (actual == v.trim()) != neg
     })
 }
 
@@ -175,7 +181,11 @@ pub(crate) fn sort_objects(opts: &GlobalOpts, objects: &mut [Value]) {
         // dots in a key; pointer segments escape ~ and /.
         let mut segments: Vec<String> = Vec::new();
         let mut cur = String::new();
-        let mut chars = sort_by.trim().trim_start_matches('.').chars().peekable();
+        let normalized = sort_by
+            .trim()
+            .strip_circumfix('{', '}')
+            .unwrap_or(sort_by.trim());
+        let mut chars = normalized.trim().trim_start_matches('.').chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '\\' => {
@@ -184,6 +194,24 @@ pub(crate) fn sort_objects(opts: &GlobalOpts, objects: &mut [Value]) {
                     }
                 }
                 '.' => segments.push(std::mem::take(&mut cur)),
+                '[' => {
+                    if !cur.is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    }
+                    let mut inner = String::new();
+                    for c in chars.by_ref() {
+                        if c == ']' {
+                            break;
+                        }
+                        inner.push(c);
+                    }
+                    segments.push(
+                        inner
+                            .trim()
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .to_string(),
+                    );
+                }
                 _ => cur.push(c),
             }
         }

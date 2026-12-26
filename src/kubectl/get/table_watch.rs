@@ -232,6 +232,7 @@ pub(crate) async fn watch_objects(
     client: &KubeClient,
     opts: &GlobalOpts,
     def: &ResourceDef,
+    names: &[String],
 ) -> Result<()> {
     let ns = scope_ns(opts, client, def);
     let (items, rv) = client.list_with_rv(&def.gvr, ns).await?;
@@ -244,7 +245,17 @@ pub(crate) async fn watch_objects(
     // looping on a stale resourceVersion forever (#120).
     let mut failures = 0u32;
     loop {
-        let stream = match client.watch_stream(&def.gvr, ns, &rv).await {
+        let named_fs;
+        let field_selector = if names.len() == 1 {
+            named_fs = format!("metadata.name={}", names[0]);
+            Some(named_fs.as_str())
+        } else {
+            opts.field_selector.as_deref()
+        };
+        let stream = match client
+            .watch_stream_selectors(&def.gvr, ns, &rv, opts.selector.as_deref(), field_selector)
+            .await
+        {
             Ok(stream) => stream,
             Err(e) => {
                 // HTTP 410 on open (expired RV) or any other
@@ -296,6 +307,9 @@ pub(crate) async fn watch_objects(
                     progress = true;
                     if let Some(new_rv) = rv_string(obj.pointer("/metadata/resourceVersion")) {
                         rv = new_rv;
+                    }
+                    if !names.is_empty() && !names.iter().any(|n| n == obj_name(&obj)) {
+                        continue;
                     }
                     let objects = filter_objects(opts, vec![obj]);
                     if !objects.is_empty() {

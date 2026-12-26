@@ -340,3 +340,33 @@ fn json_items_borrowing_matches_list_value_137() {
     write_json_items(&mut buf, &[], false).unwrap();
     assert!(String::from_utf8(buf).unwrap().contains("\"items\": []"));
 }
+
+#[test]
+fn field_selector_generic_and_sort_by_braces_146() {
+    let secret = json!({"metadata": {"name": "s"}, "type": "kubernetes.io/tls"});
+    assert!(field_matches("type=kubernetes.io/tls", &secret));
+    let event = json!({"type": "Warning"});
+    assert!(field_matches("type=Warning", &event));
+    let node = json!({"spec": {"unschedulable": true}});
+    assert!(field_matches("spec.unschedulable=true", &node));
+    let unscheduled = json!({"spec": {}});
+    assert!(field_matches("spec.nodeName=", &unscheduled));
+    let mut objs = vec![
+        json!({"metadata": {"name": "b", "creationTimestamp": "2026-01-02T00:00:00Z"},
+               "status": {"containerStatuses": [{"restartCount": 5}]}}),
+        json!({"metadata": {"name": "a", "creationTimestamp": "2026-01-01T00:00:00Z"},
+               "status": {"containerStatuses": [{"restartCount": 1}]}}),
+    ];
+    let opts = GlobalOpts {
+        sort_by: Some("{.metadata.creationTimestamp}".into()),
+        ..Default::default()
+    };
+    sort_objects(&opts, &mut objs);
+    assert_eq!(obj_name(&objs[0]), "a");
+    let opts = GlobalOpts {
+        sort_by: Some(".status.containerStatuses[0].restartCount".into()),
+        ..Default::default()
+    };
+    sort_objects(&opts, &mut objs);
+    assert_eq!(obj_name(&objs[0]), "a");
+}
