@@ -196,6 +196,7 @@ fn git_invocation_hardened() {
         "init.templateDir=/dev/null",
         "uploadpack.packObjectsHook=",
         "http.sslVerify=true",
+        "http.followRedirects=false",
     ] {
         assert!(joined.contains(needle), "missing {needle}: {joined}");
     }

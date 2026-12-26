@@ -575,6 +575,10 @@ pub(crate) fn hardened_git_command() -> std::process::Command {
         "protocol.git.allow=always",
         "protocol.file.allow=always",
         "protocol.ext.allow=never",
+        "http.sslVerify=true",
+        // No redirects: an https clone must not be bounced to
+        // plain http / an internal host by the server.
+        "http.followRedirects=false",
         "protocol.fd.allow=never",
         "core.hooksPath=/dev/null",
         "core.fsmonitor=",

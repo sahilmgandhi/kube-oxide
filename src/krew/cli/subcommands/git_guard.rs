@@ -110,7 +110,10 @@ pub(crate) fn git_static_overrides() -> Vec<String> {
         // not come from the source repo's config.
         "uploadpack.packObjectsHook=",
         "http.sslVerify=true",
-        "http.followRedirects=initial",
+        // No redirects: git/curl would follow an initial
+        // https -> http redirect to an internal host, past the
+        // https-only index URL check (blind SSRF/downgrade).
+        "http.followRedirects=false",
     ]
     .iter()
     .map(|s| s.to_string())
