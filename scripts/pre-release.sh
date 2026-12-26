@@ -54,6 +54,18 @@ if [ "$(uname -s)" = Darwin ]; then
     while IFS= read -r dylib; do cp -f "$dylib" target/debug/; done || true
 fi
 ./target/debug/kube-oxide --version
+echo "== fips dependency graph audit"
+if cargo tree --locked --no-default-features --features fips      | grep -Eq '^[[:space:]│├└─]*(ring|bcrypt|sha2) v'; then
+  echo "ERROR: non-FIPS crypto crate (ring/bcrypt/sha2) found in FIPS feature graph" >&2
+  exit 1
+fi
+# On Linux also assert the binary has no ring_core symbols
+if [ "$(uname -s)" = Linux ]; then
+  nm -u target/debug/kube-oxide 2>/dev/null | grep -i ring_core >/dev/null && {
+    echo "ERROR: binary contains ring_core symbols (non-FIPS crypto)" >&2
+    exit 1
+  }
+fi
 echo "== audit"
 if command -v cargo-audit >/dev/null; then
   cargo audit

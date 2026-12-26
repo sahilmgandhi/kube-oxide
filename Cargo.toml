@@ -11,7 +11,7 @@ documentation = "https://docs.rs/kube-oxide"
 readme = "README.md"
 keywords = ["kubernetes", "k9s", "kubectl", "tui", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["dist/", "docs/", "scripts/", "Dockerfile", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "AGENTS.md", "packaging/", ".github/"]
+exclude = ["dist/", "docs/", "scripts/", "Dockerfile", "Dockerfile.fips", ".dockerignore", "Makefile", "CONTRIBUTING.md", "SECURITY.md", "AGENTS.md", "packaging/", ".github/"]
 
 # One multicall binary (#86): tool names are symlinks / a first
 # argument (`kube-oxide k9s|kubectl|helm|krew ...`); see
