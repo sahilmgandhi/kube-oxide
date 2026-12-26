@@ -534,17 +534,42 @@ async fn auth_dispatch_a(
                 if verb.is_empty() || resource.is_empty() || opts.rest.len() > 4 {
                     bail!("error: usage: auth can-i VERB RESOURCE [NAME]");
                 }
-                let def = resolve_def(client, &resource).await?;
-                let body = json!({
-                    "apiVersion": "authorization.k8s.io/v1",
-                    "kind": "SelfSubjectAccessReview",
-                    "spec": {"resourceAttributes": {
+                // Subresources, non-resource URLs, wildcard (#146).
+                let spec = if let Some(url) = resource.strip_prefix('/') {
+                    json!({"nonResourceAttributes": {
+                        "verb": verb,
+                        "path": format!("/{url}"),
+                    }})
+                } else if resource == "*" {
+                    json!({"resourceAttributes": {
+                        "namespace": opts.namespace.clone().unwrap_or_default(),
+                        "verb": verb,
+                        "group": "*",
+                        "resource": "*",
+                        "name": name,
+                    }})
+                } else {
+                    let (base, subresource) = match resource.split_once('/') {
+                        Some((b, sub)) => (b, Some(sub.to_string())),
+                        None => (resource.as_str(), None),
+                    };
+                    let def = resolve_def(client, base).await?;
+                    let mut attrs = json!({
                         "namespace": scope_ns(opts, client, &def).unwrap_or(""),
                         "verb": verb,
                         "group": def.gvr.group,
                         "resource": def.gvr.resource,
                         "name": name,
-                    }}
+                    });
+                    if let Some(sub) = subresource {
+                        attrs["subresource"] = Value::String(sub);
+                    }
+                    json!({"resourceAttributes": attrs})
+                };
+                let body = json!({
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "spec": spec
                 });
                 let resp = client
                     .raw_request(
@@ -657,6 +682,32 @@ pub(crate) fn explain_candidate_ok(def: &ResourceDef, parts: &[&str], take: usiz
     take == 1 || def.gvr.group == parts[1..take].join(".")
 }
 
+/// Fetch OpenAPI v3 per-GV doc, normalized to the v2
+/// `definitions` shape the renderer walks; fall back to
+/// /openapi/v2 only when v3 is unavailable (#146).
+pub(crate) fn normalize_openapi_v3(doc: &Value) -> Value {
+    let schemas = doc
+        .pointer("/components/schemas")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    json!({"definitions": schemas})
+}
+
+async fn explain_openapi(client: &KubeClient, def: &ResourceDef) -> Result<Value> {
+    let gv = if def.gvr.group.is_empty() {
+        format!("api/{}", def.gvr.version)
+    } else {
+        format!("apis/{}/{}", def.gvr.group, def.gvr.version)
+    };
+    match client
+        .raw_request("GET", &format!("/openapi/v3/{gv}"), None)
+        .await
+    {
+        Ok(doc) if doc.pointer("/components/schemas").is_some() => Ok(normalize_openapi_v3(&doc)),
+        _ => client.raw_request("GET", "/openapi/v2", None).await,
+    }
+}
+
 pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let positional = positionals(&opts.rest);
@@ -688,7 +739,7 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
                 None => (resolve_def(&client, parts[0]).await?, parts[1..].to_vec()),
             }
         };
-    let openapi = client.raw_request("GET", "/openapi/v2", None).await?;
+    let openapi = explain_openapi(&client, &def).await?;
     let definitions = openapi
         .get("definitions")
         .and_then(|v| v.as_object())
@@ -735,7 +786,9 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     // Walk field path through $ref/properties.
     let _resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
         if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
-            let key = r.trim_start_matches("#/definitions/");
+            let key = r
+                .trim_start_matches("#/definitions/")
+                .trim_start_matches("#/components/schemas/");
             if let Some(def) = definitions.get(key) {
                 return def.clone();
             }
@@ -754,7 +807,9 @@ fn explain_walk(
 ) -> Result<Value> {
     let resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
         if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
-            let key = r.trim_start_matches("#/definitions/");
+            let key = r
+                .trim_start_matches("#/definitions/")
+                .trim_start_matches("#/components/schemas/");
             if let Some(def) = definitions.get(key) {
                 return def.clone();
             }
@@ -806,7 +861,9 @@ fn explain_walk(
 /// `map[string]string` (#122).
 pub(crate) fn explain_type_name(schema: &Value) -> String {
     if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
-        let key = r.trim_start_matches("#/definitions/");
+        let key = r
+            .trim_start_matches("#/definitions/")
+            .trim_start_matches("#/components/schemas/");
         return key.rsplit('.').next().unwrap_or(key).to_string();
     }
     match schema.get("type").and_then(|v| v.as_str()) {
@@ -833,7 +890,9 @@ pub(crate) fn explain_type_name(schema: &Value) -> String {
 
 fn explain_resolve_ref(schema: &Value, definitions: &serde_json::Map<String, Value>) -> Value {
     if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
-        let key = r.trim_start_matches("#/definitions/");
+        let key = r
+            .trim_start_matches("#/definitions/")
+            .trim_start_matches("#/components/schemas/");
         if let Some(def) = definitions.get(key) {
             return def.clone();
         }
