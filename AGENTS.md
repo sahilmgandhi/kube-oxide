@@ -79,3 +79,83 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 3. Bump `version` in Cargo.toml and commit.
 4. Run `./scripts/release.sh --publish` — it checks the changelog section, builds, tests (including FIPS), publishes to crates.io, updates the Homebrew formula, and creates the GitHub release with notes from CHANGELOG.md.
 5. If it asks, commit/push the Homebrew formula change and re-run.
+
+## Engineering invariants & pre-push checklist
+
+Recurring failure classes from 130+ parity/security issues; do
+not reintroduce them.
+
+### Rust safety & correctness
+- Never slice `&str` by byte index without a char-boundary
+  check. Never index `&s[i..]`/`&s[..n]` using `char` counts or
+  `as u8` casts on `char`; use `.get(...)`, `is_char_boundary`,
+  or byte parsing on `as_bytes()`.
+- No `unsafe` or `std::env::set_var` in async/multi-threaded
+  code. Pass configuration explicitly; never mutate process
+  environment after Tokio starts.
+- No `std::process::exit` in library code. Return `Result` /
+  `ExitError(code)` so `Drop` guards (temp dirs, terminal
+  raw-mode restore) always run.
+- Never silently swallow errors or ignore flags. Every accepted
+  CLI flag is wired to its behavior or rejected with exit `2`;
+  never drop API/I/O errors with `unwrap_or_default()` on
+  mutating or query paths.
+- Every duration/numeric CLI flag rejects `NaN`, `inf`,
+  negatives, and `Instant::now() + d` overflow via
+  `checked_add` / bounded parsing.
+- Zero shell-outs for things already in-process. Never add
+  `Command::new("curl" | "tar" | "helm")`; use
+  `src/http_client`, `tar`, and `src/helm`.
+
+### Security
+- Redaction fails closed by GVR/resource type, not item `kind`:
+  list items omit `kind`, and Secret data can appear in
+  `last-applied-configuration`, `stringData`, JSON arrays,
+  events, and `views.yaml` custom columns.
+- Shell quoting (`src/tui/mutate.rs`): test escaping contexts
+  including `\$VAR`, `\"$VAR\"`, and unquoted heredocs against
+  `/bin/sh -c`.
+- URL/SSRF/crypto: strip IPv6 brackets `[...]` before host/IP
+  validation; block `https -> http` redirects across all hops;
+  validate GPG via `--status-fd` requiring `VALIDSIG` +
+  `GOODSIG` and rejecting
+  `BADSIG`/`ERRSIG`/`REVKEYSIG`/`EXPSIG`/`EXPKEYSIG`.
+
+### CLI & upstream parity
+- Global kubectl flags have no single definition site: when
+  adding/changing one, update ALL of `src/cli_shared.rs`,
+  `src/kubectl/clap_front.rs`, `src/kubectl/opts.rs`,
+  `src/kubectl/opts/globals.rs`,
+  `src/kubectl/opts/validate_rest.rs`, `src/kubectl/typed.rs`,
+  and `src/client/connect.rs`, and test it BEFORE (space and
+  `=`) and AFTER the subcommand.
+- Never document features/flags/scripts in `README.md`,
+  `SECURITY.md`, or `docs/` that do not exist yet. Every
+  documented flag, env var, and script path is verified to
+  exist and work in the same commit.
+- Tests are hermetic: never read the developer's
+  `~/.kube/config` or spawn `exec` auth plugins; set
+  `KUBECONFIG` to an isolated temp file or `/nonexistent`.
+- Helm template/Sprig fix: add a unit test in
+  `src/helm/tests.rs` comparing exact output against upstream
+  `helm template`, and check the CNCF chart suite
+  (`ingress-nginx`, `cert-manager`, `argo-cd`,
+  `kube-prometheus-stack`, `kyverno`, `traefik`,
+  `bitnamicharts/redis`, `opentelemetry-collector`).
+- Changing `Cargo.toml` MSRV or `[profile.release]`: update
+  `Dockerfile`, `Dockerfile.fips` (distinct full vs slim
+  digests), and `packaging/homebrew/kube-oxide.rb` in the
+  same commit.
+
+### Mandatory pre-push checklist (before EVERY push)
+```sh
+# Scripts stay executable in the git index (never 100644):
+git ls-files -s scripts/ | awk '$1 != "100755" && $4 ~ /\.(sh|py)$/ { print "NON-EXEC:", $4; bad=1 } END { exit bad }'
+# MSRV aligned: Cargo.toml, Dockerfile, Dockerfile.fips,
+# packaging/homebrew/kube-oxide.rb
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
+cargo test --locked
+./scripts/pre-release.sh
+```
