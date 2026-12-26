@@ -75,8 +75,8 @@ def main() -> None:
         "one multicall binary",
         "ms-scale startup",
         "JSON CLI + MCP server",
-        "read-only by default",
-        "conform · stern · tree",
+        "MCP read-only by default",
+        "brew tap sahilmgandhi/tap",
         "popeye · capacity · kubecm",
     ]
     for i, line in enumerate(lines):
