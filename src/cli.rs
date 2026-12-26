@@ -124,6 +124,11 @@ pub struct Cli {
     #[arg(long = "insecure-skip-tls-verify", global = true)]
     pub insecure_skip_tls_verify: bool,
 
+    /// The flag was given explicitly (kubectl/helm path), so an
+    /// explicit `=false` overrides kubeconfig `true`.
+    #[arg(skip)]
+    pub insecure_skip_tls_verify_set: bool,
+
     /// Path to a cert file for the certificate authority
     #[arg(long = "certificate-authority", value_name = "PATH", global = true)]
     pub certificate_authority: Option<String>,

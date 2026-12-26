@@ -66,7 +66,11 @@ impl GlobalOpts {
             if a == flag {
                 result = true;
             } else if let Some(v) = a.strip_prefix(&format!("{flag}=")) {
-                result = !matches!(v, "false" | "0" | "no" | "");
+                // Fail closed: only pflag true spellings enable
+                // a flag. `=FALSE`/`=f` are false, and a malformed
+                // value must never turn on plain-http/insecure
+                // (clap rejects those for known flags anyway).
+                result = matches!(v, "true" | "True" | "TRUE" | "t" | "T" | "1" | "yes");
             }
         }
         result
@@ -103,6 +107,7 @@ pub(crate) fn make_cli(opts: &GlobalOpts) -> Cli {
     cli.token = opts.token.clone();
     cli.token_file = opts.token_file.clone();
     cli.insecure_skip_tls_verify = opts.insecure;
+    cli.insecure_skip_tls_verify_set = opts.insecure_set;
     cli.request_timeout = opts.request_timeout.clone();
     cli.certificate_authority = opts.certificate_authority.clone();
     cli.client_certificate = opts.client_certificate.clone();

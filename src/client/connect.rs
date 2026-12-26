@@ -106,12 +106,22 @@ impl KubeClient {
         // list merged first-wins, like kubectl) and handing it to
         // kube-rs directly: mutating KUBECONFIG via set_var inside
         // the multi-threaded Tokio runtime is UB (#66).
-        let loaded = match &cli.kubeconfig {
-            Some(path) => match load_kubeconfig_files(path) {
+        // Always load through load_kubeconfig_files when a file
+        // is in play (explicit, $KUBECONFIG, or ~/.kube/config):
+        // it rewrites relative exec-plugin commands against the
+        // kubeconfig directory, which from_kubeconfig cannot.
+        let paths = crate::util::kubeconfig_paths(cli.kubeconfig.as_deref());
+        let loaded = if cli.kubeconfig.is_some()
+            || std::env::var_os("KUBECONFIG").is_some_and(|v| !v.is_empty())
+            || paths.iter().any(|p| std::path::Path::new(p).exists())
+        {
+            let joined = paths.join(if cfg!(windows) { ";" } else { ":" });
+            match load_kubeconfig_files(&joined) {
                 Ok(kubeconfig) => Config::from_custom_kubeconfig(kubeconfig, &options).await,
                 Err(e) => Err(e),
-            },
-            None => Config::from_kubeconfig(&options).await,
+            }
+        } else {
+            Config::from_kubeconfig(&options).await
         };
         let config = match loaded {
             Ok(cfg) => cfg,
@@ -309,6 +319,9 @@ fn apply_cli_overrides(config: &mut Config, cli: &Cli) -> Result<()> {
     }
     if cli.insecure_skip_tls_verify {
         config.accept_invalid_certs = true;
+    } else if cli.insecure_skip_tls_verify_set {
+        // Explicit =false beats kubeconfig insecure-skip-tls-verify.
+        config.accept_invalid_certs = false;
     }
     if let Some(user) = &cli.impersonate {
         config.auth_info.impersonate = Some(user.clone());
@@ -387,6 +400,17 @@ mod tests {
         assert_eq!(config.auth_info.impersonate.as_deref(), Some("alice"));
         assert_eq!(config.auth_info.impersonate_uid.as_deref(), Some("1234"));
         assert_eq!(config.tls_server_name.as_deref(), Some("localhost"));
+        // Explicit --insecure-skip-tls-verify=false overrides a
+        // kubeconfig that disables verification.
+        let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+        config.accept_invalid_certs = true;
+        let cli = Cli {
+            insecure_skip_tls_verify: false,
+            insecure_skip_tls_verify_set: true,
+            ..Default::default()
+        };
+        apply_cli_overrides(&mut config, &cli).unwrap();
+        assert!(!config.accept_invalid_certs);
         // Invalid / empty values error instead of being dropped.
         for cli in [
             Cli {
