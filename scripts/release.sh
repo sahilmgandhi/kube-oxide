@@ -97,6 +97,12 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     if [ "$FIPS" = 1 ] && [[ "$target" == *apple-darwin* ]]; then
       find "target/$target/release/build/aws-lc-fips-sys" -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
         while IFS= read -r dylib; do cp -f "$dylib" "$stage/"; done || true
+      # Fail loudly (#141): a FIPS macOS tarball without the
+      # dylib cannot start.
+      if ! compgen -G "$stage/libaws_lc_fips*.dylib" >/dev/null; then
+        echo "ERROR: FIPS dylib not found under target/$target/release/build/aws-lc-fips-sys" >&2
+        exit 1
+      fi
     fi
     # Signed macOS: set APPLE_SIGNING_IDENTITY (Developer ID Application: ...)
     # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
@@ -141,8 +147,14 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     else
       TAR_NAME="kube-oxide_${VERSION}_${target}.tar.gz"
     fi
+    # Archive the full stage contents (#141): the explicit
+    # name list dropped the macOS FIPS dylib copied above.
+    stage_files=(kube-oxide k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o)
+    for dylib in "$stage"/libaws_lc_fips*.dylib; do
+      [ -e "$dylib" ] && stage_files+=("$(basename "$dylib")")
+    done
     COPYFILE_DISABLE=1 tar -czf "dist/$TAR_NAME" \
-      -C "$stage" kube-oxide k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o
+      -C "$stage" "${stage_files[@]}"
   else
     echo "skip $target (rustup target add $target)"
   fi
@@ -153,7 +165,7 @@ if ! compgen -G 'dist/*.tar.gz' >/dev/null; then
   exit 1
 fi
 (cd dist && {
-  files="*.tar.gz"
+  files="*.tar.gz sbom.cdx.json"
   if [ "$FIPS" = 1 ]; then
     files="$files sbom-fips.cdx.json"
   fi
