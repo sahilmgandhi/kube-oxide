@@ -605,11 +605,12 @@ pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(
             copy_dir(&entry.path(), &target)?;
         } else {
             if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                if meta.file_type().is_symlink() {
-                    std::fs::remove_file(&target)?;
-                } else if meta.is_dir() {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
                     bail!("error: {} exists and is a directory", target.display());
                 }
+                // Unlink first: truncating in place would write
+                // through a hardlink to a file outside dst.
+                std::fs::remove_file(&target)?;
             }
             std::fs::copy(entry.path(), &target)?;
         }

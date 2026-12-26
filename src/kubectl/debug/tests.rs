@@ -223,6 +223,24 @@ fn cp_tar_extraction_and_placement() {
     place_cp_download(&extracted_dir, &target_dir).unwrap();
     assert!(target_dir.join("keep").exists());
     assert!(target_dir.join("new").exists());
+    // Dir merge must not truncate through a hardlink: the
+    // outside file keeps its contents.
+    #[cfg(unix)]
+    {
+        let outside = dir.join("outside");
+        std::fs::write(&outside, "important").unwrap();
+        std::fs::hard_link(&outside, target_dir.join("new")).unwrap_or_else(|_| {
+            let _ = std::fs::remove_file(target_dir.join("new"));
+            std::fs::hard_link(&outside, target_dir.join("new")).unwrap()
+        });
+        std::fs::write(extracted_dir.join("new"), "pod-data").unwrap();
+        place_cp_download(&extracted_dir, &target_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "important");
+        assert_eq!(
+            std::fs::read_to_string(target_dir.join("new")).unwrap(),
+            "pod-data"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

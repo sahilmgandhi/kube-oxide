@@ -1606,7 +1606,10 @@ pub(crate) async fn cmd_edit(opts: &GlobalOpts) -> Result<()> {
             .arg(&file)
             .env_remove("KUBE_OXIDE_TOKEN")
             .status();
-        let edited_text = std::fs::read_to_string(&file);
+        // Capped, FIFO-safe read-back like the TUI edit path:
+        // a swapped symlink/FIFO/huge file must not hang/OOM.
+        let edited_text = crate::fsutil::read_text_capped(&file, 4 * 1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("error: edited file unreadable or over 4 MiB"));
         drop(dir_guard);
         let status = status?;
         if !status.success() {
