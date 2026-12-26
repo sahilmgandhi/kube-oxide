@@ -222,12 +222,6 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static ROOT_OVERRIDE: std::cell::RefCell<Option<Rc<Value>>> =
         const { std::cell::RefCell::new(None) };
-    /// Canonical caller paths that name the current include's
-    /// argument, which is also `$` while ROOT_OVERRIDE is swapped
-    /// to it (#113): dot storage `$.Values.d` / `$__ctx1.inner`
-    /// must read/write the swapped root, not the chart root.
-    pub(crate) static ROOT_ALIAS_STACK: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
     /// Per-file `.Template` for the top-level render: updating it
     /// in the shared root would deep-clone all values per
     /// template file via Rc::make_mut (#107 perf).
@@ -569,39 +563,7 @@ fn traverse_template_override(segs: &[Seg], path: &str) -> Option<Result<Value>>
     Some(traverse_segs(&template, &segs[1..], path))
 }
 
-pub(crate) fn push_root_alias(abs: Option<&str>) {
-    if let Some(abs) = abs {
-        ROOT_ALIAS_STACK.with(|stack| stack.borrow_mut().push(abs.to_string()));
-    }
-}
-
-pub(crate) fn pop_root_alias(abs: Option<&str>) {
-    if abs.is_some() {
-        ROOT_ALIAS_STACK.with(|stack| {
-            stack.borrow_mut().pop();
-        });
-    }
-}
-
-/// Rewrite a canonical path under the current include argument
-/// to the equivalent `$...` path in the swapped root.
-fn translate_root_alias(path: &str) -> String {
-    ROOT_ALIAS_STACK.with(|stack| {
-        let stack = stack.borrow();
-        if let Some(abs) = stack.last()
-            && abs != "$"
-            && let Some(rest) = path.strip_prefix(abs.as_str())
-            && (rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
-        {
-            return format!("${rest}");
-        }
-        path.to_string()
-    })
-}
-
 pub(crate) fn read_path(path: &str) -> Option<Value> {
-    let translated = translate_root_alias(path);
-    let path = &translated;
     let (root, segs) = parse_abs(path)?;
     if root.is_none()
         && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
@@ -740,8 +702,6 @@ pub(crate) fn traverse_fields(cur: &Value, fields: &[&str], path: &str) -> Resul
 /// the authoritative result, including final-missing nil and
 /// deep-missing errors.
 pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
-    let translated = translate_root_alias(path);
-    let path = &translated;
     let (root, segs) = parse_abs(path)?;
     if root.is_none()
         && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
@@ -815,8 +775,6 @@ pub(crate) fn write_into(cur: &mut Value, segs: &[Seg], value: Value) {
 }
 
 pub(crate) fn write_path(path: &str, value: Value) {
-    let translated = translate_root_alias(path);
-    let path = &translated;
     let Some((root, segs)) = parse_abs(path) else {
         return;
     };

@@ -285,7 +285,6 @@ impl Renderer {
             SAVED_FRAMES.with(|f| f.borrow_mut().clear());
             SCOPES.with(|scopes| scopes.borrow_mut().clear());
             SAVED_SCOPES.with(|saved| saved.borrow_mut().clear());
-            ROOT_ALIAS_STACK.with(|s| s.borrow_mut().clear());
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
@@ -308,9 +307,6 @@ impl Renderer {
         // (#107 perf).
         let saved_template = Some(set_template_override(ctx.get("Template").cloned()));
         let saved_root = ROOT_OVERRIDE.with(|r| r.borrow_mut().replace(Rc::clone(&effective)));
-        if !top {
-            push_root_alias(ctx_abs.as_deref());
-        }
         // variables are scoped to one template file; save/restore for tpl
         let (saved, mark) = begin_frame();
         if !top {
@@ -321,12 +317,25 @@ impl Renderer {
                 register_alias("$", abs);
             }
         }
-        CTX_PATH.with(|c| c.borrow_mut().push(ctx_abs.clone()));
+        // Nested (tpl): dot is the new root `$`, not the caller's
+        // canonical path for it (#138: that path may name a caller
+        // variable the callee redeclares as a local).
+        CTX_PATH.with(|c| {
+            c.borrow_mut().push(if top {
+                ctx_abs.clone()
+            } else {
+                Some("$".to_string())
+            })
+        });
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
         });
-        if top {
+        // Capture tpl root mutations before restoring the caller's
+        // root; propagate after end_frame so the write lands in
+        // the caller's frame even if the callee declared a local
+        // with the same name as the caller's context variable.
+        let mutated = if top {
             let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
             *self.root_override.borrow_mut() = mutated;
             VARS.with(|v| *v.borrow_mut() = saved);
@@ -342,14 +351,20 @@ impl Renderer {
             SAVED_SCOPES.with(|saved| {
                 saved.borrow_mut().pop();
             });
+            None
         } else {
+            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
             remove_alias_paths(|p| p == "$");
             end_frame(saved, mark);
-        }
-        if !top {
-            pop_root_alias(ctx_abs.as_deref());
-        }
+            mutated
+        };
         ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+        if let (Some(mutated), Some(path)) = (mutated, &ctx_abs)
+            && path != "$"
+            && mutated.as_ref() != ctx
+        {
+            write_path(path, (*mutated).clone());
+        }
         set_template_override(saved_template.flatten());
         FLOW.with(|f| f.set(saved_flow));
         RANGE_DEPTH.with(|d| d.set(saved_range_depth));
@@ -898,7 +913,6 @@ impl Renderer {
         let saved_range_depth = RANGE_DEPTH.with(|d| d.replace(0));
         let (saved, mark) = begin_frame();
         let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
-        CTX_PATH.with(|c| c.borrow_mut().push(abs.clone()));
         // Go rebinds `$` to the argument inside a named template
         // (#113: Bitnami common passes a dict and reads
         // `$.context.Values`; keeping the caller's root broke it).
@@ -913,31 +927,55 @@ impl Renderer {
             ROOT_OVERRIDE.with(|r| {
                 *r.borrow_mut() = Some(Rc::new(inner_ctx.clone()));
             });
-            push_root_alias(abs.as_deref());
             Some(set_template_override(inner_ctx.get("Template").cloned()))
         } else {
             None
         };
-        let result = self.render_nodes(&body, inner_ctx, inner_ctx, &mut out);
-        if rebind {
-            pop_root_alias(abs.as_deref());
-            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
-            ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
-            set_template_override(saved_template.flatten());
-            // Propagate `$` mutations back to the caller's
-            // storage when the argument has a canonical path.
-            if let (Some(mutated), Some(path)) = (mutated, &abs)
-                && synthetic.is_none()
-                && mutated.as_ref() != inner_ctx
-            {
-                write_path(path, (*mutated).clone());
-            }
+        // Dot is `$` (the swapped root) when rebound, not the
+        // caller's canonical path for the argument (#138: that
+        // path may name a caller variable the callee redeclares).
+        if rebind
+            && let Some(abs) = &abs
+            && abs != "$"
+        {
+            // Keep containment aliasing reachable from `$`
+            // ($.inner ~ $__ctx.inner ~ caller dict).
+            register_alias("$", abs);
         }
+        CTX_PATH.with(|c| {
+            c.borrow_mut().push(if rebind {
+                Some("$".to_string())
+            } else {
+                abs.clone()
+            })
+        });
+        let result = self.render_nodes(&body, inner_ctx, inner_ctx, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
         });
+        let mutated = if rebind {
+            let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
+            ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+            set_template_override(saved_template.flatten());
+            mutated
+        } else {
+            None
+        };
+        if rebind {
+            remove_alias_paths(|p| p == "$");
+        }
         cleanup_synthetic(&synthetic);
         end_frame(saved, mark);
+        // Propagate `$` mutations back to the caller's storage
+        // when the argument has a canonical path. After
+        // end_frame, so the write lands in the caller's frame
+        // even if the callee declared a same-named local.
+        if let (Some(mutated), Some(path)) = (mutated, &abs)
+            && synthetic.is_none()
+            && mutated.as_ref() != inner_ctx
+        {
+            write_path(path, (*mutated).clone());
+        }
         FLOW.with(|f| f.set(saved_flow));
         RANGE_DEPTH.with(|d| d.set(saved_range_depth));
         DEPTH.with(|d| d.set(d.get() - 1));

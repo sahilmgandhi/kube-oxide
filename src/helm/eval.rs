@@ -130,6 +130,7 @@ impl Renderer {
                 | "dateModify"
                 | "mustDateModify"
                 | ".Capabilities.APIVersions.Has"
+                | "$.Capabilities.APIVersions.Has"
                 | ".Files.Glob"
                 | ".Files.Lines"
                 | "print"
@@ -1058,6 +1059,7 @@ impl Renderer {
                 | "Lines"
                 | "AsConfig"
                 | "AsSecrets"
+                | "Has"
         ) || receiver_expr.is_empty()
         {
             return Ok(None);
@@ -1124,6 +1126,16 @@ impl Renderer {
                     return Ok(None);
                 };
                 Value::String(files_as_yaml(files, method == "AsSecrets"))
+            }
+            // `.Capabilities.APIVersions.Has "v1"` (#138): the
+            // receiver is the APIVersions list, however reached
+            // ($.Capabilities..., $a.Has).
+            "Has" => {
+                let Some(versions) = receiver.as_array() else {
+                    return Ok(None);
+                };
+                let want = value_to_string(&arg0);
+                Value::Bool(versions.iter().any(|v| v.as_str() == Some(want.as_str())))
             }
             _ => return Ok(None),
         };

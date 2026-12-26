@@ -1253,7 +1253,7 @@ impl Renderer {
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
-            ".Capabilities.APIVersions.Has" => {
+            ".Capabilities.APIVersions.Has" | "$.Capabilities.APIVersions.Has" => {
                 let want = value_to_string(&eff_args.first().cloned().unwrap_or(Value::Null));
                 let found = root
                     .pointer("/Capabilities/APIVersions")
