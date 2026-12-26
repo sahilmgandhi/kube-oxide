@@ -5,23 +5,23 @@
 <meta name="color-scheme" content="dark only">
 <meta name="theme-color" content="#0d1117">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>kube-oxide — k9s, kubectl, helm, krew, in Rust</title>
-<meta name="description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
+<title>kube-oxide — k9s, kubectl, Helm &amp; Krew in Rust</title>
+<meta name="description" content="kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.">
+<meta name="keywords" content="kubernetes, k9s, kubectl, helm, krew, rust, tui, cli, devops, mcp">
+<meta name="robots" content="index, follow">
 <link rel="canonical" href="https://www.sahilmgandhi.com/kube-oxide/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="kube-oxide">
-<meta property="og:title" content="kube-oxide — k9s, kubectl, helm, krew, in Rust">
-<meta property="og:description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="kube-oxide — k9s, kubectl, Helm &amp; Krew in Rust">
+<meta property="og:description" content="kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.">
 <meta property="og:url" content="https://www.sahilmgandhi.com/kube-oxide/">
-<meta property="og:image" content="https://www.sahilmgandhi.com/kube-oxide/images/social-preview.png">
-<meta property="og:image:width" content="1280">
-<meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="kube-oxide: k9s, kubectl, helm, and krew rewritten in Rust, one binary">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="kube-oxide — k9s, kubectl, helm, krew, in Rust">
-<meta name="twitter:description" content="Rust ports of k9s, kubectl, Helm, and Krew: same keybindings and config, one binary, millisecond startup, JSON CLI and MCP server.">
-<meta name="twitter:image" content="https://www.sahilmgandhi.com/kube-oxide/images/social-preview.png">
-<meta name="twitter:image:alt" content="kube-oxide: k9s, kubectl, helm, and krew rewritten in Rust, one binary">
+<!-- No og:image: images/social-preview.png is not in the repo
+     (binary files do not survive snapshot pushes), so the old
+     URL 404'd. Re-add once the PNG is committed. -->
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="kube-oxide — k9s, kubectl, Helm &amp; Krew in Rust">
+<meta name="twitter:description" content="kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.">
 <style>
 :root{color-scheme:dark only;--bg:#0d1117;--fg:#e6edf3;--muted:#8b949e;--accent:#39c5cf;--green:#3fb950;--card:#161b22;--border:#30363d}
 *{box-sizing:border-box}
@@ -35,7 +35,7 @@ pre{background:var(--card);border:1px solid var(--border);border-radius:8px;padd
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin:32px 0}
 .card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h2{margin:0 0 8px;font-size:18px}
+.card h3{margin:0 0 8px;font-size:18px}
 .card p{margin:0;color:var(--muted)}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
@@ -45,30 +45,44 @@ th{background:var(--card)}
 img{max-width:100%;border:1px solid var(--border);border-radius:8px}
 footer{color:var(--muted);margin-top:48px;font-size:14px}
 </style>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"kube-oxide","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"1.2.0","license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://www.sahilmgandhi.com/kube-oxide/","downloadUrl":"https://github.com/sahilmgandhi/kube-oxide/releases","description":"kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
 </head>
 <body>
 <main>
 <h1>kube-<span class="oxide">oxide</span></h1>
 <p class="tag">k9s, kubectl, helm, and krew, in Rust. Same keybindings, same config files, one much smaller, faster binary.</p>
+<p>Latest release: <a href="https://github.com/sahilmgandhi/kube-oxide/releases">v1.2.0</a>
+(2026-12-25) — see the
+<a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/CHANGELOG.md">changelog</a>.</p>
 
+<h2>Install</h2>
+<p>Homebrew (macOS/Linux, installs the tool-name symlinks for you):</p>
+<pre><code>brew tap sahilmgandhi/tap
+brew install kube-oxide</code></pre>
+<p>Cargo (Rust 1.101 or newer), or prebuilt tarballs from the
+<a href="https://github.com/sahilmgandhi/kube-oxide/releases">GitHub releases page</a>:</p>
 <pre><code>cargo install kube-oxide   # one binary: kube-oxide
 kube-oxide k9s --demo -A   # no cluster handy?
 kube-oxide k9s -A          # all namespaces
-kube-oxide kubectl get po -A
-kube-oxide helm template rel ingress-nginx/ingress-nginx</code></pre>
-<p>Release tarballs, Homebrew, and Docker also install the tool
+kube-oxide kubectl get pods -A
+kube-oxide helm template my-release ./chart
+kube-oxide krew search ctx</code></pre>
+<p>Homebrew and the release tarballs install the tool
 names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
 <code>kubectl-oxide</code>/<code>ko-ctl</code>, <code>helm-oxide</code>/<code>h-o</code>,
 <code>krew-oxide</code>/<code>k-o</code>. With <code>cargo install</code>, use the
 <code>kube-oxide &lt;tool&gt;</code> form above or symlink those names yourself.</p>
 
+<h2>Tools</h2>
 <div class="grid">
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h2><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/kubectl-oxide.md">kubectl-oxide</a> <code>ko-ctl</code></h2><p>The kubectl port. get/describe/apply (three-way and server-side)/logs/exec/kustomize and the rest of the command surface, differential-tested against real kubectl.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h2><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Renders common charts (ingress-nginx, prometheus, and others) — experimental for releases; diff against upstream Helm first.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md">krew-oxide</a> <code>k-o</code></h2><p>The Krew plugin manager port. Search, install, upgrade, custom indexes, checksum-verified.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md">Extra tools</a></h2><p>stern, tree, capacity, ctx/ns, popeye, conform, kubecm, and --color as kubectl-oxide subcommands.</p></div>
-<div class="card"><h2><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md">Agents</a></h2><p>JSON CLI subcommands and an MCP server over stdio, read-only by default, secret values redacted. Built for Claude Code, Cursor, and scripts.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h3><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/kubectl-oxide.md">kubectl-oxide</a> <code>ko-ctl</code></h3><p>The kubectl port. get/describe/apply (three-way and server-side)/logs/exec/kustomize and the rest of the command surface, differential-tested against real kubectl.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h3><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Renders common charts (ingress-nginx, prometheus, and others) — experimental for releases; diff against upstream Helm first.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md">krew-oxide</a> <code>k-o</code></h3><p>The Krew plugin manager port. Search, install, upgrade, custom indexes, checksum-verified.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md">Extra tools</a></h3><p>stern, tree, capacity, ctx/ns, popeye, conform, kubecm, and --color as kubectl-oxide subcommands.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md">Agents</a></h3><p>JSON CLI subcommands and an MCP server over stdio, read-only by default, secret values redacted by default. Built for Claude Code, Cursor, and scripts.</p></div>
 </div>
 
 <h2>Benchmarks</h2>
@@ -88,19 +102,27 @@ names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
 <tr><td>template ingress-nginx 4.12.1</td><td>70.8 ms</td><td><strong>22.1 ms</strong></td></tr>
 <tr><td>template argo-cd 10.20.12</td><td>390.7 ms</td><td><strong>373.8 ms</strong></td></tr>
 </table>
-<p>Re-measured 2026-12-20 on the single multicall kube-oxide release binary (16.3 MB) in a Linux VM (shared vCPU, uncommitted tree on 9626bdd), median of 9-25 runs, localhost mock apiserver; upstream kubectl v1.32.2 / helm v3.17.3 on the same VM. VM absolutes are not comparable to bare-metal numbers; ratios are the signal.</p>
+<p>Re-measured 2026-12-20 on the single multicall kube-oxide release binary as it was then, in a Linux VM (shared vCPU, uncommitted tree on 9626bdd), median of 9-25 runs, localhost mock apiserver; upstream kubectl v1.32.2 / helm v3.17.3 on the same VM. The binary and the code have both grown since; treat these as dated ratios, not current absolutes. VM absolutes are not comparable to bare-metal numbers either.</p>
 
-<h2>Pods view</h2>
-<img src="images/pods.svg" alt="k9s-oxide pods view">
-<h2>Pulse</h2>
-<img src="images/pulse.svg" alt="k9s-oxide pulse view">
+<h2>Screenshots</h2>
+<h3>Pods view</h3>
+<img src="images/pods.svg" alt="k9s-oxide terminal UI listing Kubernetes pods with status, restarts, CPU and memory" loading="lazy">
+<h3>Pulse</h3>
+<img src="images/pulse.svg" alt="k9s-oxide pulse view summarizing cluster health" loading="lazy">
+<h3>Describe</h3>
+<img src="images/describe.svg" alt="k9s-oxide describe view showing a Kubernetes object in detail" loading="lazy">
+<h3>Logs</h3>
+<img src="images/logs.svg" alt="k9s-oxide logs view streaming pod logs" loading="lazy">
 
 <p>Known gaps are listed in the
 <a href="https://github.com/sahilmgandhi/kube-oxide#readme">README</a>.
-Start with <code>--readonly</code> on production. No telemetry, no update checks.</p>
+Start with <code>k9s-oxide --readonly</code> on production. No telemetry, no update checks.</p>
 
 <footer>Apache-2.0. kube-oxide ports k9s, kubectl, Helm, and Krew; the designs are their authors'.
-<a href="https://github.com/sahilmgandhi/kube-oxide">GitHub</a></footer>
+<a href="https://github.com/sahilmgandhi/kube-oxide">GitHub</a> ·
+<a href="https://crates.io/crates/kube-oxide">crates.io</a> ·
+<a href="https://docs.rs/kube-oxide">docs.rs</a> ·
+<a href="https://github.com/sahilmgandhi/homebrew-tap">Homebrew tap</a></footer>
 </main>
 </body>
 </html>
