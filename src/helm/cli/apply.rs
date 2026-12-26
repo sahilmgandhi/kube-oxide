@@ -111,9 +111,7 @@ async fn helm_load_repo_chart(
                             true
                         }
                     })
-                    .filter(|v| {
-                        devel || !v.version.as_deref().unwrap_or("").contains('-')
-                    })
+                    .filter(|v| devel || !v.version.as_deref().unwrap_or("").contains('-'))
                     .collect();
                 candidates.first().copied()
             })
@@ -127,11 +125,8 @@ async fn helm_load_repo_chart(
         // repositories.yaml (#117): needed for relative chart
         // URLs and for authenticating the download itself,
         // whether the index URL is relative or absolute.
-        let repos_text = read_text_capped(
-            &helm_config_dir().join("repositories.yaml"),
-            16 * 1024 * 1024,
-        )
-        .unwrap_or_default();
+        let repos_text =
+            read_text_capped(&helm_repositories_file(), 16 * 1024 * 1024).unwrap_or_default();
         let (repo_url, stored_auth) = stored_repo_entry(&repos_text, repo);
         let full_url = if url
             .get(..7)

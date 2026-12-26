@@ -161,18 +161,9 @@ pub(crate) fn set_plugin_env(command: &mut std::process::Command, dir: &Path, me
         .env("HELM_PLUGINS", helm_plugins_dir())
         .env("HELM_CONFIG_HOME", helm_config_dir())
         .env("HELM_DATA_HOME", helm_data_dir())
-        .env(
-            "HELM_CACHE_HOME",
-            helm_cache_dir()
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(helm_cache_dir),
-        )
+        .env("HELM_CACHE_HOME", helm_cache_home())
         .env("HELM_REPOSITORY_CACHE", helm_cache_dir())
-        .env(
-            "HELM_REPOSITORY_CONFIG",
-            helm_config_dir().join("repositories.yaml"),
-        )
+        .env("HELM_REPOSITORY_CONFIG", helm_repositories_file())
         .env("HELM_REGISTRY_CONFIG", registry_config_path());
 }
 

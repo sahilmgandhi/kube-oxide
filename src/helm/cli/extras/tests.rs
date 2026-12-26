@@ -412,6 +412,15 @@ fn prov_parse_and_digest() {
     // CRLF header terminator wins over a later LF blank line.
     let crlf = "-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nname: demo\nversion: 1.0.0\n\n...\nfiles:\n  demo-1.0.0.tgz: sha256:abc\n-----BEGIN PGP SIGNATURE-----\n\nfake\n";
     assert_eq!(parse_prov(crlf).unwrap().name, "demo");
+    // #139: gpg --decrypt output with a CRLF body fed straight
+    // to parse_prov_body.
+    let crlf_body = "apiVersion: v2\r\nname: demo\r\nversion: 1.0.0\r\n...\r\nfiles:\r\n  demo-1.0.0.tgz: sha256:abc\r\n";
+    let info = parse_prov_body(crlf_body).unwrap();
+    assert_eq!(info.name, "demo");
+    assert_eq!(
+        info.files,
+        vec![("demo-1.0.0.tgz".to_string(), "abc".to_string())]
+    );
     assert!(parse_prov("not a prov").is_err());
     assert!(parse_prov("-----BEGIN PGP SIGNED MESSAGE-----\n\nname: x\n").is_err());
 }

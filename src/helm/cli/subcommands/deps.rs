@@ -318,11 +318,8 @@ pub(crate) fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
         .strip_prefix('@')
         .or_else(|| repository.strip_prefix("alias:"))
     {
-        let repos_text = read_text_capped(
-            &helm_config_dir().join("repositories.yaml"),
-            16 * 1024 * 1024,
-        )
-        .unwrap_or_default();
+        let repos_text =
+            read_text_capped(&helm_repositories_file(), 16 * 1024 * 1024).unwrap_or_default();
         let repos: crate::types::HelmRepositoriesFile =
             crate::yaml::from_str(&repos_text).unwrap_or_default();
         let repo = repos

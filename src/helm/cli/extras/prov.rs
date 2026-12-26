@@ -42,7 +42,10 @@ pub(crate) fn parse_prov(text: &str) -> Result<ProvInfo> {
 /// Parse the (GPG-verified) signed body of a provenance file:
 /// Chart.yaml, `...`, then the `files:` digest map.
 pub(crate) fn parse_prov_body(body: &str) -> Result<ProvInfo> {
-    let body = body.trim_start_matches(['\r', '\n']);
+    // gpg --decrypt emits the signed bytes verbatim; a CRLF
+    // provenance body must parse like the LF one (#139).
+    let normalized = body.replace("\r\n", "\n");
+    let body = normalized.trim_start_matches(['\r', '\n']);
     let (chart_doc, files_doc) = match body.split_once("\n...\n") {
         Some((chart, files)) => (chart, files),
         None => (body, ""),

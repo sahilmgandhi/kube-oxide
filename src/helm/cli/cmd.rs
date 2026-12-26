@@ -259,15 +259,14 @@ async fn helm_dispatch_a(
             }
             "env" => {
                 println!("HELM_BIN=\"{}\"", current_helm_bin());
-                println!(
-                    "HELM_CACHE_HOME=\"{}\"",
-                    helm_cache_dir()
-                        .parent()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                );
+                println!("HELM_CACHE_HOME=\"{}\"", helm_cache_home().display());
                 println!("HELM_CONFIG_HOME=\"{}\"", helm_config_dir().display());
                 println!("HELM_DATA_HOME=\"{}\"", helm_data_dir().display());
+                println!("HELM_REPOSITORY_CACHE=\"{}\"", helm_cache_dir().display());
+                println!(
+                    "HELM_REPOSITORY_CONFIG=\"{}\"",
+                    helm_repositories_file().display()
+                );
                 println!("HELM_DEBUG=\"{}\"", opts.debug);
                 println!("HELM_NAMESPACE=\"{namespace}\"");
                 Ok(())
@@ -333,8 +332,13 @@ async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &
     // Default --history-max=10 (HELM_MAX_HISTORY overrides) (#148).
     let max_arg = opts.typed.helm().history_max();
     let max: usize = match max_arg {
-        Some(m) => m.parse().map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{m}\""))?,
-        None => std::env::var("HELM_MAX_HISTORY").ok().and_then(|v| v.parse().ok()).unwrap_or(10),
+        Some(m) => m
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{m}\""))?,
+        None => std::env::var("HELM_MAX_HISTORY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10),
     };
     helm_prune_history(&client, namespace, &release_name, max).await?;
     println!("Rollback was a success! Happy Helming!");

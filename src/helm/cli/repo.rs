@@ -62,14 +62,42 @@ pub(crate) fn helm_config_dir() -> std::path::PathBuf {
     helm_dir("HELM_CONFIG_HOME", "XDG_CONFIG_HOME", ".config", "", "helm")
 }
 
+/// `$HELM_CACHE_HOME` itself (parent of the repository cache
+/// unless HELM_REPOSITORY_CACHE overrides that, #139).
+pub(crate) fn helm_cache_home() -> std::path::PathBuf {
+    helm_dir("HELM_CACHE_HOME", "XDG_CACHE_HOME", ".cache", "", "helm")
+}
+
 pub(crate) fn helm_cache_dir() -> std::path::PathBuf {
-    helm_dir(
-        "HELM_CACHE_HOME",
-        "XDG_CACHE_HOME",
-        ".cache",
-        "repository",
-        "helm/repository",
-    )
+    helm_repository_cache_from(std::env::var("HELM_REPOSITORY_CACHE").ok().as_deref())
+}
+
+/// `HELM_REPOSITORY_CACHE` overrides the repository cache dir
+/// directly (#139); otherwise it is `$HELM_CACHE_HOME/repository`.
+fn helm_repository_cache_from(env: Option<&str>) -> std::path::PathBuf {
+    match env.filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => helm_dir(
+            "HELM_CACHE_HOME",
+            "XDG_CACHE_HOME",
+            ".cache",
+            "repository",
+            "helm/repository",
+        ),
+    }
+}
+
+/// `HELM_REPOSITORY_CONFIG` overrides the repositories.yaml
+/// path directly (#139).
+pub(crate) fn helm_repositories_file() -> std::path::PathBuf {
+    helm_repositories_file_from(std::env::var("HELM_REPOSITORY_CONFIG").ok().as_deref())
+}
+
+fn helm_repositories_file_from(env: Option<&str>) -> std::path::PathBuf {
+    match env.filter(|file| !file.is_empty()) {
+        Some(file) => std::path::PathBuf::from(file),
+        None => helm_config_dir().join("repositories.yaml"),
+    }
 }
 
 pub(crate) fn helm_data_dir() -> std::path::PathBuf {
@@ -99,9 +127,10 @@ pub(crate) async fn cmd_helm_repo(opts: &GlobalOpts) -> Result<()> {
         }
         _ => unreachable!("dispatch"),
     };
-    let dir = helm_config_dir();
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join("repositories.yaml");
+    let file = helm_repositories_file();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut repos: crate::types::HelmRepositoriesFile = read_text_capped(&file, 16 * 1024 * 1024)
         .and_then(|t| crate::yaml::from_str(&t).ok())
         .unwrap_or_else(crate::types::HelmRepositoriesFile::fresh);
@@ -637,6 +666,29 @@ pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) 
     Ok(String::from_utf8_lossy_owned(response.body))
 }
 
+/// `helm search repo <keyword>` matching (#139): the keyword
+/// matches the full `<repo>/<chart>` name (so
+/// `jetstack/cert-manager` and `jetstack/` find charts), and
+/// substring search also matches descriptions. Regexp search
+/// is case-sensitive against the full name.
+fn search_repo_matches(
+    repo: &str,
+    chart: &str,
+    descriptions: &[&str],
+    keyword_lower: &str,
+    regex: Option<&regex::Regex>,
+) -> bool {
+    let full_name = format!("{repo}/{chart}");
+    if let Some(regex) = regex {
+        return regex.is_match(&full_name);
+    }
+    keyword_lower.is_empty()
+        || full_name.to_lowercase().contains(keyword_lower)
+        || descriptions
+            .iter()
+            .any(|desc| desc.to_lowercase().contains(keyword_lower))
+}
+
 pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
     if opts.rest.get(1).map(|s| s.as_str()) == Some("hub") {
         let keyword = opts
@@ -648,23 +700,24 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
             .unwrap_or_default();
         return helm_search_hub(opts, &keyword).await;
     }
-    let keyword = opts
+    let raw_keyword = opts
         .typed
         .helm()
         .args()
         .first()
         .cloned()
-        .unwrap_or_default()
-        .to_lowercase();
+        .unwrap_or_default();
+    let keyword = raw_keyword.to_lowercase();
     let (all_versions, version_filter, use_regexp, devel) = match opts.typed.helm() {
         crate::kubectl::typed::HelmCommand::SearchRepo(a) => {
             (a.versions, a.version.clone(), a.regexp, a.devel)
         }
         _ => (false, None, false, false),
     };
-    let keyword_regex = if use_regexp && !keyword.is_empty() {
+    // --regexp is case-sensitive: do not lowercase it (#139).
+    let keyword_regex = if use_regexp && !raw_keyword.is_empty() {
         Some(
-            crate::util::cached_regex(&keyword)
+            crate::util::cached_regex(&raw_keyword)
                 .map_err(|e| anyhow::anyhow!("Error: invalid search regexp: {e}"))?,
         )
     } else {
@@ -685,11 +738,17 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                 continue;
             };
             for (chart, versions) in &index.entries {
-                let matches = if let Some(regex) = &keyword_regex {
-                    regex.is_match(chart)
-                } else {
-                    keyword.is_empty() || chart.to_lowercase().contains(&keyword)
-                };
+                let descriptions: Vec<&str> = versions
+                    .iter()
+                    .filter_map(|entry| entry.description.as_deref())
+                    .collect();
+                let matches = search_repo_matches(
+                    repo,
+                    chart,
+                    &descriptions,
+                    &keyword,
+                    keyword_regex.as_ref(),
+                );
                 if !matches {
                     continue;
                 }
@@ -750,6 +809,60 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_139_search_and_repository_env() {
+        // Full <repo>/<chart> substring matching.
+        for keyword in ["jetstack/cert-manager", "jetstack/", "cert-manager", ""] {
+            assert!(
+                search_repo_matches("jetstack", "cert-manager", &[], keyword, None),
+                "{keyword}"
+            );
+        }
+        assert!(!search_repo_matches(
+            "jetstack",
+            "cert-manager",
+            &[],
+            "nginx",
+            None
+        ));
+        // Description substring matching.
+        assert!(search_repo_matches(
+            "jetstack",
+            "cert-manager",
+            &["TLS certificates"],
+            "tls",
+            None
+        ));
+        // Case-sensitive regexp against the full name.
+        let re = crate::util::cached_regex("^jetstack/cert-.*$").unwrap();
+        assert!(search_repo_matches(
+            "jetstack",
+            "cert-manager",
+            &[],
+            "",
+            Some(&re)
+        ));
+        let re = crate::util::cached_regex("^Jetstack/").unwrap();
+        assert!(!search_repo_matches(
+            "jetstack",
+            "cert-manager",
+            &[],
+            "",
+            Some(&re)
+        ));
+        // HELM_REPOSITORY_CONFIG / HELM_REPOSITORY_CACHE.
+        assert_eq!(
+            helm_repositories_file_from(Some("/tmp/r/repositories.yaml")),
+            std::path::PathBuf::from("/tmp/r/repositories.yaml")
+        );
+        assert_eq!(
+            helm_repository_cache_from(Some("/tmp/r/cache")),
+            std::path::PathBuf::from("/tmp/r/cache")
+        );
+        assert!(helm_repositories_file_from(None).ends_with("repositories.yaml"));
+        assert!(helm_repository_cache_from(Some("")).ends_with("repository"));
+    }
 
     #[test]
     fn private_repo_opt_in_parsing() {
