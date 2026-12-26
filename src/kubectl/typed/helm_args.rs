@@ -701,6 +701,9 @@ impl HelmCommand {
             _ => self.chart().and_then(|c| c.version.clone()),
         }
     }
+    pub fn oci_devel(&self) -> bool {
+        false
+    }
     pub fn oci_plain_http(&self) -> bool {
         match self {
             Self::Pull(a) => a.plain_http,

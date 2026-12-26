@@ -87,10 +87,34 @@ async fn helm_load_repo_chart(
                 })?;
         let index: crate::types::HelmIndex = crate::types::from_yaml_lenient(&index_text)
             .map_err(|_| anyhow::anyhow!("Error: repo \"{repo}\" index is invalid YAML"))?;
+        let want_version = opts.typed.helm().oci_version();
+        let devel = opts.typed.helm().oci_devel();
         let entry = index
             .entries
             .get(chart_name)
-            .and_then(|versions| versions.first())
+            .and_then(|versions| {
+                // select_version (#149): exact match, SemVer constraints,
+                // prerelease filtering unless --devel.
+                let candidates: Vec<&crate::types::ChartIndexEntry> = versions
+                    .iter()
+                    .filter(|v| {
+                        if let Some(want) = &want_version
+                            && !want.is_empty()
+                        {
+                            crate::helm::semver_satisfies(
+                                want,
+                                v.version.as_deref().unwrap_or(""),
+                            )
+                        } else {
+                            true
+                        }
+                    })
+                    .filter(|v| {
+                        devel || !v.version.as_deref().unwrap_or("").contains('-')
+                    })
+                    .collect();
+                candidates.first().copied()
+            })
             .ok_or_else(|| anyhow::anyhow!("Error: chart \"{chart_ref}\" not found"))?;
         let url = entry
             .urls
