@@ -22,6 +22,8 @@ fn embedded_secret_manifest_shapes() {
         "{kind: Secret, data: {token: abc}}",
         "- kind: Secret\n  stringData:\n    token: abc\n",
         "{\"kind\":\"secret\",\"data\":{\"token\":\"abc\"}}",
+        // Fully \u-escaped: no literal keyword survives.
+        "{\"\\u006bind\":\"\\u0053ecret\",\"\\u0064ata\":{\"password\":\"hunter2\"}}",
     ] {
         assert!(embeds_secret_manifest(text), "{text:?}");
     }

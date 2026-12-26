@@ -124,7 +124,11 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
     // different capitalization. `kind`+`data` without a literal
     // "secret" also passes: anchors (`kind: *k`), tags, block
     // scalars, and \u escapes spell Secret without the literal.
-    let plausible = contains_ascii_ci(text, "secret")
+    // A fully \u-escaped JSON manifest contains no literal
+    // keyword at all; the escape itself is the tell, and the
+    // parse below resolves it.
+    let plausible = text.contains("\\u")
+        || contains_ascii_ci(text, "secret")
         || contains_ascii_ci(text, "stringdata")
         || (contains_ascii_ci(text, "data")
             && (contains_ascii_ci(text, "kind") || contains_ascii_ci(text, "type")));
@@ -249,7 +253,7 @@ pub(crate) fn clean_inner(
     let is_secret = force_secret
         || shape
             .kind
-            .is_some_and(|k| k.eq_ignore_ascii_case("secret"))
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("secret"))
         || secret_type(obj)
         // `immutable` is on Secrets AND ConfigMaps (v1.21+), so
         // it only hints Secret when kind was lost entirely; an
