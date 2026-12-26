@@ -212,6 +212,9 @@ PYEOF
     git push origin HEAD
   fi
   release_assets=(dist/*.tar.gz dist/SHA256SUMS dist/sbom.cdx.json)
+  if [ -f dist/sbom-fips.cdx.json ]; then
+    release_assets+=(dist/sbom-fips.cdx.json)
+  fi
   if [ -f dist/SHA256SUMS.cosign.bundle ]; then
     release_assets+=(dist/SHA256SUMS.cosign.bundle)
   fi
