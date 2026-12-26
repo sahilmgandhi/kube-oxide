@@ -210,7 +210,30 @@ fn parse_set_value_depth(raw: &str, depth: usize) -> Value {
                 .collect(),
         );
     }
-    crate::yaml::from_str(raw).unwrap_or(Value::String(raw.into()))
+    typed_val(raw)
+}
+
+fn typed_val(raw: &str) -> Value {
+    // strvals typedVal semantics (#150): only true/false/null and
+    // base-10 int64 without leading 0 are typed; everything else
+    // stays a string. Empty string stays "" (not Null/deletion).
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "null" => Value::Null,
+        "" => Value::String(String::new()),
+        _ => {
+            if !raw.is_empty()
+                && raw.chars().all(|c| c.is_ascii_digit())
+                && (raw == "0" || !raw.starts_with('0'))
+            {
+                if let Ok(i) = raw.parse::<i64>() {
+                    return serde_json::json!(i);
+                }
+            }
+            Value::String(raw.to_string())
+        }
+    }
 }
 
 /// Read a user-named values file with a size cap. The path is
