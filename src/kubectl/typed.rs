@@ -454,9 +454,9 @@ fn ob(o: &GlobalOpts, name: &str) -> Option<bool> {
         if a == name {
             result = Some(true);
         } else if let Some(v) = a.strip_prefix(&format!("{name}=")) {
-            result = Some(!matches!(
+            result = Some(matches!(
                 v,
-                "false" | "False" | "FALSE" | "f" | "F" | "0" | "no"
+                "true" | "True" | "TRUE" | "t" | "T" | "1" | "yes"
             ));
         }
     }

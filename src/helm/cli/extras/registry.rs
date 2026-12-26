@@ -35,10 +35,8 @@ pub(crate) fn rest_bool_flag(rest: &[String], names: &[&str]) -> bool {
         } else if let Some((flag, inline)) = arg.split_once('=')
             && names.contains(&flag)
         {
-            value = !matches!(
-                inline.to_ascii_lowercase().as_str(),
-                "false" | "0" | "f" | "no"
-            );
+            // Fail closed, as in GlobalOpts::has.
+            value = matches!(inline, "true" | "True" | "TRUE" | "t" | "T" | "1" | "yes");
         }
     }
     value

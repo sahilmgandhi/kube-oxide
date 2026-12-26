@@ -473,6 +473,20 @@ mod tests {
             parse_args_for("logs", &["pod".into(), "--all-containers=false".into()]).unwrap();
         assert!(matches!(&opts.typed, typed::TypedCommand::Logs(a) if !a.all_containers));
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        // pflag spellings of false must not enable a flag
+        // (plain-http=FALSE sent credentials in plaintext).
+        for spelling in ["FALSE", "False", "f", "F", "0", "no"] {
+            let opts = parse_args_for(
+                "logs",
+                &["pod".into(), format!("--all-containers={spelling}")],
+            )
+            .unwrap();
+            assert!(
+                matches!(&opts.typed, typed::TypedCommand::Logs(a) if !a.all_containers),
+                "{spelling}"
+            );
+            assert!(!opts.has("--all-containers"), "{spelling}");
+        }
     }
 
     #[test]
