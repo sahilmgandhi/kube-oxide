@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! TUI/CLI entry point shared by k9s-oxide and k9so: connection, event loop, async actions.
+//! TUI/CLI entry point shared by k9s-oxide and k9s-o: connection, event loop, async actions.
 
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {
     // this installs the aws-lc-rs provider and asserts FIPS mode.
     crate::crypto::install_crypto_provider()?;
     // Forwarded args (#86): multicall passes a synthetic argv0
-    // (k9s-oxide/k9so) so `kube-oxide k9s ...` parses exactly
+    // (k9s-oxide/k9s-o) so `kube-oxide k9s ...` parses exactly
     // like the symlink form. try_parse_from + ExitError keeps
     // clap's help/version/error output and exit codes without
     // exiting the process from library code.
@@ -80,7 +80,8 @@ pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {
                 "elvish" => clap_complete::Shell::Elvish,
                 other => anyhow::bail!("unknown shell {other} (bash|zsh|fish|powershell|elvish)"),
             };
-            // Register under the invoked name (k9s-oxide or k9so).
+            // Register under the invoked name (k9s-oxide or k9s-o;
+            // legacy k9so canonicalizes to k9s-o).
             let bin = std::env::args()
                 .next()
                 .and_then(|a| {
@@ -88,10 +89,11 @@ pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                 })
-                .filter(|s| s == "k9so" || s == "k9s-oxide")
+                .filter(|s| s == "k9s-o" || s == "k9so" || s == "k9s-oxide")
+                .map(|s| if s == "k9so" { "k9s-o".into() } else { s })
                 .unwrap_or_else(|| "k9s-oxide".into());
             let mut cmd = Cli::command();
-            let static_bin: &'static str = if bin == "k9so" { "k9so" } else { "k9s-oxide" };
+            let static_bin: &'static str = if bin == "k9s-o" { "k9s-o" } else { "k9s-oxide" };
             cmd = cmd.name(static_bin).bin_name(static_bin);
             clap_complete::generate(shell, &mut cmd, bin, &mut std::io::stdout());
             return Ok(());
