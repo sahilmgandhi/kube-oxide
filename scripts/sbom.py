@@ -179,6 +179,20 @@ for pkg in pkgs:
         entry["dependsOn"] = depends_on
     dependencies.append(entry)
 
+# FIPS SBOM must omit non-FIPS crypto crates (#100 item 5)
+if ARGS.fips:
+    drop = {"ring", "bcrypt", "sha2"}
+    components = [c for c in components if c["name"] not in drop]
+    deps_out = []
+    for d in dependencies:
+        if d["ref"].split("@")[0] in drop:
+            continue
+        depends = d.get("dependsOn", [])
+        if depends:
+            d["dependsOn"] = [r for r in depends if r.split("@")[0] not in drop]
+        deps_out.append(d)
+    dependencies = deps_out
+
 root_component = {
     "type": "application",
     "bom-ref": root_ref,
