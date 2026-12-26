@@ -107,6 +107,25 @@ fn macos_dirs() -> Vec<PathBuf> {
     vec![base.join("kube-oxide"), base.join("k9s")]
 }
 
+/// Sanitize cluster/context path segments matching upstream
+/// SanitizeContextSubpath: replace all [:]+ with '-' (#152).
+fn sanitize_context_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_colon = false;
+    for c in name.chars() {
+        if c == ':' || c == '/' {
+            if !prev_colon {
+                out.push('-');
+                prev_colon = true;
+            }
+        } else {
+            out.push(c);
+            prev_colon = false;
+        }
+    }
+    out
+}
+
 /// Join an env/config-controlled relative path (cluster/context
 /// names, which legitimately contain `/` and `:` in EKS/GKE
 /// names) under `base`, refusing absolute paths and `..`
@@ -117,11 +136,12 @@ fn safe_join(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
 
 /// The per-cluster config dir for `K9S_CLUSTER`, traversal-safe.
 fn cluster_context_dir(cluster: &str) -> Option<PathBuf> {
+    let sanitized = sanitize_context_segment(cluster);
     let dir = all_dirs()
         .into_iter()
-        .find(|d| safe_join(&d.join("clusters"), cluster).is_some_and(|p| p.exists()))
+        .find(|d| safe_join(&d.join("clusters"), &sanitized).is_some_and(|p| p.exists()))
         .or_else(|| data_dirs().into_iter().next())?;
-    safe_join(&dir.join("clusters"), cluster)
+    safe_join(&dir.join("clusters"), &sanitized)
 }
 
 /// Every file `load()` may read, for hot-reload mtime watching:
@@ -164,7 +184,8 @@ pub fn config_watch_files_for(cluster: Option<&str>, context: Option<&str>) -> V
         for file in ["config.yaml", "views.yaml", "aliases.yaml"] {
             files.push(cluster_dir.join(file));
         }
-        if let Some(ctx_dir) = safe_join(&cluster_dir, &context) {
+        let ctx_sanitized = sanitize_context_segment(&context);
+        if let Some(ctx_dir) = safe_join(&cluster_dir, &ctx_sanitized) {
             for file in [
                 "config.yaml",
                 "aliases.yaml",
@@ -352,7 +373,8 @@ impl AppConfig {
             }
             // Traversal in K9S_CONTEXT skips per-context files
             // (cluster-level files above still applied).
-            if let Some(ctx_dir) = safe_join(&cluster_dir, &context) {
+            let ctx_sanitized = sanitize_context_segment(&context);
+        if let Some(ctx_dir) = safe_join(&cluster_dir, &ctx_sanitized) {
                 if let Some(text) = read_config_file(&ctx_dir.join("config.yaml")) {
                     cfg.apply_yaml(&text);
                 }

@@ -110,6 +110,29 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     })
 }
 
+fn normalize_yaml_numbers_to_f64(v: Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_json::json!(i as f64)
+            } else if let Some(u) = n.as_u64() {
+                serde_json::json!(u as f64)
+            } else {
+                Value::Number(n)
+            }
+        }
+        Value::Object(map) => {
+            let m: serde_json::Map<String, Value> = map
+                .into_iter()
+                .map(|(k, val)| (k, normalize_yaml_numbers_to_f64(val)))
+                .collect();
+            Value::Object(m)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(normalize_yaml_numbers_to_f64).collect()),
+        other => other,
+    }
+}
+
 fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<(Value, String)> {
     let values_path = path.join("values.yaml");
     let mut raw = String::new();
@@ -129,6 +152,7 @@ fn load_chart_values(path: &Path, ignore: &HelmIgnore) -> Result<(Value, String)
                 path.display()
             )
         })?;
+        let parsed = normalize_yaml_numbers_to_f64(parsed);
         match parsed {
             Value::Null => json!({}),
             Value::Object(_) => parsed,
