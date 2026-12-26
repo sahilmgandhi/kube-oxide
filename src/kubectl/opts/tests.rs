@@ -114,7 +114,7 @@ fn empty_identity_values_and_server_combo_rejected() {
         ],
     )
     .unwrap();
-    assert!(validate_server_combo(&o).is_ok());
+    assert!(o.server.is_some());
     let o = parse_args_for(
         "get",
         &[
@@ -127,7 +127,7 @@ fn empty_identity_values_and_server_combo_rejected() {
         ],
     )
     .unwrap();
-    assert!(validate_server_combo(&o).is_ok());
+    assert!(o.server.is_some());
     // Helm rollback/test ignore --dry-run in their
     // implementations; reject rather than mutate.
     for sub in ["rollback", "test"] {
@@ -553,4 +553,69 @@ fn issue122_forms_parse() {
         assert!(parse(cmd, &args).is_err(), "{cmd} {args:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auth_whoami_output_and_server_combo_136() {
+    // #136: whoami -o json|yaml is upstream; can-i stays rejected.
+    for output in ["json", "yaml"] {
+        let o = parse_args_for("auth", &["whoami".into(), "-o".into(), output.into()]).unwrap();
+        assert_eq!(o.output.as_deref(), Some(output));
+    }
+    assert!(
+        parse_args_for(
+            "auth",
+            &[
+                "can-i".into(),
+                "get".into(),
+                "pods".into(),
+                "-o".into(),
+                "json".into()
+            ]
+        )
+        .is_err()
+    );
+    // --server combines with kubeconfig/context/cluster/user:
+    // it overrides only the cluster URL.
+    let o = parse_args_for(
+        "get",
+        &[
+            "pods".into(),
+            "--server".into(),
+            "https://127.0.0.1:6443".into(),
+            "--kubeconfig".into(),
+            "k3s.yaml".into(),
+            "--context".into(),
+            "ctx".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(o.server.as_deref(), Some("https://127.0.0.1:6443"));
+    assert_eq!(
+        make_cli(&o).server.as_deref(),
+        Some("https://127.0.0.1:6443")
+    );
+    // --as-uid/--as-group without --as: client error even for
+    // cached api-resources (checked post-parse in kubectl::run).
+    for (command, args) in [
+        ("api-resources", vec!["--as-uid", "1234"]),
+        ("get", vec!["pods", "--as-group", "system:masters"]),
+    ] {
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let o = parse_args_for(command, &args).unwrap();
+        let err = validate_impersonation(&o).unwrap_err();
+        assert!(err.to_string().contains("require --as"), "{command}: {err}");
+    }
+    let o = parse_args_for(
+        "get",
+        &[
+            "pods".into(),
+            "--as".into(),
+            "testuser".into(),
+            "--as-uid".into(),
+            "1234".into(),
+        ],
+    )
+    .unwrap();
+    assert!(validate_impersonation(&o).is_ok());
 }

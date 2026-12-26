@@ -129,6 +129,12 @@ pub struct Cli {
     #[arg(skip)]
     pub insecure_skip_tls_verify_set: bool,
 
+    /// `--server` override from the kubectl/helm global flags:
+    /// replaces only the cluster URL, keeping kubeconfig
+    /// CA/auth (#136). Not a k9s-oxide flag.
+    #[arg(skip)]
+    pub server: Option<String>,
+
     /// Path to a cert file for the certificate authority
     #[arg(long = "certificate-authority", value_name = "PATH", global = true)]
     pub certificate_authority: Option<String>,

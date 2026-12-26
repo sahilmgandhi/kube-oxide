@@ -162,6 +162,8 @@ pub struct SelfSubjectStatus<'a> {
 pub struct UserInfo<'a> {
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub username: Option<&'a str>,
+    #[serde(deserialize_with = "de_borrowed_opt_str")]
+    pub uid: Option<&'a str>,
     #[serde(borrow, deserialize_with = "de_borrowed_opt_str_vec")]
     pub groups: Option<Vec<&'a str>>,
     /// Extra attributes: values are string lists; a non-list

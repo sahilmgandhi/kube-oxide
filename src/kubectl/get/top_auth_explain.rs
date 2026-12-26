@@ -482,8 +482,36 @@ async fn auth_dispatch_a(
     Some(result)
 }
 
+/// `auth whoami` table rows: Username, UID (when the server
+/// reports one, #136), Groups, then Extra attributes.
+pub(crate) fn whoami_rows(user: &t::UserInfo) -> Vec<Vec<String>> {
+    let mut rows = vec![vec!["Username".into(), user.username.unwrap_or("").into()]];
+    if let Some(uid) = user.uid.filter(|uid| !uid.is_empty()) {
+        rows.push(vec!["UID".into(), uid.into()]);
+    }
+    rows.push(vec![
+        "Groups".into(),
+        format!(
+            "[{}]",
+            user.groups
+                .as_ref()
+                .map(|g| g.join(" "))
+                .unwrap_or_default()
+        ),
+    ]);
+    if let Some(extra) = &user.extra {
+        for (key, values) in extra {
+            rows.push(vec![
+                format!("Extra: {key}"),
+                format!("[{}]", values.join(" ")),
+            ]);
+        }
+    }
+    rows
+}
+
 async fn auth_dispatch_b(
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
     client: &KubeClient,
     auth: &super::typed::AuthCommand,
 ) -> Option<Result<()>> {
@@ -504,29 +532,21 @@ async fn auth_dispatch_b(
                         Some(body),
                     )
                     .await?;
-                let review = t::SelfSubjectReview::parse(&resp);
-                let user = &review.status.user_info;
-                let mut rows = vec![
-                    vec!["Username".into(), user.username.unwrap_or("").into()],
-                    vec![
-                        "Groups".into(),
-                        format!(
-                            "[{}]",
-                            user.groups
-                                .as_ref()
-                                .map(|g| g.join(" "))
-                                .unwrap_or_default()
-                        ),
-                    ],
-                ];
-                if let Some(extra) = &user.extra {
-                    for (key, values) in extra {
-                        rows.push(vec![
-                            format!("Extra: {key}"),
-                            format!("[{}]", values.join(" ")),
-                        ]);
+                // -o json|yaml: the SelfSubjectReview itself,
+                // like upstream (#136).
+                match opts.output.as_deref() {
+                    Some("json") => {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        return Ok(());
                     }
+                    Some("yaml") => {
+                        print!("{}", crate::yaml::to_string(&resp)?);
+                        return Ok(());
+                    }
+                    _ => {}
                 }
+                let review = t::SelfSubjectReview::parse(&resp);
+                let rows = whoami_rows(&review.status.user_info);
                 print_table(&["ATTRIBUTE".into(), "VALUE".into()], &rows, false);
                 Ok(())
             }
@@ -808,5 +828,33 @@ fn explain_props_at(
                 seen_refs.pop();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod whoami_tests {
+    use super::*;
+
+    #[test]
+    fn whoami_rows_include_uid_136() {
+        let resp = json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "SelfSubjectReview",
+            "status": {"userInfo": {
+                "username": "testuser", "uid": "1234",
+                "groups": ["system:authenticated"]
+            }}
+        });
+        let review = t::SelfSubjectReview::parse(&resp);
+        assert_eq!(review.status.user_info.uid, Some("1234"));
+        let rows = whoami_rows(&review.status.user_info);
+        assert_eq!(rows[0], vec!["Username", "testuser"]);
+        assert_eq!(rows[1], vec!["UID", "1234"]);
+        assert_eq!(rows[2][0], "Groups");
+        // No UID reported: no UID row.
+        let resp = json!({"status": {"userInfo": {"username": "testuser"}}});
+        let review = t::SelfSubjectReview::parse(&resp);
+        let rows = whoami_rows(&review.status.user_info);
+        assert!(rows.iter().all(|r| r[0] != "UID"), "{rows:?}");
     }
 }

@@ -19,6 +19,7 @@ impl KubeClient {
             ("--client-key", &cli.client_key),
             ("--tls-server-name", &cli.tls_server_name),
             ("--cache-dir", &cli.cache_dir),
+            ("--server", &cli.server),
         ] {
             if value.as_deref() == Some("") {
                 return Err(anyhow!("error: flag {flag} needs a value"));
@@ -31,6 +32,14 @@ impl KubeClient {
         // invalid value errors instead of being silently ignored.
         request_timeout_duration(cli)?;
         let mut config = Self::connect_config(cli).await?;
+        if let Some(server) = &cli.server {
+            // #136: --server overrides only the cluster URL.
+            // Kubeconfig CA/auth/context (loaded above) stay;
+            // connect_config already fell back to a bare
+            // in-cluster-less config only when no kubeconfig
+            // is in play (see there).
+            config.cluster_url = validate_cluster_url(server)?;
+        }
         let token = match (&cli.token, &cli.token_file) {
             (Some(token), _) => Some(token.clone()),
             // Capped, FIFO-safe read: a token is small; a huge
@@ -77,7 +86,13 @@ impl KubeClient {
             .context
             .clone()
             .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))
-            .unwrap_or_else(|| "in-cluster".to_string());
+            .unwrap_or_else(|| {
+                if cli.server.is_some() {
+                    "server".to_string()
+                } else {
+                    "in-cluster".to_string()
+                }
+            });
 
         Ok(Self {
             client,
@@ -133,6 +148,13 @@ impl KubeClient {
                      Hint: check --kubeconfig/--context, or try --demo"
                 ));
             }
+            // #136: --server with no kubeconfig in play is the
+            // kubeconfig-less path (token/TLS globals apply on
+            // top in connect()); with one in play the load above
+            // succeeded or explicit-errored, preserving CA/auth.
+            Err(_) if cli.server.is_some() => {
+                Config::new(validate_cluster_url(cli.server.as_deref().unwrap())?)
+            }
             Err(kubeconfig_err) => Config::incluster().map_err(|_| {
                 anyhow!(
                     "no kubeconfig found and not running in-cluster: {kubeconfig_err}\n\
@@ -144,7 +166,6 @@ impl KubeClient {
     }
 
     /// Build a client against an explicit URL (tests, mock apiserver).
-    // Used by tests/mock servers; production uses from_url_with_auth.
     #[allow(dead_code)]
     pub fn from_url(url: &str, namespace: &str) -> Result<Self> {
         Self::from_url_with_auth(url, namespace, None, &Cli::default())
@@ -162,24 +183,7 @@ impl KubeClient {
         token: Option<&str>,
         cli: &Cli,
     ) -> Result<Self> {
-        // Never echo the URL in errors: it may carry userinfo or a
-        // query-string token. Credentials belong in --token /
-        // kubeconfig, not in a --server URL that ends up in logs.
-        let authority = url
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
-        if authority.contains('@') || url.contains(['?', '#']) {
-            return Err(anyhow!(
-                "error: invalid cluster url (userinfo/query/fragment not allowed; expected http(s)://host[:port][/path])"
-            ));
-        }
-        let uri: http::Uri = url.parse().context("parsing cluster url")?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
-            return Err(anyhow!(
-                "error: invalid cluster url (expected http(s)://host[:port])"
-            ));
-        }
+        let uri = validate_cluster_url(url)?;
         if namespace.is_empty() {
             return Err(anyhow!("error: namespace must not be empty"));
         }
@@ -296,6 +300,28 @@ fn request_timeout_duration(cli: &Cli) -> Result<Option<std::time::Duration>> {
     }
 }
 
+/// Validate a `--server` URL. Never echo it in errors: it may
+/// carry userinfo or a query-string token. Credentials belong
+/// in --token / kubeconfig, not in a URL that ends up in logs.
+fn validate_cluster_url(url: &str) -> Result<http::Uri> {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    if authority.contains('@') || url.contains(['?', '#']) {
+        return Err(anyhow!(
+            "error: invalid cluster url (userinfo/query/fragment not allowed; expected http(s)://host[:port][/path])"
+        ));
+    }
+    let uri: http::Uri = url.parse().context("parsing cluster url")?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+        return Err(anyhow!(
+            "error: invalid cluster url (expected http(s)://host[:port])"
+        ));
+    }
+    Ok(uri)
+}
+
 /// Apply the standard kubectl connection globals (#126) to a
 /// kube config, shared by the kubeconfig and `--server` paths.
 /// Explicit file flags clear the corresponding kubeconfig
@@ -350,6 +376,21 @@ fn apply_cli_overrides(config: &mut Config, cli: &Cli) -> Result<()> {
     }
     if let Some(name) = &cli.tls_server_name {
         config.tls_server_name = Some(name.clone());
+    }
+    // #136: --as-uid/--as-group without an impersonated user
+    // (flag or kubeconfig) is a client error, like kubectl;
+    // sending it earns an apiserver 500 / silent ignore.
+    if config.auth_info.impersonate.is_none()
+        && (config.auth_info.impersonate_uid.is_some()
+            || config
+                .auth_info
+                .impersonate_groups
+                .as_ref()
+                .is_some_and(|g| !g.is_empty()))
+    {
+        return Err(anyhow!(
+            "error: --as-uid and --as-group require --as to be specified"
+        ));
     }
     Ok(())
 }
@@ -429,5 +470,74 @@ mod tests {
             let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
             assert!(apply_cli_overrides(&mut config, &cli).is_err());
         }
+    }
+
+    #[test]
+    fn impersonate_uid_group_require_as_136() {
+        for cli in [
+            Cli {
+                impersonate_uid: Some("1234".into()),
+                ..Default::default()
+            },
+            Cli {
+                impersonate_group: vec!["system:masters".into()],
+                ..Default::default()
+            },
+        ] {
+            let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+            assert!(apply_cli_overrides(&mut config, &cli).is_err(), "{cli:?}");
+        }
+        // With --as (or a kubeconfig impersonate user) they apply.
+        let cli = Cli {
+            impersonate_uid: Some("1234".into()),
+            ..Default::default()
+        };
+        let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+        config.auth_info.impersonate = Some("alice".into());
+        apply_cli_overrides(&mut config, &cli).unwrap();
+        assert_eq!(config.auth_info.impersonate_uid.as_deref(), Some("1234"));
+    }
+
+    #[tokio::test]
+    async fn server_override_keeps_kubeconfig_136() {
+        // #136: --server replaces only cluster_url; the active
+        // kubeconfig context/CA/auth stay in play.
+        let dir =
+            std::env::temp_dir().join(format!("kube-oxide-server-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kubeconfig = dir.join("config");
+        std::fs::write(
+            &kubeconfig,
+            "apiVersion: v1\nkind: Config\ncurrent-context: ctx\n\
+             contexts:\n- name: ctx\n  context: {cluster: c, user: u, namespace: prod}\n\
+             clusters:\n- name: c\n  cluster: {server: https://old.example:6443, insecure-skip-tls-verify: true}\n\
+             users:\n- name: u\n  user: {token: abc}\n",
+        )
+        .unwrap();
+        let cli = Cli {
+            kubeconfig: Some(kubeconfig.to_string_lossy().to_string()),
+            server: Some("https://127.0.0.1:6443".into()),
+            ..Default::default()
+        };
+        let client = KubeClient::connect(&cli).await.unwrap();
+        assert_eq!(client.cluster_url, "https://127.0.0.1:6443");
+        assert_eq!(client.context_name, "ctx");
+        assert_eq!(client.default_namespace, "prod");
+        // Explicit kubeconfig that does not exist is still an
+        // error with --server, not a bare unauthenticated client.
+        let cli = Cli {
+            kubeconfig: Some(dir.join("missing").to_string_lossy().to_string()),
+            server: Some("https://127.0.0.1:6443".into()),
+            ..Default::default()
+        };
+        assert!(KubeClient::connect(&cli).await.is_err());
+        // Userinfo/query in --server still rejected.
+        let cli = Cli {
+            kubeconfig: Some(kubeconfig.to_string_lossy().to_string()),
+            server: Some("https://user:pass@127.0.0.1:6443/?token=x".into()),
+            ..Default::default()
+        };
+        assert!(KubeClient::connect(&cli).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

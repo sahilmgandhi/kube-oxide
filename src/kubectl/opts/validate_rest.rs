@@ -230,6 +230,9 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
                 && matches!(output, "json" | "yaml" | "name")
         }
         "version" => matches!(output, "json" | "yaml"),
+        // auth whoami prints the SelfSubjectReview (#136);
+        // can-i/reconcile have no -o upstream.
+        "auth" => sub == "whoami" && matches!(output, "json" | "yaml"),
         // events prints the Event list via print_objects (#120).
         "events" => matches!(output, "json" | "yaml"),
         "config" => match sub {
@@ -362,6 +365,19 @@ pub(crate) fn validate_field_selector(selector: &str) -> Result<()> {
                     }) => {}
             _ => bail!("error: invalid field selector \"{selector}\""),
         }
+    }
+    Ok(())
+}
+
+/// #136: --as-uid/--as-group without --as is a client error
+/// (rc=1, upstream), checked after parsing so cached/offline
+/// paths (api-resources warm cache) cannot bypass it; connect
+/// re-checks the merged kubeconfig impersonation.
+pub(crate) fn validate_impersonation(opts: &GlobalOpts) -> Result<()> {
+    if opts.impersonate.is_none()
+        && (opts.impersonate_uid.is_some() || !opts.impersonate_groups.is_empty())
+    {
+        bail!("error: --as-uid and --as-group require --as to be specified");
     }
     Ok(())
 }

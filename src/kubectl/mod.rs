@@ -64,6 +64,9 @@ pub async fn run(args: Vec<String>) -> i32 {
         args,
         opts,
     } = prepared;
+    if let Err(e) = validate_impersonation(&opts) {
+        return crate::cli_shared::finish(Err(e));
+    }
     // Dispatch through the typed command struct (#84): the variant
     // is the command, populated by parse_args_for after strict
     // flag validation. Unknown = kubectl plugin forwarding.

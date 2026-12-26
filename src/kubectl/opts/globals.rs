@@ -115,63 +115,16 @@ pub(crate) fn make_cli(opts: &GlobalOpts) -> Cli {
     cli.impersonate_uid = opts.impersonate_uid.clone();
     cli.cache_dir = opts.cache_dir.clone();
     cli.tls_server_name = opts.tls_server_name.clone();
+    cli.server = opts.server.clone();
     cli
 }
 
-/// `--server` builds a client against that URL. Token, TLS-skip,
-/// impersonation and the other connection globals are honored
-/// (kubeconfig-less auth, #121/#126);
-/// kubeconfig/context/cluster/user still conflict, as
-/// they would silently pick a different cluster/identity.
-pub(crate) fn validate_server_combo(opts: &GlobalOpts) -> Result<()> {
-    if opts.server.is_some()
-        && (opts.context.is_some()
-            || opts.kubeconfig.is_some()
-            || opts.cluster.is_some()
-            || opts.user.is_some())
-    {
-        bail!("error: --server cannot be combined with --context/--kubeconfig/--cluster/--user");
-    }
-    Ok(())
-}
-
+/// One connect path for every global combination (#136):
+/// `--server` overrides only the cluster URL inside
+/// `KubeClient::connect`, keeping kubeconfig CA/auth when a
+/// kubeconfig is in play and falling back to kubeconfig-less
+/// token/TLS globals when none is.
 pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
-    validate_server_combo(opts)?;
-    if let Some(server) = &opts.server {
-        // --token-file is honored with --server too (#121), not
-        // just on the kubeconfig path: read it (capped, regular
-        // file only) when no inline --token was given.
-        let token_file_token;
-        let token = match (&opts.token, &opts.token_file) {
-            (Some(token), _) => Some(token.as_str()),
-            (None, Some(path)) => {
-                token_file_token =
-                    crate::fsutil::read_text_capped(std::path::Path::new(path), 1024 * 1024)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "reading --token-file {path}: missing, not a regular file, \
-                         invalid UTF-8, or over 1 MiB"
-                            )
-                        })?
-                        .trim()
-                        .to_string();
-                if token_file_token.is_empty() {
-                    bail!("reading --token-file: file contains no token");
-                }
-                Some(token_file_token.as_str())
-            }
-            (None, None) => None,
-        };
-        return KubeClient::from_url_with_auth(
-            server,
-            opts.namespace
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default"),
-            token,
-            &make_cli(opts),
-        );
-    }
     KubeClient::connect(&make_cli(opts)).await
 }
 
@@ -261,7 +214,6 @@ fn validate_dry_run_target(opts: &GlobalOpts) -> Result<()> {
 /// bail clearly on `None`. Any non-dry-run (or server dry-run)
 /// path gets `Some(client)` or the connect error.
 pub(crate) async fn connect_optional_client_dry(opts: &GlobalOpts) -> Result<Option<KubeClient>> {
-    validate_server_combo(opts)?;
     if !is_client_dry(opts) {
         return Ok(Some(connect(opts).await?));
     }
