@@ -453,18 +453,21 @@ pub(super) fn command_tree_d(command: &str) -> Option<Command> {
                 parent(
                     "index",
                     vec![
-                        leaf::<KrewIndexListArgs>("list", command, full),
+                        leaf::<KrewIndexListArgs>("list", command, full).alias("ls"),
                         leaf::<KrewIndexAddArgs>("add", command, full),
-                        leaf::<KrewIndexRemoveArgs>("remove", command, full),
+                        leaf::<KrewIndexRemoveArgs>("remove", command, full).alias("rm"),
                     ],
                 ),
                 leaf::<KrewUpdateArgs>("update", command, full),
                 leaf::<KrewSearchArgs>("search", command, full),
                 leaf::<KrewInfoArgs>("info", command, full),
-                leaf::<KrewListArgs>("list", command, full),
+                leaf::<KrewListArgs>("list", command, full).alias("ls"),
                 leaf::<KrewInstallArgs>("install", command, full),
-                leaf::<KrewUninstallArgs>("uninstall", command, full),
+                leaf::<KrewUninstallArgs>("uninstall", command, full)
+                    .alias("rm")
+                    .alias("remove"),
                 leaf::<KrewUpgradeArgs>("upgrade", command, full),
+                leaf::<KrewOutdatedArgs>("outdated", command, full),
                 leaf::<KrewVersionArgs>("version", command, full),
                 leaf::<KrewHelpArgs>("help", command, full),
             ],

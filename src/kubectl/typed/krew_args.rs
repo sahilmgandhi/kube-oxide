@@ -22,7 +22,7 @@ impl KrewIndexCommand {
     pub fn from_opts(o: &GlobalOpts) -> Self {
         match o.rest.get(1).map(|s| s.as_str()) {
             Some("add") => Self::Add(KrewIndexAddArgs::from_opts(o)),
-            Some("remove") => Self::Remove(KrewIndexRemoveArgs::from_opts(o)),
+            Some("remove") | Some("rm") => Self::Remove(KrewIndexRemoveArgs::from_opts(o)),
             _ => Self::List(KrewIndexListArgs::from_opts(o)),
         }
     }
@@ -72,6 +72,9 @@ typed_args!(KrewUpgradeArgs, "krew-oxide upgrade", NoCommonArgs, |o| {
 typed_args!(KrewVersionArgs, "krew-oxide version", NoCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
+typed_args!(KrewOutdatedArgs, "krew-oxide outdated", NoCommonArgs, |o| {
+    args: Vec<String> = pos_skip(o, 0),
+});
 typed_args!(KrewHelpArgs, "krew-oxide help", NoCommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
@@ -87,21 +90,33 @@ pub enum KrewCommand {
     Uninstall(KrewUninstallArgs),
     Upgrade(KrewUpgradeArgs),
     Version(KrewVersionArgs),
+    Outdated(KrewOutdatedArgs),
     Help(KrewHelpArgs),
 }
 #[allow(dead_code)]
 impl KrewCommand {
     pub fn from_opts(o: &GlobalOpts) -> Self {
-        match o.rest.first().map(|s| s.as_str()) {
-            Some("index") => Self::Index(KrewIndexCommand::from_opts(o)),
-            Some("update") => Self::Update(KrewUpdateArgs::from_opts(o)),
-            Some("search") => Self::Search(KrewSearchArgs::from_opts(o)),
-            Some("info") => Self::Info(KrewInfoArgs::from_opts(o)),
-            Some("list") => Self::List(KrewListArgs::from_opts(o)),
-            Some("uninstall") => Self::Uninstall(KrewUninstallArgs::from_opts(o)),
-            Some("upgrade") => Self::Upgrade(KrewUpgradeArgs::from_opts(o)),
-            Some("version") => Self::Version(KrewVersionArgs::from_opts(o)),
-            Some("help") => Self::Help(KrewHelpArgs::from_opts(o)),
+        // Standard krew aliases (#159).
+        let alias_first = o.rest.first().map(|s| s.as_str()).unwrap_or("");
+        let alias_second = o.rest.get(1).map(|s| s.as_str()).unwrap_or("");
+        let alias = match (alias_first, alias_second) {
+            ("ls", _) => "list",
+            ("rm", _) | ("remove", _) => "uninstall",
+            ("index", "ls") => "index list",
+            ("index", "rm") => "index remove",
+            _ => alias_first,
+        };
+        match alias {
+            "index" => Self::Index(KrewIndexCommand::from_opts(o)),
+            "update" => Self::Update(KrewUpdateArgs::from_opts(o)),
+            "search" => Self::Search(KrewSearchArgs::from_opts(o)),
+            "info" => Self::Info(KrewInfoArgs::from_opts(o)),
+            "list" => Self::List(KrewListArgs::from_opts(o)),
+            "uninstall" => Self::Uninstall(KrewUninstallArgs::from_opts(o)),
+            "upgrade" => Self::Upgrade(KrewUpgradeArgs::from_opts(o)),
+            "version" => Self::Version(KrewVersionArgs::from_opts(o)),
+            "outdated" => Self::Outdated(KrewOutdatedArgs::from_opts(o)),
+            "help" => Self::Help(KrewHelpArgs::from_opts(o)),
             _ => Self::Install(KrewInstallArgs::from_opts(o)),
         }
     }
@@ -116,6 +131,7 @@ impl KrewCommand {
             Self::Uninstall(_) => "uninstall",
             Self::Upgrade(_) => "upgrade",
             Self::Version(_) => "version",
+            Self::Outdated(_) => "outdated",
             Self::Help(_) => "help",
         }
     }
@@ -130,6 +146,7 @@ impl KrewCommand {
             Self::Uninstall(a) => &a.args,
             Self::Upgrade(a) => &a.args,
             Self::Version(a) => &a.args,
+            Self::Outdated(_) => &[],
             Self::Help(a) => &a.args,
         }
     }

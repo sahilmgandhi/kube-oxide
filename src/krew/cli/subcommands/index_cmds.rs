@@ -7,13 +7,20 @@ pub(crate) async fn krew_cmd_index(
     _index_dir: &std::path::Path,
 ) -> Result<()> {
     let action = args.first().cloned().unwrap_or_default();
-    if let Some(r) = krew_index_a(args, root, &action).await {
+    // normalize aliases
+    let action = match action.as_str() {
+        "rm" => "remove".to_string(),
+        "ls" => "list".to_string(),
+        _ => action.clone(),
+    };
+    let args: Vec<String> = args.to_vec();
+    if let Some(r) = krew_index_a(&args, root, &action).await {
         return r;
     }
-    if let Some(r) = krew_index_b(args, root, &action).await {
+    if let Some(r) = krew_index_b(&args, root, &action).await {
         return r;
     }
-    if let Some(r) = krew_index_c(args, root, &action).await {
+    if let Some(r) = krew_index_c(&args, root, &action).await {
         return r;
     }
     unreachable!("krew_index dispatch")
@@ -44,9 +51,24 @@ async fn krew_index_a(
                             1024 * 1024,
                         )
                         .and_then(|config| {
+                            // Read [remote "origin"] url entry only (#159).
+                            let mut in_origin = false;
                             config
                                 .lines()
-                                .find(|l| l.trim_start().starts_with("url ="))
+                                .find(|l| {
+                                    let t = l.trim();
+                                    if t.starts_with("[remote") {
+                                        in_origin = t.contains("\"origin\"");
+                                        false
+                                    } else {
+                                        in_origin
+                                            && t
+                                                .trim_start()
+                                                .strip_prefix("url")
+                                                .map(|rest| rest.is_empty() || rest.starts_with('='))
+                                                .unwrap_or(false)
+                                    }
+                                })
                                 .map(|l| {
                                     let url =
                                         l.split_once('=').map(|(_, v)| v).unwrap_or("").trim();
@@ -128,7 +150,7 @@ async fn krew_index_b(args: &[String], root: &std::path::Path, action: &str) -> 
                         return Err(e);
                     }
                 }
-                println!("Added index {name}.");
+                eprintln!("Added index {name}.");
                 Ok(())
             }
             _ => unreachable!(),
@@ -164,7 +186,7 @@ async fn krew_index_c(args: &[String], root: &std::path::Path, action: &str) -> 
                 }
             }
             std::fs::remove_dir_all(&dir)?;
-            println!("Removed index {name}.");
+            eprintln!("Removed index {name}.");
             Ok(())
         }
             _ => unreachable!(),
@@ -250,7 +272,7 @@ pub(crate) async fn krew_cmd_update(
             }
         }
     }
-    println!("Updated the local copy of plugin index.");
+    eprintln!("Updated the local copy of plugin index.");
     Ok(())
 }
 
@@ -260,22 +282,41 @@ pub(crate) async fn krew_cmd_search(
     root: &std::path::Path,
     _index_dir: &std::path::Path,
 ) -> Result<()> {
-    let keyword = args
-        .first()
-        .cloned()
-        .unwrap_or_default()
-        .to_lowercase()
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    // Upstream joins all search args with a space (#159).
+    let keyword = args.join(" ").to_lowercase();
     let plugins = krew_all_plugins(root);
     let installed = krew_installed(root);
+    let installed_canonical: std::collections::BTreeSet<String> = installed
+        .iter()
+        .filter_map(|name| {
+            krew_receipt(root, name).and_then(|r| {
+                r.source_index()
+                    .map(|idx| format!("{idx}/{name}"))
+            })
+        })
+        .collect();
+    let installed_default: std::collections::BTreeSet<String> = installed
+        .iter()
+        .filter(|name| {
+            krew_receipt(root, name)
+                .map(|r| r.source_index().is_none())
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let (os, arch) = krew_os_arch();
     let mut rows = Vec::new();
-    for (name, manifest) in plugins {
+    for ((index_name, name), manifest) in &plugins {
         // Match name, shortDescription, and description (#125).
+        let display = if index_name == "default" {
+            name.clone()
+        } else {
+            format!("{index_name}/{name}")
+        };
         let matches = keyword.is_empty()
+            || display.to_lowercase().contains(&keyword)
             || name.to_lowercase().contains(&keyword)
+            || index_name.to_lowercase().contains(&keyword)
             || manifest
                 .spec
                 .short_description
@@ -289,15 +330,28 @@ pub(crate) async fn krew_cmd_search(
         if !matches {
             continue;
         }
+        let platform_ok = manifest
+            .spec
+            .platforms
+            .iter()
+            .any(|p| krew_platform_matches(p, &os, &arch));
+        let installed_col = if installed_canonical.contains(&display)
+            || (index_name == "default" && installed_default.contains(name))
+        {
+            "yes".into()
+        } else if !platform_ok {
+            format!("unavailable on {os}/{arch}")
+        } else {
+            "no".into()
+        };
         rows.push(vec![
-            name.clone(),
+            display,
             manifest.spec.short_description.clone().unwrap_or_default(),
-            if installed.contains(&name) {
-                "yes".into()
-            } else {
-                "no".into()
-            },
+            installed_col,
         ]);
+    }
+    if rows.is_empty() {
+        return Ok(());
     }
     print_table(
         &["NAME".into(), "DESCRIPTION".into(), "INSTALLED".into()],
@@ -318,27 +372,43 @@ pub(crate) async fn krew_cmd_info(
         Some((idx, n)) => (Some(idx.to_string()), n.to_string()),
         None => (None, raw),
     };
-    let Some(manifest) = krew_plugin_in_index(root, index_name.as_deref(), &name) else {
+    // Bare names resolve against `default` only (#159).
+    let index_lookup = index_name.clone().unwrap_or_else(|| "default".to_string());
+    let Some(manifest) = krew_plugin_in_index(root, Some(&index_lookup), &name) else {
         bail!("error: plugin \"{name}\" does not exist in the plugin index");
     };
     // Index-controlled text: strip terminal escapes.
     println!("NAME: {}", crate::ui::clean_text(&name));
-    println!("VERSION: {}", crate::ui::clean_text(manifest.version()));
-    println!(
-        "HOMEPAGE: {}",
-        crate::ui::clean_text(manifest.spec.homepage.as_deref().unwrap_or(""))
-    );
-    println!("DESCRIPTION:");
-    println!(
-        "{}",
-        crate::ui::clean_lines(
-            manifest
-                .spec
-                .description
-                .as_deref()
-                .unwrap_or_else(|| manifest.spec.short_description.as_deref().unwrap_or(""))
-        )
-    );
+    if !manifest.version().is_empty() {
+        println!("VERSION: {}", crate::ui::clean_text(manifest.version()));
+    }
+    println!("INDEX: {}", crate::ui::clean_text(&index_lookup));
+    let (os, arch) = krew_os_arch();
+    if let Some(platform) = manifest
+        .spec
+        .platforms
+        .iter()
+        .find(|p| krew_platform_matches(p, &os, &arch))
+    {
+        if let Some(uri) = &platform.uri {
+            println!("URI: {}", crate::ui::clean_text(uri));
+        }
+        if let Some(sha) = &platform.sha256 {
+            println!("SHA256: {}", crate::ui::clean_text(sha));
+        }
+    }
+    if let Some(homepage) = manifest.spec.homepage.as_deref().filter(|h| !h.is_empty()) {
+        println!("HOMEPAGE: {}", crate::ui::clean_text(homepage));
+    }
+    let description = manifest
+        .spec
+        .description
+        .as_deref()
+        .unwrap_or_else(|| manifest.spec.short_description.as_deref().unwrap_or(""));
+    if !description.is_empty() {
+        println!("DESCRIPTION:");
+        println!("{}", crate::ui::clean_lines(description));
+    }
     print_krew_caveats(&manifest);
     Ok(())
 }

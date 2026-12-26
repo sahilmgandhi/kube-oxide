@@ -39,12 +39,34 @@ pub(crate) async fn krew_cmd_install(
         }
         return krew_install_manifest(root, &name, None, &manifest, archive_path.as_deref()).await;
     }
-    if args.is_empty() {
+    let mut plugin_args: Vec<String> = args.to_vec();
+    if plugin_args.is_empty() && !std::io::stdin().is_terminal() {
+        // `krew install` reads newline-delimited plugin names from
+        // stdin when none were given on the command line (#159).
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap_or_default();
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                plugin_args.push(trimmed.to_string());
+            }
+        }
+    }
+    if plugin_args.is_empty() {
         bail!("error: usage: krew install <plugin>... | --manifest=FILE [--archive=FILE]");
     }
     // Upstream installs every named plugin, not just the first.
-    for raw in args {
-        krew_install_one(opts, raw, root, index_dir).await?;
+    let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
+    for raw in &plugin_args {
+        if let Err(e) = krew_install_one(opts, raw, root, index_dir).await {
+            failures.push((raw.clone(), e));
+        }
+    }
+    if !failures.is_empty() {
+        for (name, err) in &failures {
+            eprintln!("error installing plugin {name}: {err}");
+        }
+        bail!("error: failed to install {} plugin(s)", failures.len());
     }
     Ok(())
 }
@@ -105,8 +127,8 @@ pub(crate) fn print_krew_caveats(manifest: &crate::types::KrewPlugin) {
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
-        println!("CAVEATS:");
-        println!("{}", crate::ui::clean_lines(caveats));
+        eprintln!("CAVEATS:");
+        eprintln!("{}", crate::ui::clean_lines(caveats));
     }
 }
 
@@ -199,7 +221,7 @@ pub(crate) async fn krew_install_manifest(
     let uri = platform.uri.as_deref().unwrap_or("");
     let sha = platform.sha256.as_deref().unwrap_or("");
     let bin = platform.bin.as_deref().unwrap_or(name).to_string();
-    println!("Installing plugin: {name}");
+    eprintln!("Installing plugin: {name}");
     let (archive_bytes, archive_uri) = if let Some(path) = archive_path {
         let bytes = crate::fsutil::read_bytes_capped(std::path::Path::new(path), 512 * 1024 * 1024)
             .ok_or_else(|| anyhow::anyhow!("error: reading archive {path}"))?;
@@ -252,10 +274,10 @@ pub(crate) async fn krew_install_manifest(
         &archive_bytes,
         manifest,
     )?;
-    println!("Installed plugin: {name}");
+    eprintln!("Installed plugin: {name}");
     if archive_path.is_none() {
-        println!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
-        println!("These plugins are not audited for security by the Krew maintainers.");
+        eprintln!("WARNING: You installed plugin \"{name}\" from the krew-index plugin repository.");
+        eprintln!("These plugins are not audited for security by the Krew maintainers.");
     }
     print_krew_caveats(manifest);
     Ok(())

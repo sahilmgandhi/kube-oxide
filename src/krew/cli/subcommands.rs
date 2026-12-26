@@ -50,7 +50,7 @@ pub(crate) async fn krew_cmd_upgrade(
         if let (Some(installed), Some(latest)) = (&installed_version, &latest_version)
             && installed == latest
         {
-            println!("Skipping plugin {name}, it is already at the latest version ({latest}).");
+            eprintln!("Skipping plugin {name}, it is already at the latest version ({latest}).");
             continue;
         }
         let mut upgrade_opts = opts.clone();

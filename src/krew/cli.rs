@@ -10,6 +10,8 @@ pub(crate) use crate::kubectl::*;
 mod subcommands;
 pub(crate) use subcommands::*;
 
+use std::io::IsTerminal;
+
 pub(crate) fn collect_glob(
     dir: &std::path::Path,
     pattern: &str,
@@ -111,13 +113,19 @@ pub(crate) fn validate_krew_positionals(sub: &str, args: &[String]) -> Result<()
             _ => return Ok(()), // handler reports the bad subcommand
         },
         "update" | "list" | "version" => (0, 0, ""),
-        "search" => (0, 1, "krew search [KEYWORD]"),
+        "search" => (0, usize::MAX, "krew search [KEYWORD...]"),
         "info" => (1, 1, "krew info PLUGIN"),
         "install" => (1, usize::MAX, "krew install PLUGIN..."),
         "uninstall" => (1, usize::MAX, "krew uninstall PLUGIN..."),
         "upgrade" => (0, usize::MAX, "krew upgrade [PLUGIN...]"),
         _ => return Ok(()),
     };
+    // `krew install` reads plugin names from stdin when it is not a
+    // terminal and no plugins were given (#159).
+    let stdin_piped = !std::io::stdin().is_terminal();
+    if sub == "install" && stdin_piped && args.is_empty() {
+        return Ok(());
+    }
     if args.len() < min {
         bail!("error: usage: {usage}");
     }
@@ -151,14 +159,31 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
         "info" => krew_cmd_info(opts, &args, &root, &index_dir).await,
         "list" => {
             let installed = krew_installed(&root);
+            let stdout_tty = std::io::stdout().is_terminal();
             let mut rows = Vec::new();
             for name in installed {
-                let version = krew_receipt(&root, &name)
+                let receipt = krew_receipt(&root, &name);
+                let plugin_name = name.clone();
+                let display_name = receipt
+                    .as_ref()
+                    .and_then(|r| r.source_index().map(|idx| format!("{idx}/{plugin_name}")))
+                    .unwrap_or(plugin_name);
+                let version = receipt
+                    .as_ref()
                     .map(|r| r.version().to_string())
                     .unwrap_or_default();
-                rows.push(vec![name, version]);
+                rows.push(vec![display_name, version]);
             }
-            print_table(&["PLUGIN".into(), "VERSION".into()], &rows, false);
+            if stdout_tty {
+                // Sort rows by display name (already from installed which is sorted)
+                rows.sort_by(|a, b| a[0].cmp(&b[0]));
+                print_table(&["PLUGIN".into(), "VERSION".into()], &rows, false);
+            } else {
+                // Emit bare one-per-line plugin names (upstream krew list scripting contract)
+                for row in &rows {
+                    println!("{}", row[0]);
+                }
+            }
             Ok(())
         }
         "install" => krew_cmd_install(opts, &args, &root, &index_dir).await,
@@ -190,7 +215,7 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                     root.join(format!("bin/kubectl-{}", name.replace('-', "_"))),
                 );
                 std::fs::remove_file(root.join(format!("receipts/{name}.yaml")))?;
-                println!("Uninstalled plugin: {name}");
+                eprintln!("Uninstalled plugin: {name}");
             }
             Ok(())
         }
@@ -199,7 +224,11 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
             println!("OPTION            VALUE");
             println!("GitTag            v{}", env!("CARGO_PKG_VERSION"));
             println!("GitCommit         ");
-            println!("IndexURI          https://github.com/kubernetes-sigs/krew-index.git");
+            let default_index_uri = std::env::var("KREW_DEFAULT_INDEX_URI")
+                .unwrap_or_else(|_| "https://github.com/kubernetes-sigs/krew-index.git".to_string());
+            println!("IndexURI          {}", default_index_uri);
+            let (os, arch) = krew_os_arch();
+            println!("DetectedPlatform  {os}/{arch}");
             println!("BasePath          {}", root.display());
             println!("IndexPath         {}", index_dir.display());
             println!("InstallPath       {}", root.join("store").display());
@@ -269,7 +298,7 @@ pub(crate) fn krew_one_plugin(
 
 pub(crate) fn krew_all_plugins(
     root: &std::path::Path,
-) -> std::collections::BTreeMap<String, crate::types::KrewPlugin> {
+) -> std::collections::BTreeMap<(String, String), crate::types::KrewPlugin> {
     let mut out = std::collections::BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(root.join("index")) {
         let mut dirs: Vec<std::path::PathBuf> = entries
@@ -281,9 +310,13 @@ pub(crate) fn krew_all_plugins(
         // default index first so it wins name collisions
         dirs.sort_by_key(|p| p.file_name().map(|n| n != "default").unwrap_or(true));
         for dir in dirs {
+            let index_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             if let Ok(plugins) = krew_plugins(&dir) {
                 for (name, manifest) in plugins {
-                    out.entry(name).or_insert(manifest);
+                    out.insert((index_name.clone(), name), manifest);
                 }
             }
         }
@@ -410,7 +443,7 @@ mod tests {
     #[test]
     fn extra_positionals_rejected() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(validate_krew_positionals("search", &args(&["a", "b"])).is_err());
+        assert!(validate_krew_positionals("search", &args(&["a", "b"])).is_ok());
         assert!(validate_krew_positionals("search", &args(&["a"])).is_ok());
         assert!(validate_krew_positionals("list", &args(&["x"])).is_err());
         assert!(validate_krew_positionals("version", &args(&["x"])).is_err());
