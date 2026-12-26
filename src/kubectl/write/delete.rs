@@ -27,7 +27,14 @@ pub(crate) fn delete_target_namespace(
 /// `--grace-period` must be a non-negative integer and must be
 /// honored on a real delete, not silently dropped (only the
 /// server-dry-run path used to send it). `--force` means grace 0.
-pub(crate) fn parse_delete_grace(grace: Option<&str>, force: bool) -> Result<Option<i64>> {
+pub(crate) fn parse_delete_grace(
+    grace: Option<&str>,
+    force: bool,
+    now: bool,
+) -> Result<Option<i64>> {
+    if now && grace.is_some() {
+        bail!("error: --now and --grace-period cannot be specified together");
+    }
     let parsed = match grace {
         Some(value) => {
             let secs: i64 = value
@@ -40,7 +47,19 @@ pub(crate) fn parse_delete_grace(grace: Option<&str>, force: bool) -> Result<Opt
         }
         None => None,
     };
-    Ok(if force { Some(0) } else { parsed })
+    // #143 upstream: --force is the only grace-0 path; --now and
+    // bare --grace-period=0 map to 1s so kubelet termination is
+    // not bypassed. --force with a positive grace errors.
+    if force {
+        if parsed.is_some_and(|s| s > 0) {
+            bail!("error: --force and --grace-period cannot be specified together");
+        }
+        return Ok(Some(0));
+    }
+    if now || parsed == Some(0) {
+        return Ok(Some(1));
+    }
+    Ok(parsed)
 }
 
 /// Group delete positionals by type: `pod a b`, `pod/a svc/b`,
@@ -223,7 +242,7 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     // Validate before connecting/deleting anything: an invalid
     // -o must never delete first and fail at print time.
     let needs_object = delete_output_needs_object(opts.output.as_deref())?;
-    let grace = parse_delete_grace(args.grace_period.as_deref(), args.force || args.now)?;
+    let grace = parse_delete_grace(args.grace_period.as_deref(), args.force, args.now)?;
     let propagation_policy = delete_propagation_policy(args.cascade.as_deref())?;
     let wait_timeout = delete_wait_timeout(args.timeout.as_deref())?;
     // --wait defaults true upstream; dry runs never wait.
@@ -252,7 +271,14 @@ pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
     // Named/-f client dry-run previews offline; selector/--all
     // listing still needs a cluster (checked below).
     let client = connect_optional_client_dry(opts).await?;
-    let ignore_not_found = opts.ignore_not_found;
+    // #143: --all/selector deletes default --ignore-not-found=true
+    // upstream (objects may vanish between LIST and DELETE),
+    // unless explicitly set false.
+    let ignore_not_found = if (args.all || has_selector) && !opts.ignore_not_found_set {
+        true
+    } else {
+        opts.ignore_not_found
+    };
     // (def, namespace, name, already-known object). The object is
     // retained for -o json/yaml/...: selector/--all targets come
     // from a list, -f targets from the manifest; named targets
@@ -632,12 +658,24 @@ mod tests {
 
     #[test]
     fn grace_and_propagation() {
-        assert_eq!(parse_delete_grace(None, false).unwrap(), None);
-        assert_eq!(parse_delete_grace(Some("30"), false).unwrap(), Some(30));
-        // --force wins over an explicit grace period.
-        assert_eq!(parse_delete_grace(Some("30"), true).unwrap(), Some(0));
-        assert!(parse_delete_grace(Some("-1"), false).is_err());
-        assert!(parse_delete_grace(Some("soon"), false).is_err());
+        assert_eq!(parse_delete_grace(None, false, false).unwrap(), None);
+        assert_eq!(
+            parse_delete_grace(Some("30"), false, false).unwrap(),
+            Some(30)
+        );
+        // #143 exact repros: --now / bare grace 0 -> 1, only
+        // --force -> 0; conflicting combos error.
+        assert_eq!(parse_delete_grace(None, false, true).unwrap(), Some(1));
+        assert_eq!(
+            parse_delete_grace(Some("0"), false, false).unwrap(),
+            Some(1)
+        );
+        assert_eq!(parse_delete_grace(Some("0"), true, false).unwrap(), Some(0));
+        assert_eq!(parse_delete_grace(None, true, false).unwrap(), Some(0));
+        assert!(parse_delete_grace(Some("30"), true, false).is_err());
+        assert!(parse_delete_grace(Some("0"), false, true).is_err());
+        assert!(parse_delete_grace(Some("-1"), false, false).is_err());
+        assert!(parse_delete_grace(Some("soon"), false, false).is_err());
         assert_eq!(delete_propagation_policy(None).unwrap(), "Background");
         assert_eq!(delete_propagation_policy(Some("orphan")).unwrap(), "Orphan");
         assert!(delete_propagation_policy(Some("sideways")).is_err());

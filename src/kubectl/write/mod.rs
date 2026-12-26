@@ -66,11 +66,15 @@ mod tests {
 
     #[test]
     fn delete_grace_and_positional_groups() {
-        assert_eq!(parse_delete_grace(None, false).unwrap(), None);
-        assert_eq!(parse_delete_grace(Some("30"), false).unwrap(), Some(30));
-        assert_eq!(parse_delete_grace(Some("30"), true).unwrap(), Some(0));
-        assert!(parse_delete_grace(Some("banana"), false).is_err());
-        assert!(parse_delete_grace(Some("-1"), false).is_err());
+        assert_eq!(parse_delete_grace(None, false, false).unwrap(), None);
+        assert_eq!(
+            parse_delete_grace(Some("30"), false, false).unwrap(),
+            Some(30)
+        );
+        assert_eq!(parse_delete_grace(None, false, true).unwrap(), Some(1));
+        assert!(parse_delete_grace(Some("30"), true, false).is_err());
+        assert!(parse_delete_grace(Some("banana"), false, false).is_err());
+        assert!(parse_delete_grace(Some("-1"), false, false).is_err());
         // --cascade mapping/default; --timeout 0/absent waits
         // (nearly) forever upstream, positive bounds the wait.
         assert_eq!(delete_propagation_policy(None).unwrap(), "Background");

@@ -410,6 +410,7 @@ pub(super) fn parse_globals(
     };
     opts.show_managed_fields = global_bool(chain, "show_managed_fields");
     opts.ignore_not_found = global_bool(chain, "ignore_not_found");
+    opts.ignore_not_found_set = global_present(chain, "ignore_not_found");
     opts.filename = global_append(chain, "filename");
     opts.dry_run = match global_string(chain, "dry_run").as_deref() {
         None => None,

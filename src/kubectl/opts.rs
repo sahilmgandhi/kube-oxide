@@ -30,6 +30,9 @@ pub struct GlobalOpts {
     pub color: bool,
     pub show_managed_fields: bool,
     pub ignore_not_found: bool,
+    /// `--ignore-not-found` given explicitly (delete --all/selector
+    /// defaults it true unless explicitly false, #143).
+    pub ignore_not_found_set: bool,
     pub filename: Vec<String>,
     pub dry_run: Option<String>,
     pub context: Option<String>,
