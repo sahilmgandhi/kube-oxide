@@ -68,11 +68,14 @@ Cargo (Rust 1.101 or newer):
 
 ```sh
 cargo install kube-oxide
+# cargo installs one multicall binary; add the tool-name symlinks:
+for n in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+  ln -sf ~/.cargo/bin/kube-oxide ~/.cargo/bin/$n
+done
 ```
 
-That installs one `kube-oxide` multicall binary: run tools as
-`kube-oxide k9s|kubectl|helm|krew ...`, or symlink it to the names
-above (`k9s-oxide`, `k9so`, ...) and invoke those directly.
+(Without the symlinks, the same binary also accepts the selector
+form `kube-oxide k9s|kubectl|helm|krew ...`.)
 
 Prebuilt tarballs are on the
 [GitHub releases page](https://github.com/sahilmgandhi/kube-oxide/releases)
@@ -84,21 +87,18 @@ Prebuilt tarballs are on the
 No cluster handy? Demo mode runs against built-in fake data:
 
 ```sh
-kube-oxide k9s --demo -A
+k9so --demo -A
 ```
 
 Against a real cluster everything uses your kubeconfig, same as
 kubectl:
 
 ```sh
-kube-oxide k9s -A                         # all namespaces
-kube-oxide kubectl get pods -A
-kube-oxide helm template my-release ./chart
-kube-oxide krew search ctx
+k9so -A                                   # all namespaces
+kubectl-oxide get pods -A
+helm-oxide template my-release ./chart
+krew-oxide search ctx
 ```
-
-(With the release-tarball/Homebrew symlinks installed, those
-are `k9s-oxide -A`, `kubectl-oxide get pods -A`, and so on.)
 
 `k9s-oxide --readonly` is worth knowing about. It turns off
 everything that changes the cluster: delete, scale, edit, shell,

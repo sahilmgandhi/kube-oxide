@@ -61,19 +61,24 @@ footer{color:var(--muted);margin-top:48px;font-size:14px}
 <p>Homebrew (macOS/Linux, installs the tool-name symlinks for you):</p>
 <pre><code>brew tap sahilmgandhi/tap
 brew install kube-oxide</code></pre>
-<p>Cargo (Rust 1.101 or newer), or prebuilt tarballs from the
-<a href="https://github.com/sahilmgandhi/kube-oxide/releases">GitHub releases page</a>:</p>
-<pre><code>cargo install kube-oxide   # one binary: kube-oxide
-kube-oxide k9s --demo -A   # no cluster handy?
-kube-oxide k9s -A          # all namespaces
-kube-oxide kubectl get pods -A
-kube-oxide helm template my-release ./chart
-kube-oxide krew search ctx</code></pre>
-<p>Homebrew and the release tarballs install the tool
-names as symlinks to that one binary: <code>k9s-oxide</code>/<code>k9so</code>,
+<p>Cargo (Rust 1.101 or newer) installs one multicall binary;
+add the tool-name symlinks yourself:</p>
+<pre><code>cargo install kube-oxide
+for n in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+  ln -sf ~/.cargo/bin/kube-oxide ~/.cargo/bin/$n
+done</code></pre>
+<p>Prebuilt tarballs are on the
+<a href="https://github.com/sahilmgandhi/kube-oxide/releases">GitHub releases page</a>
+(symlinks included). The tool names are
+<code>k9s-oxide</code>/<code>k9so</code>,
 <code>kubectl-oxide</code>/<code>ko-ctl</code>, <code>helm-oxide</code>/<code>h-o</code>,
-<code>krew-oxide</code>/<code>k-o</code>. With <code>cargo install</code>, use the
-<code>kube-oxide &lt;tool&gt;</code> form above or symlink those names yourself.</p>
+and <code>krew-oxide</code>/<code>k-o</code>. (Without symlinks, the binary also
+accepts the selector form <code>kube-oxide k9s|kubectl|helm|krew ...</code>.)</p>
+<pre><code>k9so --demo -A             # no cluster handy?
+k9so -A                    # all namespaces
+kubectl-oxide get pods -A
+helm-oxide template my-release ./chart
+krew-oxide search ctx</code></pre>
 
 <h2>Tools</h2>
 <div class="grid">
