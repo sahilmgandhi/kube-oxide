@@ -654,7 +654,7 @@ fn is_shell_name(token: &str) -> bool {
     let base = base.trim_prefix('-');
     matches!(
         base,
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish"
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish" | "csh" | "tcsh"
     )
 }
 
@@ -716,6 +716,26 @@ fn shell_c_script(args: &[String]) -> Option<Option<usize>> {
 /// or `-c` is still caught. Returns the script arg indices;
 /// the outer `Option` distinguishes "shell with no script".
 fn plugin_shell_invocation(command: &str, args: &[String]) -> Option<Vec<usize>> {
+    // Interpreter program strings (`python3 -c`, `perl -e`,
+    // `ruby -e`, `node -e`): a substituted cluster value is
+    // code there exactly as in `sh -c`, so quote it the same
+    // way. (Shell single-quote encoding inside a program
+    // string is inert-or-syntax-error, never execution.)
+    {
+        let base = command.rsplit('/').next().unwrap_or(command);
+        let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if matches!(base, "python" | "perl" | "ruby" | "node" | "php" | "lua") {
+            for (i, arg) in args.iter().enumerate() {
+                if matches!(arg.as_str(), "-c" | "-e" | "--eval") {
+                    return Some(args.get(i + 1).map(|_| i + 1).into_iter().collect());
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+            }
+            return None;
+        }
+    }
     if is_shell_name(command) {
         return shell_c_script(args).map(|script| script.into_iter().collect());
     }
@@ -1585,6 +1605,11 @@ mod plugin_substitute_tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         for (command, argv, script) in [
             ("sh", vec!["-c", "echo $IMAGE"], 1),
+            ("csh", vec!["-c", "echo $IMAGE"], 1),
+            ("tcsh", vec!["-c", "echo $IMAGE"], 1),
+            ("python3", vec!["-c", "print('$IMAGE')"], 1),
+            ("perl", vec!["-e", "print $IMAGE"], 1),
+            ("node", vec!["-e", "console.log('$IMAGE')"], 1),
             ("/bin/bash", vec!["-ec", "echo $IMAGE"], 1),
             ("env", vec!["FOO=1", "bash", "-c", "echo $IMAGE"], 3),
             ("/usr/bin/env", vec!["-i", "sh", "-c", "echo $IMAGE"], 3),
