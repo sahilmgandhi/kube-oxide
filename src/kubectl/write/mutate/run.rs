@@ -8,18 +8,9 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     let (ty, names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let port: i64 = match &args.port {
-        Some(v) => crate::kubectl::kustomize::parse_port(v, "--port")?,
-        None => bail!("error: --port is required"),
-    };
-    // A named targetPort stays a string; an invalid numeric one
-    // errors instead of silently becoming --port.
-    let target_port: Value = match &args.target_port {
-        Some(v) if v.chars().all(|c| c.is_ascii_digit()) => {
-            json!(crate::kubectl::kustomize::parse_port(v, "--target-port")?)
-        }
-        Some(v) if !v.is_empty() => json!(v),
-        _ => json!(port),
+    let port: Option<i64> = match &args.port {
+        Some(v) => Some(crate::kubectl::kustomize::parse_port(v, "--port")?),
+        None => None,
     };
     let svc_type = args
         .service_type
@@ -41,43 +32,114 @@ pub(crate) async fn cmd_expose(opts: &GlobalOpts) -> Result<()> {
     }
     for name in &names {
         let source = client.get(&def.gvr, ns.as_deref(), name).await?;
-        let deployment = crate::types::Deployment::parse(&source);
-        let template_labels = deployment
-            .spec
-            .template
-            .as_ref()
-            .and_then(|t| t.metadata.labels.as_ref());
-        let selector_map = template_labels.or(deployment.metadata.labels.as_ref());
-        let selector = match selector_map {
-            Some(map) => Value::Object(
-                map.iter()
-                    .map(|(k, v)| {
-                        (
-                            k.to_string(),
-                            v.map(|v| Value::String(v.to_string()))
-                                .unwrap_or(Value::Null),
-                        )
-                    })
-                    .collect(),
-            ),
-            None => json!({}),
-        };
-        if selector.as_object().map(|m| m.is_empty()).unwrap_or(true) {
-            bail!("error: couldn't find selector for {name}; refusing to expose all pods");
-        }
+        let (selector, ports) = expose_selector_ports(
+            &source,
+            &def.kind,
+            port,
+            args.target_port.as_deref(),
+            args.protocol.as_deref(),
+        )?;
         let svc_name = args.name.clone().unwrap_or_else(|| name.clone());
         let svc = json!({
             "apiVersion": "v1", "kind": "Service",
             "metadata": {"name": svc_name, "labels": {"run": name}},
-            "spec": {"type": svc_type, "selector": selector,
-                     "ports": [{"port": port, "targetPort": target_port,
-                                "protocol": args.protocol.clone().unwrap_or_else(|| "TCP".into())}]}
+            "spec": {"type": svc_type, "selector": selector, "ports": ports}
         });
         let svc_def = resolve_def(&client, "services").await?;
         let created = create_maybe_dry(opts, &client, &svc_def, ns.as_deref(), svc).await?;
         result_line(&svc_def, &created, &dry_verb(opts, "exposed"), opts);
     }
     Ok(())
+}
+
+/// Selector + service ports for `expose` (#143): a Service source
+/// contributes its `spec.selector` (not metadata.labels) and its
+/// ports; workloads/pods contribute template/pod labels and
+/// container ports when `--port` is omitted.
+pub(crate) fn expose_selector_ports(
+    source: &Value,
+    kind: &str,
+    port: Option<i64>,
+    target_port: Option<&str>,
+    protocol: Option<&str>,
+) -> Result<(Value, Value)> {
+    let selector = if kind == "Service" {
+        source.pointer("/spec/selector").cloned()
+    } else {
+        source
+            .pointer("/spec/template/metadata/labels")
+            .cloned()
+            .or_else(|| {
+                (kind == "Pod")
+                    .then(|| source.pointer("/metadata/labels").cloned())
+                    .flatten()
+            })
+    }
+    .filter(|s| s.as_object().map(|m| !m.is_empty()).unwrap_or(false))
+    .ok_or_else(|| anyhow::anyhow!("error: couldn't find selector; refusing to expose all pods"))?;
+    let proto = protocol.unwrap_or("TCP");
+    let target = |fallback: i64| -> Result<Value> {
+        Ok(match target_port {
+            Some(v) if v.chars().all(|c| c.is_ascii_digit()) => {
+                json!(crate::kubectl::kustomize::parse_port(v, "--target-port")?)
+            }
+            Some(v) if !v.is_empty() => json!(v),
+            _ => json!(fallback),
+        })
+    };
+    if let Some(port) = port {
+        return Ok((
+            selector,
+            json!([{"port": port, "targetPort": target(port)?, "protocol": proto}]),
+        ));
+    }
+    // Introspect ports.
+    let mut ports: Vec<Value> = Vec::new();
+    if kind == "Service" {
+        if let Some(svc_ports) = source.pointer("/spec/ports").and_then(|v| v.as_array()) {
+            for p in svc_ports {
+                if let Some(port) = p.get("port").and_then(|v| v.as_i64()) {
+                    let tp = match target_port {
+                        Some(_) => target(port)?,
+                        None => p.get("targetPort").cloned().unwrap_or(json!(port)),
+                    };
+                    let mut entry = json!({"port": port, "targetPort": tp,
+                        "protocol": p.get("protocol").and_then(|v| v.as_str()).unwrap_or(proto)});
+                    if let Some(n) = p.get("name") {
+                        entry["name"] = n.clone();
+                    }
+                    ports.push(entry);
+                }
+            }
+        }
+    } else {
+        let containers = source
+            .pointer("/spec/template/spec/containers")
+            .or_else(|| source.pointer("/spec/containers"))
+            .and_then(|v| v.as_array());
+        if let Some(containers) = containers {
+            for c in containers {
+                if let Some(cports) = c.get("ports").and_then(|v| v.as_array()) {
+                    for p in cports {
+                        if let Some(cp) = p.get("containerPort").and_then(|v| v.as_i64()) {
+                            let mut entry = json!({"port": cp, "targetPort": target(cp)?,
+                                "protocol": p.get("protocol").and_then(|v| v.as_str()).unwrap_or(proto)});
+                            if let Some(n) = p.get("name") {
+                                entry["name"] = n.clone();
+                            }
+                            if !ports.contains(&entry) {
+                                ports.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        bail!("error: couldn't find port via --port or introspection");
+    }
+    Ok((selector, Value::Array(ports)))
 }
 
 pub(crate) async fn cmd_run(opts: &GlobalOpts) -> Result<()> {

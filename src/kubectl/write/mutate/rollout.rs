@@ -64,6 +64,43 @@ pub(crate) fn rollout_waiting_reason(kind: &str, obj: &Value) -> Option<String> 
     if generation > observed {
         return Some("deployment spec update not yet observed...".into());
     }
+    // #143: OnDelete rollouts complete manually; status must not
+    // hang waiting for pods only a human delete will replace.
+    let strategy_type = obj
+        .pointer("/spec/updateStrategy/type")
+        .and_then(|v| v.as_str());
+    if matches!(kind, "StatefulSet" | "DaemonSet") && strategy_type == Some("OnDelete") {
+        return None;
+    }
+    if kind == "StatefulSet" {
+        let update_rev = obj
+            .pointer("/status/updateRevision")
+            .and_then(|v| v.as_str());
+        let current_rev = obj
+            .pointer("/status/currentRevision")
+            .and_then(|v| v.as_str());
+        if let (Some(u), Some(c)) = (update_rev, current_rev)
+            && u != c
+        {
+            // Partitioned rollout: only replicas >= partition move;
+            // once updatedReplicas reaches that count it is done
+            // even though updateRevision != currentRevision.
+            let desired = deployment.spec.replicas.unwrap_or(1);
+            let partition = obj
+                .pointer("/spec/updateStrategy/rollingUpdate/partition")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let want_updated = (desired - partition).max(0);
+            let updated = deployment.status.updated_replicas.unwrap_or(0);
+            let ready = deployment.status.ready_replicas.unwrap_or(0);
+            if partition > 0 && updated >= want_updated && ready >= desired {
+                return None;
+            }
+            return Some(format!(
+                "waiting for statefulset rolling update to complete {updated} pods at revision {u}..."
+            ));
+        }
+    }
     let (desired, replicas, updated, ready, available) = if kind == "DaemonSet" {
         let st = daemonset.status;
         (
@@ -110,6 +147,28 @@ pub(crate) fn rollout_waiting_reason(kind: &str, obj: &Value) -> Option<String> 
         ));
     }
     None
+}
+
+/// Deployment ProgressDeadlineExceeded is a terminal failure,
+/// not "keep waiting" (#143): rollout status exits non-zero.
+pub(crate) fn rollout_status_error(kind: &str, obj: &Value) -> Option<String> {
+    if kind != "Deployment" {
+        return None;
+    }
+    let conds = obj.pointer("/status/conditions")?.as_array()?;
+    conds.iter().find_map(|c| {
+        (c.get("type").and_then(|v| v.as_str()) == Some("Progressing")
+            && c.get("reason").and_then(|v| v.as_str()) == Some("ProgressDeadlineExceeded"))
+        .then(|| {
+            format!(
+                "error: deployment exceeded its progress deadline{}",
+                c.get("message")
+                    .and_then(|v| v.as_str())
+                    .map(|m| format!(": {}", crate::ui::clean_text(m)))
+                    .unwrap_or_default()
+            )
+        })
+    })
 }
 
 pub(crate) async fn cmd_rollout(opts: &GlobalOpts) -> Result<()> {
@@ -176,6 +235,9 @@ async fn cmd_rollout_a(ctx: &RolloutCtx<'_>) -> Result<bool> {
                     client.get(&def.gvr, ns.as_deref(), name),
                 )
                 .await?;
+                if let Some(err) = rollout_status_error(&def.kind, &obj) {
+                    bail!("{err}");
+                }
                 match rollout_waiting_reason(&def.kind, &obj) {
                     None => {
                         println!(
@@ -222,68 +284,27 @@ async fn cmd_rollout_b(ctx: &RolloutCtx<'_>) -> Result<bool> {
     let (sub, name) = (ctx.sub, ctx.name);
     match sub {
         "history" => {
-            let rs_gvr = Gvr::new("apps", "v1", "replicasets");
-            let sets = client
-                .list(&rs_gvr, ns.as_deref())
-                .await
-                .unwrap_or_default();
+            let revisions = rollout_revisions(client, def, ns.as_deref(), name).await?;
             if args.revision().is_none() {
                 println!("REVISION  CHANGE-CAUSE");
             }
-            let owned_by = |rs: &Value| {
-                crate::types::KubeObject::parse(rs)
-                    .metadata
-                    .owner_references
-                    .iter()
-                    .flatten()
-                    .any(|o| o.name == Some(name))
-            };
-            let revision_of = |rs: &Value| {
-                crate::types::KubeObject::parse(rs)
-                    .metadata
-                    .annotation("deployment.kubernetes.io/revision")
-                    .and_then(|s| s.parse::<i64>().ok())
-            };
-            let mut revisions: Vec<(i64, String)> = sets
-                .iter()
-                .filter(|rs| owned_by(rs))
-                .map(|rs| {
-                    (
-                        revision_of(rs).unwrap_or(0),
-                        crate::types::KubeObject::parse(rs)
-                            .metadata
-                            .annotation("kubernetes.io/change-cause")
-                            .unwrap_or("<none>")
-                            .to_string(),
-                    )
-                })
-                .collect();
-            revisions.sort();
             if let Some(want) = args.revision() {
-                // --revision N: show that revision's pod template.
                 let want: i64 = want
                     .parse()
                     .map_err(|_| anyhow::anyhow!("error: invalid --revision value \"{want}\""))?;
-                let target = sets
-                    .iter()
-                    .find(|rs| owned_by(rs) && revision_of(rs) == Some(want))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("error: unable to find specified revision {want}")
-                    })?;
+                let target = revisions.iter().find(|r| r.0 == want).ok_or_else(|| {
+                    anyhow::anyhow!("error: unable to find specified revision {want}")
+                })?;
                 println!(
                     "{}/{} with revision #{want}",
                     def.kind.to_lowercase(),
                     crate::ui::clean_text(name)
                 );
                 println!("Pod Template:");
-                let template = target
-                    .pointer("/spec/template")
-                    .cloned()
-                    .unwrap_or(json!({}));
-                print!("{}", crate::yaml::to_string(&template)?);
+                print!("{}", crate::yaml::to_string(&target.2)?);
             } else {
-                for (rev, cause) in revisions {
-                    println!("{rev}         {}", crate::ui::clean_text(&cause));
+                for (rev, cause, _) in &revisions {
+                    println!("{rev}         {}", crate::ui::clean_text(cause));
                 }
             }
         }
@@ -331,53 +352,106 @@ async fn cmd_rollout_c(ctx: &RolloutCtx<'_>) -> Result<bool> {
     let (ns, sub, name) = (ctx.ns, ctx.sub, ctx.name);
     match sub {
         "undo" => {
-            // Roll back to previous ReplicaSet template.
-            let rs_gvr = Gvr::new("apps", "v1", "replicasets");
-            let sets = client
-                .list(&rs_gvr, ns.as_deref())
-                .await
-                .unwrap_or_default();
-            let revision_of = |rs: &Value| {
-                crate::types::KubeObject::parse(rs)
-                    .metadata
-                    .annotation("deployment.kubernetes.io/revision")
-                    .and_then(|s| s.parse::<i64>().ok())
-            };
-            let mut owned: Vec<&Value> = sets
-                .iter()
-                .filter(|rs| {
-                    crate::types::KubeObject::parse(rs)
-                        .metadata
-                        .owner_references
-                        .iter()
-                        .flatten()
-                        .any(|o| o.name == Some(name))
-                })
-                .collect();
-            owned.sort_by_key(|rs| revision_of(rs).unwrap_or(0));
-            let target_rev = args.to_revision().and_then(|v| v.parse::<i64>().ok());
+            // #143: invalid --to-revision errors (was silently
+            // "previous"); paused deployments cannot roll back.
+            let target_rev =
+                match args.to_revision() {
+                    Some(v) => Some(v.parse::<i64>().map_err(|_| {
+                        anyhow::anyhow!("error: invalid --to-revision value \"{v}\"")
+                    })?),
+                    None => None,
+                };
+            let current = client.get(&def.gvr, ns.as_deref(), name).await?;
+            if current.pointer("/spec/paused").and_then(|v| v.as_bool()) == Some(true) {
+                bail!("error: cannot rollback a paused deployment");
+            }
+            let revisions = rollout_revisions(client, def, ns.as_deref(), name).await?;
             let target = match target_rev {
-                Some(rev) => owned.iter().find(|rs| revision_of(rs) == Some(rev)),
-                None => owned.iter().rev().nth(1),
+                Some(rev) => revisions.iter().find(|r| r.0 == rev),
+                None => revisions.iter().rev().nth(1),
             }
             .ok_or_else(|| anyhow::anyhow!("error: no rollout history found"))?;
-            let template = target
-                .pointer("/spec/template")
-                .cloned()
-                .unwrap_or(json!({}));
-            let patched = merge_patch_maybe_dry(
-                opts,
-                client,
-                def,
-                ns.as_deref(),
-                name,
-                json!({"spec": {"template": template}}),
-                None,
-            )
-            .await?;
+            let mut template = target.2.clone();
+            // Strip pod-template-hash and replace (not merge) the
+            // template so fields added in the broken revision do
+            // not survive the rollback (#143).
+            if let Some(labels) = template
+                .pointer_mut("/metadata/labels")
+                .and_then(|v| v.as_object_mut())
+            {
+                labels.remove("pod-template-hash");
+            }
+            let patch = json!([{"op": "replace", "path": "/spec/template", "value": template}]);
+            let patched = if super::super::is_client_dry(opts) {
+                let mut obj = current;
+                crate::kubectl::kustomize::apply_json6902(&mut obj, &patch);
+                obj
+            } else {
+                let path = def.gvr.object_path(ns.as_deref(), name);
+                let path = if super::super::is_server_dry(opts) {
+                    format!("{path}?dryRun=All")
+                } else {
+                    path
+                };
+                client
+                    .patch_typed(
+                        &path,
+                        "application/json-patch+json",
+                        serde_json::to_vec(&patch)?,
+                    )
+                    .await?
+            };
             result_line(def, &patched, &dry_verb(opts, "rolled back"), opts);
         }
         other => bail!("error: unknown rollout subcommand \"{other}\""),
     }
     Ok(true)
+}
+
+/// (revision, change-cause, pod template) for Deployment
+/// ReplicaSets and StatefulSet/DaemonSet ControllerRevisions
+/// (#143), sorted by revision.
+pub(crate) async fn rollout_revisions(
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+) -> Result<Vec<(i64, String, Value)>> {
+    let (resource, template_ptr) = match def.kind.as_str() {
+        "StatefulSet" | "DaemonSet" => ("controllerrevisions", "/data/spec/template"),
+        _ => ("replicasets", "/spec/template"),
+    };
+    let gvr = Gvr::new("apps", "v1", resource);
+    let items = client.list(&gvr, ns).await?;
+    let mut revisions: Vec<(i64, String, Value)> = items
+        .iter()
+        .filter(|item| {
+            crate::types::KubeObject::parse(item)
+                .metadata
+                .owner_references
+                .iter()
+                .flatten()
+                .any(|o| o.name == Some(name) && o.kind.map(|k| k == def.kind).unwrap_or(true))
+        })
+        .map(|item| {
+            let meta = crate::types::KubeObject::parse(item).metadata;
+            let revision = item
+                .get("revision")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    meta.annotation("deployment.kubernetes.io/revision")
+                        .and_then(|s| s.parse::<i64>().ok())
+                })
+                .unwrap_or(0);
+            (
+                revision,
+                meta.annotation("kubernetes.io/change-cause")
+                    .unwrap_or("<none>")
+                    .to_string(),
+                item.pointer(template_ptr).cloned().unwrap_or(json!({})),
+            )
+        })
+        .collect();
+    revisions.sort_by_key(|r| r.0);
+    Ok(revisions)
 }

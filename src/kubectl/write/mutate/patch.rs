@@ -33,12 +33,23 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     if names.is_empty() || names.iter().any(|n| n.is_empty()) {
         bail!("error: You must specify a resource name to patch.");
     }
+    // #143: YAML patches convert to JSON before sending (upstream
+    // yaml.YAMLToJSON); raw YAML used to 400.
+    let patch_value: Value = crate::yaml::from_str(&patch_text)
+        .map_err(|e| anyhow::anyhow!("error: invalid patch: {e}"))?;
+    if patch_type == "json" && !patch_value.is_array() {
+        bail!("error: --type=json patch must be a JSON array of operations");
+    }
+    let patch_bytes = serde_json::to_vec(&patch_value)?;
     for name in names {
         if is_client_dry(opts) {
             if matches!(opts.output.as_deref(), Some("yaml" | "json")) {
                 let mut obj = client.get(&def.gvr, ns.as_deref(), &name).await?;
-                if let Ok(patch) = serde_json::from_str::<Value>(&patch_text) {
-                    crate::kubectl::kustomize::strategic_merge(&mut obj, &patch);
+                // Dispatch by --type (#143), not always strategic.
+                match patch_type.as_str() {
+                    "json" => crate::kubectl::kustomize::apply_json6902(&mut obj, &patch_value),
+                    "merge" => super::super::apply_merge_patch(&mut obj, &patch_value),
+                    _ => crate::kubectl::kustomize::strategic_merge(&mut obj, &patch_value),
                 }
                 print_objects(opts, &def, &[obj], true)?;
             } else {
@@ -65,7 +76,7 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
             path
         };
         let patched = client
-            .patch_typed(&path, content_type, patch_text.clone().into_bytes())
+            .patch_typed(&path, content_type, patch_bytes.clone())
             .await?;
         result_line(&def, &patched, &dry_verb(opts, "patched"), opts);
     }
@@ -111,30 +122,63 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
         None => None,
     };
     for name in names {
-        if let Some(want_current) = current_replicas {
-            let current = client.get(&def.gvr, ns.as_deref(), &name).await?;
-            let actual = current
-                .pointer("/spec/replicas")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1);
-            if actual != want_current {
-                bail!(
-                    "error: {}/{name} current replicas {actual} != --current-replicas {want_current}",
-                    def.kind.to_lowercase()
-                );
+        // #143: use the /scale subresource (GET then PUT with the
+        // scale object's resourceVersion), not a merge-patch on
+        // spec.replicas: /scale-only RBAC and CRDs whose scale
+        // field lives elsewhere both need this.
+        let scale_path = format!("{}/scale", def.gvr.object_path(ns.as_deref(), &name));
+        if super::super::is_client_dry(opts) {
+            // Still validate --current-replicas/--resource-version
+            // against the live scale object when readable.
+            if current_replicas.is_some() || args.resource_version.is_some() {
+                let scale = client.raw_request("GET", &scale_path, None).await?;
+                check_scale_preconditions(
+                    &scale,
+                    current_replicas,
+                    args.resource_version.as_deref(),
+                    &def,
+                    &name,
+                )?;
             }
+            result_line(
+                &def,
+                &json!({"metadata": {"name": name}, "spec": {"replicas": replicas}}),
+                &dry_verb(opts, "scaled"),
+                opts,
+            );
+            continue;
         }
-        let patched = merge_patch_maybe_dry(
-            opts,
-            &client,
+        let mut scale = client.raw_request("GET", &scale_path, None).await?;
+        check_scale_preconditions(
+            &scale,
+            current_replicas,
+            args.resource_version.as_deref(),
             &def,
-            ns.as_deref(),
             &name,
-            json!({"spec": {"replicas": replicas}}),
-            None,
-        )
-        .await?;
-        result_line(&def, &patched, &dry_verb(opts, "scaled"), opts);
+        )?;
+        if scale.get("apiVersion").is_none() {
+            scale["apiVersion"] = json!("autoscaling/v1");
+        }
+        if scale.get("kind").is_none() {
+            scale["kind"] = json!("Scale");
+        }
+        scale["spec"]["replicas"] = json!(replicas);
+        if let Some(rv) = &args.resource_version {
+            scale["metadata"]["resourceVersion"] = json!(rv);
+        }
+        let path = if super::super::is_server_dry(opts) {
+            format!("{scale_path}?dryRun=All")
+        } else {
+            scale_path
+        };
+        let updated = client.raw_request("PUT", &path, Some(scale)).await?;
+        // result_line prints kind/name from def + metadata.name;
+        // the Scale object carries the target's name.
+        let mut shown = updated;
+        if shown.pointer("/metadata/name").is_none() {
+            shown["metadata"]["name"] = json!(name);
+        }
+        result_line(&def, &shown, &dry_verb(opts, "scaled"), opts);
     }
     Ok(())
 }
@@ -220,6 +264,45 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
             &dry_verb(opts, if annotate { "annotated" } else { "labeled" }),
             opts,
         );
+    }
+    Ok(())
+}
+
+/// `--current-replicas` / `--resource-version` preconditions
+/// against a Scale object (#143). The PUT that follows carries
+/// the scale resourceVersion, so a concurrent scale conflicts
+/// instead of racing past the check.
+pub(crate) fn check_scale_preconditions(
+    scale: &Value,
+    current_replicas: Option<i64>,
+    resource_version: Option<&str>,
+    def: &ResourceDef,
+    name: &str,
+) -> Result<()> {
+    if let Some(want) = current_replicas {
+        let actual = scale
+            .pointer("/status/replicas")
+            .and_then(|v| v.as_i64())
+            .or_else(|| scale.pointer("/spec/replicas").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        if actual != want {
+            bail!(
+                "error: {}/{name} current replicas {actual} != --current-replicas {want}",
+                def.kind.to_lowercase()
+            );
+        }
+    }
+    if let Some(want_rv) = resource_version {
+        let actual_rv = scale
+            .pointer("/metadata/resourceVersion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if actual_rv != want_rv {
+            bail!(
+                "error: {}/{name} resourceVersion {actual_rv} != --resource-version {want_rv}",
+                def.kind.to_lowercase()
+            );
+        }
     }
     Ok(())
 }

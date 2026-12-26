@@ -374,6 +374,8 @@ typed_args!(ScaleArgs, "kubectl-oxide scale", CommonArgs, |o| {
     replicas: Option<String> = v(o, &["--replicas"]),
     #[arg(long = "current-replicas")]
     current_replicas: Option<String> = v(o, &["--current-replicas"]),
+    #[arg(long = "resource-version")]
+    resource_version: Option<String> = v(o, &["--resource-version"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(ExposeArgs, "kubectl-oxide expose", CommonArgs, |o| {
@@ -816,6 +818,8 @@ typed_args!(DrainArgs, "kubectl-oxide drain", CommonArgs, |o| {
 typed_args!(TaintArgs, "kubectl-oxide taint", CommonArgs, |o| {
     #[arg(long)]
     overwrite: bool = b(o, &["--overwrite"]),
+    #[arg(long)]
+    all: bool = b(o, &["--all"]),
     args: Vec<String> = pos(o),
 });
 

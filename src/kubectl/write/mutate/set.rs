@@ -92,8 +92,8 @@ async fn set_one(ctx: &SetCtx<'_>) -> Result<()> {
     };
     set_validate_containers(args, &obj, pod_spec_ptr, name)?;
     let custom_patch = match sub {
-        "selector" => Some(set_selector_patch(&obj, pairs)?),
-        "subject" => Some(set_subject_patch(opts, args, ns)?),
+        "selector" => Some(set_selector_patch(def, pairs)?),
+        "subject" => Some(set_subject_patch(opts, args, ns, &obj)?),
         "serviceaccount" => Some(set_serviceaccount_patch(def, service_account)),
         "image" => {
             set_image(&mut obj, pod_spec_ptr, pairs)?;
@@ -160,7 +160,14 @@ fn set_validate_containers(
     Ok(())
 }
 
-fn set_selector_patch(obj: &Value, pairs: &[String]) -> Result<Value> {
+pub(crate) fn set_selector_patch(def: &ResourceDef, pairs: &[String]) -> Result<Value> {
+    // #143: upstream set selector is Service-only, flat spec.selector.
+    if def.kind != "Service" {
+        bail!(
+            "error: set selector is only supported for services, got {}",
+            def.kind.to_lowercase()
+        );
+    }
     // set selector TYPE NAME 'app=web,tier=fe'
     let mut match_labels = serde_json::Map::new();
     for pair in pairs {
@@ -173,27 +180,24 @@ fn set_selector_patch(obj: &Value, pairs: &[String]) -> Result<Value> {
     if match_labels.is_empty() {
         bail!("error: set selector requires a label selector");
     }
-    let mut template_labels = obj
-        .pointer("/spec/template/metadata/labels")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    for (k, v) in &match_labels {
-        template_labels.insert(k.clone(), v.clone());
-    }
-    Ok(json!({"spec": {
-        "selector": {"matchLabels": match_labels},
-        "template": {"metadata": {"labels": template_labels}}
-    }}))
+    Ok(json!({"spec": {"selector": match_labels}}))
 }
 
-fn set_subject_patch(
+pub(crate) fn set_subject_patch(
     opts: &GlobalOpts,
     args: &super::typed::SetCommand,
     ns: &Option<String>,
+    obj: &Value,
 ) -> Result<Value> {
     // set subject rolebinding NAME --user/--group/--serviceaccount
-    let mut subjects = Vec::new();
+    // #143: append to existing subjects (upstream), never revoke
+    // everyone else on the binding.
+    let mut subjects: Vec<Value> = obj
+        .get("subjects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let existing_len = subjects.len();
     if let Some(user) = &opts.user {
         for u in user.split(',').filter(|s| !s.is_empty()) {
             subjects.push(json!({"kind": "User", "name": u,
@@ -219,10 +223,17 @@ fn set_subject_patch(
             subjects.push(subject);
         }
     }
-    if subjects.is_empty() {
+    if subjects.len() == existing_len {
         bail!("error: set subject requires --user/--group/--serviceaccount");
     }
-    Ok(json!({"subjects": subjects}))
+    // Dedupe (existing entries keep their position/form).
+    let mut deduped: Vec<Value> = Vec::new();
+    for s in subjects {
+        if !deduped.contains(&s) {
+            deduped.push(s);
+        }
+    }
+    Ok(json!({"subjects": deduped}))
 }
 
 fn set_serviceaccount_patch(def: &ResourceDef, service_account: &Option<String>) -> Value {

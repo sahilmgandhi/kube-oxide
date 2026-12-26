@@ -90,3 +90,123 @@ fn normalize_diff_obj_strips_managed_fields_142() {
     assert!(clean.get("status").is_none());
     assert_eq!(clean["spec"]["replicas"], 1);
 }
+
+#[test]
+fn set_subject_appends_and_selector_flat_143() {
+    // Existing cluster-admins survive adding bob.
+    let opts = parse_args_for(
+        "set",
+        &[
+            "subject".into(),
+            "clusterrolebinding".into(),
+            "cluster-admin".into(),
+            "--user=bob".into(),
+        ],
+    )
+    .unwrap();
+    let super::typed::TypedCommand::Set(args) = &opts.typed else {
+        panic!("typed")
+    };
+    let obj = json!({"subjects": [
+        {"kind": "User", "name": "admin", "apiGroup": "rbac.authorization.k8s.io"},
+        {"kind": "User", "name": "bob", "apiGroup": "rbac.authorization.k8s.io"}]});
+    let patch = set_subject_patch(&opts, args, &None, &obj).unwrap();
+    let names: Vec<&str> = patch["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["admin", "bob"]);
+    // Service selector is flat; non-Service errors.
+    let svc = ResourceDef {
+        gvr: Gvr::new("", "v1", "services"),
+        kind: "Service".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    assert_eq!(
+        set_selector_patch(&svc, &["app=v2".into()]).unwrap(),
+        json!({"spec": {"selector": {"app": "v2"}}})
+    );
+    let deploy = ResourceDef {
+        gvr: Gvr::new("apps", "v1", "deployments"),
+        kind: "Deployment".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    assert!(set_selector_patch(&deploy, &["app=v2".into()]).is_err());
+}
+
+#[test]
+fn rollout_status_143() {
+    // ProgressDeadlineExceeded is terminal.
+    let obj = json!({"metadata": {"generation": 2}, "spec": {"replicas": 1},
+        "status": {"observedGeneration": 2, "replicas": 1, "updatedReplicas": 1,
+                   "readyReplicas": 0, "availableReplicas": 0,
+                   "conditions": [{"type": "Progressing", "status": "False",
+                                   "reason": "ProgressDeadlineExceeded",
+                                   "message": "ReplicaSet has timed out"}]}});
+    assert!(
+        rollout_status_error("Deployment", &obj)
+            .unwrap()
+            .contains("progress deadline")
+    );
+    // StatefulSet revision mismatch waits; partition complete and
+    // OnDelete do not hang.
+    let sts = json!({"metadata": {"generation": 1}, "spec": {"replicas": 3},
+        "status": {"observedGeneration": 1, "replicas": 3, "updatedReplicas": 1,
+                   "readyReplicas": 3, "currentRevision": "a", "updateRevision": "b"}});
+    assert!(rollout_waiting_reason("StatefulSet", &sts).is_some());
+    let mut partitioned = sts.clone();
+    partitioned["spec"]["updateStrategy"] =
+        json!({"type": "RollingUpdate", "rollingUpdate": {"partition": 2}});
+    assert_eq!(rollout_waiting_reason("StatefulSet", &partitioned), None);
+    let mut on_delete = sts.clone();
+    on_delete["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
+    assert_eq!(rollout_waiting_reason("StatefulSet", &on_delete), None);
+    let ds = json!({"metadata": {"generation": 1},
+        "spec": {"updateStrategy": {"type": "OnDelete"}},
+        "status": {"observedGeneration": 1, "desiredNumberScheduled": 2,
+                   "currentNumberScheduled": 2, "updatedNumberScheduled": 0,
+                   "numberReady": 2, "numberAvailable": 2}});
+    assert_eq!(rollout_waiting_reason("DaemonSet", &ds), None);
+}
+
+#[test]
+fn patch_yaml_and_scale_expose_143() {
+    // YAML patch converts to JSON (exact repro from #143).
+    let v: Value = crate::yaml::from_str("spec:\n  replicas: 3\n").unwrap();
+    assert_eq!(v, json!({"spec": {"replicas": 3}}));
+    // Merge vs strategic vs json dispatch differ on null/array.
+    let mut obj = json!({"spec": {"replicas": 1, "paused": true}});
+    super::super::apply_merge_patch(&mut obj, &json!({"spec": {"paused": null}}));
+    assert_eq!(obj, json!({"spec": {"replicas": 1}}));
+    // Scale preconditions read status.replicas + resourceVersion.
+    let def = ResourceDef {
+        gvr: Gvr::new("apps", "v1", "deployments"),
+        kind: "Deployment".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    let scale = json!({"metadata": {"name": "web", "resourceVersion": "42"},
+                       "spec": {"replicas": 2}, "status": {"replicas": 2}});
+    assert!(check_scale_preconditions(&scale, Some(2), Some("42"), &def, "web").is_ok());
+    assert!(check_scale_preconditions(&scale, Some(3), None, &def, "web").is_err());
+    assert!(check_scale_preconditions(&scale, None, Some("41"), &def, "web").is_err());
+    // Expose a Service: selector from spec.selector, ports introspected.
+    let svc = json!({"metadata": {"name": "backend", "labels": {"app": "wrong"}},
+        "spec": {"selector": {"app": "backend"},
+                 "ports": [{"port": 80, "targetPort": 8080}]}});
+    let (selector, ports) = expose_selector_ports(&svc, "Service", None, None, None).unwrap();
+    assert_eq!(selector, json!({"app": "backend"}));
+    assert_eq!(ports[0]["port"], 80);
+    assert_eq!(ports[0]["targetPort"], 8080);
+    // Expose a Deployment without --port: container ports.
+    let deploy = json!({"spec": {"template": {"metadata": {"labels": {"app": "web"}},
+        "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 8080, "name": "http"}]}]}}}});
+    let (selector, ports) = expose_selector_ports(&deploy, "Deployment", None, None, None).unwrap();
+    assert_eq!(selector, json!({"app": "web"}));
+    assert_eq!(ports[0]["port"], 8080);
+    assert!(expose_selector_ports(&json!({}), "Deployment", None, None, None).is_err());
+}
