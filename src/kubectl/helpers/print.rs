@@ -9,30 +9,182 @@ pub(crate) fn list_value(objects: &[Value]) -> Value {
     })
 }
 
-/// Document for json/yaml output over mixed kinds: the object
-/// itself for a single result, else a v1 List (kubectl get/delete
-/// -f with several objects). managedFields are stripped unless
-/// --show-managed-fields, matching `print_objects`.
-pub(crate) fn mixed_document(opts: &GlobalOpts, objects: &[Value], single: bool) -> Value {
-    let objects: Vec<Value> = if opts.show_managed_fields {
-        objects.to_vec()
-    } else {
-        objects
-            .iter()
-            .map(|obj| {
-                let mut obj = obj.clone();
-                if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-                    meta.remove("managedFields");
-                }
-                obj
-            })
-            .collect()
-    };
-    if single && objects.len() == 1 {
-        objects.into_iter().next().unwrap()
-    } else {
-        list_value(&objects)
+/// Borrowing `v1 List` for json/yaml output (#137): serializing
+/// this streams the items instead of deep-cloning them into a
+/// second `Value::Array` plus a contiguous pretty string,
+/// which cost ~38% extra peak RSS on 10k-pod `-o json`.
+/// Key order matches the old `list_value` BTree order.
+pub(crate) struct ListRef<'a, T>(&'a [T]);
+
+impl<T: serde::Serialize> serde::Serialize for ListRef<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("apiVersion", "v1")?;
+        map.serialize_entry("items", self.0)?;
+        map.serialize_entry("kind", "List")?;
+        map.serialize_entry(
+            "metadata",
+            &serde_json::Map::from_iter([(
+                "resourceVersion".to_string(),
+                Value::String(String::new()),
+            )]),
+        )?;
+        map.end()
     }
+}
+
+/// One object as kubectl's printer emits it, borrowed: fills
+/// kind/apiVersion from the mapping when list items omit them
+/// (#120) and strips managedFields unless shown, without
+/// cloning the object (#137).
+pub(crate) struct FilledItem<'a> {
+    obj: &'a Value,
+    kind: &'a str,
+    api_version: std::borrow::Cow<'a, str>,
+    strip_managed: bool,
+}
+
+impl<'a> FilledItem<'a> {
+    pub(crate) fn new(def: &'a ResourceDef, obj: &'a Value, strip_managed: bool) -> Self {
+        Self {
+            obj,
+            kind: &def.kind,
+            api_version: if def.gvr.group.is_empty() {
+                std::borrow::Cow::Borrowed(&def.gvr.version)
+            } else {
+                std::borrow::Cow::Owned(format!("{}/{}", def.gvr.group, def.gvr.version))
+            },
+            strip_managed,
+        }
+    }
+}
+
+/// metadata map minus managedFields, borrowed.
+struct StrippedMetadata<'a>(&'a serde_json::Map<String, Value>);
+
+impl serde::Serialize for StrippedMetadata<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let len = self.0.len() - usize::from(self.0.contains_key("managedFields"));
+        let mut map = serializer.serialize_map(Some(len))?;
+        for (key, value) in self.0 {
+            if key != "managedFields" {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for FilledItem<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(obj) = self.obj.as_object() else {
+            return self.obj.serialize(serializer);
+        };
+        let fill_api = !obj.contains_key("apiVersion");
+        let fill_kind = !obj.contains_key("kind");
+        let mut map = serializer.serialize_map(Some(
+            obj.len() + usize::from(fill_api) + usize::from(fill_kind),
+        ))?;
+        // Value maps are BTree-ordered; insert the filled keys
+        // at their sorted positions so output is byte-identical
+        // to the old clone-and-fill path.
+        let mut pending: Vec<(&str, &str)> = Vec::new();
+        if fill_api {
+            pending.push(("apiVersion", &self.api_version));
+        }
+        if fill_kind {
+            pending.push(("kind", self.kind));
+        }
+        for (key, value) in obj {
+            while pending.first().is_some_and(|(k, _)| *k < key.as_str()) {
+                let (k, v) = pending.remove(0);
+                map.serialize_entry(k, v)?;
+            }
+            if key == "metadata"
+                && self.strip_managed
+                && let Some(meta) = value.as_object()
+            {
+                map.serialize_entry(key, &StrippedMetadata(meta))?;
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        for (k, v) in pending {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// Stream `-o json` for `items` (single object or v1 List)
+/// straight to `writer`: no deep clone, no whole-output string
+/// (#137). Caller handles color (which needs the string).
+pub(crate) fn write_json_items<W: std::io::Write>(
+    writer: W,
+    items: &[FilledItem],
+    single: bool,
+) -> Result<()> {
+    let mut writer = std::io::BufWriter::new(writer);
+    if single && items.len() == 1 {
+        serde_json::to_writer_pretty(&mut writer, &items[0])?;
+    } else {
+        serde_json::to_writer_pretty(&mut writer, &ListRef(items))?;
+    }
+    use std::io::Write as _;
+    writeln!(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// `-o json` as a string (color path), still clone-free.
+pub(crate) fn json_items_string(items: &[FilledItem], single: bool) -> Result<String> {
+    Ok(if single && items.len() == 1 {
+        serde_json::to_string_pretty(&items[0])?
+    } else {
+        serde_json::to_string_pretty(&ListRef(items))?
+    })
+}
+
+/// `-o yaml` as a string, clone-free (the YAML serializer
+/// itself allocates the document).
+pub(crate) fn yaml_items_string(items: &[FilledItem], single: bool) -> Result<String> {
+    Ok(if single && items.len() == 1 {
+        crate::yaml::to_string(&items[0])?
+    } else {
+        crate::yaml::to_string(&ListRef(items))?
+    })
+}
+
+/// `-o json|yaml` over borrowed items: stream JSON to stdout
+/// unless colorizing (which needs the string) (#137).
+pub(crate) fn print_json_yaml_items(
+    output: &str,
+    items: &[FilledItem],
+    single: bool,
+) -> Result<()> {
+    match output {
+        "json" if color_enabled() => {
+            println!(
+                "{}",
+                colorize_json(&json_items_string(items, single)?, true)
+            );
+        }
+        "json" => {
+            let stdout = std::io::stdout();
+            write_json_items(stdout.lock(), items, single)?;
+        }
+        "yaml" => {
+            print!(
+                "{}",
+                colorize_yaml(&yaml_items_string(items, single)?, color_enabled())
+            );
+        }
+        _ => unreachable!("json/yaml only"),
+    }
+    Ok(())
 }
 
 /// `kind/name` lines for mixed kinds (`-o name`): each object's
@@ -82,8 +234,16 @@ pub(crate) fn print_objects_mixed(
         };
         return print_objects(opts, &def, &[], single);
     }
-    // List items from the server often omit kind/apiVersion;
-    // kubectl's printer fills them from the mapping.
+    // json/yaml borrow the objects (kind/apiVersion filled,
+    // managedFields stripped, no deep clone, #137); other
+    // formats below still materialize filled objects.
+    if let Some(output @ ("json" | "yaml")) = opts.output.as_deref() {
+        let filled: Vec<FilledItem> = items
+            .iter()
+            .map(|(def, obj)| FilledItem::new(def, obj, !opts.show_managed_fields))
+            .collect();
+        return print_json_yaml_items(output, &filled, single);
+    }
     let objects: Vec<Value> = items
         .iter()
         .map(|(def, obj)| {
@@ -102,26 +262,6 @@ pub(crate) fn print_objects_mixed(
         })
         .collect();
     match opts.output.as_deref() {
-        Some("json") => {
-            println!(
-                "{}",
-                colorize_json(
-                    &serde_json::to_string_pretty(&mixed_document(opts, &objects, single))?,
-                    color_enabled()
-                )
-            );
-            Ok(())
-        }
-        Some("yaml") => {
-            print!(
-                "{}",
-                colorize_yaml(
-                    &crate::yaml::to_string(&mixed_document(opts, &objects, single))?,
-                    color_enabled()
-                )
-            );
-            Ok(())
-        }
         Some("name") => {
             for line in mixed_name_lines(items) {
                 println!("{line}");
@@ -199,22 +339,17 @@ pub(crate) fn print_objects(
         return Ok(());
     }
     let output = opts.output.as_deref().unwrap_or("");
-    let stripped: Vec<Value>;
-    let objects: &[Value] = if opts.show_managed_fields || !matches!(output, "json" | "yaml") {
-        objects
-    } else {
-        stripped = objects
+    // json/yaml borrow: kind/apiVersion filled and
+    // managedFields stripped during serialization, JSON
+    // streamed to stdout — no deep clone of every object
+    // (#137, 10k-pod RSS).
+    if matches!(output, "json" | "yaml") {
+        let filled: Vec<FilledItem> = objects
             .iter()
-            .map(|obj| {
-                let mut obj = obj.clone();
-                if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-                    meta.remove("managedFields");
-                }
-                obj
-            })
+            .map(|obj| FilledItem::new(def, obj, !opts.show_managed_fields))
             .collect();
-        &stripped
-    };
+        return print_json_yaml_items(output, &filled, single);
+    }
     // Server list items omit kind/apiVersion; kubectl fills them
     // from the mapping so `-o yaml | apply -f -` round-trips (#120).
     let filled: Vec<Value>;
@@ -259,32 +394,11 @@ fn print_objects_a(
     _opts: &GlobalOpts,
     def: &ResourceDef,
     objects: &[Value],
-    single: bool,
+    _single: bool,
     output: &str,
 ) -> Result<bool> {
     match output {
-        "json" => {
-            let value = if single && objects.len() == 1 {
-                objects[0].clone()
-            } else {
-                list_value(objects)
-            };
-            println!(
-                "{}",
-                colorize_json(&serde_json::to_string_pretty(&value)?, color_enabled())
-            );
-        }
-        "yaml" => {
-            let value = if single && objects.len() == 1 {
-                objects[0].clone()
-            } else {
-                list_value(objects)
-            };
-            print!(
-                "{}",
-                colorize_yaml(&crate::yaml::to_string(&value)?, color_enabled())
-            );
-        }
+        // json/yaml handled borrowing in print_objects (#137).
         "name" => {
             for obj in objects {
                 // Kind, not plural-minus-s: ingresses -> ingress,

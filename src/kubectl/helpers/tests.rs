@@ -220,17 +220,21 @@ fn mixed_objects_name_and_document() {
         (svc, json!({"kind": "Service", "metadata": {"name": "web"}})),
     ];
     assert_eq!(mixed_name_lines(&items), ["pod/web", "service/web"]);
-    let objects: Vec<Value> = items.iter().map(|(_, o)| o.clone()).collect();
-    let doc = mixed_document(&GlobalOpts::default(), &objects, false);
+    // Borrowing json document (#137): List shape, managedFields
+    // stripped by default, kept on request.
+    let filled: Vec<FilledItem> = items
+        .iter()
+        .map(|(def, obj)| FilledItem::new(def, obj, true))
+        .collect();
+    let doc: Value = serde_json::from_str(&json_items_string(&filled, false).unwrap()).unwrap();
     assert_eq!(doc["kind"], "List");
     assert_eq!(doc["items"].as_array().unwrap().len(), 2);
-    // managedFields stripped by default, kept on request.
     assert!(doc["items"][0]["metadata"].get("managedFields").is_none());
-    let opts = GlobalOpts {
-        show_managed_fields: true,
-        ..Default::default()
-    };
-    let doc = mixed_document(&opts, &objects[..1], true);
+    let filled: Vec<FilledItem> = items[..1]
+        .iter()
+        .map(|(def, obj)| FilledItem::new(def, obj, false))
+        .collect();
+    let doc: Value = serde_json::from_str(&json_items_string(&filled, true).unwrap()).unwrap();
     assert_eq!(doc["kind"], "Pod");
     assert!(doc["metadata"].get("managedFields").is_some());
 }
@@ -288,4 +292,51 @@ fn find_discovered_shortname_and_singular() {
         assert_eq!(def.kind, "Widget");
     }
     assert!(find_discovered("nope", &discovered).is_none());
+}
+
+#[test]
+fn json_items_borrowing_matches_list_value_137() {
+    // #137: streamed borrowing output is byte-identical to the
+    // old deep-clone list_value path, including kind/apiVersion
+    // fill and managedFields stripping.
+    let def = ResourceDef {
+        gvr: Gvr::new("apps", "v1", "deployments"),
+        kind: "Deployment".into(),
+        namespaced: true,
+        aliases: &[],
+    };
+    let objects = [
+        json!({"metadata": {"name": "web", "managedFields": [{"manager": "x"}]},
+               "spec": {"replicas": 2}}),
+        json!({"apiVersion": "apps/v1", "kind": "Deployment",
+               "metadata": {"name": "api"}, "spec": {"replicas": 1}}),
+    ];
+    let filled: Vec<FilledItem> = objects
+        .iter()
+        .map(|obj| FilledItem::new(&def, obj, true))
+        .collect();
+    let mut buf: Vec<u8> = Vec::new();
+    write_json_items(&mut buf, &filled, false).unwrap();
+    let expected_objects = [
+        json!({"apiVersion": "apps/v1", "kind": "Deployment",
+               "metadata": {"name": "web"}, "spec": {"replicas": 2}}),
+        objects[1].clone(),
+    ];
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&list_value(&expected_objects)).unwrap()
+    );
+    assert_eq!(String::from_utf8(buf).unwrap(), expected);
+    // Single object and YAML borrow too.
+    assert_eq!(
+        json_items_string(&filled[..1], true).unwrap(),
+        serde_json::to_string_pretty(&expected_objects[0]).unwrap()
+    );
+    let yaml = yaml_items_string(&filled, false).unwrap();
+    assert!(yaml.contains("kind: List"), "{yaml}");
+    assert!(!yaml.contains("managedFields"), "{yaml}");
+    // Empty list still prints an empty List.
+    let mut buf: Vec<u8> = Vec::new();
+    write_json_items(&mut buf, &[], false).unwrap();
+    assert!(String::from_utf8(buf).unwrap().contains("\"items\": []"));
 }
