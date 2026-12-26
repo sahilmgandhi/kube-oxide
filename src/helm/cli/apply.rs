@@ -460,20 +460,25 @@ pub(crate) async fn helm_wait_hook(
     }
 }
 
-/// Apply one hook object, wait for completion, honor hook-delete-policy.
+/// Apply one hook object and wait for completion.
+/// `before-hook-creation` (the default policy, #148) and
+/// `hook-failed` deletions happen here; `hook-succeeded`
+/// cleanup is returned to the caller, which deletes only
+/// after the whole phase completes, in reverse order (#148).
+/// CRD hooks are never deleted.
 pub(crate) async fn helm_run_one_hook(
     client: &crate::client::KubeClient,
     mut object: Value,
     namespace: &str,
     timeout_secs: u64,
-) -> Result<()> {
+) -> Result<HookCleanup> {
     let def = def_for_object(client, &object).await?;
     ensure_object_namespace(&mut object, def.namespaced, namespace);
     let name = obj_name(&object).to_string();
     let kind = object_kind(&object).to_string();
     let obj_ns = object_namespace(&object, def.namespaced, namespace);
     let policies = hook_delete_policies(&object);
-    if policies.iter().any(|p| p == "before-hook-creation") {
+    if hook_delete_allowed(&kind) && policies.iter().any(|p| p == "before-hook-creation") {
         let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
         // wait briefly for deletion so recreate does not conflict
         for _ in 0..20 {
@@ -526,18 +531,33 @@ pub(crate) async fn helm_run_one_hook(
     }
     let succeeded =
         helm_wait_hook(client, &def, obj_ns.as_deref(), &name, &kind, timeout_secs).await?;
-    let should_delete = if succeeded {
-        policies.iter().any(|p| p == "hook-succeeded")
-    } else {
-        policies.iter().any(|p| p == "hook-failed")
-    };
-    if should_delete {
-        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
-    }
     if !succeeded {
+        if hook_delete_allowed(&kind) && policies.iter().any(|p| p == "hook-failed") {
+            let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+        }
         bail!("Error: hook {kind}/{name} failed");
     }
-    Ok(())
+    Ok(HookCleanup {
+        gvr: def.gvr.clone(),
+        namespace: obj_ns,
+        name,
+        kind,
+        policies,
+    })
+}
+
+/// Delete a completed phase's `hook-succeeded` hooks in
+/// reverse order (#148).
+pub(crate) async fn helm_flush_hook_cleanups(
+    client: &crate::client::KubeClient,
+    cleanups: &mut Vec<HookCleanup>,
+) {
+    for cleanup in hook_succeeded_deletions(cleanups) {
+        let _ = client
+            .delete(&cleanup.gvr, cleanup.namespace.as_deref(), &cleanup.name)
+            .await;
+    }
+    cleanups.clear();
 }
 
 /// Run stored hooks for an operation (e.g. pre-delete/post-delete).
@@ -561,12 +581,14 @@ pub(crate) async fn helm_run_stored_hooks(
         }
     }
     sort_apply_objects(&mut objects);
+    let mut cleanups = Vec::new();
     for object in objects {
         // manifest may contain multiple docs; only run matching hooks
         if hook_events(&object).iter().any(|e| e == operation) {
-            helm_run_one_hook(client, object, namespace, timeout_secs).await?;
+            cleanups.push(helm_run_one_hook(client, object, namespace, timeout_secs).await?);
         }
     }
+    helm_flush_hook_cleanups(client, &mut cleanups).await;
     Ok(())
 }
 

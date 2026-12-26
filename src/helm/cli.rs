@@ -94,12 +94,41 @@ mod hook_tests {
             hook_delete_policies(&o),
             vec!["before-hook-creation", "hook-succeeded"]
         );
+        // #148: omitted policy defaults to before-hook-creation.
+        assert_eq!(
+            hook_delete_policies(&obj("plain", json!({"helm.sh/hook": "pre-upgrade"}))),
+            vec!["before-hook-creation"]
+        );
         assert!(resource_policy_keep(&o));
         assert!(!resource_policy_keep(&obj("b", json!({}))));
         assert_eq!(
             hook_weight(&obj("c", json!({"helm.sh/hook-weight": "bogus"}))),
             0
         );
+    }
+
+    #[test]
+    fn hook_succeeded_cleanup_reverse_and_crd_protected_148() {
+        let cleanup = |name: &str, kind: &str, policies: &[&str]| HookCleanup {
+            gvr: crate::resource::Gvr::new("", "v1", "configmaps"),
+            namespace: Some("default".into()),
+            name: name.into(),
+            kind: kind.into(),
+            policies: policies.iter().map(|p| p.to_string()).collect(),
+        };
+        let cleanups = vec![
+            cleanup("cm", "ConfigMap", &["hook-succeeded"]),
+            cleanup("sa", "ServiceAccount", &["before-hook-creation"]),
+            cleanup("crd", "CustomResourceDefinition", &["hook-succeeded"]),
+            cleanup("job", "Job", &["hook-succeeded", "hook-failed"]),
+        ];
+        let names: Vec<&str> = hook_succeeded_deletions(&cleanups)
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["job", "cm"], "reverse order, CRD excluded");
+        assert!(!hook_delete_allowed("CustomResourceDefinition"));
+        assert!(hook_delete_allowed("Pod"));
     }
 
     #[test]

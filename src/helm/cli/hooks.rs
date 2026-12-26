@@ -65,13 +65,50 @@ pub(crate) fn hook_weight(object: &Value) -> i64 {
 }
 
 /// helm.sh/hook-delete-policy values (before-hook-creation,
-/// hook-succeeded, hook-failed); empty means Helm's default.
+/// hook-succeeded, hook-failed). Omitted means upstream's
+/// default `before-hook-creation` (#148), so a hook Pod from
+/// the previous revision is deleted instead of failing on its
+/// immutable spec.
 pub(crate) fn hook_delete_policies(object: &Value) -> Vec<String> {
-    object_annotation(object, "helm.sh/hook-delete-policy")
+    let policies: Vec<String> = object_annotation(object, "helm.sh/hook-delete-policy")
         .unwrap_or("")
         .split(',')
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
+        .collect();
+    if policies.is_empty() {
+        vec!["before-hook-creation".to_string()]
+    } else {
+        policies
+    }
+}
+
+/// Upstream never deletes CustomResourceDefinition hooks
+/// (#148): deleting one cascades to every custom resource of
+/// that type cluster-wide.
+pub(crate) fn hook_delete_allowed(kind: &str) -> bool {
+    kind != "CustomResourceDefinition"
+}
+
+/// A hook that ran successfully, pending its phase-end
+/// `hook-succeeded` cleanup (#148).
+pub(crate) struct HookCleanup {
+    pub gvr: crate::resource::Gvr,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub policies: Vec<String>,
+}
+
+/// `hook-succeeded` deletions for a completed phase, in
+/// reverse run order, CRDs excluded (#148).
+pub(crate) fn hook_succeeded_deletions(cleanups: &[HookCleanup]) -> Vec<&HookCleanup> {
+    cleanups
+        .iter()
+        .rev()
+        .filter(|c| {
+            hook_delete_allowed(&c.kind) && c.policies.iter().any(|p| p == "hook-succeeded")
+        })
         .collect()
 }
 

@@ -120,7 +120,10 @@ pub(crate) async fn helm_cmd_test(
         let policies = hook_delete_policies(&object);
         // Test pods are single-run: always clear a previous run
         // (upstream before-hook-creation is the test default).
-        let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+        // CRD hooks are never deleted (#148).
+        if hook_delete_allowed(&kind) {
+            let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
+        }
         for _ in 0..40 {
             if client
                 .get(&def.gvr, obj_ns.as_deref(), &name)
@@ -166,7 +169,7 @@ pub(crate) async fn helm_cmd_test(
         } else {
             policies.iter().any(|p| p == "hook-failed")
         };
-        if should_delete {
+        if should_delete && hook_delete_allowed(&kind) {
             let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
         }
         match outcome {
