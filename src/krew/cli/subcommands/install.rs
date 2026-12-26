@@ -380,9 +380,42 @@ fn krew_extract_archive(
     Ok(())
 }
 
+fn sniff_archive_format(bytes: &[u8], uri: &str) -> &'static str {
+    // Sniff magic bytes first (#157); fall back to extension only.
+    if bytes.len() >= 4 && &bytes[0..2] == b"PK" && (bytes[2] == 3 || bytes[2] == 5) && bytes[3] == 4 {
+        return "zip";
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return "gzip-tar";
+    }
+    if bytes.len() >= 6 && &bytes[0..6] == b"\xfd7zXZ\x00" {
+        return "xz-tar";
+    }
+    if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
+        return "tar";
+    }
+    let uri_path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let low = uri_path.to_ascii_lowercase();
+    if low.ends_with(".zip") {
+        return "zip";
+    }
+    if low.ends_with(".tar.xz") || low.ends_with(".txz") {
+        return "xz-tar";
+    }
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        return "gzip-tar";
+    }
+    if low.ends_with(".tar") {
+        return "tar";
+    }
+    "gzip-tar"
+}
+
 fn krew_unpack_archive(store: &std::path::Path, uri: &str, archive_bytes: &[u8]) -> Result<()> {
     let uri_path = uri.split(['?', '#']).next().unwrap_or(uri);
-    if uri_path.to_ascii_lowercase().ends_with(".zip") {
+    let _ = uri_path;
+    let format = sniff_archive_format(archive_bytes, uri);
+    if format == "zip" {
         // Unpack from the verified buffer (#76).
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive_bytes))
             .map_err(|e| anyhow::anyhow!("error: reading plugin zip: {e}"))?;
