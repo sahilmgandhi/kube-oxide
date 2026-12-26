@@ -716,53 +716,7 @@ impl Renderer {
             "fail" => bail!("error: {}", value_to_string(&last)),
             "sha256sum" => Ok(Value::String(crate::util::sha256_hex(&value_bytes(&last)))),
             "merge" | "mustMerge" | "mustMergeOverwrite" | "mergeOverwrite" => {
-                if eff_args.is_empty() || !eff_args.iter().all(Value::is_object) {
-                    bail!("error: {head} requires dict arguments");
-                }
-                // Sprig merge: destination wins, except a zero
-                // destination value ("" / 0 / false / null / empty)
-                // is filled from the source (#116:
-                // merge (dict "a" "") (dict "a" "b") is {"a":"b"}).
-                // mergeOverwrite: sources win, later over earlier.
-                fn is_zero(value: &Value) -> bool {
-                    match value {
-                        Value::Null => true,
-                        Value::Bool(b) => !*b,
-                        Value::Number(n) => n.as_f64() == Some(0.0),
-                        Value::String(s) => s.is_empty(),
-                        Value::Array(a) => a.is_empty(),
-                        Value::Object(o) => o.is_empty(),
-                    }
-                }
-                fn merge_into(dest: &Value, src: &Value, overwrite: bool) -> Value {
-                    match (dest, src) {
-                        (Value::Object(a), Value::Object(b)) => {
-                            let mut out = a.clone();
-                            for (key, src_value) in b {
-                                let merged = match out.get(key) {
-                                    Some(existing)
-                                        if existing.is_object() && src_value.is_object() =>
-                                    {
-                                        merge_into(existing, src_value, overwrite)
-                                    }
-                                    Some(existing) if !overwrite && !is_zero(existing) => {
-                                        existing.clone()
-                                    }
-                                    _ => src_value.clone(),
-                                };
-                                out.insert(key.clone(), merged);
-                            }
-                            Value::Object(out)
-                        }
-                        _ => src.clone(),
-                    }
-                }
-                let overwrite = head.contains("Overwrite");
-                let mut out = eff_args[0].clone();
-                for src in &eff_args[1..] {
-                    out = merge_into(&out, src, overwrite);
-                }
-                Ok(out)
+                Self::eval_merge_dicts(head, eff_args)
             }
             "deepCopy" | "mustDeepCopy" => Ok(last.clone()),
             "kindIs" => Ok(Value::Bool(match value_to_string(&arg(0)).as_str() {
@@ -813,6 +767,52 @@ impl Renderer {
             _ => return Ok(None),
         };
         Ok(Some(result?))
+    }
+
+    fn eval_merge_dicts(head: &str, eff_args: &[Value]) -> Result<Value> {
+        if eff_args.is_empty() || !eff_args.iter().all(Value::is_object) {
+            bail!("error: {head} requires dict arguments");
+        }
+        // Sprig merge: destination wins, except a zero
+        // destination value ("" / 0 / false / null / empty)
+        // is filled from the source (#116:
+        // merge (dict "a" "") (dict "a" "b") is {"a":"b"}).
+        // mergeOverwrite: sources win, later over earlier.
+        fn is_zero(value: &Value) -> bool {
+            match value {
+                Value::Null => true,
+                Value::Bool(b) => !*b,
+                Value::Number(n) => n.as_f64() == Some(0.0),
+                Value::String(s) => s.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                Value::Object(o) => o.is_empty(),
+            }
+        }
+        fn merge_into(dest: &Value, src: &Value, overwrite: bool) -> Value {
+            match (dest, src) {
+                (Value::Object(a), Value::Object(b)) => {
+                    let mut out = a.clone();
+                    for (key, src_value) in b {
+                        let merged = match out.get(key) {
+                            Some(existing) if existing.is_object() && src_value.is_object() => {
+                                merge_into(existing, src_value, overwrite)
+                            }
+                            Some(existing) if !overwrite && !is_zero(existing) => existing.clone(),
+                            _ => src_value.clone(),
+                        };
+                        out.insert(key.clone(), merged);
+                    }
+                    Value::Object(out)
+                }
+                _ => src.clone(),
+            }
+        }
+        let overwrite = head.contains("Overwrite");
+        let mut out = eff_args[0].clone();
+        for src in &eff_args[1..] {
+            out = merge_into(&out, src, overwrite);
+        }
+        Ok(out)
     }
 
     pub(crate) fn eval_call_fns1_e(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {
@@ -1062,52 +1062,15 @@ impl Renderer {
         {
             return Ok(None);
         }
-        // Receiver is a variable/dot path or a parenthesized expr.
-        let receiver = if receiver_expr.starts_with('(') {
-            match self.eval(receiver_expr, ctx, root) {
-                Ok(value) => value,
-                Err(_) => return Ok(None),
-            }
-        } else if receiver_expr.starts_with('.') || receiver_expr.starts_with('$') {
-            check_defined_var(receiver_expr)?;
-            match lookup(receiver_expr, ctx, root) {
-                Ok(value) => value,
-                Err(_) => return Ok(None),
-            }
-        } else {
+        let Some(receiver) = self.eval_method_receiver(receiver_expr, ctx, root)? else {
             return Ok(None);
         };
         let arg0 = args.first().cloned().unwrap_or(Value::Null);
         let result = match method {
-            "Compare" => {
-                let Some((a, a_pre)) = semver_parts_of(&receiver)
-                    .map(|(x, y, z, pre, _)| ((x, y, z), pre))
-                    .or_else(|| {
-                        receiver.as_str().map(|text| {
-                            let (x, y, z, pre, _) = parse_semver_parts(text);
-                            ((x, y, z), pre)
-                        })
-                    })
-                else {
-                    return Ok(None);
-                };
-                let Some((b, b_pre)) = semver_parts_of(&arg0)
-                    .map(|(x, y, z, pre, _)| ((x, y, z), pre))
-                    .or_else(|| {
-                        arg0.as_str().map(|text| {
-                            let (x, y, z, pre, _) = parse_semver_parts(text);
-                            ((x, y, z), pre)
-                        })
-                    })
-                else {
-                    bail!("error: Compare requires a semver argument");
-                };
-                json!(match semver_cmp(a, &a_pre, b, &b_pre) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                })
-            }
+            "Compare" => match Self::eval_semver_compare(&receiver, &arg0)? {
+                Some(value) => value,
+                None => return Ok(None),
+            },
             "SetPrerelease" | "SetMetadata" => {
                 let Some((major, minor, patch, pre, meta)) = semver_parts_of(&receiver) else {
                     return Ok(None);
@@ -1165,6 +1128,60 @@ impl Renderer {
             _ => return Ok(None),
         };
         Ok(Some(result))
+    }
+
+    fn eval_method_receiver(
+        &self,
+        receiver_expr: &str,
+        ctx: &Value,
+        root: &Value,
+    ) -> Result<Option<Value>> {
+        // Receiver is a variable/dot path or a parenthesized expr.
+        let receiver = if receiver_expr.starts_with('(') {
+            match self.eval(receiver_expr, ctx, root) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            }
+        } else if receiver_expr.starts_with('.') || receiver_expr.starts_with('$') {
+            check_defined_var(receiver_expr)?;
+            match lookup(receiver_expr, ctx, root) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(receiver))
+    }
+
+    fn eval_semver_compare(receiver: &Value, arg0: &Value) -> Result<Option<Value>> {
+        let Some((a, a_pre)) = semver_parts_of(receiver)
+            .map(|(x, y, z, pre, _)| ((x, y, z), pre))
+            .or_else(|| {
+                receiver.as_str().map(|text| {
+                    let (x, y, z, pre, _) = parse_semver_parts(text);
+                    ((x, y, z), pre)
+                })
+            })
+        else {
+            return Ok(None);
+        };
+        let Some((b, b_pre)) = semver_parts_of(arg0)
+            .map(|(x, y, z, pre, _)| ((x, y, z), pre))
+            .or_else(|| {
+                arg0.as_str().map(|text| {
+                    let (x, y, z, pre, _) = parse_semver_parts(text);
+                    ((x, y, z), pre)
+                })
+            })
+        else {
+            bail!("error: Compare requires a semver argument");
+        };
+        Ok(Some(json!(match semver_cmp(a, &a_pre, b, &b_pre) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })))
     }
 }
 

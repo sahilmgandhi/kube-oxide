@@ -168,7 +168,47 @@ pub(crate) async fn helm_cmd_list(
             ]);
         }
     }
-    if let Some(a) = &list_args {
+    helm_list_filter_rows(&list_args, &mut rows)?;
+    if opts.typed.helm().short() {
+        for row in &rows {
+            println!("{}", row[0]);
+        }
+        return Ok(());
+    }
+    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row[0], "namespace": row[1],
+                    "revision": row[2], "updated": row[3],
+                    "status": row[4], "chart": row[5], "app_version": row[6],
+                })
+            })
+            .collect();
+        return print_helm_items(opts, items);
+    }
+    print_table(
+        &[
+            "NAME".into(),
+            "NAMESPACE".into(),
+            "REVISION".into(),
+            "UPDATED".into(),
+            "STATUS".into(),
+            "CHART".into(),
+            "APP VERSION".into(),
+        ],
+        &rows,
+        false,
+    );
+    Ok(())
+}
+
+fn helm_list_filter_rows(
+    list_args: &Option<crate::kubectl::typed::HelmListArgs>,
+    rows: &mut Vec<Vec<String>>,
+) -> Result<()> {
+    if let Some(a) = list_args {
         // Status selection: default deployed only; -a all;
         // explicit status flags select those statuses.
         let wanted: Vec<&str> = [
@@ -209,7 +249,7 @@ pub(crate) async fn helm_cmd_list(
             None => 0,
         };
         if offset > 0 {
-            rows = rows.into_iter().skip(offset).collect();
+            *rows = std::mem::take(rows).into_iter().skip(offset).collect();
         }
         if let Some(max) = &a.max {
             let max: usize = max
@@ -220,38 +260,6 @@ pub(crate) async fn helm_cmd_list(
             }
         }
     }
-    if opts.typed.helm().short() {
-        for row in &rows {
-            println!("{}", row[0]);
-        }
-        return Ok(());
-    }
-    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
-        let items: Vec<Value> = rows
-            .iter()
-            .map(|row| {
-                json!({
-                    "name": row[0], "namespace": row[1],
-                    "revision": row[2], "updated": row[3],
-                    "status": row[4], "chart": row[5], "app_version": row[6],
-                })
-            })
-            .collect();
-        return print_helm_items(opts, items);
-    }
-    print_table(
-        &[
-            "NAME".into(),
-            "NAMESPACE".into(),
-            "REVISION".into(),
-            "UPDATED".into(),
-            "STATUS".into(),
-            "CHART".into(),
-            "APP VERSION".into(),
-        ],
-        &rows,
-        false,
-    );
     Ok(())
 }
 
@@ -530,53 +538,7 @@ pub(crate) fn append_chart_dir_overrides<W: std::io::Write>(
 ) -> Result<()> {
     let exclude = exclude.and_then(|p| std::fs::canonicalize(p).ok());
     let ignore = HelmIgnore::load(src)?;
-    let has_negation = ignore.has_negation();
-    // Collect first, then emit: a negation can re-include a file
-    // under an excluded directory, so exclusion is decided per
-    // entry after the walk, not by pruning (pruning still applies
-    // when no negation could re-include anything below).
-    // (chart-relative path, filesystem path, is_dir)
-    let mut collected: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
-    let mut entries = 0usize;
-    // (directory to walk, chart-relative prefix)
-    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(src.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut children: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
-        children.sort_by_key(|e| e.file_name());
-        for entry in children {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".git" {
-                continue;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            entries += 1;
-            if entries > 100_000 {
-                bail!("error: chart has too many files to package");
-            }
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            let path = entry.path();
-            if file_type.is_dir() {
-                let ignored = ignore.is_ignored(&rel, true);
-                collected.push((rel.clone(), path.clone(), true));
-                if !ignored || has_negation {
-                    stack.push((path, rel));
-                }
-            } else if file_type.is_file() {
-                collected.push((rel, path, false));
-            }
-            // Special files (FIFO/device/socket) are skipped:
-            // opening one could block or read unboundedly.
-        }
-    }
+    let collected = collect_chart_entries(src, &ignore)?;
     let included_files: Vec<&(String, std::path::PathBuf, bool)> = collected
         .iter()
         .filter(|(rel, path, is_dir)| {
@@ -642,6 +604,60 @@ pub(crate) fn append_chart_dir_overrides<W: std::io::Write>(
         tar.append_file(format!("{chart_name}/{rel}"), &mut file)?;
     }
     Ok(())
+}
+
+fn collect_chart_entries(
+    src: &std::path::Path,
+    ignore: &HelmIgnore,
+) -> Result<Vec<(String, std::path::PathBuf, bool)>> {
+    let has_negation = ignore.has_negation();
+    // Collect first, then emit: a negation can re-include a file
+    // under an excluded directory, so exclusion is decided per
+    // entry after the walk, not by pruning (pruning still applies
+    // when no negation could re-include anything below).
+    // (chart-relative path, filesystem path, is_dir)
+    let mut collected: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
+    let mut entries = 0usize;
+    // (directory to walk, chart-relative prefix)
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(src.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut children: Vec<_> = std::fs::read_dir(&dir)?.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            entries += 1;
+            if entries > 100_000 {
+                bail!("error: chart has too many files to package");
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                let ignored = ignore.is_ignored(&rel, true);
+                collected.push((rel.clone(), path.clone(), true));
+                if !ignored || has_negation {
+                    stack.push((path, rel));
+                }
+            } else if file_type.is_file() {
+                collected.push((rel, path, false));
+            }
+            // Special files (FIFO/device/socket) are skipped:
+            // opening one could block or read unboundedly.
+        }
+    }
+    Ok(collected)
 }
 
 pub(crate) async fn helm_cmd_package(

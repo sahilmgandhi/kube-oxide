@@ -140,61 +140,13 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
         pm,
         yearday,
     } = st;
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let take_digits = |rest: &mut &str, max: usize| -> Option<i64> {
-        let n = rest
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .take(max)
-            .count();
-        if n == 0 {
-            return None;
-        }
-        let value: i64 = rest[..n].parse().ok()?;
-        *rest = &rest[n..];
-        Some(value)
-    };
     match token {
-        "2006" => *y = take_digits(rest, 4)?,
+        "2006" => *y = layout_take_digits(rest, 4)?,
         "06" => {
-            let yy = take_digits(rest, 2)?;
+            let yy = layout_take_digits(rest, 2)?;
             *y = if yy >= 69 { 1900 + yy } else { 2000 + yy };
         }
-        "January" | "Jan" => {
-            // ASCII case-insensitive prefix on byte boundaries:
-            // to_lowercase() can change byte length (İ, Kelvin K)
-            // and slicing by the ASCII name length then panics.
-            let (i, name) = MONTHS.iter().enumerate().find(|(_, name)| {
-                rest.get(..name.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(name))
-                    || rest
-                        .get(..3)
-                        .is_some_and(|p| p.eq_ignore_ascii_case(&name[..3]))
-            })?;
-            *mo = i as i64 + 1;
-            let len = if rest
-                .get(..name.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(name))
-            {
-                name.len()
-            } else {
-                3
-            };
-            *rest = &(*rest)[len..];
-        }
+        "January" | "Jan" => *mo = layout_parse_month(rest)?,
         "Monday" | "Mon" => {
             // Byte length of the alphabetic run, not its char
             // count: `toDate "Mon 2006" "é 2026"` panicked (#111).
@@ -205,17 +157,17 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
                 .sum();
             *rest = &(*rest)[n..];
         }
-        "01" | "1" => *mo = take_digits(rest, 2)?,
-        "02" | "2" => *d = take_digits(rest, 2)?,
+        "01" | "1" => *mo = layout_take_digits(rest, 2)?,
+        "02" | "2" => *d = layout_take_digits(rest, 2)?,
         "_2" | "__2" => {
             *rest = rest.trim_start_matches(' ');
-            *d = take_digits(rest, 2)?;
+            *d = layout_take_digits(rest, 2)?;
         }
-        "002" => *yearday = Some(take_digits(rest, 3)?),
-        "15" => *hh = take_digits(rest, 2)?,
-        "03" | "3" => *hh = take_digits(rest, 2)?,
-        "04" | "4" => *mi = take_digits(rest, 2)?,
-        "05" | "5" => *ss = take_digits(rest, 2)?,
+        "002" => *yearday = Some(layout_take_digits(rest, 3)?),
+        "15" => *hh = layout_take_digits(rest, 2)?,
+        "03" | "3" => *hh = layout_take_digits(rest, 2)?,
+        "04" | "4" => *mi = layout_take_digits(rest, 2)?,
+        "05" | "5" => *ss = layout_take_digits(rest, 2)?,
         "PM" | "pm" => {
             let word: String = rest.chars().take(2).collect();
             *pm = Some(word.eq_ignore_ascii_case("pm"));
@@ -231,32 +183,92 @@ fn parse_layout_token(token: &str, st: &mut LayoutState<'_>) -> Option<()> {
             *offset = 0;
             *zone_seen = true;
         }
-        _ => {
-            // Zone offset tokens.
-            if token.starts_with('Z') && (rest.starts_with('Z') || rest.starts_with('z')) {
-                *rest = &(*rest)[1..];
-                *offset = 0;
-                *zone_seen = true;
-            } else {
-                *zone_seen = true;
-                let sign = match rest.chars().next() {
-                    Some('-') => -1i64,
-                    Some('+') => 1,
-                    _ => return None,
-                };
-                *rest = &(*rest)[1..];
-                let oh = take_digits(rest, 2)?;
-                let om = if token.contains(':') {
-                    *rest = rest.trim_prefix(':');
-                    take_digits(rest, 2)?
-                } else if token.len() > 3 {
-                    take_digits(rest, 2)?
-                } else {
-                    0
-                };
-                *offset = sign * (oh * 60 + om);
-            }
-        }
+        _ => layout_parse_zone(token, rest, offset, zone_seen)?,
+    }
+    Some(())
+}
+
+fn layout_take_digits(rest: &mut &str, max: usize) -> Option<i64> {
+    let n = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .take(max)
+        .count();
+    if n == 0 {
+        return None;
+    }
+    let value: i64 = rest[..n].parse().ok()?;
+    *rest = &rest[n..];
+    Some(value)
+}
+
+fn layout_parse_month(rest: &mut &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // ASCII case-insensitive prefix on byte boundaries:
+    // to_lowercase() can change byte length (İ, Kelvin K)
+    // and slicing by the ASCII name length then panics.
+    let (i, name) = MONTHS.iter().enumerate().find(|(_, name)| {
+        rest.get(..name.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            || rest
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case(&name[..3]))
+    })?;
+    let month = i as i64 + 1;
+    let len = if rest
+        .get(..name.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(name))
+    {
+        name.len()
+    } else {
+        3
+    };
+    *rest = &(*rest)[len..];
+    Some(month)
+}
+
+fn layout_parse_zone(
+    token: &str,
+    rest: &mut &str,
+    offset: &mut i64,
+    zone_seen: &mut bool,
+) -> Option<()> {
+    // Zone offset tokens.
+    if token.starts_with('Z') && (rest.starts_with('Z') || rest.starts_with('z')) {
+        *rest = &(*rest)[1..];
+        *offset = 0;
+        *zone_seen = true;
+    } else {
+        *zone_seen = true;
+        let sign = match rest.chars().next() {
+            Some('-') => -1i64,
+            Some('+') => 1,
+            _ => return None,
+        };
+        *rest = &(*rest)[1..];
+        let oh = layout_take_digits(rest, 2)?;
+        let om = if token.contains(':') {
+            *rest = rest.trim_prefix(':');
+            layout_take_digits(rest, 2)?
+        } else if token.len() > 3 {
+            layout_take_digits(rest, 2)?
+        } else {
+            0
+        };
+        *offset = sign * (oh * 60 + om);
     }
     Some(())
 }

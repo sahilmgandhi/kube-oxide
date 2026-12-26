@@ -375,58 +375,10 @@ impl Renderer {
             piped,
             ..
         } = *call;
-        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
         let last = last.clone();
         let result: Result<Value> = match head {
-            "round" => {
-                // Sprig: round value places [roundOn]; the value
-                // may be piped (`123.555 | round 2`). Arguments
-                // were swapped: round 123.555555 3 returned 3 (#116).
-                let (value, places, round_on) = if piped.is_some() {
-                    (
-                        to_f64_cast(&last),
-                        to_i64_cast(&arg(0)),
-                        if args.len() > 1 {
-                            to_f64_cast(&arg(1))
-                        } else {
-                            0.5
-                        },
-                    )
-                } else {
-                    (
-                        to_f64_cast(&arg(0)),
-                        to_i64_cast(&arg(1)),
-                        if args.len() > 2 {
-                            to_f64_cast(&arg(2))
-                        } else {
-                            0.5
-                        },
-                    )
-                };
-                let places = places.clamp(-100, 100);
-                let pow = 10f64.powi(places as i32);
-                let digit = pow * value;
-                let (_, div) = (digit.trunc(), digit.fract().abs());
-                let rounded = if div >= round_on {
-                    digit.ceil()
-                } else {
-                    digit.floor()
-                };
-                // Negative values: Go math.Ceil/Floor on the
-                // signed digit with div = modf fraction (signed);
-                // mirror by sign.
-                let rounded = if value < 0.0 {
-                    let d = pow * value;
-                    if d.fract() <= -round_on {
-                        d.floor()
-                    } else {
-                        d.ceil()
-                    }
-                } else {
-                    rounded
-                };
-                Ok(json!(rounded / pow))
-            }
+            "round" => Ok(Self::sprig_round(args, &last, piped)),
             "atoi" => Ok(json!(value_to_string(&last).parse::<i64>().unwrap_or(0))),
             // Sprig toDecimal: unix-permission octal string to
             // int64 (toDecimal "0777" is 511).
@@ -447,25 +399,7 @@ impl Renderer {
                         .unwrap_or(0)
                 )
             }),
-            "fromJsonArray" | "mustFromJsonArray" => {
-                match serde_json::from_str::<Value>(&value_to_string(&last)) {
-                    Ok(Value::Array(items)) => Ok(Value::Array(items)),
-                    Ok(other) => {
-                        let msg = format!(
-                            "json: cannot unmarshal {} into Go value of type []interface {{}}",
-                            json_kind(&other)
-                        );
-                        if head.starts_with("must") {
-                            bail!("error: mustFromJsonArray: {msg}")
-                        }
-                        Ok(json!([msg]))
-                    }
-                    Err(e) if head.starts_with("must") => {
-                        bail!("error: mustFromJsonArray: {e}")
-                    }
-                    Err(e) => Ok(json!([e.to_string()])),
-                }
-            }
+            "fromJsonArray" | "mustFromJsonArray" => Self::sprig_from_json_array(head, &last),
             "b32enc" => Ok(Value::String(b32_encode(value_to_string(&last).as_bytes()))),
             "b32dec" => Ok({
                 // Sprig returns "" on invalid base32.
@@ -517,6 +451,77 @@ impl Renderer {
             _ => return Ok(None),
         };
         Ok(Some(result?))
+    }
+
+    fn sprig_round(args: &[Value], last: &Value, piped: &Option<Value>) -> Value {
+        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Sprig: round value places [roundOn]; the value
+        // may be piped (`123.555 | round 2`). Arguments
+        // were swapped: round 123.555555 3 returned 3 (#116).
+        let (value, places, round_on) = if piped.is_some() {
+            (
+                to_f64_cast(last),
+                to_i64_cast(&arg(0)),
+                if args.len() > 1 {
+                    to_f64_cast(&arg(1))
+                } else {
+                    0.5
+                },
+            )
+        } else {
+            (
+                to_f64_cast(&arg(0)),
+                to_i64_cast(&arg(1)),
+                if args.len() > 2 {
+                    to_f64_cast(&arg(2))
+                } else {
+                    0.5
+                },
+            )
+        };
+        let places = places.clamp(-100, 100);
+        let pow = 10f64.powi(places as i32);
+        let digit = pow * value;
+        let (_, div) = (digit.trunc(), digit.fract().abs());
+        let rounded = if div >= round_on {
+            digit.ceil()
+        } else {
+            digit.floor()
+        };
+        // Negative values: Go math.Ceil/Floor on the
+        // signed digit with div = modf fraction (signed);
+        // mirror by sign.
+        let rounded = if value < 0.0 {
+            let d = pow * value;
+            if d.fract() <= -round_on {
+                d.floor()
+            } else {
+                d.ceil()
+            }
+        } else {
+            rounded
+        };
+        json!(rounded / pow)
+    }
+
+    fn sprig_from_json_array(head: &str, last: &Value) -> Result<Value> {
+        match serde_json::from_str::<Value>(&value_to_string(last)) {
+            Ok(Value::Array(items)) => Ok(Value::Array(items)),
+            Ok(other) => {
+                let msg = format!(
+                    "json: cannot unmarshal {} into Go value of type []interface {{}}",
+                    json_kind(&other)
+                );
+                if head.starts_with("must") {
+                    bail!("error: mustFromJsonArray: {msg}")
+                }
+                Ok(json!([msg]))
+            }
+            Err(e) if head.starts_with("must") => {
+                bail!("error: mustFromJsonArray: {e}")
+            }
+            Err(e) => Ok(json!([e.to_string()])),
+        }
     }
 
     pub(crate) fn eval_call_fns3_f(&self, call: &CallArgs<'_>) -> Result<Option<Value>> {

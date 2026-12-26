@@ -88,7 +88,10 @@ fn digest_and_stored_auth_and_authority() {
         oci_stored_auth_from(&config, "secure.example.com", false).as_deref(),
         Some("c2VjdXJl")
     );
+}
 
+#[test]
+fn authority_and_internal_hosts() {
     assert!(oci_same_authority(
         "localhost:5000",
         true,
@@ -207,6 +210,14 @@ fn realm_trust_public_suffix_gaps() {
             "victim.elasticbeanstalk.com",
             "https://evil.elasticbeanstalk.com/token",
         ),
+    ] {
+        assert!(!oci_realm_trusted(registry, realm), "{registry} {realm}");
+    }
+}
+
+#[test]
+fn realm_trust_cc_tld_and_tenant_suffixes() {
+    for (registry, realm) in [
         // ccTLD second-level public suffixes, incl. ones the
         // old hand list missed, and wildcard suffixes.
         ("registry.example.co.uk", "https://auth.evil.co.uk/token"),

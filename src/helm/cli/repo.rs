@@ -258,180 +258,171 @@ async fn helm_repo_b(
 }
 
 async fn helm_repo_c(
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
     sub: &str,
     args: &[String],
     file: &std::path::Path,
     repos: &mut crate::types::HelmRepositoriesFile,
 ) -> Option<Result<()>> {
-    if !matches!(sub, "update" | "remove" | "index") {
-        return None;
-    }
-    let result: Result<()> = async {
-        match sub {
-        "update" => {
-            let cache = helm_cache_dir();
-            std::fs::create_dir_all(&cache)?;
-            println!("Hang tight while we grab the latest from your chart repositories...");
-            {
-                for repo in &repos.repositories {
-                    let name = repo.name.as_deref().unwrap_or("");
-                    if !args.is_empty() && !args.iter().any(|want| want == name) {
-                        continue;
-                    }
-                    let url = repo.url.as_deref().unwrap_or("");
-                    // Name comes from repositories.yaml (may be
-                    // crafted/shared): never let it traverse out
-                    // of the cache dir on write.
-                    if !valid_name(name) {
-                        println!("...Skipping repository with invalid name \"{name}\"");
-                        continue;
-                    }
-                    let auth = match (&repo.username, &repo.password) {
-                        (Some(u), Some(p)) => Some((u.clone(), p.clone())),
-                        (Some(u), None) => Some((u.clone(), String::new())),
-                        _ => None,
-                    };
-                    match fetch_text_auth(
-                        &format!("{}/index.yaml", url.trim_end_matches('/')),
-                        auth.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(index) => {
-                            crate::fsutil::atomic_write_private(
-                                &cache.join(format!("{name}-index.yaml")),
-                                index.as_bytes(),
-                            )?;
-                            println!(
-                                "...Successfully got an update from the \"{name}\" chart repository"
-                            );
-                        }
-                        Err(e) => println!(
-                            "...Unable to get an update from the \"{name}\" chart repository:\n\t{e}"
-                        ),
-                    }
-                }
-            }
-            println!("Update Complete. ⎈Happy Helming!⎈");
-            Ok(())
-        }
-        "index" => {
-            // helm repo index DIR [--url URL] [--merge FILE]
-            let dir = args.first().cloned().unwrap_or_else(|| ".".into());
-            let (url_base, merge) = match _opts.typed.helm() {
-                crate::kubectl::typed::HelmCommand::Repo(
-                    crate::kubectl::typed::HelmRepoCommand::Index(a),
-                ) => (a.url.clone(), a.merge.clone()),
-                _ => (None, None),
-            };
-            let mut entries: std::collections::BTreeMap<String, Vec<Value>> =
-                std::collections::BTreeMap::new();
-            if let Some(merge_path) = &merge {
-                let text = read_text_capped(
-                    std::path::Path::new(merge_path),
-                    64 * 1024 * 1024,
-                )
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Error: cannot read --merge {merge_path}")
-                })?;
-                let existing: Value = crate::yaml::from_str(&text)?;
-                if let Some(map) =
-                    existing.get("entries").and_then(|v| v.as_object())
-                {
-                    for (name, versions) in map {
-                        if let Some(versions) = versions.as_array() {
-                            entries.insert(name.clone(), versions.clone());
-                        }
-                    }
-                }
-            }
-            let mut found = 0usize;
-            for entry in std::fs::read_dir(&dir)?.flatten() {
-                let path = entry.path();
-                let filename = entry.file_name().to_string_lossy().to_string();
-                if !(filename.ends_with(".tgz") || filename.ends_with(".tar.gz")) {
-                    continue;
-                }
-                let bytes = match crate::fsutil::read_bytes_capped(&path, 512 * 1024 * 1024)
-                {
-                    Some(bytes) => bytes,
-                    None => continue,
-                };
-                let chart = crate::helm::load_chart_bytes(&bytes)?;
-                let digest = crate::util::sha256_hex(&bytes);
-                let url = match &url_base {
-                    Some(base) => {
-                        format!("{}/{filename}", base.trim_end_matches('/'))
-                    }
-                    None => filename.clone(),
-                };
-                let mut item = json!({
-                    "apiVersion": "v2",
-                    "name": chart.name,
-                    "version": chart.version,
-                    "appVersion": chart.app_version,
-                    "description": chart.description,
-                    "digest": digest,
-                    "urls": [url],
-                    "created": crate::util::now_rfc3339(),
-                });
-                if item["appVersion"] == json!("") {
-                    item.as_object_mut().map(|m| m.remove("appVersion"));
-                }
-                entries
-                    .entry(chart.name.clone())
-                    .or_default()
-                    .retain(|v| {
-                        v.get("version").and_then(|x| x.as_str())
-                            != Some(chart.version.as_str())
-                    });
-                entries.entry(chart.name.clone()).or_default().push(item);
-                found += 1;
-            }
-            let index = json!({
-                "apiVersion": "v1",
-                "entries": entries,
-                "generated": crate::util::now_rfc3339(),
-            });
-            let out = std::path::Path::new(&dir).join("index.yaml");
-            crate::fsutil::atomic_write_private(
-                &out,
-                crate::yaml::to_string(&index)?.as_bytes(),
-            )?;
-            println!(
-                "Indexed {found} chart(s) in {}",
-                crate::ui::clean_text(&out.display().to_string())
-            );
-            Ok(())
-        }
-        "remove" => {
-            for name in args {
-                let exists = repos
-                    .repositories
-                    .iter()
-                    .any(|r| r.name.as_deref() == Some(name.as_str()));
-                if !exists {
-                    bail!("Error: no repo named \"{name}\" found");
-                }
-            }
-            repos.repositories.retain(|r| {
-                !args
-                    .iter()
-                    .any(|name| r.name.as_deref() == Some(name.as_str()))
-            });
-            repos.generated = Some(crate::util::now_rfc3339());
-            crate::fsutil::atomic_write_private(file, crate::yaml::to_string(&repos)?.as_bytes())?;
-            for name in args {
-                println!("\"{name}\" has been removed from your repositories");
-            }
-            Ok(())
-        }
-            _ => unreachable!(),
-        }
-    }
-    .await;
+    let result = match sub {
+        "update" => helm_repo_update(args, repos).await,
+        "index" => helm_repo_index(opts, args),
+        "remove" => helm_repo_remove(args, file, repos),
+        _ => return None,
+    };
     Some(result)
+}
+
+async fn helm_repo_update(
+    args: &[String],
+    repos: &crate::types::HelmRepositoriesFile,
+) -> Result<()> {
+    let cache = helm_cache_dir();
+    std::fs::create_dir_all(&cache)?;
+    println!("Hang tight while we grab the latest from your chart repositories...");
+    {
+        for repo in &repos.repositories {
+            let name = repo.name.as_deref().unwrap_or("");
+            if !args.is_empty() && !args.iter().any(|want| want == name) {
+                continue;
+            }
+            let url = repo.url.as_deref().unwrap_or("");
+            // Name comes from repositories.yaml (may be
+            // crafted/shared): never let it traverse out
+            // of the cache dir on write.
+            if !valid_name(name) {
+                println!("...Skipping repository with invalid name \"{name}\"");
+                continue;
+            }
+            let auth = match (&repo.username, &repo.password) {
+                (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+                (Some(u), None) => Some((u.clone(), String::new())),
+                _ => None,
+            };
+            match fetch_text_auth(
+                &format!("{}/index.yaml", url.trim_end_matches('/')),
+                auth.as_ref(),
+            )
+            .await
+            {
+                Ok(index) => {
+                    crate::fsutil::atomic_write_private(
+                        &cache.join(format!("{name}-index.yaml")),
+                        index.as_bytes(),
+                    )?;
+                    println!("...Successfully got an update from the \"{name}\" chart repository");
+                }
+                Err(e) => println!(
+                    "...Unable to get an update from the \"{name}\" chart repository:\n\t{e}"
+                ),
+            }
+        }
+    }
+    println!("Update Complete. ⎈Happy Helming!⎈");
+    Ok(())
+}
+
+fn helm_repo_index(opts: &GlobalOpts, args: &[String]) -> Result<()> {
+    // helm repo index DIR [--url URL] [--merge FILE]
+    let dir = args.first().cloned().unwrap_or_else(|| ".".into());
+    let (url_base, merge) = match opts.typed.helm() {
+        crate::kubectl::typed::HelmCommand::Repo(
+            crate::kubectl::typed::HelmRepoCommand::Index(a),
+        ) => (a.url.clone(), a.merge.clone()),
+        _ => (None, None),
+    };
+    let mut entries: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    if let Some(merge_path) = &merge {
+        let text = read_text_capped(std::path::Path::new(merge_path), 64 * 1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("Error: cannot read --merge {merge_path}"))?;
+        let existing: Value = crate::yaml::from_str(&text)?;
+        if let Some(map) = existing.get("entries").and_then(|v| v.as_object()) {
+            for (name, versions) in map {
+                if let Some(versions) = versions.as_array() {
+                    entries.insert(name.clone(), versions.clone());
+                }
+            }
+        }
+    }
+    let mut found = 0usize;
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let path = entry.path();
+        let filename = entry.file_name().to_string_lossy().to_string();
+        if !(filename.ends_with(".tgz") || filename.ends_with(".tar.gz")) {
+            continue;
+        }
+        let bytes = match crate::fsutil::read_bytes_capped(&path, 512 * 1024 * 1024) {
+            Some(bytes) => bytes,
+            None => continue,
+        };
+        let chart = crate::helm::load_chart_bytes(&bytes)?;
+        let digest = crate::util::sha256_hex(&bytes);
+        let url = match &url_base {
+            Some(base) => {
+                format!("{}/{filename}", base.trim_end_matches('/'))
+            }
+            None => filename.clone(),
+        };
+        let mut item = json!({
+            "apiVersion": "v2",
+            "name": chart.name,
+            "version": chart.version,
+            "appVersion": chart.app_version,
+            "description": chart.description,
+            "digest": digest,
+            "urls": [url],
+            "created": crate::util::now_rfc3339(),
+        });
+        if item["appVersion"] == json!("") {
+            item.as_object_mut().map(|m| m.remove("appVersion"));
+        }
+        entries
+            .entry(chart.name.clone())
+            .or_default()
+            .retain(|v| v.get("version").and_then(|x| x.as_str()) != Some(chart.version.as_str()));
+        entries.entry(chart.name.clone()).or_default().push(item);
+        found += 1;
+    }
+    let index = json!({
+        "apiVersion": "v1",
+        "entries": entries,
+        "generated": crate::util::now_rfc3339(),
+    });
+    let out = std::path::Path::new(&dir).join("index.yaml");
+    crate::fsutil::atomic_write_private(&out, crate::yaml::to_string(&index)?.as_bytes())?;
+    println!(
+        "Indexed {found} chart(s) in {}",
+        crate::ui::clean_text(&out.display().to_string())
+    );
+    Ok(())
+}
+
+fn helm_repo_remove(
+    args: &[String],
+    file: &std::path::Path,
+    repos: &mut crate::types::HelmRepositoriesFile,
+) -> Result<()> {
+    for name in args {
+        let exists = repos
+            .repositories
+            .iter()
+            .any(|r| r.name.as_deref() == Some(name.as_str()));
+        if !exists {
+            bail!("Error: no repo named \"{name}\" found");
+        }
+    }
+    repos.repositories.retain(|r| {
+        !args
+            .iter()
+            .any(|name| r.name.as_deref() == Some(name.as_str()))
+    });
+    repos.generated = Some(crate::util::now_rfc3339());
+    crate::fsutil::atomic_write_private(file, crate::yaml::to_string(&repos)?.as_bytes())?;
+    for name in args {
+        println!("\"{name}\" has been removed from your repositories");
+    }
+    Ok(())
 }
 
 /// Roll a release back to `target` revision (0 = previous),

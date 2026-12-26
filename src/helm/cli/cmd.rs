@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod install;
+pub(crate) use install::helm_cmd_install;
+
 /// Positional arity per helm subcommand. Extra positionals used
 /// to be silently ignored (`helm template a b c` rendered chart
 /// `c`), which hides typos and diverges from Helm/cobra.
@@ -244,66 +247,7 @@ async fn helm_dispatch_a(
             "history" => helm_cmd_history(opts, sub, args, namespace).await,
             "status" => helm_cmd_status(opts, sub, args, namespace).await,
             "get" => helm_cmd_get(opts, sub, args, namespace).await,
-            "rollback" => {
-                let release_name = args.first().cloned().unwrap_or_default();
-                let target: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                let client = connect(opts).await?;
-                let rollback_result = helm_rollback_release(
-                    &client,
-                    namespace,
-                    &release_name,
-                    target,
-                    parse_timeout_secs(opts.typed.helm().timeout()),
-                    opts.typed.helm().no_hooks(),
-                )
-                .await;
-                if let Err(error) = rollback_result {
-                    if opts.typed.helm().cleanup_on_fail() {
-                        // Best-effort: delete pods created by the
-                        // failed rollback attempt.
-                        if let Ok(def) = resolve_def(&client, "pods").await
-                            && let Ok(pods) = client
-                                .list_label_selector(
-                                    &def.gvr,
-                                    Some(namespace),
-                                    &format!("app.kubernetes.io/instance={release_name}"),
-                                )
-                                .await
-                        {
-                            for pod in &pods {
-                                let _ = client
-                                    .delete(&def.gvr, Some(namespace), obj_name(pod))
-                                    .await;
-                            }
-                        }
-                    }
-                    return Err(error);
-                }
-                if opts.typed.helm().recreate_pods() {
-                    let def = resolve_def(&client, "pods").await?;
-                    let pods = client
-                        .list_label_selector(
-                            &def.gvr,
-                            Some(namespace),
-                            &format!("app.kubernetes.io/instance={release_name}"),
-                        )
-                        .await
-                        .unwrap_or_default();
-                    for pod in &pods {
-                        let _ = client
-                            .delete(&def.gvr, Some(namespace), obj_name(pod))
-                            .await;
-                    }
-                }
-                if let Some(max) = opts.typed.helm().history_max() {
-                    let max: usize = max.parse().map_err(|_| {
-                        anyhow::anyhow!("Error: invalid --history-max value \"{max}\"")
-                    })?;
-                    helm_prune_history(&client, namespace, &release_name, max).await?;
-                }
-                println!("Rollback was a success! Happy Helming!");
-                Ok(())
-            }
+            "rollback" => helm_dispatch_rollback(opts, args, namespace).await,
             "repo" => cmd_helm_repo(opts).await,
             "search" => cmd_helm_search(opts).await,
             // Helm package accepts several charts.
@@ -335,6 +279,66 @@ async fn helm_dispatch_a(
     Some(result)
 }
 
+async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &str) -> Result<()> {
+    let release_name = args.first().cloned().unwrap_or_default();
+    let target: u64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let client = connect(opts).await?;
+    let rollback_result = helm_rollback_release(
+        &client,
+        namespace,
+        &release_name,
+        target,
+        parse_timeout_secs(opts.typed.helm().timeout()),
+        opts.typed.helm().no_hooks(),
+    )
+    .await;
+    if let Err(error) = rollback_result {
+        if opts.typed.helm().cleanup_on_fail() {
+            // Best-effort: delete pods created by the
+            // failed rollback attempt.
+            if let Ok(def) = resolve_def(&client, "pods").await
+                && let Ok(pods) = client
+                    .list_label_selector(
+                        &def.gvr,
+                        Some(namespace),
+                        &format!("app.kubernetes.io/instance={release_name}"),
+                    )
+                    .await
+            {
+                for pod in &pods {
+                    let _ = client
+                        .delete(&def.gvr, Some(namespace), obj_name(pod))
+                        .await;
+                }
+            }
+        }
+        return Err(error);
+    }
+    if opts.typed.helm().recreate_pods() {
+        let def = resolve_def(&client, "pods").await?;
+        let pods = client
+            .list_label_selector(
+                &def.gvr,
+                Some(namespace),
+                &format!("app.kubernetes.io/instance={release_name}"),
+            )
+            .await
+            .unwrap_or_default();
+        for pod in &pods {
+            let _ = client
+                .delete(&def.gvr, Some(namespace), obj_name(pod))
+                .await;
+        }
+    }
+    if let Some(max) = opts.typed.helm().history_max() {
+        let max: usize = max
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{max}\""))?;
+        helm_prune_history(&client, namespace, &release_name, max).await?;
+    }
+    println!("Rollback was a success! Happy Helming!");
+    Ok(())
+}
 async fn helm_dispatch_b(
     opts: &GlobalOpts,
     sub: &str,
@@ -903,557 +907,6 @@ async fn helm_lookup_async(
             "error: lookup {api_version} {kind} {namespace}/{name}: {e}"
         )),
     }
-}
-
-pub(crate) async fn helm_cmd_install(
-    opts: &GlobalOpts,
-    sub: &str,
-    args: &[String],
-    namespace: &str,
-) -> Result<()> {
-    let (namespace, release_name, chart, client, latest, revision, manifests, notes, config) =
-        helm_install_render(opts, sub, args, namespace).await?;
-    let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests);
-    if opts.dry_run.is_some() {
-        println!("{manifest_text}");
-        return Ok(());
-    }
-    // Past dry-run a client is guaranteed (offline is client
-    // dry-run only).
-    let client = client.expect("non-dry-run helm install has a client");
-    helm_install_prepare(opts, &client, &chart, &namespace).await?;
-    helm_install_apply(
-        opts,
-        &client,
-        &namespace,
-        &release_name,
-        &manifests,
-        &latest,
-        sub,
-    )
-    .await?;
-    let release = crate::types::HelmRelease {
-        name: Some(release_name.clone()),
-        namespace: Some(namespace.clone()),
-        version: Some(revision),
-        info: Some(crate::types::HelmReleaseInfo {
-            status: Some("deployed".into()),
-            description: Some(opts.typed.helm().description().unwrap_or_else(|| {
-                if revision > 1 {
-                    "Upgrade complete".into()
-                } else {
-                    "Install complete".into()
-                }
-            })),
-            first_deployed: Some(crate::util::now_rfc3339()),
-            last_deployed: Some(crate::util::now_rfc3339()),
-            // Upstream location; top-level `notes` below is
-            // kept for older oxide readers.
-            notes: Some(notes.clone()),
-            ..Default::default()
-        }),
-        chart: Some(crate::types::HelmReleaseChart {
-            metadata: Some(crate::types::ChartMeta {
-                name: Some(chart.name.clone()),
-                version: Some(chart.version.clone()),
-                app_version: Some(chart.app_version.clone()),
-                description: Some(chart.description.clone()),
-                ..Default::default()
-            }),
-            values: Some(chart.values.clone()),
-            templates: Some(
-                chart
-                    .templates
-                    .iter()
-                    .map(|(path, content)| crate::types::HelmChartFile {
-                        name: Some(path.clone()),
-                        data: Some(crate::helm::b64_encode(content.as_bytes())),
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        }),
-        config: Some(config),
-        manifest: Some(manifest_text),
-        notes: Some(notes),
-        hooks: Some(hook_entries),
-        ..Default::default()
-    };
-    helm_store_release(&client, &release).await?;
-    if let Some(max) = opts.typed.helm().history_max() {
-        let max: usize = max
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Error: invalid --history-max value \"{max}\""))?;
-        helm_prune_history(&client, &namespace, &release_name, max).await?;
-    }
-    println!("NAME: {release_name}");
-    println!("LAST DEPLOYED: {}", crate::util::now_rfc3339());
-    println!("NAMESPACE: {namespace}");
-    println!("STATUS: deployed");
-    println!("REVISION: {revision}");
-    let notes = release.notes();
-    if !notes.trim().is_empty() {
-        println!("NOTES:\n{notes}");
-    }
-    Ok(())
-}
-
-async fn helm_install_render(
-    opts: &GlobalOpts,
-    sub: &str,
-    args: &[String],
-    namespace: &str,
-) -> Result<(
-    String,
-    String,
-    crate::helm::Chart,
-    Option<KubeClient>,
-    Option<crate::types::HelmRelease>,
-    u64,
-    Vec<(String, String)>,
-    String,
-    Value,
-)> {
-    let namespace = namespace.to_string();
-    let (release_name, chart_path) = if opts.typed.helm().generate_name() && args.len() == 1 {
-        (generated_release_name(), args[0].clone())
-    } else if args.len() >= 2 {
-        (args[0].clone(), args[1].clone())
-    } else {
-        bail!("error: helm {sub} requires RELEASE CHART");
-    };
-    // Same fail-fast as template: bad local values input errors
-    // before a remote chart is fetched.
-    helm_values_precheck(opts)?;
-    let chart = helm_load_chart_ref(&chart_path, opts).await?;
-    // `--dry-run=client` renders offline: no kubeconfig needed
-    // (lookup returns {}, like `helm template`). A real
-    // install/upgrade or `--dry-run=server` still connects.
-    let client = connect_optional_client_dry(opts).await?;
-    if client.is_none() && sub == "upgrade" && !opts.typed.helm().install_flag() {
-        bail!(
-            "Error: \"{release_name}\" has no deployed releases \
-             (offline --dry-run=client cannot load the existing release; \
-             use --install or a kubeconfig)"
-        );
-    }
-    if client.is_none() && opts.typed.helm().reuse_values() {
-        bail!("Error: --reuse-values requires a cluster connection to load the existing release");
-    }
-    let existing = match &client {
-        Some(client) => helm_releases(client, Some(&namespace)).await?,
-        None => Vec::new(),
-    };
-    let latest = helm_latest(&existing, &release_name);
-    if opts.typed.helm().reset_values()
-        && (opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values())
-    {
-        bail!(
-            "Error: --reset-values cannot be combined with --reuse-values/--reset-then-reuse-values"
-        );
-    }
-    let reuse_base =
-        if opts.typed.helm().reuse_values() || opts.typed.helm().reset_then_reuse_values() {
-            latest.as_ref().and_then(|r| r.config.clone())
-        } else {
-            None
-        };
-    let (values, config) = helm_values_async(opts.clone(), chart.clone(), reuse_base).await?;
-    if sub == "install" && latest.is_some() && !opts.typed.helm().replace() {
-        bail!("Error: cannot re-use a name that is still in use");
-    }
-    if sub == "upgrade" && latest.is_none() && !opts.typed.helm().install_flag() {
-        bail!("Error: \"{release_name}\" has no deployed releases");
-    }
-    let revision = latest.as_ref().map(|r| r.version()).unwrap_or(0) + 1;
-    // Client dry-run renders offline (`lookup` returns {});
-    // a real install/upgrade or `--dry-run=server` resolves
-    // lookups against the cluster, like Helm.
-    let lookup = match (opts.dry_run.as_deref(), &client) {
-        (None | Some("server"), Some(client)) => Some(helm_lookup_fn(client.clone())),
-        _ => None,
-    };
-    let manifests = crate::helm::render_chart_opts_async_lookup(
-        chart.clone(),
-        release_name.clone(),
-        namespace.clone(),
-        values.clone(),
-        revision,
-        revision > 1,
-        // Render templates/tests/* so test hooks are recorded
-        // in release.hooks for `helm test` (#96); the apply
-        // loop's hook_runs_for keeps them from executing here.
-        true,
-        lookup,
-        false,
-    )
-    .await?;
-    let mut manifests = manifests;
-    if let Some(renderer) = opts.typed.helm().post_renderer() {
-        // --post-renderer CMD: rendered manifest on stdin,
-        // replacement manifest on stdout.
-        let input = manifests
-            .iter()
-            .filter(|(path, _)| !path.ends_with("NOTES.txt"))
-            .map(|(_, content)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n---\n");
-        let mut parts = renderer.split_whitespace();
-        let program = parts.next().unwrap_or_default().to_string();
-        if program.is_empty() {
-            bail!("Error: --post-renderer requires a command");
-        }
-        let renderer_args: Vec<String> = parts.map(|s| s.to_string()).collect();
-        let output = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            let mut child = std::process::Command::new(&program)
-                .args(&renderer_args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(input.as_bytes())?;
-            }
-            child.wait_with_output()
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Error: post-renderer task: {e}"))?
-        .map_err(|e| anyhow::anyhow!("Error: running post-renderer: {e}"))?;
-        if !output.status.success() {
-            bail!("Error: post-renderer exited with status {}", output.status);
-        }
-        let rendered = String::from_utf8_lossy(&output.stdout).to_string();
-        let notes_entry: Vec<(String, String)> = manifests
-            .iter()
-            .filter(|(path, _)| path.ends_with("NOTES.txt"))
-            .cloned()
-            .collect();
-        manifests = vec![("post-renderer.yaml".into(), rendered)];
-        manifests.extend(notes_entry);
-    }
-    let notes = if opts.typed.helm().render_subchart_notes() {
-        manifests
-            .iter()
-            .filter(|(path, _)| path.ends_with("NOTES.txt"))
-            .map(|(_, content)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        manifests
-            .iter()
-            .find(|(path, _)| path.ends_with("NOTES.txt"))
-            .map(|(_, content)| content.clone())
-            .unwrap_or_default()
-    };
-    Ok((
-        namespace,
-        release_name,
-        chart,
-        client,
-        latest,
-        revision,
-        manifests,
-        notes,
-        config,
-    ))
-}
-
-fn helm_install_manifest_parts(
-    chart_name: &str,
-    manifests: &[(String, String)],
-) -> (Vec<crate::types::HelmHook>, String) {
-    let mut hook_entries: Vec<crate::types::HelmHook> = Vec::new();
-    let mut manifest_parts: Vec<String> = Vec::new();
-    for (path, rendered) in manifests {
-        if path.ends_with("NOTES.txt") {
-            continue;
-        }
-        // Classify per YAML document, not per file (#73): a
-        // template mixing a regular resource and a hook
-        // keeps the regular resource in the release manifest.
-        for doc in split_manifest_docs(rendered) {
-            if doc.trim().is_empty()
-                || doc
-                    .lines()
-                    .all(|line| line.trim().is_empty() || line.trim().starts_with('#'))
-            {
-                continue;
-            }
-            let objects = helm_apply_manifests(&[(path.clone(), doc.clone())]);
-            let hook_object = objects
-                .iter()
-                .find(|o| object_annotation(o, "helm.sh/hook").is_some());
-            if let Some(object) = hook_object {
-                let events: Vec<String> = object_annotation(object, "helm.sh/hook")
-                    .unwrap_or("")
-                    .split(',')
-                    .map(|e| e.trim().to_string())
-                    .collect();
-                hook_entries.push(crate::types::HelmHook {
-                    name: Some(obj_name(object).to_string()),
-                    kind: Some(object_kind(object).to_string()),
-                    path: Some(path.clone()),
-                    manifest: Some(doc.clone()),
-                    events,
-                    ..Default::default()
-                });
-            } else {
-                manifest_parts.push(format!("---\n{}\n{doc}", source_comment(chart_name, path)));
-            }
-        }
-    }
-    let manifest_text = manifest_parts.join("\n");
-    (hook_entries, manifest_text)
-}
-
-async fn helm_install_prepare(
-    opts: &GlobalOpts,
-    client: &KubeClient,
-    chart: &crate::helm::Chart,
-    namespace: &str,
-) -> Result<()> {
-    if opts.typed.helm().create_namespace() {
-        let def = resolve_def(client, "namespaces").await?;
-        let _ = client
-            .create(
-                &def.gvr,
-                None,
-                json!({
-                    "apiVersion": "v1", "kind": "Namespace",
-                    "metadata": {"name": namespace}
-                }),
-            )
-            .await;
-    }
-    if opts.typed.helm().skip_crds() {
-        return Ok(());
-    }
-    for crd_text in &chart.crds {
-        for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())]) {
-            if let Ok(def) = def_for_object(client, &object).await {
-                let name = obj_name(&object).to_string();
-                let exists = client.get(&def.gvr, None, &name).await.is_ok();
-                if crd_action(exists) == "create" {
-                    client.create(&def.gvr, None, object).await?;
-                }
-                helm_wait_crd_established(client, &def, &name).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn helm_install_apply(
-    opts: &GlobalOpts,
-    client: &KubeClient,
-    namespace: &str,
-    release_name: &str,
-    manifests: &[(String, String)],
-    latest: &Option<crate::types::HelmRelease>,
-    sub: &str,
-) -> Result<()> {
-    // --atomic implies --wait; on apply failure or wait
-    // timeout the release is rolled back (install: delete
-    // what was created; upgrade: restore the previous
-    // revision) instead of being left half-applied.
-    let atomic = opts.typed.helm().atomic();
-    let mut created: Vec<Value> = Vec::new();
-    let mut apply_ctx = HelmApplyCtx {
-        opts,
-        client,
-        namespace,
-        release_name,
-        manifests,
-        latest,
-        sub,
-        created: &mut created,
-        atomic,
-    };
-    let apply_and_wait = helm_install_apply_and_wait(&mut apply_ctx);
-    if let Err(error) = apply_and_wait.await {
-        if opts.typed.helm().cleanup_on_fail() && !atomic {
-            // Delete what this attempt created.
-            for object in created.iter().rev() {
-                if let Ok(def) = def_for_object(client, object).await {
-                    let obj_ns = object_namespace(object, def.namespaced, namespace);
-                    let _ = client
-                        .delete(&def.gvr, obj_ns.as_deref(), obj_name(object))
-                        .await;
-                }
-            }
-        }
-        if atomic {
-            let previous = if sub == "upgrade" {
-                latest.as_ref()
-            } else {
-                None
-            };
-            if let Err(rollback_error) =
-                helm_atomic_rollback(client, &created, previous, release_name, namespace).await
-            {
-                bail!("{error} (atomic rollback also failed: {rollback_error})");
-            }
-        }
-        return Err(error);
-    }
-    // prune resources removed since the previous revision
-    if let Some(prev) = &latest {
-        helm_prune(client, prev.manifest(), manifests, namespace).await;
-    }
-    // mark previous superseded
-    if let Some(mut prev) = latest.clone() {
-        prev.set_status("superseded");
-        let _ = helm_store_release(client, &prev).await;
-    }
-    Ok(())
-}
-
-/// One install/upgrade apply pass: release identity, rendered
-/// manifests, and the created-object log atomic rollback reads.
-struct HelmApplyCtx<'a> {
-    opts: &'a GlobalOpts,
-    client: &'a KubeClient,
-    namespace: &'a str,
-    release_name: &'a str,
-    manifests: &'a [(String, String)],
-    latest: &'a Option<crate::types::HelmRelease>,
-    sub: &'a str,
-    created: &'a mut Vec<Value>,
-    atomic: bool,
-}
-
-async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
-    let (opts, client, namespace, release_name) =
-        (ctx.opts, ctx.client, ctx.namespace, ctx.release_name);
-    let (manifests, latest, sub, atomic) = (ctx.manifests, ctx.latest, ctx.sub, ctx.atomic);
-    let created = &mut *ctx.created;
-    let mut apply_objects = helm_apply_manifests(manifests);
-    sort_apply_objects(&mut apply_objects);
-    for mut object in apply_objects {
-        // test/delete/rollback hooks do not run on install/upgrade;
-        // `upgrade --install` on a new release is an install (#73)
-        let operation = if latest.is_none() { "install" } else { sub };
-        if !hook_runs_for(&object, operation) {
-            continue;
-        }
-        if !hook_events(&object).is_empty() {
-            if opts.typed.helm().no_hooks() {
-                continue;
-            }
-            let timeout = parse_timeout_secs(opts.typed.helm().timeout());
-            helm_run_one_hook(client, object, namespace, timeout).await?;
-            continue;
-        }
-        let def = def_for_object(client, &object).await?;
-        ensure_object_namespace(&mut object, def.namespaced, namespace);
-        stamp_ownership(&mut object, release_name, namespace);
-        let name = obj_name(&object).to_string();
-        let obj_ns = object_namespace(&object, def.namespaced, namespace);
-        if hook_delete_policies(&object)
-            .iter()
-            .any(|p| p == "before-hook-creation")
-        {
-            let _ = client.delete(&def.gvr, obj_ns.as_deref(), &name).await;
-        }
-        match client.get(&def.gvr, obj_ns.as_deref(), &name).await {
-            Ok(existing_obj) => {
-                if opts.typed.helm().force() {
-                    // --force: delete and recreate.
-                    client.delete(&def.gvr, obj_ns.as_deref(), &name).await?;
-                    for _ in 0..60 {
-                        if client
-                            .get(&def.gvr, obj_ns.as_deref(), &name)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                    client
-                        .create(&def.gvr, obj_ns.as_deref(), object.clone())
-                        .await?;
-                    created.push(object.clone());
-                } else {
-                    let mut updated = object.clone();
-                    stamp_resource_version(&mut updated, &existing_obj);
-                    client
-                        .replace(&def.gvr, obj_ns.as_deref(), &name, updated)
-                        .await?;
-                }
-            }
-            Err(_) => {
-                client
-                    .create(&def.gvr, obj_ns.as_deref(), object.clone())
-                    .await?;
-                // Hooks are not tracked as part of the
-                // release, so atomic rollback leaves
-                // them to their delete policy.
-                if hook_events(&object).is_empty() {
-                    created.push(object.clone());
-                }
-            }
-        }
-    }
-    if wait_enabled(opts.typed.helm().wait(), atomic) || opts.typed.helm().wait_for_jobs() {
-        let timeout = parse_timeout_secs(opts.typed.helm().timeout());
-        let deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(timeout))
-            .unwrap_or_else(std::time::Instant::now);
-        loop {
-            let mut ready = true;
-            for object in helm_apply_manifests(manifests) {
-                let kind = object_kind(&object);
-                if !hook_events(&object).is_empty() {
-                    continue;
-                }
-                if kind == "Job" && opts.typed.helm().wait_for_jobs() {
-                    let name = obj_name(&object);
-                    let def = def_for_object(client, &object).await?;
-                    let obj_ns = object_namespace(&object, def.namespaced, namespace);
-                    let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
-                    let succeeded = live
-                        .pointer("/status/succeeded")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let failed = live
-                        .pointer("/status/failed")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    if failed > 0 {
-                        bail!("Error: job {name} failed");
-                    }
-                    if succeeded < 1 {
-                        ready = false;
-                    }
-                    continue;
-                }
-                if kind != "Deployment" {
-                    continue;
-                }
-                let name = obj_name(&object);
-                let def = def_for_object(client, &object).await?;
-                let obj_ns = object_namespace(&object, def.namespaced, namespace);
-                let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
-                let live = crate::types::Deployment::parse(&live);
-                let want = live.spec.replicas.unwrap_or(1);
-                let have = live.status.ready_replicas.unwrap_or(0);
-                if have < want {
-                    ready = false;
-                }
-            }
-            if ready {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                bail!("Error: timed out waiting for the condition");
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
