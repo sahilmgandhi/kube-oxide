@@ -357,7 +357,10 @@ impl Renderer {
         // the evaluated algorithm is known: a password that
         // merely contains "apr1"/"sha" must not dodge the
         // bcrypt charge, and a piped algorithm must not either.
-        if head == "bcrypt" {
+        if head == "bcrypt" || head == "derivePassword" {
+            // derivePassword is scrypt (N=32768,r=8,p=2): same
+            // tens-of-ms class as bcrypt, same charge. A range
+            // over it was previously ~free in budget terms.
             budget_charge(2_500_000)?;
         }
         // include/template hot path: `include "name" .` must not

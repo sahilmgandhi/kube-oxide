@@ -973,6 +973,14 @@ fn go_template_strictness_regressions() {
         render(r#"{{ derivePassword 1 "long" "password" "user" "example.com" }}"#).unwrap(),
         "ZedaFaxcZaso9*"
     );
+    // derivePassword is charged like bcrypt: a range over
+    // scrypt must exhaust the budget, not run unbounded.
+    assert!(
+        render(
+            r#"{{ range until 100 }}{{ derivePassword 1 "long" "p" "u" "example.com" }}{{ end }}"#
+        )
+        .is_err()
+    );
     #[cfg(feature = "fips")]
     assert!(
         render(r#"{{ derivePassword 1 "long" "password" "user" "example.com" }}"#)

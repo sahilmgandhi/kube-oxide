@@ -241,6 +241,18 @@ fn prepare_subcharts(chart: &Chart, values: &Value) -> Result<Vec<PreparedSubcha
     let charts_dir = chart.dir.join("charts");
     for subdir in subchart_paths(&charts_dir, &chart.ignore) {
         let subchart = load_chart(&subdir)?;
+        // Aggregate cap: per-chart caps compose multiplicatively
+        // across siblings/nesting (100 x 128 MiB retained).
+        // Charge loaded template/file bytes to the shared chart
+        // budget so breadth is bounded like depth.
+        let loaded_bytes: usize = subchart
+            .templates
+            .iter()
+            .map(|(p, c)| p.len() + c.len())
+            .sum::<usize>()
+            + subchart.chart_yaml.len()
+            + subchart.values_yaml.len();
+        budget_charge((loaded_bytes / 8) as u64 + 1_000)?;
         let key = subchart_key(chart, &subchart, &subdir);
         // dependencies condition/tags: redis-ha.enabled etc.
         if dependency_disabled(chart, &key, values) {

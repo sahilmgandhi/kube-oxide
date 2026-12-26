@@ -181,7 +181,20 @@ impl Renderer {
         let charts_dir = chart.dir.join("charts");
         {
             for subdir in subchart_paths(&charts_dir, &chart.ignore) {
+                if files.len() > 20_000 {
+                    return;
+                }
                 if let Ok(subchart) = load_chart(&subdir) {
+                    // Same aggregate charge as prepare_subcharts:
+                    // template-less siblings must not load free.
+                    let loaded_bytes: usize = subchart
+                        .templates
+                        .iter()
+                        .map(|(p, c)| p.len() + c.len())
+                        .sum();
+                    if budget_charge((loaded_bytes / 8) as u64 + 1_000).is_err() {
+                        return;
+                    }
                     // Disabled subcharts contribute no defines either:
                     // their _helpers.tpl must not shadow the parent's.
                     // Aliased dependencies key values by alias (#114).
