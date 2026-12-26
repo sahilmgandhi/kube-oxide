@@ -235,6 +235,17 @@ struct PreparedSubchart {
 }
 
 fn prepare_subcharts(chart: &Chart, values: &Value) -> Result<Vec<PreparedSubchart>> {
+    prepare_subcharts_depth(chart, values, 0)
+}
+
+fn prepare_subcharts_depth(
+    chart: &Chart,
+    values: &Value,
+    depth: usize,
+) -> Result<Vec<PreparedSubchart>> {
+    if depth > 10 {
+        bail!("error: subchart nesting too deep (cycle?)");
+    }
     let deps = chart.meta().dependencies;
     let mut used = vec![false; deps.len()];
     let mut out = Vec::new();
@@ -283,6 +294,11 @@ fn prepare_subcharts(chart: &Chart, values: &Value) -> Result<Vec<PreparedSubcha
                 obj.insert("global".into(), merged_global);
             }
         }
+        // Recursively coalesce grandchildren defaults into this
+        // subchart's values (#138), so the parent can read
+        // .Values.<sub>.<grandchild>.nested from values.yaml.
+        let grandchildren = prepare_subcharts_depth(&subchart, &sub_values, depth + 1)?;
+        let sub_values = coalesce_subchart_values(&sub_values, &grandchildren);
         out.push(PreparedSubchart {
             chart: subchart,
             key,
@@ -328,6 +344,36 @@ fn set_value_at_path(value: &mut Value, path: &str, new: Value) {
     cur.as_object_mut()
         .unwrap()
         .insert(last.to_string(), merged);
+}
+
+/// Upstream `chartutil.CoalesceValues` (#138): each enabled
+/// subchart's default values (already merged under explicit
+/// parent overrides in `prepare_subcharts`) are coalesced
+/// underneath `values[<subchart>]`, so parent templates can read
+/// `.Values.<subchart>.nested.enabled` from the subchart's
+/// values.yaml. Explicit parent overrides win; an explicit
+/// parent `null` (whole subchart or nested key) stays deleted;
+/// the injected `global` does not leak into the subchart entry.
+fn coalesce_subchart_values(values: &Value, subs: &[PreparedSubchart]) -> Value {
+    let mut out = values.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    for sub in subs {
+        if matches!(obj.get(&sub.key), Some(Value::Null)) {
+            continue;
+        }
+        let mut defaults = sub.values.clone();
+        if let Some(defaults_obj) = defaults.as_object_mut() {
+            defaults_obj.remove("global");
+        }
+        let merged = match obj.get(&sub.key) {
+            Some(existing) => merge_values(&defaults, existing),
+            None => defaults,
+        };
+        obj.insert(sub.key.clone(), merged);
+    }
+    out
 }
 
 /// `dependencies[].import-values` (#114): string items import
@@ -429,7 +475,7 @@ fn render_chart_inner(
         bail!("error: subchart nesting too deep (cycle?)");
     }
     let subs = prepare_subcharts(chart, values)?;
-    let effective_values = apply_import_values(values, &subs);
+    let effective_values = apply_import_values(&coalesce_subchart_values(values, &subs), &subs);
     // `.Subcharts.<key>` built-in (#114): each subchart's own
     // Values/Chart/Files/Template, keyed by alias-or-name.
     let mut subcharts_map = serde_json::Map::new();

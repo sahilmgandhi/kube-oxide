@@ -335,3 +335,85 @@ fn adversarial_template_semantics() {
     assert!(semver_satisfies("1.2", "1.2.9"));
     assert!(!semver_satisfies("1.2", "1.3.0"));
 }
+
+#[test]
+fn issue_138_caller_callee_shadowing_has_omit_and_subchart_coalesce() {
+    // Caller/callee $labels shadowing (kyverno): callee's local
+    // dict must not resolve to the caller's list argument.
+    let out = render(
+        r#"{{- define "inner" -}}{{- $labels := dict -}}{{- range . -}}{{- $labels = merge $labels (fromYaml .) -}}{{- end -}}{{- toYaml $labels -}}{{- end -}}{{- define "outer" -}}{{- $labels := list "a: 1" "b: 2" -}}{{- template "inner" $labels -}}{{- end -}}{{ include "outer" . }}"#,
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "a: 1\nb: 2");
+    // Mutation propagation: callee declares a same-named local
+    // and mutates dot; the caller's dict still sees it.
+    let out = render(
+        r#"{{- define "inner" -}}{{- $labels := dict "local" 1 -}}{{- $_ := set . "mutated" true -}}{{- $labels.local -}}{{- end -}}{{- $labels := dict -}}{{ include "inner" $labels }}:{{ $labels.mutated }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "1:true");
+    // Same through tpl.
+    let out = render(
+        r#"{{- $labels := dict -}}{{ tpl "{{- $labels := dict \"local\" 2 -}}{{- $_ := set . \"mutated\" true -}}{{- $labels.local -}}" $labels }}:{{ $labels.mutated }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "2:true");
+    // APIVersions.Has via a variable receiver.
+    let out =
+        render(r#"{{- $a := list "v1" "apps/v1" -}}{{ $a.Has "v1" }}:{{ $a.Has "batch/v1" }}"#)
+            .unwrap();
+    assert_eq!(out, "true:false");
+    // omit nil -> {}.
+    let out = render(r#"{{ merge (omit nil "x") (dict "y" 1) | toJson }}"#).unwrap();
+    assert_eq!(out, r#"{"y":1}"#);
+
+    // Subchart defaults coalesced into parent .Values.<sub>,
+    // explicit parent override and null deletion preserved,
+    // $.Capabilities.APIVersions.Has works in a real chart ctx.
+    let root = crate::fsutil::private_temp_dir("kube-oxide-issue138").unwrap();
+    let root = root.path().to_path_buf();
+    let write = |rel: &str, content: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Chart.yaml",
+        "apiVersion: v2\nname: parent\nversion: 1.0.0\ndependencies:\n  - name: sub\n    version: 1.0.0\n",
+    );
+    write(
+        "values.yaml",
+        "sub:\n  nested:\n    overridden: parent\n  deleted: null\nglobal:\n  g: 1\n",
+    );
+    write(
+        "templates/cm.yaml",
+        "kind: ConfigMap\ndata:\n  enabled: {{ (index .Values \"sub\").nested.enabled }}\n  overridden: {{ .Values.sub.nested.overridden }}\n  deleted: {{ .Values.sub.deleted }}\n  hasV1: {{ $.Capabilities.APIVersions.Has \"v1\" }}\n  hasDot: {{ .Capabilities.APIVersions.Has \"v1\" }}\n",
+    );
+    write(
+        "charts/sub/Chart.yaml",
+        "apiVersion: v2\nname: sub\nversion: 1.0.0\n",
+    );
+    write(
+        "charts/sub/values.yaml",
+        "nested:\n  enabled: true\n  overridden: sub-default\ndeleted: present\n",
+    );
+    write(
+        "charts/sub/templates/cm.yaml",
+        "kind: ConfigMap\nmetadata:\n  name: sub\n",
+    );
+    let chart = load_chart(&root).unwrap();
+    let rendered = render_chart(&chart, "rel", "ns", &chart.values.clone(), 1, false).unwrap();
+    let all: String = rendered
+        .iter()
+        .map(|(path, content)| format!("{path}\n{content}\n"))
+        .collect();
+    assert!(all.contains("enabled: true"), "{all}");
+    assert!(all.contains("overridden: parent"), "{all}");
+    assert!(
+        all.contains("deleted: <no value>") || all.contains("deleted: \n"),
+        "{all}"
+    );
+    assert!(all.contains("hasV1: true"), "{all}");
+    assert!(all.contains("hasDot: true"), "{all}");
+    let _ = std::fs::remove_dir_all(&root);
+}

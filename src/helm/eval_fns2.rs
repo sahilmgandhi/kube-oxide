@@ -253,13 +253,12 @@ impl Renderer {
                         (arg(0), args.get(1..).unwrap_or(&[]).to_vec())
                     };
                 if head == "omit" {
-                    let mut out = dict;
-                    if let Some(obj) = out.as_object_mut() {
-                        for key in &keys {
-                            obj.remove(&value_to_string(key));
-                        }
+                    // Sprig: omit on nil/non-dict yields {} (#138).
+                    let mut map = dict.as_object().cloned().unwrap_or_default();
+                    for key in &keys {
+                        map.remove(&value_to_string(key));
                     }
-                    Ok(out)
+                    Ok(Value::Object(map))
                 } else {
                     let mut map = serde_json::Map::new();
                     for key in &keys {
