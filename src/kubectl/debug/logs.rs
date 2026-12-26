@@ -303,7 +303,6 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
-    let _positional = &args.args;
     if let Some(selector) = &opts.selector {
         return cmd_logs_selector(opts, args, &client, selector).await;
     }
@@ -312,8 +311,13 @@ pub(crate) async fn cmd_logs(opts: &GlobalOpts) -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow::anyhow!("error: You must specify a pod name."))?;
     let (ns, pod) = resolve_pod(&client, opts, &target).await?;
+    // positional <pod> <container> (#144)
+    let positional_container = args.args.get(1).cloned();
+    if positional_container.is_some() && args.container.is_some() {
+        bail!("error: --container and positional container cannot both be set");
+    }
     let params = LogsParams {
-        container: args.container.clone(),
+        container: args.container.clone().or(positional_container),
         tail: parse_logs_tail(args.tail.as_deref())?,
         previous: args.previous,
         follow: args.follow,
