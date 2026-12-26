@@ -20,6 +20,28 @@ fn entry_name(entry: &Value) -> Option<&str> {
 /// original = last-applied annotation, modified = new manifest,
 /// current = live object. Fields removed from the manifest since
 /// last apply are deleted; everything else in modified wins.
+fn deep_merge(base: &Value, patch: &Value) -> Value {
+    match (base, patch) {
+        (Value::Object(b), Value::Object(p)) => {
+            let mut out = b.clone();
+            for (k, v) in p {
+                if v.is_null() {
+                    out.remove(k);
+                } else if let Some(existing) = out.get(k)
+                    && existing.is_object()
+                    && v.is_object()
+                {
+                    out.insert(k.clone(), deep_merge(existing, v));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        _ => patch.clone(),
+    }
+}
+
 pub fn three_way_patch(original: &Value, modified: &Value, current: &Value) -> Value {
     match (original, modified, current) {
         (Value::Object(orig), Value::Object(modi), Value::Object(curr)) => {
@@ -65,6 +87,13 @@ pub fn three_way_patch(original: &Value, modified: &Value, current: &Value) -> V
                         for (k, v) in patch_map {
                             if v.is_null() {
                                 merged_map.remove(&k);
+                            } else if let Some(existing) = merged_map.get(&k)
+                                && v.is_object()
+                                && existing.is_object()
+                            {
+                                // deep-merge nested object patches instead of replacing (#142)
+                                let merged_nested = deep_merge(existing, &v);
+                                merged_map.insert(k, merged_nested);
                             } else {
                                 merged_map.insert(k, v);
                             }
