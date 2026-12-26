@@ -379,7 +379,12 @@ pub(crate) async fn helm_cmd_status(
         if show_resources {
             item["manifest"] = json!(release.manifest());
         }
-        return print_helm_items(opts, vec![item]);
+        if opts.output.as_deref() == Some("json") {
+            println!("{}", serde_json::to_string_pretty(&item)?);
+        } else {
+            print!("{}", crate::yaml::to_string(&item)?);
+        }
+        return Ok(());
     }
     println!("NAME: {release_name}");
     println!("LAST DEPLOYED: {}", release.last_deployed());
@@ -718,18 +723,31 @@ pub(crate) async fn helm_cmd_create(
         .unwrap_or_default();
     if trimmed.is_empty()
         || !valid_name(&name)
-        || path.is_absolute()
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         bail!("error: helm create NAME");
     }
-    let dir = trimmed.trim_prefix("./");
+    // Absolute paths: parent must exist; anchor writes there
+    // with the chart name as the contained relative dir.
+    let (base_owned, dir_owned);
+    let (base, dir): (&std::path::Path, &str) = if path.is_absolute() {
+        let parent = path.parent().unwrap_or(std::path::Path::new("/"));
+        if !parent.is_dir() {
+            bail!("error: helm create NAME");
+        }
+        base_owned = parent.to_path_buf();
+        dir_owned = name.clone();
+        (&base_owned, &dir_owned)
+    } else {
+        base_owned = std::path::PathBuf::from(".");
+        dir_owned = trimmed.trim_prefix("./").to_string();
+        (&base_owned, &dir_owned)
+    };
     // A pre-planted symlink at ./<dir> (or a symlinked file
     // inside an existing directory) must not redirect these
     // writes outside the new chart directory.
-    let base = std::path::Path::new(".");
     crate::fsutil::ensure_contained_dir(base, &format!("{dir}/templates/tests"))?;
     crate::fsutil::ensure_contained_dir(base, &format!("{dir}/charts"))?;
     crate::fsutil::write_contained(

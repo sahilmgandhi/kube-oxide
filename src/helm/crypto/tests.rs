@@ -121,6 +121,11 @@ fn scrypt_rfc7914_and_derive_password_vector() {
         derive_password(1, "long", "password", "user", "example.com").unwrap(),
         derive_password(2, "long", "password", "user", "example.com").unwrap()
     );
+    // #131 maximum template 'x' charset (Sprig vector).
+    assert_eq!(
+        derive_password(1, "maximum", "secret", "user", "example.com").unwrap(),
+        "o4$eWXtJieZ#%UQyhThd"
+    );
     assert!(derive_password(1, "bogus", "p", "u", "s").is_err());
     assert!(derive_password(0, "long", "p", "u", "s").is_err());
 }
