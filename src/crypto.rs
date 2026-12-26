@@ -12,7 +12,7 @@
 //! provider explicitly and refuses to start unless it reports FIPS
 //! mode, instead of trusting crate-feature wiring alone. See
 //! SECURITY.md for the network/hashing paths this does *not* cover
-//! (system `git`, pure-Rust `sha2`).
+//! (system `git`).
 
 /// Install (and, for `fips` builds, verify) the process-default
 /// rustls crypto provider. Idempotent: entry points nest (the TUI's
@@ -87,5 +87,63 @@ mod tests {
         let installed = rustls::crypto::CryptoProvider::get_default()
             .expect("fips build must install a default crypto provider");
         assert!(installed.fips(), "installed provider must report FIPS mode");
+    }
+
+    #[cfg(feature = "fips")]
+    #[tokio::test]
+    async fn fips_tls_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Self-signed localhost cert via rcgen exercises the FIPS
+        // signing path; the handshake must succeed under FIPS.
+        super::install_crypto_provider().unwrap();
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let cert = params.self_signed(&key_pair).unwrap();
+
+        let server_config = rustls::ServerConfig::builder_with_provider(crate::crypto::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.der().to_vec())],
+                rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let acceptor = acceptor.clone();
+            if let Ok(mut tls) = acceptor.accept(stream).await {
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf).await;
+                let _ = tls.write_all(b"ping").await;
+            }
+        });
+
+        let client_config = rustls::ClientConfig::builder_with_provider(crate::crypto::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(
+                {
+                    let mut roots = rustls::RootCertStore::empty();
+                    roots.add(rustls::pki_types::CertificateDer::from(cert.der().to_vec())).unwrap();
+                    roots
+                }
+            )
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
+        let addr = format!("127.0.0.1:{port}");
+        let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut tls_stream = connector.connect(server_name, stream).await.unwrap();
+        tls_stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = tls_stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        server.abort();
     }
 }

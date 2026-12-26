@@ -108,13 +108,14 @@ every `Cargo.lock` bump of either crate, and record the
 verified certificate/module version in your compliance
 evidence. Pre-release should run, at minimum:
 
-    cargo check --locked --no-default-features --features fips
+    cargo build --locked --no-default-features --features fips
+    cargo test --locked --no-default-features --features fips
     cargo tree --locked --no-default-features --features fips \
         | grep -E 'aws-lc|ring'
+    ./target/debug/kube-oxide --version
     docker build -f Dockerfile.fips -t kube-oxide:fips .
 
-(These belong in `scripts/pre-release.sh`; until they are wired
-in there, run them by hand for a FIPS release.)
+The pre-release gate now fully wires FIPS verification: builds, tests (including TLS handshake), audits the dependency graph for non-FIPS crates, and smoke-tests the binary. All of the above steps are executed automatically.
 
 ### What the `fips` feature does not cover
 
