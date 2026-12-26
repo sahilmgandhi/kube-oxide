@@ -61,6 +61,14 @@ const GLOBAL_IDS: &[&str] = &[
     "insecure",
     "debug",
     "server",
+    "request_timeout",
+    "verbosity",
+    "certificate_authority",
+    "client_certificate",
+    "client_key",
+    "impersonate_uid",
+    "cache_dir",
+    "tls_server_name",
 ];
 
 fn parse_bool_value(s: &str) -> Result<bool, String> {
@@ -155,6 +163,15 @@ fn global_args(kind: GlobalKind) -> Vec<Arg> {
         value_arg(Arg::new("token_file").long("token-file")),
         bool_arg(Arg::new("insecure").long("insecure-skip-tls-verify")),
         server,
+        // Standard kubectl connection globals (#126).
+        value_arg(Arg::new("request_timeout").long("request-timeout")),
+        value_arg(Arg::new("verbosity").short('v').long("v")),
+        value_arg(Arg::new("certificate_authority").long("certificate-authority")),
+        value_arg(Arg::new("client_certificate").long("client-certificate")),
+        value_arg(Arg::new("client_key").long("client-key")),
+        value_arg(Arg::new("impersonate_uid").long("as-uid")),
+        value_arg(Arg::new("cache_dir").long("cache-dir")),
+        value_arg(Arg::new("tls_server_name").long("tls-server-name")),
     ];
     if matches!(
         kind,
@@ -586,6 +603,15 @@ fn rewrite_args_helm_show_only(out: &[String]) -> Option<Vec<String>> {
         "--as-group",
         "--token",
         "--server",
+        "--request-timeout",
+        "--v",
+        "-v",
+        "--certificate-authority",
+        "--client-certificate",
+        "--client-key",
+        "--as-uid",
+        "--cache-dir",
+        "--tls-server-name",
         "-f",
         "--filename",
         "--color",
@@ -1179,6 +1205,14 @@ fn parse_globals(
     opts.insecure_set = global_present(chain, "insecure");
     opts.server = global_string(chain, "server");
     opts.debug = global_bool(chain, "debug");
+    opts.request_timeout = global_string(chain, "request_timeout");
+    opts.verbosity = global_string(chain, "verbosity");
+    opts.certificate_authority = global_string(chain, "certificate_authority");
+    opts.client_certificate = global_string(chain, "client_certificate");
+    opts.client_key = global_string(chain, "client_key");
+    opts.impersonate_uid = global_string(chain, "impersonate_uid");
+    opts.cache_dir = global_string(chain, "cache_dir");
+    opts.tls_server_name = global_string(chain, "tls_server_name");
 
     // Helm values files in CLI order: -f occurrences before the
     // subcommand, then -f/--values interleaved at the leaf.
@@ -1244,6 +1278,14 @@ fn parse_validate_empty(
         ("--token", &opts.token),
         ("--token-file", &opts.token_file),
         ("--server", &opts.server),
+        ("--request-timeout", &opts.request_timeout),
+        ("-v/--v", &opts.verbosity),
+        ("--certificate-authority", &opts.certificate_authority),
+        ("--client-certificate", &opts.client_certificate),
+        ("--client-key", &opts.client_key),
+        ("--as-uid", &opts.impersonate_uid),
+        ("--cache-dir", &opts.cache_dir),
+        ("--tls-server-name", &opts.tls_server_name),
     ] {
         if value.as_deref() == Some("") {
             bail!("error: flag {flag} needs a value");
@@ -1495,5 +1537,115 @@ mod tests {
                 "--from-literal=c=2"
             ]
         );
+    }
+    #[test]
+    fn connection_globals_126() {
+        // #126: all 8 standard kubectl connection globals
+        // populate GlobalOpts (and the typed common args).
+        let o = parse(
+            "get",
+            &[
+                "pods",
+                "--request-timeout=10s",
+                "-v",
+                "6",
+                "--certificate-authority",
+                "ca.crt",
+                "--client-certificate=cert.pem",
+                "--client-key",
+                "key.pem",
+                "--as",
+                "alice",
+                "--as-uid=1234",
+                "--cache-dir",
+                "/tmp/cache",
+                "--tls-server-name=localhost",
+            ],
+        )
+        .unwrap();
+        assert_eq!(o.request_timeout.as_deref(), Some("10s"));
+        assert_eq!(o.verbosity.as_deref(), Some("6"));
+        assert_eq!(o.certificate_authority.as_deref(), Some("ca.crt"));
+        assert_eq!(o.client_certificate.as_deref(), Some("cert.pem"));
+        assert_eq!(o.client_key.as_deref(), Some("key.pem"));
+        assert_eq!(o.impersonate_uid.as_deref(), Some("1234"));
+        assert_eq!(o.cache_dir.as_deref(), Some("/tmp/cache"));
+        assert_eq!(o.tls_server_name.as_deref(), Some("localhost"));
+        assert_eq!(o.rest, ["pods"]);
+        let super::typed::TypedCommand::Get(g) = &o.typed else {
+            panic!("typed get");
+        };
+        assert_eq!(g.common.request_timeout.as_deref(), Some("10s"));
+        assert_eq!(g.common.verbosity.as_deref(), Some("6"));
+        assert_eq!(g.common.impersonate_uid.as_deref(), Some("1234"));
+        // Invalid values are usage errors, not silent no-ops.
+        for args in [
+            &["pods", "--request-timeout=abc"][..],
+            &["pods", "--request-timeout=inf"][..],
+            &["pods", "--request-timeout=-5s"][..],
+            &["pods", "--request-timeout="][..],
+            &["pods", "--v=abc"][..],
+            &["pods", "--v=-1"][..],
+            &["pods", "--v="][..],
+            &["pods", "--cache-dir="][..],
+        ] {
+            assert!(parse("get", args).is_err(), "{args:?}");
+        }
+        // Surfaces that do not honor connection globals reject
+        // them like --token/--server.
+        assert!(parse("krew", &["list", "--request-timeout=10s"]).is_err());
+        assert!(parse("ctx", &["--cache-dir=/tmp/cache"]).is_err());
+        // Helm/stern/tool surfaces honor them like --as/--token.
+        assert!(parse("helm", &["list", "--request-timeout=10s"]).is_ok());
+        assert!(parse("stern", &["app", "-v", "0"]).is_ok());
+    }
+
+    #[test]
+    fn config_set_cluster_credentials_globals_126() {
+        // #126: --certificate-authority/--tls-server-name are
+        // globals now; config set-cluster must still write them
+        // into the cluster entry (likewise client cert/key for
+        // set-credentials).
+        let dir =
+            std::env::temp_dir().join(format!("kube-oxide-config-126-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = dir.join("config");
+        let save = save.to_string_lossy().to_string();
+        let o = parse(
+            "config",
+            &[
+                "set-cluster",
+                "test",
+                "--server=https://localhost:6443",
+                "--certificate-authority",
+                "ca.crt",
+                "--tls-server-name",
+                "sni",
+            ],
+        )
+        .unwrap();
+        let mut config = serde_json::json!({"clusters": [], "contexts": [], "users": []});
+        config_cmd_set_cluster(&o, &mut config, &save, &save).unwrap();
+        let cluster = &config["clusters"][0]["cluster"];
+        assert_eq!(cluster["server"], "https://localhost:6443");
+        assert_eq!(cluster["certificate-authority"], "ca.crt");
+        assert_eq!(cluster["tls-server-name"], "sni");
+
+        let o = parse(
+            "config",
+            &[
+                "set-credentials",
+                "alice",
+                "--client-certificate=cert.pem",
+                "--client-key",
+                "key.pem",
+            ],
+        )
+        .unwrap();
+        config_cmd_set_credentials(&o, &mut config, &save, &save).unwrap();
+        let user = &config["users"][0]["user"];
+        assert_eq!(user["client-certificate"], "cert.pem");
+        assert_eq!(user["client-key"], "key.pem");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

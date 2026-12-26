@@ -363,6 +363,19 @@ pub(crate) fn validate_field_selector(selector: &str) -> Result<()> {
 
 /// Globals that make no sense for a command are errors, not no-ops.
 pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
+    // #126: value semantics for the connection globals, checked
+    // for every command (including offline ones like config)
+    // rather than silently ignored or failing at connect time.
+    if let Some(timeout) = &opts.request_timeout
+        && crate::client::parse_duration_secs(timeout).is_none()
+    {
+        bail!("error: invalid --request-timeout value \"{timeout}\"");
+    }
+    if let Some(level) = &opts.verbosity
+        && !matches!(level.parse::<i64>(), Ok(n) if n >= 0)
+    {
+        bail!("error: invalid --v value \"{level}\" (non-negative integer)");
+    }
     let used: &[(&str, bool)] = &[
         ("-n/--namespace", opts.namespace.is_some()),
         ("-A/--all-namespaces", opts.all_namespaces),
@@ -386,6 +399,17 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
         ("--token", opts.token.is_some()),
         ("--token-file", opts.token_file.is_some()),
         ("--server", opts.server.is_some()),
+        ("--request-timeout", opts.request_timeout.is_some()),
+        ("-v/--v", opts.verbosity.is_some()),
+        (
+            "--certificate-authority",
+            opts.certificate_authority.is_some(),
+        ),
+        ("--client-certificate", opts.client_certificate.is_some()),
+        ("--client-key", opts.client_key.is_some()),
+        ("--as-uid", opts.impersonate_uid.is_some()),
+        ("--cache-dir", opts.cache_dir.is_some()),
+        ("--tls-server-name", opts.tls_server_name.is_some()),
     ];
     // --dry-run is a per-command flag in kubectl, not a global:
     // commands that cannot honor it must reject it rather than
@@ -512,6 +536,14 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--token",
             "--token-file",
             "--server",
+            "--request-timeout",
+            "-v/--v",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--as-uid",
+            "--cache-dir",
+            "--tls-server-name",
         ],
         "stern" => &[
             "-n/--namespace",
@@ -526,6 +558,14 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--token",
             "--token-file",
             "--server",
+            "--request-timeout",
+            "-v/--v",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--as-uid",
+            "--cache-dir",
+            "--tls-server-name",
         ],
         "tree" | "capacity" | "popeye" => &[
             "-n/--namespace",
@@ -541,6 +581,14 @@ fn validate_globals_allowed(command: &str) -> Option<&'static [&'static str]> {
             "--token",
             "--token-file",
             "--server",
+            "--request-timeout",
+            "-v/--v",
+            "--certificate-authority",
+            "--client-certificate",
+            "--client-key",
+            "--as-uid",
+            "--cache-dir",
+            "--tls-server-name",
         ],
         "ctx" | "ns" => &["--kubeconfig", "--context"],
         "conform" | "validate" => &["-o/--output", "-f/--filename", "--kubeconfig", "--context"],

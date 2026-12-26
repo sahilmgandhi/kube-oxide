@@ -103,12 +103,20 @@ pub(crate) fn make_cli(opts: &GlobalOpts) -> Cli {
     cli.token = opts.token.clone();
     cli.token_file = opts.token_file.clone();
     cli.insecure_skip_tls_verify = opts.insecure;
+    cli.request_timeout = opts.request_timeout.clone();
+    cli.certificate_authority = opts.certificate_authority.clone();
+    cli.client_certificate = opts.client_certificate.clone();
+    cli.client_key = opts.client_key.clone();
+    cli.impersonate_uid = opts.impersonate_uid.clone();
+    cli.cache_dir = opts.cache_dir.clone();
+    cli.tls_server_name = opts.tls_server_name.clone();
     cli
 }
 
-/// `--server` builds a client against that URL. Token, TLS-skip
-/// and impersonation flags are honored (kubeconfig-less auth,
-/// #121); kubeconfig/context/cluster/user still conflict, as
+/// `--server` builds a client against that URL. Token, TLS-skip,
+/// impersonation and the other connection globals are honored
+/// (kubeconfig-less auth, #121/#126);
+/// kubeconfig/context/cluster/user still conflict, as
 /// they would silently pick a different cluster/identity.
 pub(crate) fn validate_server_combo(opts: &GlobalOpts) -> Result<()> {
     if opts.server.is_some()
@@ -156,9 +164,7 @@ pub(crate) async fn connect(opts: &GlobalOpts) -> Result<KubeClient> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default"),
             token,
-            opts.insecure,
-            opts.impersonate.as_deref(),
-            &opts.impersonate_groups,
+            &make_cli(opts),
         );
     }
     KubeClient::connect(&make_cli(opts)).await

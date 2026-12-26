@@ -47,6 +47,17 @@ pub struct GlobalOpts {
     /// set-cluster must tell `=false` from unset).
     pub insecure_set: bool,
     pub server: Option<String>,
+    /// Standard kubectl connection globals (#126).
+    pub request_timeout: Option<String>,
+    /// `-v`/`--v` verbosity level (validated, not yet acted on:
+    /// there is no klog-style request logging to raise).
+    pub verbosity: Option<String>,
+    pub certificate_authority: Option<String>,
+    pub client_certificate: Option<String>,
+    pub client_key: Option<String>,
+    pub impersonate_uid: Option<String>,
+    pub cache_dir: Option<String>,
+    pub tls_server_name: Option<String>,
     /// Helm persistent `--debug` (#105).
     pub debug: bool,
     pub rest: Vec<String>,

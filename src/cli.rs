@@ -24,7 +24,7 @@ fn parse_non_empty(text: &str) -> Result<String, String> {
     }
 }
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 #[command(
     name = "k9s-oxide",
     version,
@@ -116,6 +116,10 @@ pub struct Cli {
     #[arg(long = "as-group", value_name = "GROUP", global = true)]
     pub impersonate_group: Vec<String>,
 
+    /// UID to impersonate for the operation
+    #[arg(long = "as-uid", value_name = "UID", global = true)]
+    pub impersonate_uid: Option<String>,
+
     /// If true, the server's caCertFile will not be checked for validity
     #[arg(long = "insecure-skip-tls-verify", global = true)]
     pub insecure_skip_tls_verify: bool,
@@ -131,6 +135,14 @@ pub struct Cli {
     /// Path to a client certificate file for TLS
     #[arg(long = "client-certificate", value_name = "PATH", global = true)]
     pub client_certificate: Option<String>,
+
+    /// Server name to use for server certificate validation
+    #[arg(long = "tls-server-name", value_name = "NAME", global = true)]
+    pub tls_server_name: Option<String>,
+
+    /// Default cache directory
+    #[arg(long = "cache-dir", value_name = "PATH", global = true)]
+    pub cache_dir: Option<String>,
 
     /// Bearer token for authentication to the API server
     #[arg(long, global = true)]

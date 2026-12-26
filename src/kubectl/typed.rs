@@ -84,6 +84,22 @@ pub struct CommonArgs {
     pub insecure: bool,
     #[arg(short, long)]
     pub server: Option<String>,
+    #[arg(long = "request-timeout")]
+    pub request_timeout: Option<String>,
+    #[arg(short = 'v', long = "v")]
+    pub verbosity: Option<String>,
+    #[arg(long = "certificate-authority")]
+    pub certificate_authority: Option<String>,
+    #[arg(long = "client-certificate")]
+    pub client_certificate: Option<String>,
+    #[arg(long = "client-key")]
+    pub client_key: Option<String>,
+    #[arg(long = "as-uid")]
+    pub impersonate_uid: Option<String>,
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<String>,
+    #[arg(long = "tls-server-name")]
+    pub tls_server_name: Option<String>,
 }
 
 impl From<&GlobalOpts> for CommonArgs {
@@ -114,6 +130,14 @@ impl From<&GlobalOpts> for CommonArgs {
             token_file: o.token_file.clone(),
             insecure: o.insecure,
             server: o.server.clone(),
+            request_timeout: o.request_timeout.clone(),
+            verbosity: o.verbosity.clone(),
+            certificate_authority: o.certificate_authority.clone(),
+            client_certificate: o.client_certificate.clone(),
+            client_key: o.client_key.clone(),
+            impersonate_uid: o.impersonate_uid.clone(),
+            cache_dir: o.cache_dir.clone(),
+            tls_server_name: o.tls_server_name.clone(),
         }
     }
 }
@@ -152,6 +176,22 @@ pub struct HelmCommonArgs {
     pub token_file: Option<String>,
     #[arg(long)]
     pub server: Option<String>,
+    #[arg(long = "request-timeout")]
+    pub request_timeout: Option<String>,
+    #[arg(short = 'v', long = "v")]
+    pub verbosity: Option<String>,
+    #[arg(long = "certificate-authority")]
+    pub certificate_authority: Option<String>,
+    #[arg(long = "client-certificate")]
+    pub client_certificate: Option<String>,
+    #[arg(long = "client-key")]
+    pub client_key: Option<String>,
+    #[arg(long = "as-uid")]
+    pub impersonate_uid: Option<String>,
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<String>,
+    #[arg(long = "tls-server-name")]
+    pub tls_server_name: Option<String>,
 }
 
 impl From<&GlobalOpts> for HelmCommonArgs {
@@ -172,6 +212,14 @@ impl From<&GlobalOpts> for HelmCommonArgs {
             token: o.token.clone(),
             token_file: o.token_file.clone(),
             server: o.server.clone(),
+            request_timeout: o.request_timeout.clone(),
+            verbosity: o.verbosity.clone(),
+            certificate_authority: o.certificate_authority.clone(),
+            client_certificate: o.client_certificate.clone(),
+            client_key: o.client_key.clone(),
+            impersonate_uid: o.impersonate_uid.clone(),
+            cache_dir: o.cache_dir.clone(),
+            tls_server_name: o.tls_server_name.clone(),
         }
     }
 }
@@ -203,6 +251,22 @@ pub struct SternCommonArgs {
     pub token_file: Option<String>,
     #[arg(short, long)]
     pub server: Option<String>,
+    #[arg(long = "request-timeout")]
+    pub request_timeout: Option<String>,
+    #[arg(short = 'v', long = "v")]
+    pub verbosity: Option<String>,
+    #[arg(long = "certificate-authority")]
+    pub certificate_authority: Option<String>,
+    #[arg(long = "client-certificate")]
+    pub client_certificate: Option<String>,
+    #[arg(long = "client-key")]
+    pub client_key: Option<String>,
+    #[arg(long = "as-uid")]
+    pub impersonate_uid: Option<String>,
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<String>,
+    #[arg(long = "tls-server-name")]
+    pub tls_server_name: Option<String>,
 }
 
 impl From<&GlobalOpts> for SternCommonArgs {
@@ -220,6 +284,14 @@ impl From<&GlobalOpts> for SternCommonArgs {
             token: o.token.clone(),
             token_file: o.token_file.clone(),
             server: o.server.clone(),
+            request_timeout: o.request_timeout.clone(),
+            verbosity: o.verbosity.clone(),
+            certificate_authority: o.certificate_authority.clone(),
+            client_certificate: o.client_certificate.clone(),
+            client_key: o.client_key.clone(),
+            impersonate_uid: o.impersonate_uid.clone(),
+            cache_dir: o.cache_dir.clone(),
+            tls_server_name: o.tls_server_name.clone(),
         }
     }
 }
@@ -253,6 +325,22 @@ pub struct ToolCommonArgs {
     pub token_file: Option<String>,
     #[arg(short, long)]
     pub server: Option<String>,
+    #[arg(long = "request-timeout")]
+    pub request_timeout: Option<String>,
+    #[arg(short = 'v', long = "v")]
+    pub verbosity: Option<String>,
+    #[arg(long = "certificate-authority")]
+    pub certificate_authority: Option<String>,
+    #[arg(long = "client-certificate")]
+    pub client_certificate: Option<String>,
+    #[arg(long = "client-key")]
+    pub client_key: Option<String>,
+    #[arg(long = "as-uid")]
+    pub impersonate_uid: Option<String>,
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<String>,
+    #[arg(long = "tls-server-name")]
+    pub tls_server_name: Option<String>,
 }
 
 impl From<&GlobalOpts> for ToolCommonArgs {
@@ -271,6 +359,14 @@ impl From<&GlobalOpts> for ToolCommonArgs {
             token: o.token.clone(),
             token_file: o.token_file.clone(),
             server: o.server.clone(),
+            request_timeout: o.request_timeout.clone(),
+            verbosity: o.verbosity.clone(),
+            certificate_authority: o.certificate_authority.clone(),
+            client_certificate: o.client_certificate.clone(),
+            client_key: o.client_key.clone(),
+            impersonate_uid: o.impersonate_uid.clone(),
+            cache_dir: o.cache_dir.clone(),
+            tls_server_name: o.tls_server_name.clone(),
         }
     }
 }

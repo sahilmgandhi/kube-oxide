@@ -308,6 +308,8 @@ pub struct KubeClient {
     pub context_name: String,
     pub cluster_url: String,
     pub default_namespace: String,
+    /// `--cache-dir` override for the discovery cache (#126).
+    cache_dir: Option<String>,
 }
 
 pub struct ContextInfo {

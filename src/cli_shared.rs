@@ -311,6 +311,15 @@ const VALUE_GLOBALS: &[&str] = &[
     "--as-group",
     "--token",
     "--token-file",
+    "--request-timeout",
+    "--v",
+    "-v",
+    "--certificate-authority",
+    "--client-certificate",
+    "--client-key",
+    "--as-uid",
+    "--cache-dir",
+    "--tls-server-name",
     "--server",
     "-s",
     "--color",
@@ -448,7 +457,7 @@ pub(crate) fn print_help_for(topic: &[String]) -> bool {
             }
             println!("  helm, krew (also the helm-oxide / krew-oxide symlink names)");
             println!(
-                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --token, --token-file, --server, --insecure-skip-tls-verify, --color"
+                "\nGlobal flags: -n/--namespace, -A/--all-namespaces, -o/--output, -l/--selector, --context/--kube-context, --kubeconfig, --cluster, --user, --as, --as-group, --as-uid, --token, --token-file, --server, --insecure-skip-tls-verify, --certificate-authority, --client-certificate, --client-key, --tls-server-name, --request-timeout, --cache-dir, -v/--v, --color"
             );
             println!("Run `{prog} help <command>` for command usage.");
             return true;
@@ -837,6 +846,77 @@ mod tests {
         assert_eq!(p.command, "exec");
         assert_eq!(p.opts.namespace.as_deref(), Some("prod"));
         assert_eq!(p.opts.after_dashdash, ["echo", "ok"]);
+    }
+
+    #[test]
+    fn kubectl_connection_globals_126() {
+        // #126: the 8 standard kubectl connection globals parse
+        // before (space and `=` forms) and after the subcommand.
+        let flags: &[(&[&str], &[&str])] = &[
+            (&["--request-timeout", "10s"], &["--request-timeout=10s"]),
+            (&["--v", "0"], &["--v=0"]),
+            (&["-v", "0"], &["-v=0"]),
+            (
+                &["--certificate-authority", "ca.crt"],
+                &["--certificate-authority=ca.crt"],
+            ),
+            (
+                &["--client-certificate", "cert.pem"],
+                &["--client-certificate=cert.pem"],
+            ),
+            (&["--client-key", "key.pem"], &["--client-key=key.pem"]),
+            (&["--as-uid", "1234"], &["--as-uid=1234"]),
+            (&["--cache-dir", "/tmp/cache"], &["--cache-dir=/tmp/cache"]),
+            (
+                &["--tls-server-name", "localhost"],
+                &["--tls-server-name=localhost"],
+            ),
+        ];
+        for (space, equals) in flags {
+            for form in [space, equals] {
+                let mut before: Vec<&str> = form.to_vec();
+                before.extend(["get", "pods"]);
+                let p = prep(CliTool::Kubectl, &before)
+                    .unwrap_or_else(|rc| panic!("{before:?} rc={rc}"));
+                assert_eq!(p.command, "get", "{before:?}");
+                let mut after: Vec<&str> = vec!["get", "pods"];
+                after.extend(form.iter());
+                let p =
+                    prep(CliTool::Kubectl, &after).unwrap_or_else(|rc| panic!("{after:?} rc={rc}"));
+                assert_eq!(p.command, "get", "{after:?}");
+                assert_eq!(p.opts.rest, ["pods"], "{after:?}");
+            }
+        }
+        // All 8 together, both positions; fields populate.
+        let all: Vec<&str> = flags
+            .iter()
+            .flat_map(|(space, _)| space.iter().copied())
+            .collect();
+        let mut before = all.clone();
+        before.extend(["get", "pods"]);
+        let mut after = vec!["get", "pods"];
+        after.extend(all.iter());
+        for args in [before, after] {
+            let p = prep(CliTool::Kubectl, &args).unwrap();
+            assert_eq!(p.opts.request_timeout.as_deref(), Some("10s"));
+            assert_eq!(p.opts.verbosity.as_deref(), Some("0"));
+            assert_eq!(p.opts.certificate_authority.as_deref(), Some("ca.crt"));
+            assert_eq!(p.opts.client_certificate.as_deref(), Some("cert.pem"));
+            assert_eq!(p.opts.client_key.as_deref(), Some("key.pem"));
+            assert_eq!(p.opts.impersonate_uid.as_deref(), Some("1234"));
+            assert_eq!(p.opts.cache_dir.as_deref(), Some("/tmp/cache"));
+            assert_eq!(p.opts.tls_server_name.as_deref(), Some("localhost"));
+        }
+        // Leading globals before `get --help` still find get help,
+        // and standalone `-v` still prints the version.
+        for args in [
+            &["--request-timeout", "10s", "get", "--help"][..],
+            &["-v", "0", "get", "--help"][..],
+            &["--cache-dir", "/tmp/cache", "get", "--help"][..],
+            &["-v"][..],
+        ] {
+            assert_eq!(prep(CliTool::Kubectl, args).err(), Some(0), "{args:?}");
+        }
     }
 
     #[test]

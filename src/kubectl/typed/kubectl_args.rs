@@ -885,10 +885,6 @@ typed_args!(ConfigRenameContextArgs, "kubectl-oxide config rename-context", Comm
 typed_args!(ConfigSetClusterArgs, "kubectl-oxide config set-cluster", CommonArgs, |o| {
     #[arg(long = "embed-certs")]
     embed_certs: bool = b(o, &["--embed-certs"]),
-    #[arg(long = "certificate-authority")]
-    certificate_authority: Option<String> = v(o, &["--certificate-authority"]),
-    #[arg(long = "tls-server-name")]
-    tls_server_name: Option<String> = v(o, &["--tls-server-name"]),
     #[arg(long = "proxy-url")]
     proxy_url: Option<String> = v(o, &["--proxy-url"]),
     #[arg(skip)]
@@ -896,6 +892,8 @@ typed_args!(ConfigSetClusterArgs, "kubectl-oxide config set-cluster", CommonArgs
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(ConfigSetCredentialsArgs, "kubectl-oxide config set-credentials", CommonArgs, |o| {
+    #[arg(long = "embed-certs")]
+    embed_certs: bool = b(o, &["--embed-certs"]),
     #[arg(long)]
     username: Option<String> = v(o, &["--username"]),
     #[arg(long)]

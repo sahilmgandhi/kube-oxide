@@ -387,7 +387,10 @@ pub(crate) fn config_cmd_set_cluster(
             // Explicit =false clears a previous true; unset leaves it.
             cluster["insecure-skip-tls-verify"] = json!(opts.insecure);
         }
-        if let Some(ca) = opts.flag("--certificate-authority") {
+        if let Some(ca) = opts
+            .flag("--certificate-authority")
+            .or_else(|| opts.certificate_authority.clone())
+        {
             if opts.has("--embed-certs") {
                 let bytes =
                     crate::fsutil::read_bytes_capped(std::path::Path::new(&ca), 4 * 1024 * 1024)
@@ -399,7 +402,10 @@ pub(crate) fn config_cmd_set_cluster(
                 cluster["certificate-authority"] = Value::String(ca);
             }
         }
-        if let Some(name) = opts.flag("--tls-server-name") {
+        if let Some(name) = opts
+            .flag("--tls-server-name")
+            .or_else(|| opts.tls_server_name.clone())
+        {
             cluster["tls-server-name"] = Value::String(name);
         }
         if let Some(proxy) = opts.flag("--proxy-url") {
@@ -450,6 +456,36 @@ pub(crate) fn config_cmd_set_credentials(
         }
         if let Some(password) = opts.flag("--password") {
             user["password"] = Value::String(password);
+        }
+        // --client-certificate/--client-key are globals (#126)
+        // and this subcommand's locals upstream: write them
+        // into the user entry, embedding with --embed-certs.
+        for (flag, value, field, data_field) in [
+            (
+                "--client-certificate",
+                &opts.client_certificate,
+                "client-certificate",
+                "client-certificate-data",
+            ),
+            (
+                "--client-key",
+                &opts.client_key,
+                "client-key",
+                "client-key-data",
+            ),
+        ] {
+            if let Some(path) = opts.flag(flag).or_else(|| value.clone()) {
+                if opts.has("--embed-certs") {
+                    let bytes = crate::fsutil::read_bytes_capped(
+                        std::path::Path::new(&path),
+                        4 * 1024 * 1024,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("error: reading {field} {path}"))?;
+                    user[data_field] = Value::String(base64_encode(&bytes));
+                } else {
+                    user[field] = Value::String(path);
+                }
+            }
         }
     }
     save_config(config)?;

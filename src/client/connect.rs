@@ -11,8 +11,14 @@ impl KubeClient {
             ("--user", &cli.user),
             ("--namespace", &cli.namespace),
             ("--as", &cli.impersonate),
+            ("--as-uid", &cli.impersonate_uid),
             ("--token", &cli.token),
             ("--token-file", &cli.token_file),
+            ("--certificate-authority", &cli.certificate_authority),
+            ("--client-certificate", &cli.client_certificate),
+            ("--client-key", &cli.client_key),
+            ("--tls-server-name", &cli.tls_server_name),
+            ("--cache-dir", &cli.cache_dir),
         ] {
             if value.as_deref() == Some("") {
                 return Err(anyhow!("error: flag {flag} needs a value"));
@@ -23,21 +29,8 @@ impl KubeClient {
         }
         // #79: validate --request-timeout before anything else so an
         // invalid value errors instead of being silently ignored.
-        let request_timeout = match &cli.request_timeout {
-            Some(timeout) => {
-                let secs = parse_duration_secs(timeout).ok_or_else(|| {
-                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
-                })?;
-                Some(std::time::Duration::try_from_secs_f64(secs).map_err(|_| {
-                    anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
-                })?)
-            }
-            None => None,
-        };
+        request_timeout_duration(cli)?;
         let mut config = Self::connect_config(cli).await?;
-        if cli.insecure_skip_tls_verify {
-            config.accept_invalid_certs = true;
-        }
         let token = match (&cli.token, &cli.token_file) {
             (Some(token), _) => Some(token.clone()),
             // Capped, FIFO-safe read: a token is small; a huge
@@ -64,25 +57,7 @@ impl KubeClient {
         if let Some(ns) = &cli.namespace {
             config.default_namespace = ns.clone();
         }
-        if let Some(user) = &cli.impersonate {
-            config.auth_info.impersonate = Some(user.clone());
-        }
-        if !cli.impersonate_group.is_empty() {
-            config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
-        }
-        if let Some(duration) = request_timeout {
-            config.read_timeout = Some(duration);
-            config.connect_timeout = Some(duration);
-        }
-        if let Some(path) = &cli.certificate_authority {
-            config.root_cert_file = Some(std::path::PathBuf::from(path));
-        }
-        if let Some(path) = &cli.client_certificate {
-            config.auth_info.client_certificate = Some(path.clone());
-        }
-        if let Some(path) = &cli.client_key {
-            config.auth_info.client_key = Some(path.clone());
-        }
+        apply_cli_overrides(&mut config, cli)?;
         // Exec plugin runs (and sleeps polling) on a blocking
         // thread, not a Tokio worker (#121).
         let mut config = tokio::task::spawn_blocking(move || {
@@ -109,6 +84,7 @@ impl KubeClient {
             context_name,
             cluster_url,
             default_namespace,
+            cache_dir: cli.cache_dir.clone(),
         })
     }
 
@@ -161,19 +137,20 @@ impl KubeClient {
     // Used by tests/mock servers; production uses from_url_with_auth.
     #[allow(dead_code)]
     pub fn from_url(url: &str, namespace: &str) -> Result<Self> {
-        Self::from_url_with_auth(url, namespace, None, false, None, &[])
+        Self::from_url_with_auth(url, namespace, None, &Cli::default())
     }
 
-    /// `--server` + `--token`/`--insecure-skip-tls-verify`/`--as`
-    /// (kubeconfig-less auth, #121): the flags must take effect,
-    /// not be rejected or dropped.
+    /// `--server` plus the connection globals carried on `cli`
+    /// (`--token` resolved by the caller, TLS-skip, impersonation,
+    /// CA/client cert/key, `--tls-server-name`,
+    /// `--request-timeout`, `--cache-dir`; kubeconfig-less auth,
+    /// #121/#126): the flags must take effect, not be rejected
+    /// or dropped.
     pub fn from_url_with_auth(
         url: &str,
         namespace: &str,
         token: Option<&str>,
-        insecure: bool,
-        impersonate: Option<&str>,
-        impersonate_groups: &[String],
+        cli: &Cli,
     ) -> Result<Self> {
         // Never echo the URL in errors: it may carry userinfo or a
         // query-string token. Credentials belong in --token /
@@ -198,16 +175,10 @@ impl KubeClient {
         }
         let mut config = Config::new(uri);
         config.default_namespace = namespace.to_string();
-        config.accept_invalid_certs = insecure;
         if let Some(token) = token.filter(|t| !t.is_empty()) {
             config.auth_info.token = Some(token.to_string().into());
         }
-        if let Some(user) = impersonate {
-            config.auth_info.impersonate = Some(user.to_string());
-        }
-        if !impersonate_groups.is_empty() {
-            config.auth_info.impersonate_groups = Some(impersonate_groups.to_vec());
-        }
+        apply_cli_overrides(&mut config, cli)?;
         set_user_agent_header(&mut config);
         let client = Client::try_from(config)?;
         Ok(Self {
@@ -215,6 +186,7 @@ impl KubeClient {
             context_name: "test".into(),
             cluster_url: crate::util::strip_url_userinfo(url),
             default_namespace: namespace.to_string(),
+            cache_dir: cli.cache_dir.clone(),
         })
     }
 
@@ -295,5 +267,143 @@ impl KubeClient {
             .request_text(req)
             .await
             .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))
+    }
+}
+
+/// `--request-timeout` as a `Duration`: finite, non-negative Go
+/// duration (#79/#126).
+fn request_timeout_duration(cli: &Cli) -> Result<Option<std::time::Duration>> {
+    match &cli.request_timeout {
+        Some(timeout) => {
+            let secs = parse_duration_secs(timeout).ok_or_else(|| {
+                anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
+            })?;
+            Ok(Some(std::time::Duration::try_from_secs_f64(secs).map_err(
+                |_| anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\""),
+            )?))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Apply the standard kubectl connection globals (#126) to a
+/// kube config, shared by the kubeconfig and `--server` paths.
+/// Explicit file flags clear the corresponding kubeconfig
+/// `*-data` fields so the file actually wins.
+fn apply_cli_overrides(config: &mut Config, cli: &Cli) -> Result<()> {
+    for (flag, value) in [
+        ("--as", &cli.impersonate),
+        ("--as-uid", &cli.impersonate_uid),
+        ("--certificate-authority", &cli.certificate_authority),
+        ("--client-certificate", &cli.client_certificate),
+        ("--client-key", &cli.client_key),
+        ("--tls-server-name", &cli.tls_server_name),
+        ("--cache-dir", &cli.cache_dir),
+    ] {
+        if value.as_deref() == Some("") {
+            return Err(anyhow!("error: flag {flag} needs a value"));
+        }
+    }
+    if cli.impersonate_group.iter().any(|g| g.is_empty()) {
+        return Err(anyhow!("error: flag --as-group needs a value"));
+    }
+    if cli.insecure_skip_tls_verify {
+        config.accept_invalid_certs = true;
+    }
+    if let Some(user) = &cli.impersonate {
+        config.auth_info.impersonate = Some(user.clone());
+    }
+    if !cli.impersonate_group.is_empty() {
+        config.auth_info.impersonate_groups = Some(cli.impersonate_group.clone());
+    }
+    if let Some(uid) = &cli.impersonate_uid {
+        config.auth_info.impersonate_uid = Some(uid.clone());
+    }
+    if let Some(duration) = request_timeout_duration(cli)? {
+        config.read_timeout = Some(duration);
+        config.connect_timeout = Some(duration);
+    }
+    if let Some(path) = &cli.certificate_authority {
+        config.root_cert = None;
+        config.root_cert_file = Some(std::path::PathBuf::from(path));
+    }
+    if let Some(path) = &cli.client_certificate {
+        config.auth_info.client_certificate_data = None;
+        config.auth_info.client_certificate = Some(path.clone());
+    }
+    if let Some(path) = &cli.client_key {
+        config.auth_info.client_key_data = None;
+        config.auth_info.client_key = Some(path.clone());
+    }
+    if let Some(name) = &cli.tls_server_name {
+        config.tls_server_name = Some(name.clone());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_overrides_apply_126() {
+        // #126: every connection global lands on the kube config,
+        // clearing kubeconfig *-data fields the file flags replace.
+        let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+        config.root_cert = Some(vec![vec![1, 2, 3]]);
+        config.auth_info.client_certificate_data = Some("data".into());
+        config.auth_info.client_key_data = Some("data".into());
+        let cli = Cli {
+            request_timeout: Some("10s".into()),
+            certificate_authority: Some("/tmp/ca.crt".into()),
+            client_certificate: Some("/tmp/cert.pem".into()),
+            client_key: Some("/tmp/key.pem".into()),
+            impersonate: Some("alice".into()),
+            impersonate_uid: Some("1234".into()),
+            tls_server_name: Some("localhost".into()),
+            ..Default::default()
+        };
+        apply_cli_overrides(&mut config, &cli).unwrap();
+        assert_eq!(
+            config.read_timeout,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            config.connect_timeout,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(config.root_cert, None);
+        assert_eq!(
+            config.root_cert_file,
+            Some(std::path::PathBuf::from("/tmp/ca.crt"))
+        );
+        assert_eq!(config.auth_info.client_certificate_data, None);
+        assert_eq!(
+            config.auth_info.client_certificate.as_deref(),
+            Some("/tmp/cert.pem")
+        );
+        assert!(config.auth_info.client_key_data.is_none());
+        assert_eq!(config.auth_info.client_key.as_deref(), Some("/tmp/key.pem"));
+        assert_eq!(config.auth_info.impersonate.as_deref(), Some("alice"));
+        assert_eq!(config.auth_info.impersonate_uid.as_deref(), Some("1234"));
+        assert_eq!(config.tls_server_name.as_deref(), Some("localhost"));
+        // Invalid / empty values error instead of being dropped.
+        for cli in [
+            Cli {
+                request_timeout: Some("abc".into()),
+                ..Default::default()
+            },
+            Cli {
+                request_timeout: Some("inf".into()),
+                ..Default::default()
+            },
+            Cli {
+                impersonate_uid: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            let mut config = Config::new("https://127.0.0.1:6443".parse().unwrap());
+            assert!(apply_cli_overrides(&mut config, &cli).is_err());
+        }
     }
 }

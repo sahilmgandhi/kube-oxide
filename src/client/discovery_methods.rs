@@ -82,7 +82,8 @@ impl KubeClient {
     /// `use_cache=false` (`api-resources --cached=false`) always
     /// refetches. A stale cache entry is served when the refetch
     /// fails, so `api-resources` still works against a dead cluster.
-    /// `KUBE_OXIDE_CACHE_DIR` overrides the cache directory;
+    /// `--cache-dir` / `KUBE_OXIDE_CACHE_DIR` override the cache
+    /// directory;
     /// `KUBE_OXIDE_DISCOVERY_CACHE=off` disables the cache.
     pub async fn discover_resources_cached(
         &self,
@@ -94,7 +95,11 @@ impl KubeClient {
         if !use_cache || disabled {
             return self.discover_resources().await;
         }
-        let Some(path) = discovery_cache_path(&self.cluster_url, &self.context_name) else {
+        let Some(path) = discovery_cache_path(
+            &self.cluster_url,
+            &self.context_name,
+            self.cache_dir.as_deref(),
+        ) else {
             return self.discover_resources().await;
         };
         let cached = read_discovery_cache(&path, &self.cluster_url, &self.context_name);

@@ -40,7 +40,7 @@ pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
         }
     }
     let server = server?;
-    let path = discovery_cache_path(&server, &cache_context)?;
+    let path = discovery_cache_path(&server, &cache_context, cli.cache_dir.as_deref())?;
     let (fetched_at, resources) = read_discovery_cache(&path, &server, &cache_context)?;
     discovery_cache_fresh(fetched_at, now_unix_secs()).then_some(resources)
 }
@@ -75,11 +75,25 @@ pub(crate) fn discovery_cache_base(
         .then(|| home.join(".kube/cache/discovery"))
 }
 
-pub(crate) fn discovery_cache_path(cluster_url: &str, context: &str) -> Option<std::path::PathBuf> {
-    let base = discovery_cache_base(
-        std::env::var_os("KUBE_OXIDE_CACHE_DIR"),
-        std::env::var_os("HOME"),
-    )?;
+pub(crate) fn discovery_cache_path(
+    cluster_url: &str,
+    context: &str,
+    cache_dir: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    // `--cache-dir` (#126) is the cache root, like kubectl:
+    // discovery entries live under `<cache-dir>/discovery`.
+    // Absolute paths only, same plantable-location rule as
+    // `discovery_cache_base`.
+    let base = match cache_dir.filter(|d| !d.is_empty()) {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            dir.is_absolute().then(|| dir.join("discovery"))?
+        }
+        None => discovery_cache_base(
+            std::env::var_os("KUBE_OXIDE_CACHE_DIR"),
+            std::env::var_os("HOME"),
+        )?,
+    };
     Some(base.join(discovery_cache_filename(cluster_url, context)))
 }
 
