@@ -1,0 +1,372 @@
+use super::*;
+
+/// `-c/--containers` selection for `set env|resources`:
+/// unset or `*` selects every container.
+pub(crate) fn container_selected(spec: Option<&str>, name: Option<&str>) -> bool {
+    match spec {
+        None => true,
+        Some(spec) => spec
+            .split(',')
+            .any(|want| want == "*" || Some(want) == name),
+    }
+}
+
+pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
+    let super::typed::TypedCommand::Set(args) = &opts.typed else {
+        unreachable!("dispatch")
+    };
+    let sub = args.subcommand();
+    // `set subject --user=alice` names a subject, not a
+    // kubeconfig user (upstream's local flag shadows the
+    // global): connecting with it would fail whenever alice
+    // is not a kubeconfig user entry (#122).
+    let client = if sub == "subject" {
+        let mut connect_opts = opts.clone();
+        connect_opts.user = None;
+        connect(&connect_opts).await?
+    } else {
+        connect(opts).await?
+    };
+    let positional = args.args();
+    if positional.is_empty() {
+        bail!("error: You must specify the type of resource to set.");
+    }
+    let (ty, rest) = parse_type_names(positional);
+    let (mut names, pairs): (Vec<String>, Vec<String>) = rest
+        .into_iter()
+        .partition(|a| !a.contains('=') && !a.ends_with('-'));
+    // set serviceaccount TYPE NAME SA: SA is the last positional.
+    let mut service_account: Option<String> = None;
+    if sub == "serviceaccount" {
+        if names.len() != 2 {
+            bail!("error: usage: set serviceaccount TYPE NAME SERVICEACCOUNT");
+        }
+        service_account = names.pop();
+    }
+    if names.is_empty() {
+        bail!("error: You must specify a resource name.");
+    }
+    let def = resolve_def(&client, &ty).await?;
+    let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+    for name in &names {
+        let ctx = SetCtx {
+            opts,
+            args,
+            sub,
+            client: &client,
+            def: &def,
+            ns: &ns,
+            name,
+            pairs: &pairs,
+            service_account: &service_account,
+        };
+        set_one(&ctx).await?;
+    }
+    Ok(())
+}
+
+/// One `set` target shared by the subcommand helpers.
+struct SetCtx<'a> {
+    opts: &'a GlobalOpts,
+    args: &'a super::typed::SetCommand,
+    sub: &'a str,
+    client: &'a KubeClient,
+    def: &'a ResourceDef,
+    ns: &'a Option<String>,
+    name: &'a str,
+    pairs: &'a [String],
+    service_account: &'a Option<String>,
+}
+
+async fn set_one(ctx: &SetCtx<'_>) -> Result<()> {
+    let (opts, args, sub, client, def, ns, name) = (
+        ctx.opts, ctx.args, ctx.sub, ctx.client, ctx.def, ctx.ns, ctx.name,
+    );
+    let (pairs, service_account) = (ctx.pairs, ctx.service_account);
+    let mut obj = client.get(&def.gvr, ns.as_deref(), name).await?;
+    // Pod spec location: spec.template.spec for workloads, spec for pods.
+    let pod_spec_ptr = if def.gvr.resource == "pods" {
+        "/spec"
+    } else {
+        "/spec/template/spec"
+    };
+    set_validate_containers(args, &obj, pod_spec_ptr, name)?;
+    let custom_patch = match sub {
+        "selector" => Some(set_selector_patch(&obj, pairs)?),
+        "subject" => Some(set_subject_patch(opts, args, ns)?),
+        "serviceaccount" => Some(set_serviceaccount_patch(def, service_account)),
+        "image" => {
+            set_image(&mut obj, pod_spec_ptr, pairs)?;
+            None
+        }
+        "env" => {
+            set_env(args, &mut obj, pod_spec_ptr, pairs)?;
+            None
+        }
+        "resources" => {
+            set_resources(args, &mut obj, pod_spec_ptr);
+            None
+        }
+        other => bail!(
+            "error: unknown set subcommand \"{other}\" (image|env|resources|selector|subject|serviceaccount)"
+        ),
+    };
+    let patch = if let Some(custom) = custom_patch {
+        custom
+    } else if def.gvr.resource == "pods" {
+        json!({"spec": obj.get("spec").cloned().unwrap_or(json!({}))})
+    } else {
+        json!({"spec": {"template": {"spec": obj
+            .pointer("/spec/template/spec")
+            .cloned()
+            .unwrap_or(json!({}))}}})
+    };
+    let replaced =
+        merge_patch_maybe_dry(opts, client, def, ns.as_deref(), name, patch, Some(obj)).await?;
+    result_line(
+        def,
+        &replaced,
+        &dry_verb(opts, &format!("{sub} updated")),
+        opts,
+    );
+    Ok(())
+}
+
+fn set_validate_containers(
+    args: &super::typed::SetCommand,
+    obj: &Value,
+    pod_spec_ptr: &str,
+    name: &str,
+) -> Result<()> {
+    if let Some(spec) = args.containers() {
+        if spec.is_empty() || spec.split(',').any(|c| c.is_empty()) {
+            bail!("error: flag -c/--containers needs a value");
+        }
+        let existing: Vec<&str> = obj
+            .pointer(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array())
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| crate::types::Container::parse(c).name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for want in spec.split(',') {
+            if want != "*" && !existing.contains(&want) {
+                bail!("error: container {want} not found in {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_selector_patch(obj: &Value, pairs: &[String]) -> Result<Value> {
+    // set selector TYPE NAME 'app=web,tier=fe'
+    let mut match_labels = serde_json::Map::new();
+    for pair in pairs {
+        for term in pair.split(',') {
+            if let Some((k, v)) = term.trim().split_once('=') {
+                match_labels.insert(k.trim().to_string(), json!(v.trim()));
+            }
+        }
+    }
+    if match_labels.is_empty() {
+        bail!("error: set selector requires a label selector");
+    }
+    let mut template_labels = obj
+        .pointer("/spec/template/metadata/labels")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in &match_labels {
+        template_labels.insert(k.clone(), v.clone());
+    }
+    Ok(json!({"spec": {
+        "selector": {"matchLabels": match_labels},
+        "template": {"metadata": {"labels": template_labels}}
+    }}))
+}
+
+fn set_subject_patch(
+    opts: &GlobalOpts,
+    args: &super::typed::SetCommand,
+    ns: &Option<String>,
+) -> Result<Value> {
+    // set subject rolebinding NAME --user/--group/--serviceaccount
+    let mut subjects = Vec::new();
+    if let Some(user) = &opts.user {
+        for u in user.split(',').filter(|s| !s.is_empty()) {
+            subjects.push(json!({"kind": "User", "name": u,
+                "apiGroup": "rbac.authorization.k8s.io"}))
+        }
+    }
+    for group in args.groups() {
+        for g in group.split(',').filter(|s| !s.is_empty()) {
+            subjects.push(json!({"kind": "Group", "name": g,
+                "apiGroup": "rbac.authorization.k8s.io"}));
+        }
+    }
+    for sa in args.serviceaccounts() {
+        for entry in sa.split(',').filter(|s| !s.is_empty()) {
+            let (sa_ns, sa_name) = match entry.split_once(':') {
+                Some((ns, n)) => (Some(ns.to_string()), n.to_string()),
+                None => (ns.clone(), entry.to_string()),
+            };
+            let mut subject = json!({"kind": "ServiceAccount", "name": sa_name});
+            if let Some(sa_ns) = sa_ns {
+                subject["namespace"] = json!(sa_ns);
+            }
+            subjects.push(subject);
+        }
+    }
+    if subjects.is_empty() {
+        bail!("error: set subject requires --user/--group/--serviceaccount");
+    }
+    Ok(json!({"subjects": subjects}))
+}
+
+fn set_serviceaccount_patch(def: &ResourceDef, service_account: &Option<String>) -> Value {
+    let sa = service_account.clone().unwrap_or_default();
+    if def.gvr.resource == "pods" {
+        json!({"spec": {"serviceAccountName": sa}})
+    } else {
+        json!({"spec": {"template": {"spec": {
+            "serviceAccountName": sa
+        }}}})
+    }
+}
+
+fn set_image(obj: &mut Value, pod_spec_ptr: &str, pairs: &[String]) -> Result<()> {
+    for pair in pairs {
+        let Some((container, image)) = pair.split_once('=') else {
+            bail!("error: invalid set image update \"{pair}\" (CONTAINER=IMAGE)");
+        };
+        if let Some(containers) = obj
+            .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array_mut())
+        {
+            for c in containers.iter_mut() {
+                if (container == "*" || crate::types::Container::parse(c).name == Some(container))
+                    && let Some(obj) = c.as_object_mut()
+                {
+                    obj.insert("image".into(), Value::String(image.into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_env(
+    args: &super::typed::SetCommand,
+    obj: &mut Value,
+    pod_spec_ptr: &str,
+    pairs: &[String],
+) -> Result<()> {
+    set_env_from(args, obj, pod_spec_ptr)?;
+    set_env_pairs(args, obj, pod_spec_ptr, pairs);
+    Ok(())
+}
+
+fn set_env_from(
+    args: &super::typed::SetCommand,
+    obj: &mut Value,
+    pod_spec_ptr: &str,
+) -> Result<()> {
+    if let Some(from) = args.from() {
+        // --from=configmap/NAME | secret/NAME -> envFrom
+        let (kind, source_name) = from.split_once('/').ok_or_else(|| {
+            anyhow::anyhow!("error: --from must be configmap/NAME or secret/NAME")
+        })?;
+        let env_from = match kind {
+            "configmap" | "cm" => {
+                json!({"configMapRef": {"name": source_name}})
+            }
+            "secret" => json!({"secretRef": {"name": source_name}}),
+            other => bail!("error: unsupported --from kind \"{other}\""),
+        };
+        if let Some(containers) = obj
+            .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array_mut())
+        {
+            for c in containers.iter_mut() {
+                if !container_selected(args.containers(), crate::types::Container::parse(c).name) {
+                    continue;
+                }
+                if let Some(container_obj) = c.as_object_mut() {
+                    let env_from_arr = container_obj.entry("envFrom").or_insert_with(|| json!([]));
+                    if let Some(arr) = env_from_arr.as_array_mut()
+                        && !arr.contains(&env_from)
+                    {
+                        arr.push(env_from.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_env_pairs(
+    args: &super::typed::SetCommand,
+    obj: &mut Value,
+    pod_spec_ptr: &str,
+    pairs: &[String],
+) {
+    for pair in pairs {
+        // KEY- removes the env var (kubectl set env).
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (pair.trim_suffix('-'), None),
+        };
+        if let Some(containers) = obj
+            .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array_mut())
+        {
+            for c in containers.iter_mut() {
+                if !container_selected(args.containers(), crate::types::Container::parse(c).name) {
+                    continue;
+                }
+                // Non-object container entry: skip, don't
+                // panic on malformed cluster data (#66).
+                let Some(container_obj) = c.as_object_mut() else {
+                    continue;
+                };
+                let env = container_obj.entry("env").or_insert_with(|| json!([]));
+                if let Some(arr) = env.as_array_mut() {
+                    arr.retain(|e| crate::types::EnvVar::parse(e).name != Some(key));
+                    if let Some(value) = value {
+                        arr.push(json!({"name": key, "value": value}));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn set_resources(args: &super::typed::SetCommand, obj: &mut Value, pod_spec_ptr: &str) {
+    // --limits=cpu=500m,memory=512Mi --requests=...
+    for (field, spec) in [("limits", args.limits()), ("requests", args.requests())] {
+        if let Some(spec) = spec
+            && let Some(containers) = obj
+                .pointer_mut(&format!("{pod_spec_ptr}/containers"))
+                .and_then(|v| v.as_array_mut())
+        {
+            for c in containers.iter_mut() {
+                if !c.is_object()
+                    || !container_selected(
+                        args.containers(),
+                        crate::types::Container::parse(c).name,
+                    )
+                {
+                    continue;
+                }
+                for pair in spec.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        c["resources"][field][k] = Value::String(v.into());
+                    }
+                }
+            }
+        }
+    }
+}
