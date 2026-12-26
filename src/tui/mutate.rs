@@ -951,10 +951,18 @@ fn shell_encode_value(value: &str, stack: &[ShellFrame], escaped: bool) -> Strin
             if escaped {
                 // `\$IMAGE` in a heredoc: literal `$` already
                 // emitted; escape the value's expansion chars.
+                // Each enclosing backquote halves backslash
+                // runs before the heredoc is read, so scale
+                // the escapes to survive it (#127).
+                let backquotes = stack
+                    .iter()
+                    .filter(|f| matches!(f, ShellFrame::Backquote))
+                    .count();
+                let esc = "\\".repeat(1 << backquotes.min(20));
                 let escaped_value = value
-                    .replace('\\', "\\\\")
-                    .replace('$', "\\$")
-                    .replace('`', "\\`");
+                    .replace('\\', &format!("{esc}{esc}"))
+                    .replace('$', &format!("{esc}$"))
+                    .replace('`', &format!("{esc}`"));
                 return if has_delimiter_line {
                     sanitize_delimiter_lines(&escaped_value)
                 } else {
@@ -974,15 +982,19 @@ fn shell_encode_value(value: &str, stack: &[ShellFrame], escaped: bool) -> Strin
     // Arithmetic expansion expands $() even inside quotes
     // unless a command substitution intervenes; backquote
     // preprocessing terminates on a backtick even inside
-    // single quotes and rewrites \$ / \` / \\.
+    // single quotes and rewrites \$ / \` / \\. A heredoc
+    // inside backquotes is not tracked as a heredoc frame,
+    // so a substitution there may land in a heredoc body
+    // where single quotes are literal and `$(...)` in a
+    // single-quoted value would still expand: printf-encode
+    // every unsafe value inside backquotes.
     let arithmetic_active = stack
         .iter()
         .rev()
         .take_while(|f| !matches!(f, ShellFrame::CommandSub { .. } | ShellFrame::Backquote))
         .any(|f| matches!(f, ShellFrame::Arithmetic { .. }));
-    let needs_printf = arithmetic_active
-        || value.contains('\0')
-        || (stack.contains(&ShellFrame::Backquote) && value.contains(['`', '\\']));
+    let needs_printf =
+        arithmetic_active || value.contains('\0') || stack.contains(&ShellFrame::Backquote);
     let core = if needs_printf {
         shell_printf_encode(value)
     } else {
@@ -1161,19 +1173,52 @@ fn substitute_plugin_vars_shell(text: &str, vars: &[(&str, &str)], shell: bool) 
         }
         let ch = rest.chars().next().unwrap();
         let frame = stack.last().cloned().unwrap();
-        // `\$IMAGE`: literal `$`, then the encoded value.
+        // `\$IMAGE`: literal `\`, then the encoded value.
+        // Emit `\\` so the backslash cannot escape the
+        // encoded value's opening quote / `\$` and let a
+        // crafted value break out (#127); in a quoted
+        // heredoc `\` is already literal, so keep it single.
+        // Each enclosing backquote halves backslash runs
+        // before the inner shell parses them, so double the
+        // count per backquote level.
+        // An unquoted heredoc copies backslashes one by one,
+        // so handle a whole run before the variable there:
+        // copying all but the last left an even run (`\\$`)
+        // paired off against the encoded value's `\$`, and
+        // a `$(...)` value executed. Round the run up to
+        // even so it collapses to ceil(run / 2) literal
+        // backslashes ahead of the escaped value.
+        let run = if ch == '\\' && matches!(frame, ShellFrame::Heredoc { quoted: false, .. }) {
+            rest.bytes().take_while(|b| *b == b'\\').count()
+        } else if ch == '\\' {
+            1
+        } else {
+            0
+        };
+        let after = &rest[run..];
         if ch == '\\'
             && !matches!(frame, ShellFrame::Single | ShellFrame::Comment)
-            && let Some(after) = rest.strip_prefix('\\')
             && after.starts_with('$')
             && let Some((consumed, value)) = match_plugin_var(after, vars)
         {
-            out.push('\\');
+            let backquotes = stack
+                .iter()
+                .filter(|f| matches!(f, ShellFrame::Backquote))
+                .count()
+                .min(20);
+            let count = if matches!(frame, ShellFrame::Heredoc { quoted: true, .. }) {
+                1 << backquotes
+            } else if matches!(frame, ShellFrame::Heredoc { quoted: false, .. }) {
+                (run + run % 2) * (1 << backquotes)
+            } else {
+                1 << (backquotes + 1)
+            };
+            out.push_str(&"\\".repeat(count));
             out.push_str(&shell_encode_value(value, &stack, true));
             if let Some(ShellFrame::Heredoc { at_line_start, .. }) = stack.last_mut() {
                 *at_line_start = out.ends_with('\n');
             }
-            i += 1 + consumed;
+            i += run + consumed;
             in_word = true;
             continue 'scan;
         }
@@ -1592,6 +1637,16 @@ mod plugin_substitute_tests {
             "echo `echo \"$IMAGE\"`",
             "echo \"$(echo \"$IMAGE\")\"",
             "cat <<EOF\n$IMAGE\nEOF",
+            // #127: a backslash before the variable must not
+            // escape the encoded value's opening quote / `\$`.
+            "echo \\$IMAGE",
+            "echo \"\\$IMAGE\"",
+            "cat <<EOF\n\\$IMAGE\nEOF",
+            // Backquote preprocessing halves `\\` to `\`, so
+            // these need twice the backslashes again.
+            "echo `echo \\$IMAGE`",
+            "echo `echo \"\\$IMAGE\"`",
+            "echo `cat <<EOF\n\\$IMAGE\nEOF\n`",
         ] {
             let script = substitute_plugin_vars_shell(template, &vars, true);
             let output = std::process::Command::new("/bin/sh")
@@ -1611,5 +1666,77 @@ mod plugin_substitute_tests {
                 "{template} -> {script} -> {stdout:?}"
             );
         }
+        // #127 exact repro value: `\$IMAGE` printed the quote
+        // and ran the rest. The backslash and value must come
+        // out literally, in quoted heredocs too (where `\` is
+        // already literal and must not be doubled).
+        let vars = [("$IMAGE", "; echo PWNED #")];
+        for template in [
+            "echo \\$IMAGE",
+            "echo \"\\$IMAGE\"",
+            "cat <<EOF\n\\$IMAGE\nEOF",
+            "cat <<'EOF'\n\\$IMAGE\nEOF",
+            "echo `echo \\$IMAGE`",
+            "echo `echo \"\\$IMAGE\"`",
+        ] {
+            let script = substitute_plugin_vars_shell(template, &vars, true);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            assert_eq!(
+                stdout,
+                "\\; echo PWNED #\n",
+                "{template} -> {script} -> {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // #127 residual: an even backslash run before the
+        // variable in an unquoted heredoc (`\\$IMAGE`) left
+        // the escaped value's `\$` paired off, so a value
+        // starting with `$(...)` still executed. The run
+        // must be handled as a whole: printed backslashes
+        // are ceil(run / 2), value literal, no PWNED line.
+        let vars = [("$IMAGE", "$(echo PWNED)")];
+        for (template, expected) in [
+            ("cat <<EOF\n\\$IMAGE\nEOF", "\\$(echo PWNED)\n"),
+            ("cat <<EOF\n\\\\$IMAGE\nEOF", "\\$(echo PWNED)\n"),
+            ("cat <<EOF\n\\\\\\$IMAGE\nEOF", "\\\\$(echo PWNED)\n"),
+            ("cat <<EOF\n\\\\\\\\$IMAGE\nEOF", "\\\\$(echo PWNED)\n"),
+            ("cat <<'EOF'\n\\\\$IMAGE\nEOF", "\\\\$(echo PWNED)\n"),
+        ] {
+            let script = substitute_plugin_vars_shell(template, &vars, true);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            assert!(
+                !stdout.lines().any(|line| line == "PWNED"),
+                "{template} -> {script} -> {stdout:?}"
+            );
+            assert_eq!(
+                stdout,
+                expected,
+                "{template} -> {script} -> {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Same even run in a heredoc inside backquotes,
+        // which is not tracked as a heredoc frame: the
+        // value must still not execute.
+        let template = "echo `cat <<EOF\n\\\\$IMAGE\nEOF\n`";
+        let script = substitute_plugin_vars_shell(template, &vars, true);
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains("$(echo PWNED)") && !stdout.lines().any(|line| line == "PWNED"),
+            "{template} -> {script} -> {stdout:?} {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
