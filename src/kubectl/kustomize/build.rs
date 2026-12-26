@@ -621,6 +621,11 @@ fn kustomize_generator_data(
     Ok(data)
 }
 
+fn resolve_index(index: i64, len: usize) -> Option<usize> {
+    let idx = if index < 0 { len as i64 + index } else { index };
+    usize::try_from(idx).ok().filter(|i| *i < len)
+}
+
 pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result<()> {
     // replacements: source field -> target fields. Selection is
     // by kind/group/version/name/namespace/label+annotation
@@ -731,7 +736,47 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
                                 if !create && get_field_path(doc, field).is_none() {
                                     continue;
                                 }
-                                set_field_path(doc, field, value.clone());
+                                // targets[].options.{delimiter,index}:
+                                // replace only one delimited piece
+                                // (or array element) of the existing
+                                // value, e.g. image tag in
+                                // repo/app:v1 -> repo/app:v2 (#132).
+                                let mut new_value = value.clone();
+                                let delimiter = target
+                                    .pointer("/options/delimiter")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|d| !d.is_empty());
+                                let index =
+                                    target.pointer("/options/index").and_then(|v| v.as_i64());
+                                if let Some(existing) = get_field_path(doc, field).cloned() {
+                                    if let (Some(delimiter), Some(text), Some(replacement)) =
+                                        (delimiter, existing.as_str(), value.as_str())
+                                    {
+                                        let mut parts: Vec<&str> = text.split(delimiter).collect();
+                                        let idx = resolve_index(index.unwrap_or(0), parts.len());
+                                        let Some(slot) = idx.and_then(|i| parts.get_mut(i)) else {
+                                            bail!(
+                                                "replacements: target index {} out of range for {field}",
+                                                index.unwrap_or(0)
+                                            );
+                                        };
+                                        *slot = replacement;
+                                        new_value = Value::String(parts.join(delimiter));
+                                    } else if let (Some(index), Some(arr)) =
+                                        (index, existing.as_array())
+                                    {
+                                        let mut arr = arr.clone();
+                                        let idx = resolve_index(index, arr.len());
+                                        let Some(slot) = idx.and_then(|i| arr.get_mut(i)) else {
+                                            bail!(
+                                                "replacements: target index {index} out of range for {field}"
+                                            );
+                                        };
+                                        *slot = value.clone();
+                                        new_value = Value::Array(arr);
+                                    }
+                                }
+                                set_field_path(doc, field, new_value);
                             }
                         }
                     }
@@ -1097,6 +1142,43 @@ mod tests {
         }]});
         kustomize_replacements(&kust, &mut docs).unwrap();
         assert!(docs[0].pointer("/metadata/annotations/new").is_none());
+    }
+
+    #[test]
+    fn replacements_target_delimiter_index() {
+        for (index, want) in [
+            (1, "repo/app:v2.0"),
+            (-1, "repo/app:v2.0"),
+            (0, "v2.0/app:v1.0"),
+        ] {
+            let kust = json!({"replacements": [{
+                "source": {"value": "v2.0"},
+                "targets": [{"select": {"kind": "Deployment"},
+                             "fieldPaths": ["spec.template.spec.containers.0.image"],
+                             "options": {"delimiter": ":", "index": index}}]
+            }]});
+            // index 0 replaces "repo/app" piece.
+            let want = if index == 0 { "v2.0:v1.0" } else { want };
+            let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "web"},
+                "spec": {"template": {"spec": {"containers": [
+                    {"name": "web", "image": "repo/app:v1.0"}]}}}})];
+            kustomize_replacements(&kust, &mut docs).unwrap();
+            assert_eq!(
+                docs[0]
+                    .pointer("/spec/template/spec/containers/0/image")
+                    .unwrap(),
+                want,
+                "index={index}"
+            );
+        }
+        // Out-of-range target index errors instead of clobbering.
+        let kust = json!({"replacements": [{
+            "source": {"value": "v2"},
+            "targets": [{"select": {"kind": "Deployment"},
+                         "fieldPaths": ["metadata.name"],
+                         "options": {"delimiter": ":", "index": 5}}]}]});
+        let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "a:b"}})];
+        assert!(kustomize_replacements(&kust, &mut docs).is_err());
     }
 
     #[test]
