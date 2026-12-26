@@ -7,6 +7,15 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [Unreleased]
+
+### Changed
+
+- The k9s-oxide short name is now `k9s-o` (was `k9so`), matching
+  `h-o`/`k-o`. Installs create the `k9s-o` symlink; existing
+  `k9so` symlinks and the `kube-oxide k9so` selector still work
+  as a legacy alias.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

@@ -128,4 +128,4 @@ other destructive actions ask first.
 **Does it phone home?** No telemetry, no update checks. It only
 talks to your cluster.
 
-**Why "oxide"?** Rust. The short name is `k9so` (a symlink to the one `kube-oxide` binary).
+**Why "oxide"?** Rust. The short name is `k9s-o` (a symlink to the one `kube-oxide` binary).

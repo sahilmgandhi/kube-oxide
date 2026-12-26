@@ -64,25 +64,25 @@ brew install kube-oxide</code></pre>
 <p>Cargo (Rust 1.101 or newer) installs one multicall binary;
 add the tool-name symlinks yourself:</p>
 <pre><code>cargo install kube-oxide
-for n in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+for n in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
   ln -sf ~/.cargo/bin/kube-oxide ~/.cargo/bin/$n
 done</code></pre>
 <p>Prebuilt tarballs are on the
 <a href="https://github.com/sahilmgandhi/kube-oxide/releases">GitHub releases page</a>
 (symlinks included). The tool names are
-<code>k9s-oxide</code>/<code>k9so</code>,
+<code>k9s-oxide</code>/<code>k9s-o</code>,
 <code>kubectl-oxide</code>/<code>ko-ctl</code>, <code>helm-oxide</code>/<code>h-o</code>,
 and <code>krew-oxide</code>/<code>k-o</code>. (Without symlinks, the binary also
 accepts the selector form <code>kube-oxide k9s|kubectl|helm|krew ...</code>.)</p>
-<pre><code>k9so --demo -A             # no cluster handy?
-k9so -A                    # all namespaces
+<pre><code>k9s-o --demo -A            # no cluster handy?
+k9s-o -A                   # all namespaces
 kubectl-oxide get pods -A
 helm-oxide template my-release ./chart
 krew-oxide search ctx</code></pre>
 
 <h2>Tools</h2>
 <div class="grid">
-<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9so</code></h3><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/k9s-oxide.md">k9s-oxide</a> <code>k9s-o</code></h3><p>The k9s TUI port. Pods, workloads, logs, shell, port-forward, pulse, xray, sanitizers, skins, plugins — reads your existing k9s config, aliases, and skins.</p></div>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/kubectl-oxide.md">kubectl-oxide</a> <code>ko-ctl</code></h3><p>The kubectl port. get/describe/apply (three-way and server-side)/logs/exec/kustomize and the rest of the command surface, differential-tested against real kubectl.</p></div>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h3><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Renders common charts (ingress-nginx, prometheus, and others) — experimental for releases; diff against upstream Helm first.</p></div>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md">krew-oxide</a> <code>k-o</code></h3><p>The Krew plugin manager port. Search, install, upgrade, custom indexes, checksum-verified.</p></div>

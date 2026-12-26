@@ -57,7 +57,7 @@ def main() -> None:
     )
 
     rows = [
-        ("k9s-oxide", "k9so"),
+        ("k9s-oxide", "k9s-o"),
         ("kubectl-oxide", "ko-ctl"),
         ("helm-oxide", "h-o"),
         ("krew-oxide", "k-o"),
@@ -70,7 +70,7 @@ def main() -> None:
 
     # Right-hand card: what else rides along, no unverified stats.
     draw.rounded_rectangle([760, 96, 1208, 544], radius=16, fill=CARD, outline=BORDER)
-    draw.text((800, 132), "$ k9so -A", font=mono, fill=GREEN)
+    draw.text((800, 132), "$ k9s-o -A", font=mono, fill=GREEN)
     lines = [
         "one multicall binary",
         "ms-scale startup",

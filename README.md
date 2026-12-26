@@ -15,7 +15,7 @@ keybindings, same config files, one much smaller, faster binary.
 
 | Tool (symlink name) | Short | What it is |
 |---|---|---|
-| `k9s-oxide` | `k9so` | k9s terminal UI port |
+| `k9s-oxide` | `k9s-o` | k9s terminal UI port |
 | `kubectl-oxide` | `ko-ctl` | kubectl port, plus extra tools below |
 | `helm-oxide` | `h-o` | Helm port: template, install, upgrade, repos |
 | `krew-oxide` | `k-o` | Krew plugin manager port |
@@ -69,7 +69,7 @@ Cargo (Rust 1.101 or newer):
 ```sh
 cargo install kube-oxide
 # cargo installs one multicall binary; add the tool-name symlinks:
-for n in k9s-oxide k9so kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
+for n in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
   ln -sf ~/.cargo/bin/kube-oxide ~/.cargo/bin/$n
 done
 ```
@@ -87,14 +87,14 @@ Prebuilt tarballs are on the
 No cluster handy? Demo mode runs against built-in fake data:
 
 ```sh
-k9so --demo -A
+k9s-o --demo -A
 ```
 
 Against a real cluster everything uses your kubeconfig, same as
 kubectl:
 
 ```sh
-k9so -A                                   # all namespaces
+k9s-o -A                                  # all namespaces
 kubectl-oxide get pods -A
 helm-oxide template my-release ./chart
 krew-oxide search ctx
