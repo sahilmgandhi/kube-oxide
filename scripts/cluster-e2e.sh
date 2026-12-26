@@ -221,19 +221,35 @@ fi
 
 # --- watch soak -------------------------------------------------------------
 echo "== watch soak ${WATCH_SECONDS}s"
-if timeout "$WATCH_SECONDS" "$OXIDE" kubectl --context "$CONTEXT" -n "$NS" \
-     get pods -w >/dev/null 2>&1; then
-  # timeout(1) returns 124 on expiry; a clean early exit is also ok
-  # only if the watch actually streamed, which we cannot prove
-  # here, so treat expiry as the pass signal below.
-  pass "watch soak (exited cleanly)"
+"$OXIDE" kubectl --context "$CONTEXT" -n "$NS" get pods -w \
+  >"$WORK/watch.out" 2>"$WORK/watch.err" &
+WPID=$!
+RSS_START=$(ps -o rss= -p "$WPID" | tr -d ' ')
+sleep 2
+"$KUBECTL" --context "$CONTEXT" -n "$NS" run e2e-watch-probe \
+  --image busybox --restart=Never -- sleep 300 >/dev/null 2>&1 || true
+"$KUBECTL" --context "$CONTEXT" -n "$NS" patch pod e2e-watch-probe \
+  --type merge -p '{"metadata":{"labels":{"soak":"1"}}}' >/dev/null 2>&1 || true
+sleep 2
+"$KUBECTL" --context "$CONTEXT" -n "$NS" delete pod e2e-watch-probe \
+  --ignore-not-found --wait=false >/dev/null 2>&1 || true
+REMAINING=$((WATCH_SECONDS - 4))
+if [ "$REMAINING" -gt 0 ]; then
+  sleep "$REMAINING"
+fi
+RSS_END=$(ps -o rss= -p "$WPID" | tr -d ' ')
+if ! kill -0 "$WPID" 2>/dev/null; then
+  fail "watch soak process died early"
+  kill -INT "$WPID" 2>/dev/null || true
+  wait "$WPID" 2>/dev/null || true
+elif grep -q e2e-watch-probe "$WORK/watch.out" && [ ! -s "$WORK/watch.err" ]; then
+  kill -INT "$WPID" 2>/dev/null || true
+  wait "$WPID" 2>/dev/null || true
+  pass "watch soak streamed e2e-watch-probe, RSS ${RSS_START} -> ${RSS_END} KiB"
 else
-  rc=$?
-  if [ "$rc" -eq 124 ]; then
-    pass "watch soak (${WATCH_SECONDS}s without error)"
-  else
-    fail "watch soak (rc=$rc)"
-  fi
+  kill -INT "$WPID" 2>/dev/null || true
+  wait "$WPID" 2>/dev/null || true
+  fail "watch soak missing streamed event or stderr non-empty"
 fi
 
 # --- Helm lifecycle + cross-compat -----------------------------------------
