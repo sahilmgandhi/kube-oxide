@@ -347,12 +347,20 @@ pub(crate) async fn edit_selected(
         app.error = Some("edited YAML too large or unreadable (>4 MiB); no changes applied".into());
         return Ok(());
     };
-    drop(dir_guard);
+    // keep dir_guard alive across parse and replace (#154)
     if edited == yaml {
         app.status = "no changes".into();
         return Ok(());
     }
-    let value: serde_json::Value = crate::yaml::from_str(&edited).context("parsing edited YAML")?;
+    let value: serde_json::Value = match crate::yaml::from_str(&edited) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("error parsing edited YAML: {e}");
+            app.error = Some(msg.clone());
+            reopen_editor_with_error(terminal, app, &path, &edited, &msg).await;
+            return Ok(());
+        }
+    };
     // The edited document must still be the same object; a
     // renamed/re-kinded document is not applied to the original.
     if !value.is_object()
@@ -392,11 +400,29 @@ pub(crate) async fn edit_selected(
         };
         match client.replace(&app.def.gvr, ns_opt, &name, value).await {
             Ok(_) => app.status = format!("edited {name}"),
-            Err(e) => app.error = Some(format!("edit {name}: {e}")),
+            Err(e) => {
+                let msg = format!("edit {name}: {e}");
+                app.error = Some(msg.clone());
+                reopen_editor_with_error(terminal, app, &path, &edited, &msg).await;
+            }
         }
     }
+    drop(dir_guard);
     load(app, runtime).await;
     Ok(())
+}
+
+async fn reopen_editor_with_error(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    path: &std::path::Path,
+    edited: &str,
+    msg: &str,
+) {
+    // prepend error as YAML comments and reopen editor (#154)
+    let commented = format!("# {}\n#\n{}", msg.replace('\n', "\n# "), edited);
+    let _ = crate::fsutil::write_private_file(path, commented.as_bytes());
+    let _ = edit_run_editor(terminal, app, path).await;
 }
 
 async fn edit_run_editor(
@@ -407,9 +433,19 @@ async fn edit_run_editor(
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
     leave_screen(terminal)?;
-    let editor = std::env::var("VISUAL")
+    let editor = std::env::var("K9S_EDITOR")
         .ok()
         .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("KUBE_EDITOR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("VISUAL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .or_else(|| {
             std::env::var("EDITOR")
                 .ok()
@@ -529,14 +565,18 @@ pub(crate) async fn shell_or_attach(
     let Some(client) = &runtime.client else {
         return Ok(());
     };
-    let mut attached = if attach {
+    let attached_result = if attach {
         client.attach(&ns, &name, container.as_deref()).await
     } else {
         client.exec_shell(&ns, &name, container.as_deref()).await
-    }
-    .inspect_err(|e| {
-        app.error = Some(e.to_string());
-    })?;
+    };
+    let mut attached = match attached_result {
+        Ok(a) => a,
+        Err(e) => {
+            app.error = Some(e.to_string());
+            return Ok(());
+        }
+    };
 
     // Suspend TUI; keep raw mode so keystrokes pass through untouched.
     leave_screen(terminal)?;

@@ -17,7 +17,9 @@ pub(crate) fn collect_glob(
     pattern: &str,
     out: &mut Vec<std::path::PathBuf>,
 ) {
-    let parts: Vec<&str> = pattern.split('/').collect();
+    // normalize leading ./ and repeated slashes (#157)
+    let normalized: String = pattern.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("/");
+    let parts: Vec<&str> = normalized.split('/').collect();
     fn walk(
         dir: &std::path::Path,
         parts: &[&str],

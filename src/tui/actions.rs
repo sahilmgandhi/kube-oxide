@@ -100,11 +100,11 @@ async fn handle_action_a(
                 container,
             } => action_show_logs(app, runtime, previous, container).await,
             Action::Shell { container } => {
-                shell_or_attach(terminal, app, runtime, container, false).await?;
+                let _ = shell_or_attach(terminal, app, runtime, container, false).await;
                 Ok(false)
             }
             Action::Attach { container } => {
-                shell_or_attach(terminal, app, runtime, container, true).await?;
+                let _ = shell_or_attach(terminal, app, runtime, container, true).await;
                 Ok(false)
             }
             Action::PortForward { local, remote } => {
