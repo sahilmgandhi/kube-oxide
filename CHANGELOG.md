@@ -7,6 +7,20 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [1.3.1] - 2026-12-25
+
+### Added
+
+- Social preview card: 1280x640 PNG in the repo, Open Graph and
+  Twitter `summary_large_image` meta tags on the site (#102).
+
+### Fixed
+
+- Real-cluster benchmark/E2E harnesses: hyperfine median
+  parsing, additional benchmark commands with parity/exit-code
+  checks, and watch-soak port-forward cleanup in
+  `scripts/cluster-bench.py` / `scripts/cluster-e2e.sh` (#103).
+
 ## [1.3.0] - 2026-12-25
 
 ### Changed
