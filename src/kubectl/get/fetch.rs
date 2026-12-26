@@ -472,7 +472,14 @@ async fn get_target(
     let mut objects = if let Some(objects) = prefetched {
         objects
     } else if names.is_empty() {
-        client.list(&def.gvr, ns).await?
+        // Pass fieldSelector/labelSelector to the apiserver (#146)
+        if let Some(fs) = opts.field_selector.as_deref().filter(|s| !s.is_empty()) {
+            client.list_field_selector(&def.gvr, ns, fs).await?
+        } else if let Some(ls) = opts.selector.as_deref().filter(|s| !s.is_empty()) {
+            client.list_label_selector(&def.gvr, ns, ls).await?
+        } else {
+            client.list(&def.gvr, ns).await?
+        }
     } else {
         let mut found = Vec::new();
         for name in names {
