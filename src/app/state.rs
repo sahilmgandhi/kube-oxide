@@ -497,15 +497,54 @@ impl App {
         let Some(cmd) = parts.next() else {
             return Action::None;
         };
+        let arg = parts.next();
+        let resolved = resolve(cmd, &self.user_aliases);
+        // `:xray <resource> [namespace]` (#140): the second token
+        // is the target resource, not a namespace. Bare `:xray`
+        // keeps working on the currently selected row.
+        if matches!(resolved, Some(Resolved::Special(SpecialView::Xrays))) {
+            if let Some(resource) = arg {
+                match resolve(resource, &self.user_aliases) {
+                    Some(Resolved::Resource(def)) => self.def = def,
+                    Some(Resolved::Dynamic(gvr)) => {
+                        self.def = ResourceDef {
+                            kind: gvr.resource.clone(),
+                            namespaced: true,
+                            aliases: &[],
+                            gvr,
+                        };
+                    }
+                    _ => {
+                        self.def = ResourceDef {
+                            kind: resource.to_string(),
+                            namespaced: true,
+                            aliases: &[],
+                            gvr: Gvr::new("", "v1", resource),
+                        };
+                    }
+                }
+                // Resource-type xray, not the previous selection.
+                self.synthetic_context = None;
+                self.rows.clear();
+                if let Some(ns) = parts.next() {
+                    self.scope = if ns == "all" {
+                        Scope::All
+                    } else {
+                        Scope::Namespace(ns.to_string())
+                    };
+                }
+            }
+            return self.goto(Resolved::Special(SpecialView::Xrays));
+        }
         // `:po kube-system` scopes to a namespace; `:ns default` too.
-        if let Some(ns) = parts.next() {
+        if let Some(ns) = arg {
             if ns == "all" {
                 self.scope = Scope::All;
             } else {
                 self.scope = Scope::Namespace(ns.to_string());
             }
         }
-        match resolve(cmd, &self.user_aliases) {
+        match resolved {
             Some(resolved) => self.goto(resolved),
             None => {
                 // Unknown word: treat as a resource name for discovery in
@@ -538,5 +577,32 @@ mod tests {
         app.selected = 99;
         app.clamp_selection();
         assert!(app.selected < 2, "selected={}", app.selected);
+    }
+
+    #[test]
+    fn issue_140_xray_resource_is_not_a_namespace() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("df-k9s".into()));
+        app.goto_command("pulse");
+        app.goto_command("xray po");
+        assert_eq!(app.scope.as_option(), Some("df-k9s"));
+        assert_eq!(app.special, Some(SpecialView::Xrays));
+        assert_eq!(app.def.gvr.resource, "pods");
+        // Then :po still lists pods in the preserved namespace.
+        app.goto_command("po");
+        assert_eq!(app.scope.as_option(), Some("df-k9s"));
+        assert_eq!(app.special, None);
+        // Optional third token is the namespace scope.
+        app.goto_command("xray deploy kube-system");
+        assert_eq!(app.scope.as_option(), Some("kube-system"));
+        assert_eq!(app.def.gvr.resource, "deployments");
+        app.goto_command("xray po all");
+        assert_eq!(app.scope.as_option(), None);
+        // Bare :xray keeps scope and selection target.
+        app.goto_command("xray");
+        assert_eq!(app.special, Some(SpecialView::Xrays));
     }
 }

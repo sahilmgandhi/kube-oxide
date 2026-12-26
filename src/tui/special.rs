@@ -226,9 +226,33 @@ pub(crate) fn decode_helm_release(encoded: &str) -> Option<serde_json::Value> {
 
 pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
     let Some(root) = app.target_obj() else {
+        // `:xray <resource>` (#140): tree every object of that
+        // resource type in the current scope.
+        let gvr = app.def.gvr.clone();
+        let kind = app.def.kind.clone();
+        let scope_ns = app.scope.as_option().map(|s| s.to_string());
+        let roots = list_or_demo(
+            runtime,
+            &gvr.group,
+            &gvr.version,
+            &gvr.resource,
+            scope_ns.as_deref(),
+        )
+        .await;
+        let mut lines = Vec::new();
+        for root in roots.iter().take(100) {
+            let ns = obj_namespace(root).to_string();
+            let name = obj_name(root).to_string();
+            lines.push(format!("{kind} {ns}/{name}"));
+            xray_children(runtime, &ns, &name, &kind, &mut lines).await;
+            xray_related(runtime, root, &ns, &kind, &mut lines).await;
+        }
+        if lines.is_empty() {
+            lines.push(format!("no {} found in scope", gvr.resource));
+        }
         app.synthetic = Some((
-            vec!["RESOURCE".into()],
-            vec![vec!["select a resource first, then :xray".into()]],
+            vec!["XRAY".into()],
+            lines.into_iter().map(|l| vec![l]).collect(),
         ));
         return;
     };

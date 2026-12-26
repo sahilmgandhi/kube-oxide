@@ -374,7 +374,7 @@ impl AppConfig {
             // Traversal in K9S_CONTEXT skips per-context files
             // (cluster-level files above still applied).
             let ctx_sanitized = sanitize_context_segment(&context);
-        if let Some(ctx_dir) = safe_join(&cluster_dir, &ctx_sanitized) {
+            if let Some(ctx_dir) = safe_join(&cluster_dir, &ctx_sanitized) {
                 if let Some(text) = read_config_file(&ctx_dir.join("config.yaml")) {
                     cfg.apply_yaml(&text);
                 }
@@ -449,7 +449,9 @@ impl AppConfig {
         if let Some(v) = k9s.no_exit_on_ctrl_c {
             self.no_exit_on_ctrl_c = v;
         }
-        if let Some(v) = k9s.default_view {
+        // Upstream default config ships defaultView: "" (#140):
+        // empty means unset, not an unknown resource.
+        if let Some(v) = k9s.default_view.filter(|v| !v.trim().is_empty()) {
             self.default_view = v;
         }
         if let Some(mut list) = k9s.favorite_namespaces {
@@ -460,7 +462,7 @@ impl AppConfig {
             list.truncate(MAX_CONFIG_ENTRIES);
             self.workload_resources = list;
         }
-        if let Some(v) = k9s.default_namespace {
+        if let Some(v) = k9s.default_namespace.filter(|v| !v.trim().is_empty()) {
             self.default_namespace = Some(v);
         }
         // k9s v0.60 schema keys (#123).
@@ -1219,6 +1221,12 @@ k9s:
         assert_eq!(cfg.favorite_namespaces, vec!["prod", "staging"]);
         assert_eq!(cfg.default_view, "deployments");
         assert!(!cfg.node_shell);
+        // #140: upstream default config defaultView: "" /
+        // defaultNamespace: "" mean unset.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  defaultView: \"\"\n  defaultNamespace: \"\"\n");
+        assert_eq!(cfg.default_view, "pods");
+        assert_eq!(cfg.default_namespace, None);
         // #124: dangerous: true must parse.
         let plugins = parse_plugins(
             "plugins:\n  nuke:\n    shortCut: Shift-N\n    command: kubectl\n    dangerous: true\n",
