@@ -356,14 +356,21 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         Some(ns_owned.as_str())
     };
     let mut events = filter_objects(opts, client.list(&gvr, ns).await?);
-    // --for pod/name (or kind/name, case-insensitive kind).
+    // --for TYPE/NAME: resolve shortnames/plurals to Kind (#146).
     if let Some(for_object) = &args.for_object {
         let (kind, name) = for_object
             .split_once('/')
             .ok_or_else(|| anyhow::anyhow!("error: --for must be TYPE/NAME"))?;
+        let resolved = resolve_def(&client, kind)
+            .await
+            .map(|d| d.kind)
+            .unwrap_or_else(|_| kind.to_string());
         events.retain(|e| {
             let (ekind, ename) = crate::resource::event_object(e);
-            ename == Some(name) && ekind.is_some_and(|k| k.eq_ignore_ascii_case(kind))
+            ename == Some(name)
+                && ekind.is_some_and(|k| {
+                    k.eq_ignore_ascii_case(&resolved) || k.eq_ignore_ascii_case(kind)
+                })
         });
     }
     // --types Normal,Warning
@@ -372,7 +379,7 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         events.retain(|e| {
             t::Event::parse(e)
                 .and_then(|ev| ev.type_)
-                .is_some_and(|t| wanted.contains(&t))
+                .is_some_and(|t| wanted.iter().any(|w| w.eq_ignore_ascii_case(t)))
         });
     }
     // Sort by last seen (lastTimestamp/eventTime), not creation.
@@ -381,7 +388,7 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         let tb = crate::resource::event_last_seen(b).unwrap_or("");
         ta.cmp(tb)
     });
-    if opts.output.is_some() {
+    if opts.output.is_some() && !opts.watch {
         let def = ResourceDef {
             gvr: gvr.clone(),
             kind: "Event".into(),
@@ -393,6 +400,35 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
     let now = now_unix();
     let (headers, rows) = events_table(&events, opts.all_namespaces, now);
     print_table(&headers, &rows, opts.no_headers);
+    if opts.watch {
+        // Stream new events as they arrive (#146).
+        let rv = events
+            .iter()
+            .filter_map(|e| e.pointer("/metadata/resourceVersion")?.as_str())
+            .filter_map(|v| v.parse::<u64>().ok())
+            .max()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".into());
+        let stream = client.watch_stream(&gvr, ns, &rv).await?;
+        use futures::StreamExt;
+        let mut lines = stream;
+        while let Some(line) = lines.next().await {
+            let line = line?;
+            let Ok(doc) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(obj) = doc.get("object").cloned() else {
+                continue;
+            };
+            if doc.get("type").and_then(|v| v.as_str()) == Some("ERROR") {
+                bail!("error: events watch failed");
+            }
+            let (headers, rows) = events_table(&[obj], opts.all_namespaces, now_unix());
+            print_table(&headers, &rows, true);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+    }
     Ok(())
 }
 
