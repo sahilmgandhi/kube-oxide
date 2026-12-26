@@ -821,6 +821,14 @@ typed_args!(DrainArgs, "kubectl-oxide drain", CommonArgs, |o| {
     force: bool = b(o, &["--force"]),
     #[arg(long)]
     timeout: Option<String> = v(o, &["--timeout"]),
+    #[arg(long = "grace-period")]
+    grace_period: Option<String> = v(o, &["--grace-period"]),
+    #[arg(long = "disable-eviction")]
+    disable_eviction: bool = b(o, &["--disable-eviction"]),
+    #[arg(long = "pod-selector")]
+    pod_selector: Option<String> = v(o, &["--pod-selector"]),
+    #[arg(long = "skip-wait-for-delete-timeout")]
+    skip_wait_for_delete_timeout: Option<String> = v(o, &["--skip-wait-for-delete-timeout"]),
     args: Vec<String> = pos(o),
 });
 typed_args!(TaintArgs, "kubectl-oxide taint", CommonArgs, |o| {

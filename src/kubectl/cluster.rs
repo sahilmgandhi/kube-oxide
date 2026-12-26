@@ -23,7 +23,9 @@ pub(crate) fn drain_pod_action(
     let typed = crate::types::Pod::parse(pod);
     let phase = typed.status.phase.unwrap_or("");
     if matches!(phase, "Succeeded" | "Failed") {
-        return DrainAction::Skip("terminal phase");
+        // Upstream evicts/deletes terminal pods so they do not
+        // remain stuck on the drained node (#146).
+        return DrainAction::Evict;
     }
     if typed
         .metadata
@@ -36,12 +38,8 @@ pub(crate) fn drain_pod_action(
     // listed first (a DaemonSet controller behind another owner
     // reference is still DaemonSet-managed).
     let owners = typed.metadata.owner_references.as_deref().unwrap_or(&[]);
-    let owner_kind = owners
-        .iter()
-        .find(|o| o.controller)
-        .or_else(|| owners.first())
-        .and_then(|o| o.kind)
-        .unwrap_or("");
+    let controller = owners.iter().find(|o| o.controller);
+    let owner_kind = controller.and_then(|o| o.kind).unwrap_or("");
     if owner_kind == "DaemonSet" {
         return if ignore_daemonsets {
             DrainAction::Skip("DaemonSet-managed")
@@ -62,17 +60,11 @@ pub(crate) fn drain_pod_action(
             "Pods with local storage (use --delete-emptydir-data to override)".into(),
         );
     }
-    // Only the controller kinds kubectl drain knows will recreate
-    // the pod count as managed; a pod owned by anything else
-    // (custom operator, Node, ...) needs --force like a bare pod.
-    if !matches!(
-        owner_kind,
-        "ReplicationController" | "ReplicaSet" | "Job" | "StatefulSet"
-    ) && !force
-    {
+    // Any controller:true owner (incl. CRD controllers) counts
+    // as managed, like upstream unreplicatedFilter (#146).
+    if controller.is_none() && !force {
         return DrainAction::Blocked(
-            "Pods not managed by ReplicationController, ReplicaSet, Job, DaemonSet or StatefulSet (use --force to override)"
-                .into(),
+            "Pods not managed by a controller (use --force to override)".into(),
         );
     }
     DrainAction::Evict
@@ -237,25 +229,52 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
     // is 0 = no timeout; a hidden 120s cap would fail slow but
     // healthy drains (PDB waits, long termination grace). One
     // deadline is shared by every pod/node, not reset per pod.
-    if positionals(&opts.rest).is_empty() || positionals(&opts.rest).iter().any(|n| n.is_empty()) {
+    if positionals(&opts.rest).iter().any(|n| n.is_empty())
+        || (positionals(&opts.rest).is_empty() && opts.selector.is_none())
+    {
         bail!("error: You must specify a node name.");
     }
-    if opts.selector.is_some() || opts.field_selector.is_some() {
-        // Node/pod selector drain is not implemented; refuse rather
-        // than drain every pod on the named node.
-        bail!("error: --selector/--field-selector is not supported for drain");
+    if opts.field_selector.is_some() {
+        bail!("error: --field-selector is not supported for drain");
     }
     let timeout = parse_timeout_flag(opts, None)?;
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     let client = connect(opts).await?;
     let node_def = resolve_def(&client, "nodes").await?;
-    for node in positionals(&opts.rest) {
+    let mut nodes = positionals(&opts.rest);
+    if let Some(sel) = &opts.selector {
+        // -l/--selector selects nodes (#146).
+        let listed = client.list_label_selector(&node_def.gvr, None, sel).await?;
+        let selected: Vec<String> = listed.iter().map(|o| obj_name(o).to_string()).collect();
+        if nodes.is_empty() {
+            nodes = selected;
+        } else {
+            nodes.retain(|n| selected.contains(n));
+        }
+        if nodes.is_empty() {
+            bail!("error: no nodes match selector");
+        }
+    }
+    for node in nodes {
         let to_evict = drain_preflight(opts, args, &client, &node_def, &node, deadline).await?;
         let evicted = drain_evict(opts, args, &client, &node, &to_evict, deadline).await?;
         // Wait for evicted pods to actually terminate, still under
         // the same shared deadline. Only HTTP 404 means gone; any
         // other error is a failure, not an eviction (#61).
-        drain_wait(opts, &client, &evicted, deadline).await?;
+        // --skip-wait-for-delete-timeout=N: give up waiting after
+        // N seconds instead of failing the drain (#146).
+        let skip_after = args
+            .skip_wait_for_delete_timeout
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(std::time::Duration::from_secs);
+        match skip_after {
+            Some(d) => {
+                let _ =
+                    tokio::time::timeout(d, drain_wait(opts, &client, &evicted, deadline)).await;
+            }
+            None => drain_wait(opts, &client, &evicted, deadline).await?,
+        }
         println!(
             "node/{} {}",
             crate::ui::clean_text(&node),
@@ -289,6 +308,12 @@ async fn drain_preflight(
     .await?;
     let mut to_evict: Vec<(String, String)> = Vec::new();
     for pod in &pods {
+        if let Some(sel) = &args.pod_selector {
+            let labels = labels_value(&crate::types::KubeObject::parse(pod).metadata);
+            if !selector_matches(sel, &labels) {
+                continue;
+            }
+        }
         let ns = obj_namespace(pod).to_string();
         let name = obj_name(pod).to_string();
         match drain_pod_action(
@@ -329,7 +354,7 @@ async fn drain_preflight(
 
 async fn drain_evict(
     opts: &GlobalOpts,
-    _args: &super::typed::DrainArgs,
+    args: &super::typed::DrainArgs,
     client: &KubeClient,
     node: &str,
     to_evict: &[(String, String)],
@@ -375,33 +400,64 @@ async fn drain_evict(
             );
             continue;
         }
-        // PDB refusals (429) are retried until the budget
-        // allows the eviction or the shared deadline expires.
-        // Each attempt is bounded by the deadline: the kube-rs
-        // retry layer otherwise retries 429 with its own
-        // backoff and hangs far past --timeout (#61).
+        evicted.push((ns.to_string(), name.to_string()));
+    }
+    if is_client_dry(opts) || is_server_dry(opts) {
+        return Ok(Vec::new());
+    }
+    // Concurrent eviction (#146): one PDB-blocked pod must not
+    // stall eviction of the rest. PDB 429s retry per-pod under
+    // the shared deadline.
+    let grace = args
+        .grace_period
+        .as_deref()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|g| *g >= 0);
+    let disable_eviction = args.disable_eviction;
+    let results = futures::future::join_all(evicted.iter().map(|(ns, name)| async move {
         loop {
-            let attempt = await_before_deadline(
-                deadline,
-                &format!(
-                    "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
-                ),
-                client.evict_pod(ns, name),
-            )
-            .await;
+            let attempt = if disable_eviction {
+                let mut body = json!({"kind": "DeleteOptions", "apiVersion": "v1"});
+                if let Some(g) = grace {
+                    body["gracePeriodSeconds"] = json!(g);
+                }
+                await_before_deadline(
+                    deadline,
+                    &format!("error: timed out draining node {node}"),
+                    client.raw_request(
+                        "DELETE",
+                        &format!(
+                            "/api/v1/namespaces/{}/pods/{}",
+                            crate::resource::encode_segment(ns),
+                            crate::resource::encode_segment(name)
+                        ),
+                        Some(body),
+                    ),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                await_before_deadline(
+                    deadline,
+                    &format!(
+                        "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
+                    ),
+                    client.evict_pod_grace(ns, name, grace),
+                )
+                .await
+            };
             match attempt {
-                Ok(()) => break,
-                // Already gone (deleted since pre-flight).
-                Err(e) if is_not_found(&e.to_string()) => break,
-                Err(e) if is_pdb_block(&e.to_string()) => {
+                Ok(()) => break Ok::<(), anyhow::Error>(()),
+                Err(e) if is_not_found(&e.to_string()) => break Ok(()),
+                Err(e) if is_pdb_block(&e.to_string()) && !disable_eviction => {
                     let sleep = match deadline {
                         Some(deadline) => {
                             let remaining =
                                 deadline.saturating_duration_since(std::time::Instant::now());
                             if remaining.is_zero() {
-                                bail!(
+                                break Err(anyhow::anyhow!(
                                     "timed out waiting for PodDisruptionBudget to allow eviction of {ns}/{name}"
-                                );
+                                ));
                             }
                             remaining.min(std::time::Duration::from_secs(5))
                         }
@@ -414,15 +470,18 @@ async fn drain_evict(
                     );
                     tokio::time::sleep(sleep).await;
                 }
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
         }
+    }))
+    .await;
+    for ((ns, name), result) in evicted.iter().zip(results) {
+        result?;
         println!(
             "evicting pod {}/{}",
             crate::ui::clean_text(ns),
             crate::ui::clean_text(name)
         );
-        evicted.push((ns.to_string(), name.to_string()));
     }
     Ok(evicted)
 }
@@ -647,7 +706,8 @@ mod tests {
         let mut p = json!({"metadata": {"name": "p", "namespace": "default"},
                            "status": {"phase": phase}, "spec": {}});
         if let Some(kind) = owner {
-            p["metadata"]["ownerReferences"] = json!([{"kind": kind, "name": "o"}]);
+            p["metadata"]["ownerReferences"] =
+                json!([{"kind": kind, "name": "o", "controller": true}]);
         }
         p
     }
@@ -669,13 +729,14 @@ mod tests {
             drain_pod_action(&mirror, false, false, false),
             DrainAction::Skip("mirror pod")
         );
+        // Terminal pods are evicted/deleted, not skipped (#146).
         assert_eq!(
             drain_pod_action(&pod(Some("ReplicaSet"), "Succeeded"), false, false, false),
-            DrainAction::Skip("terminal phase")
+            DrainAction::Evict
         );
         assert_eq!(
             drain_pod_action(&pod(Some("ReplicaSet"), "Failed"), false, false, false),
-            DrainAction::Skip("terminal phase")
+            DrainAction::Evict
         );
     }
 
@@ -718,21 +779,22 @@ mod tests {
             drain_pod_action(&pod(Some("ReplicaSet"), "Running"), false, false, false),
             DrainAction::Evict
         );
-        // Owned by a kind drain does not know recreates pods:
-        // blocked without --force, like a bare pod.
-        for kind in ["Widget", "Node", "Deployment", "CronJob"] {
-            assert!(
-                matches!(
-                    drain_pod_action(&pod(Some(kind), "Running"), false, false, false),
-                    DrainAction::Blocked(_)
-                ),
+        // Any controller:true owner counts, incl. CRD
+        // controllers (#146); non-controller refs do not.
+        for kind in ["Rollout", "Cluster", "Widget"] {
+            assert_eq!(
+                drain_pod_action(&pod(Some(kind), "Running"), false, false, false),
+                DrainAction::Evict,
                 "{kind}"
             );
-            assert_eq!(
-                drain_pod_action(&pod(Some(kind), "Running"), false, false, true),
-                DrainAction::Evict
-            );
         }
+        let mut non_controller = pod(Some("ReplicaSet"), "Running");
+        non_controller["metadata"]["ownerReferences"] =
+            json!([{"kind": "ReplicaSet", "name": "rs"}]);
+        assert!(matches!(
+            drain_pod_action(&non_controller, false, false, false),
+            DrainAction::Blocked(_)
+        ));
         assert!(parse_taint_arg("k=v:Banana").is_err());
         assert!(parse_taint_arg("k:Banana-").is_err());
         assert!(parse_taint_arg("k=v:PreferNoSchedule").is_ok());

@@ -682,7 +682,7 @@ fn help_usage_cmd_a(cmd: &str) -> Option<Option<&'static str>> {
 fn help_usage_cmd_b(cmd: &str) -> Option<Option<&'static str>> {
     Some(Some(match cmd {
         "drain" => {
-            "drain NODE [--ignore-daemonsets] [--delete-emptydir-data] [--force] [--timeout S]"
+            "drain NODE [--ignore-daemonsets] [--delete-emptydir-data] [--force] [--timeout S] [--grace-period N] [--disable-eviction] [--pod-selector SEL] [--skip-wait-for-delete-timeout N] [-l SEL]"
         }
         "taint" => "taint NODE KEY=VALUE:EFFECT... [--overwrite]",
         "certificate" => "certificate approve|deny CSR...",
