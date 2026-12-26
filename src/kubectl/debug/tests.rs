@@ -40,7 +40,7 @@ fn port_and_proxy_guards() {
     assert_eq!(valid_port(0), None);
     assert_eq!(valid_port(70_000), None);
     let ok = "GET /api/v1/pods HTTP/1.1\r\nHost: 127.0.0.1:8001\r\n\r\n";
-    assert!(parse_proxy_request(ok).is_ok());
+    assert!(parse_proxy_request(ok.as_bytes()).is_ok());
     for bad in [
         // DNS rebinding / CSRF shapes.
         "GET /api/v1/pods HTTP/1.1\r\nHost: evil.example\r\n\r\n",
@@ -49,10 +49,11 @@ fn port_and_proxy_guards() {
         // SSRF / method / smuggling shapes.
         "GET //evil.example/api HTTP/1.1\r\nHost: localhost\r\n\r\n",
         "CONNECT evil.example:443 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
-        // Non-JSON body must not be dropped and forwarded empty.
-        "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nnope",
+        // Chunked + Content-Length is a smuggling shape.
+        "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+        // Malformed chunked body.
+        "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n",
         // Truncated body (disconnect mid-mutation), undeclared
         // body bytes, and smuggled request-line tokens.
         "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{}",
@@ -60,7 +61,7 @@ fn port_and_proxy_guards() {
         "GET /api/v1/pods HTTP/1.1 extra\r\nHost: localhost\r\n\r\n",
         "GET /api/v1/pods HTTP/9.9\r\nHost: localhost\r\n\r\n",
     ] {
-        assert!(parse_proxy_request(bad).is_err(), "{bad:?}");
+        assert!(parse_proxy_request(bad.as_bytes()).is_err(), "{bad:?}");
     }
 }
 
@@ -139,14 +140,37 @@ fn proxy_accept_transient_errors_backoff_not_exit() {
 }
 
 #[test]
-fn cp_upload_script_option_guards() {
-    let script = cp_upload_script("-weird", "base", "-dest");
-    assert!(script.contains("mkdir -p -- '-weird'"), "{script}");
-    assert!(
-        script.contains("mktemp -d -- '-weird'/.kube-oxide-cp.")
-            && script.contains("mv -- \"$tmp\"/'base' '-weird'/'-dest'"),
-        "{script}"
+fn cp_upload_direct_tar_and_resolved_dest_144() {
+    // No sh/mktemp/mv: direct tar extract into the dest dir.
+    assert_eq!(
+        cp_upload_command("/tmp"),
+        ["tar", "-xmf", "-", "-C", "/tmp"]
     );
+    // Existing remote dir without trailing slash receives
+    // the basename inside it (non-root /tmp case).
+    assert_eq!(
+        cp_upload_resolved("/tmp", "app.conf", true).unwrap(),
+        ("/tmp".into(), "app.conf".into())
+    );
+    assert_eq!(
+        cp_upload_resolved("/", "app.conf", true).unwrap(),
+        ("/".into(), "app.conf".into())
+    );
+    assert_eq!(
+        cp_upload_resolved("/app/config", "app.conf", false).unwrap(),
+        ("/app".into(), "config".into())
+    );
+    assert!(cp_upload_resolved("/nope/", "app.conf", false).is_err());
+    // Download /. contents and plain splits.
+    assert_eq!(
+        cp_download_source("/dir/.").unwrap(),
+        ("/dir".into(), ".".into(), true)
+    );
+    assert_eq!(
+        cp_download_source("/dir/file").unwrap(),
+        ("/dir".into(), "file".into(), false)
+    );
+    assert!(cp_download_source("..").is_err());
 }
 
 #[cfg(unix)]
@@ -428,9 +452,15 @@ fn cp_upload_staging_failure_cleans_up() {
 
 #[test]
 fn logs_tail_since_validation() {
-    assert_eq!(parse_logs_tail(None).unwrap(), u32::MAX);
-    assert_eq!(parse_logs_tail(Some("-1")).unwrap(), u32::MAX);
-    assert_eq!(parse_logs_tail(Some("10")).unwrap(), 10);
+    assert_eq!(parse_logs_tail(None).unwrap(), None);
+    assert_eq!(parse_logs_tail(Some("-1")).unwrap(), None);
+    assert_eq!(parse_logs_tail(Some("10")).unwrap(), Some(10));
+    // Selector mode defaults to 10, explicit -1 means all.
+    assert_eq!(selector_logs_tail(None).unwrap(), Some(10));
+    assert_eq!(selector_logs_tail(Some("-1")).unwrap(), None);
+    assert_eq!(parse_max_log_requests(None).unwrap(), 5);
+    assert_eq!(parse_max_log_requests(Some("2")).unwrap(), 2);
+    assert!(parse_max_log_requests(Some("0")).is_err());
     assert!(parse_logs_tail(Some("banana")).is_err());
     assert!(parse_logs_tail(Some("-2")).is_err());
     assert_eq!(parse_logs_since(Some("5m")).unwrap(), Some(300));
@@ -508,7 +538,7 @@ fn logs_all_containers_includes_init_and_ephemeral() {
 
 #[test]
 fn port_forward_address_parsing() {
-    assert_eq!(parse_forward_addresses(None).unwrap(), ["127.0.0.1"]);
+    assert_eq!(parse_forward_addresses(None).unwrap(), ["127.0.0.1", "::1"]);
     assert_eq!(
         parse_forward_addresses(Some("0.0.0.0,::1")).unwrap(),
         ["0.0.0.0", "::1"]
@@ -599,4 +629,93 @@ fn debug_copy_strips_ephemeral_containers() {
     strip_debug_copy_forbidden(&mut pod);
     assert!(pod.pointer("/spec/ephemeralContainers").is_none());
     assert!(pod.pointer("/spec/containers").is_some());
+}
+
+#[test]
+fn debug_copy_and_profile_144() {
+    let mut pod = json!({
+        "metadata": {"name": "app-abc", "labels": {"app": "web"},
+                     "annotations": {"a": "b"}},
+        "spec": {"nodeName": "node1",
+                 "initContainers": [{"name": "init"}],
+                 "ephemeralContainers": [{"name": "old"}],
+                 "containers": [{"name": "app",
+                     "livenessProbe": {"httpGet": {"path": "/healthz"}},
+                     "readinessProbe": {"exec": {"command": ["true"]}}}]}
+    });
+    prepare_debug_copy(&mut pod, "legacy", false);
+    assert!(pod.pointer("/metadata/labels").is_none(), "labels stripped");
+    assert!(pod.pointer("/spec/nodeName").is_none(), "nodeName cleared");
+    assert!(pod.pointer("/spec/ephemeralContainers").is_none());
+    // Legacy keeps annotations/init/probes; general drops them.
+    assert!(pod.pointer("/metadata/annotations").is_some());
+    prepare_debug_copy(&mut pod, "general", true);
+    assert!(pod.pointer("/metadata/annotations").is_none());
+    assert!(pod.pointer("/spec/initContainers").is_none());
+    assert!(pod.pointer("/spec/containers/0/livenessProbe").is_none());
+    // Only sysadmin is privileged.
+    assert!(debug_security_context("legacy").is_none());
+    assert!(debug_security_context("general").is_none());
+    assert_eq!(
+        debug_security_context("sysadmin").unwrap()["privileged"],
+        json!(true)
+    );
+}
+
+#[test]
+fn proxy_raw_bodies_and_methods_144() {
+    // YAML SSA patch body + content-type preserved.
+    let yaml = "apiVersion: v1\nkind: ConfigMap\n";
+    let req = format!(
+        "PATCH /api/v1/namespaces/default/configmaps/cm HTTP/1.1\r\nHost: 127.0.0.1:8001\r\nContent-Type: application/apply-patch+yaml\r\nContent-Length: {}\r\n\r\n{yaml}",
+        yaml.len()
+    );
+    let parsed = parse_proxy_request(req.as_bytes()).unwrap();
+    assert_eq!(parsed.method, "PATCH");
+    assert_eq!(parsed.body, yaml.as_bytes());
+    assert!(
+        parsed
+            .headers
+            .contains(&("content-type".into(), "application/apply-patch+yaml".into()))
+    );
+    // Chunked body decoded.
+    let chunked = "POST /api/v1/pods HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    assert_eq!(
+        parse_proxy_request(chunked.as_bytes()).unwrap().body,
+        b"Wikipedia"
+    );
+    // HEAD / OPTIONS allowed.
+    for method in ["HEAD", "OPTIONS"] {
+        let req = format!("{method} /api/v1/pods HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(parse_proxy_request(req.as_bytes()).is_ok(), "{method}");
+    }
+}
+
+#[test]
+fn logs_default_container_annotation_144() {
+    let pod = json!({
+        "metadata": {"annotations": {
+            "kubectl.kubernetes.io/default-container": "sidecar"}},
+        "spec": {"containers": [{"name": "main"}, {"name": "sidecar"}]}
+    });
+    assert_eq!(pod_default_container_name(&pod).as_deref(), Some("sidecar"));
+    let pod = json!({"spec": {"containers": [{"name": "main"}]}});
+    assert_eq!(pod_default_container_name(&pod).as_deref(), Some("main"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cp_upload_tar_header_rename_144() {
+    let dir = crate::fsutil::private_temp_dir("kube-oxide-test").unwrap();
+    std::fs::write(dir.path().join("app.conf"), b"data").unwrap();
+    let parent = dir.path().to_string_lossy().to_string();
+    let mut buf = Vec::new();
+    build_cp_upload_tar_as(&parent, "app.conf", "config", &mut buf, MAX_CP_UPLOAD_BYTES).unwrap();
+    let mut archive = tar::Archive::new(buf.as_slice());
+    let names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, ["config"]);
 }
