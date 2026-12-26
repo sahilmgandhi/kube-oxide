@@ -243,6 +243,29 @@ pub(crate) async fn exec_to_file(
     Ok((bytes, code, err))
 }
 
+/// Run exec with no stdin, collecting stdout (capped).
+/// Returns (exit_code, stdout, stderr).
+pub(crate) async fn exec_collect(
+    client: &KubeClient,
+    ns: &str,
+    pod: &str,
+    container: Option<&str>,
+    command: &[String],
+) -> Result<(i32, Vec<u8>, String)> {
+    let (data, _, code, err) = exec_sink(
+        client,
+        ns,
+        pod,
+        container,
+        command,
+        ExecInput::Empty,
+        ExecSink::Memory,
+        MAX_EXEC_COLLECT_BYTES,
+    )
+    .await?;
+    Ok((code, data, err))
+}
+
 pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -330,9 +353,23 @@ impl<W: std::io::Write> std::io::Write for CappedWriter<W> {
 /// as symlinks, never followed (`follow_symlinks(false)`), and
 /// member modes pass through exactly as the in-memory builder
 /// produced them.
+#[cfg(test)]
 pub(crate) fn build_cp_upload_tar<W: std::io::Write>(
     parent: &str,
     base: &str,
+    writer: W,
+    max: u64,
+) -> Result<u64> {
+    build_cp_upload_tar_as(parent, base, base, writer, max)
+}
+
+/// Like `build_cp_upload_tar`, but the archive member is named
+/// `dest_name` (#144): renaming uploads rewrite the tar header
+/// client-side instead of extract-then-mv in the container.
+pub(crate) fn build_cp_upload_tar_as<W: std::io::Write>(
+    parent: &str,
+    base: &str,
+    dest_name: &str,
     writer: W,
     max: u64,
 ) -> Result<u64> {
@@ -346,9 +383,9 @@ pub(crate) fn build_cp_upload_tar<W: std::io::Write>(
     builder.follow_symlinks(false);
     let full = std::path::Path::new(parent).join(base);
     if full.is_dir() {
-        builder.append_dir_all(base, &full)?;
+        builder.append_dir_all(dest_name, &full)?;
     } else {
-        builder.append_path_with_name(&full, base)?;
+        builder.append_path_with_name(&full, dest_name)?;
     }
     builder.finish()?;
     let mut capped = builder.into_inner()?;
@@ -363,17 +400,96 @@ pub(crate) fn build_cp_upload_tar<W: std::io::Write>(
 /// exec starts preserves the old in-memory error behavior: a
 /// local read/cap failure aborts before anything reaches the
 /// pod, never a partial remote extraction.
+#[cfg(test)]
 pub(crate) fn stage_cp_upload_tar(
     dir: &std::path::Path,
     parent: &str,
     base: &str,
     max: u64,
 ) -> Result<std::path::PathBuf> {
+    stage_cp_upload_tar_as(dir, parent, base, base, max)
+}
+
+pub(crate) fn stage_cp_upload_tar_as(
+    dir: &std::path::Path,
+    parent: &str,
+    base: &str,
+    dest_name: &str,
+    max: u64,
+) -> Result<std::path::PathBuf> {
     let archive_path = dir.join("upload.tar");
     let archive_file = crate::fsutil::create_file_no_follow(&archive_path)?;
     let writer = std::io::BufWriter::with_capacity(64 * 1024, archive_file);
-    build_cp_upload_tar(parent, base, writer, max)?;
+    build_cp_upload_tar_as(parent, base, dest_name, writer, max)?;
     Ok(archive_path)
+}
+
+/// Upload extract command (#144): direct `tar -xmf - -C dir`,
+/// no sh/mktemp/mv, so non-root/read-only-parent and minimal
+/// containers work when the destination dir is writable.
+pub(crate) fn cp_upload_command(remote_dir: &str) -> Vec<String> {
+    vec![
+        "tar".into(),
+        "-xmf".into(),
+        "-".into(),
+        "-C".into(),
+        remote_dir.into(),
+    ]
+}
+
+/// Resolve upload destination after the `test -d` probe:
+/// an existing remote directory (with or without trailing
+/// `/`) receives the local basename inside it.
+pub(crate) fn cp_upload_resolved(
+    remote_path: &str,
+    base: &str,
+    remote_is_dir: bool,
+) -> Result<(String, String)> {
+    if remote_is_dir {
+        let dir = remote_path.trim_end_matches('/');
+        return Ok((
+            if dir.is_empty() {
+                "/".into()
+            } else {
+                dir.into()
+            },
+            base.into(),
+        ));
+    }
+    if remote_path.ends_with('/') {
+        bail!("error: remote destination directory {remote_path} does not exist");
+    }
+    cp_upload_target(remote_path, base)
+}
+
+/// Download source split, honoring a trailing `/.` (contents
+/// of the directory). Returns (parent, base, contents_only).
+pub(crate) fn cp_download_source(remote_path: &str) -> Result<(String, String, bool)> {
+    let mut path = remote_path;
+    let mut contents_only = false;
+    if let Some(stripped) = path.strip_suffix("/.") {
+        contents_only = true;
+        path = if stripped.is_empty() { "/" } else { stripped };
+    } else if path == "." {
+        contents_only = true;
+        path = ".";
+    }
+    if contents_only {
+        // Tar `.` from inside the directory: members are
+        // ./file, ./sub/... with no leading dir name.
+        return Ok((path.to_string(), ".".into(), true));
+    }
+    let trimmed = path.trim_end_matches('/');
+    let (parent, base): (String, String) = match trimmed.rsplit_once('/') {
+        Some((p, b)) if !b.is_empty() => {
+            (if p.is_empty() { "/".into() } else { p.into() }, b.into())
+        }
+        _ => (".".into(), trimmed.into()),
+    };
+    if base == ".." || base == "." || base.is_empty() {
+        bail!("error: invalid remote path {remote_path}");
+    }
+    Ok((parent, base, false))
 }
 
 pub(crate) async fn cmd_cp(opts: &GlobalOpts) -> Result<()> {
@@ -413,23 +529,7 @@ async fn cp_download(
         // Download: tar the basename from its parent so members are
         // relative (real-remote.txt, rdir/sub/f.txt), like kubectl.
         let container = default_container(client, &ns, &pod, container.clone()).await?;
-        let trimmed = remote_path.trim_end_matches('/');
-        let (parent, base) = match trimmed.rsplit_once('/') {
-            Some((p, b)) if !b.is_empty() => (
-                if p.is_empty() {
-                    "/".to_string()
-                } else {
-                    p.to_string()
-                },
-                b.to_string(),
-            ),
-            _ => (".".to_string(), trimmed.to_string()),
-        };
-        // `cp pod:.. local` would escape the extraction dir via
-        // tmp.join(".."); a leading-dash base is a tar flag (#65).
-        if base == ".." || base == "." || base.is_empty() {
-            bail!("error: invalid remote path {remote_path}");
-        }
+        let (parent, base, contents_only) = cp_download_source(&remote_path)?;
         let command = vec![
             "tar".into(),
             "cf".into(),
@@ -480,11 +580,36 @@ async fn cp_download(
             .map_err(|e| anyhow::anyhow!("error: cp extract task: {e}"))??;
         }
         drop(archive_guard);
-        let extracted = tmp.join(&base);
+        let extracted = if contents_only {
+            tmp.clone()
+        } else {
+            tmp.join(&base)
+        };
         if !extracted.exists() {
             bail!("error: {remote_path} not found in container");
         }
+        // `-` destination: file contents to stdout (#144).
+        if dst == "-" {
+            if extracted.is_dir() && !contents_only {
+                bail!("error: cannot copy a directory to stdout");
+            }
+            if contents_only {
+                bail!("error: cannot copy directory contents to stdout");
+            }
+            use std::io::Write;
+            let bytes = std::fs::read(&extracted)?;
+            std::io::stdout().write_all(&bytes)?;
+            drop(tmp_guard);
+            return Ok(true);
+        }
         let dst_path = std::path::Path::new(dst);
+        if contents_only {
+            // Merge contents into the destination directory.
+            std::fs::create_dir_all(dst_path)?;
+            copy_dir(&extracted, dst_path)?;
+            drop(tmp_guard);
+            return Ok(true);
+        }
         let target = if dst_path.is_dir() || dst.ends_with('/') {
             std::fs::create_dir_all(dst_path)?;
             dst_path.join(&base)
@@ -498,11 +623,7 @@ async fn cp_download(
         };
         place_cp_download(&extracted, &target)?;
         drop(tmp_guard);
-        println!(
-            "copied {} to {}",
-            crate::ui::clean_text(&remote_path),
-            crate::ui::clean_text(dst)
-        );
+        // Upstream kubectl cp is silent on stdout (#144).
         return Ok(true);
     }
     Ok(false)
@@ -516,42 +637,70 @@ async fn cp_upload(
     dst_remote: Option<(String, String, String)>,
 ) -> Result<bool> {
     if let Some((ns, pod, remote_path)) = dst_remote {
-        // Upload: tar basename from local parent, extract into remote
-        // parent (or into remote_path itself if it ends with '/').
         let container = default_container(client, &ns, &pod, container.clone()).await?;
-        let src_path = std::path::Path::new(src);
-        if !src_path.exists() {
-            bail!("error: {src}: no such file or directory");
-        }
-        let base = src_path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("error: invalid source path {src}"))?
-            .to_string_lossy()
-            .to_string();
-        let parent = src_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| ".".into());
-        // Stream the tarball through a private temp file instead
-        // of buffering it in memory: a large upload must not OOM
-        // the client. The guard removes the archive on every
-        // exit path (staging failure, invalid remote path,
-        // exec failure, success).
+        // Probe whether the destination is an existing remote
+        // directory (#144), like upstream `test -d`: uploading
+        // to `pod:/tmp` must land inside /tmp, not mktemp in /.
+        let probe = vec!["test".into(), "-d".into(), remote_path.clone()];
+        let (probe_code, _, _) =
+            exec_collect(client, &ns, &pod, container.as_deref(), &probe).await?;
+        let remote_is_dir = probe_code == 0;
+        // Stage source in a private temp dir (stdin `-` too).
+        let stage_guard = crate::fsutil::private_temp_dir("kube-oxide-cp-src")?;
+        let (parent, base) = if src == "-" {
+            // stdin upload: name it after the destination.
+            let dest_base = remote_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+                .unwrap_or("stdin")
+                .to_string();
+            let base = if remote_is_dir {
+                "stdin".to_string()
+            } else {
+                dest_base
+            };
+            let staged = stage_guard.path().join(&base);
+            let mut file =
+                tokio::fs::File::from_std(crate::fsutil::create_file_no_follow(&staged)?);
+            let mut stdin = tokio::io::stdin();
+            copy_capped(&mut stdin, &mut file, MAX_CP_UPLOAD_BYTES, "cp upload").await?;
+            drop(file);
+            (stage_guard.path().to_string_lossy().to_string(), base)
+        } else {
+            let src_path = std::path::Path::new(src);
+            if !src_path.exists() {
+                bail!("error: {src}: no such file or directory");
+            }
+            let base = src_path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("error: invalid source path {src}"))?
+                .to_string_lossy()
+                .to_string();
+            let parent = src_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| ".".into());
+            (parent, base)
+        };
+        let (remote_dir, dest_name) = cp_upload_resolved(&remote_path, &base, remote_is_dir)?;
         let archive_guard = crate::fsutil::private_temp_dir("kube-oxide-cp-upload")?;
         let archive_path = {
             let dir = archive_guard.path().to_path_buf();
             let parent = parent.clone();
             let base = base.clone();
+            let dest_name = dest_name.clone();
             tokio::task::spawn_blocking(move || {
-                stage_cp_upload_tar(&dir, &parent, &base, MAX_CP_UPLOAD_BYTES)
+                stage_cp_upload_tar_as(&dir, &parent, &base, &dest_name, MAX_CP_UPLOAD_BYTES)
             })
             .await
             .map_err(|e| anyhow::anyhow!("error: cp staging task: {e}"))??
         };
-        let (remote_dir, dest_name) = cp_upload_target(&remote_path, &base)?;
-        let script = cp_upload_script(&remote_dir, &base, &dest_name);
-        let command = vec!["sh".into(), "-c".into(), script];
+        drop(stage_guard);
+        // Direct tar extract, no sh/mktemp/mv (#144).
+        let command = cp_upload_command(&remote_dir);
         let archive_file = std::fs::File::open(&archive_path)?;
         let (code, err) = exec_from_file(
             client,
@@ -573,11 +722,7 @@ async fn cp_upload(
                 }
             );
         }
-        println!(
-            "copied {} to {}",
-            crate::ui::clean_text(src),
-            crate::ui::clean_text(&remote_path)
-        );
+        // Upstream kubectl cp is silent on stdout (#144).
         return Ok(true);
     }
     Ok(false)
@@ -662,10 +807,19 @@ pub(crate) fn extract_cp_tar(
         let mut components = path
             .components()
             .filter(|c| !matches!(c, std::path::Component::CurDir));
-        let first_ok = matches!(
-            components.next(),
-            Some(std::path::Component::Normal(name)) if name == base
-        );
+        // base "." = directory-contents download: members are
+        // ./file with no leading name to match (#144).
+        let first_ok = if base == "." {
+            matches!(
+                components.next(),
+                Some(std::path::Component::Normal(_)) | None
+            )
+        } else {
+            matches!(
+                components.next(),
+                Some(std::path::Component::Normal(name)) if name == base
+            )
+        };
         if path.is_absolute()
             || !first_ok
             || path
@@ -735,22 +889,4 @@ pub(crate) fn place_cp_download(
             Ok(())
         }
     })
-}
-
-/// Remote upload script. `--` guards mkdir/mv against a remote
-/// directory or name starting with `-` (shell quoting alone does
-/// not stop option parsing by the invoked program).
-pub(crate) fn cp_upload_script(remote_dir: &str, base: &str, dest_name: &str) -> String {
-    let dir = shell_quote(remote_dir);
-    if dest_name == base {
-        return format!("mkdir -p -- {dir} && tar xf - -C {dir}");
-    }
-    // Renaming upload: extract into a private temp dir first, so
-    // an existing remote file named `base` is not clobbered by
-    // the extract-then-mv (#98).
-    format!(
-        "mkdir -p -- {dir} && tmp=$(mktemp -d -- {dir}/.kube-oxide-cp.XXXXXX) && trap 'rm -rf -- \"$tmp\"' EXIT && tar xf - -C \"$tmp\" && mv -- \"$tmp\"/{base} {dir}/{dest}",
-        base = shell_quote(base),
-        dest = shell_quote(dest_name),
-    )
 }
