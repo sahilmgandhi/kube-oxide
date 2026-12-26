@@ -232,7 +232,11 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         ));
         return;
     };
-    let ns = obj_namespace(&root).to_string();
+    // ensure namespace doesn't corrupt scope (e.g. "all" literal) (#140)
+    let ns = match obj_namespace(&root) {
+        "all" => "default".to_string(),
+        other => other.to_string(),
+    };
     let name = obj_name(&root).to_string();
     let kind = t::KubeObject::parse(&root)
         .kind

@@ -98,13 +98,15 @@ async fn helm_load_repo_chart(
                 let candidates: Vec<&crate::types::ChartIndexEntry> = versions
                     .iter()
                     .filter(|v| {
-                        if let Some(want) = &want_version
-                            && !want.is_empty()
-                        {
-                            crate::helm::semver_satisfies(
-                                want,
-                                v.version.as_deref().unwrap_or(""),
-                            )
+                        if let Some(want) = &want_version {
+                            if want.is_empty() {
+                                true
+                            } else {
+                                crate::helm::semver_satisfies(
+                                    want,
+                                    v.version.as_deref().unwrap_or(""),
+                                )
+                            }
                         } else {
                             true
                         }
