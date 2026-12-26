@@ -1,11 +1,93 @@
 use super::*;
 
+/// Case-insensitive condition match gated on observedGeneration
+/// (#146): a stale condition from a prior generation must not
+/// false-green.
+pub(crate) fn wait_condition_met(obj: &Value, cond: &str, want: &str) -> bool {
+    let generation = obj
+        .pointer("/metadata/generation")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let parsed = crate::types::StatusConditions::parse(obj);
+    if parsed
+        .status
+        .observed_generation
+        .is_some_and(|og| og < generation)
+    {
+        return false;
+    }
+    parsed.status.conditions.iter().flatten().any(|c| {
+        c.observed_generation.is_none_or(|og| og >= generation)
+            && c.type_.is_some_and(|t| t.eq_ignore_ascii_case(cond))
+            && c.status.is_some_and(|st| st.eq_ignore_ascii_case(want))
+    })
+}
+
+/// Split `--for=jsonpath=<expr>[=<value>]`: the value separator
+/// is a single `=` outside braces/brackets/quotes, never the
+/// `==` inside a filter (#146).
+pub(crate) fn split_jsonpath_wait(expr: &str) -> (&str, Option<&str>) {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' if quote.is_none() => quote = Some(bytes[i]),
+            b if Some(b) == quote => quote = None,
+            b'{' | b'[' if quote.is_none() => depth += 1,
+            b'}' | b']' if quote.is_none() => depth -= 1,
+            b'=' if quote.is_none()
+                && depth <= 0
+                && bytes.get(i + 1) != Some(&b'=')
+                && (i == 0 || bytes[i - 1] != b'=') =>
+            {
+                return (
+                    &expr[..i],
+                    Some(expr[i + 1..].trim_matches(|c| c == '"' || c == '\'')),
+                );
+            }
+            _ => {}
+        }
+    }
+    (expr, None)
+}
+
+pub(crate) fn validate_wait_for(condition: &str) -> Result<()> {
+    if condition == "create"
+        || condition == "delete"
+        || condition.starts_with("condition=")
+        || condition.starts_with("jsonpath=")
+    {
+        Ok(())
+    } else {
+        bail!("error: unrecognized condition: \"{condition}\"")
+    }
+}
+
 pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
-    // #79: invalid --timeout errors (was silently 30s); 0 = no timeout.
-    let timeout = parse_timeout_flag(opts, Some(30.0))?;
+    // #146: --timeout=0 = single-shot check, negative = unbounded
+    // (upstream wait semantics; other commands keep 0=no timeout).
+    let raw_timeout = opts.typed.timeout().map(str::to_string);
+    let timeout = if raw_timeout
+        .as_deref()
+        .is_some_and(|v| v.trim().starts_with('-'))
+    {
+        None
+    } else if raw_timeout
+        .as_deref()
+        .and_then(crate::client::parse_duration_secs)
+        == Some(0.0)
+    {
+        Some(std::time::Duration::ZERO)
+    } else {
+        parse_timeout_flag(opts, Some(30.0))?
+    };
     let super::typed::TypedCommand::Wait(args) = &opts.typed else {
         unreachable!("dispatch")
     };
+    if let Some(c) = &args.for_condition {
+        validate_wait_for(c)?;
+    }
     let client = connect(opts).await?;
     let (ty, mut names) = parse_type_names(&args.args);
     let def = resolve_def(&client, &ty).await?;
@@ -15,6 +97,7 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         .for_condition
         .clone()
         .unwrap_or_else(|| "condition=Ready".into());
+    validate_wait_for(&condition)?;
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
     loop {
         if names.is_empty() && selector_given {
@@ -62,19 +145,14 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                     Some((c, w)) => (c, w),
                     None => (cond, "True"),
                 };
-                crate::types::StatusConditions::parse(&obj)
-                    .status
-                    .conditions
-                    .iter()
-                    .flatten()
-                    .any(|c| c.type_ == Some(cond) && c.status == Some(want))
+                wait_condition_met(&obj, cond, want)
             } else if let Some(expr) = condition.strip_prefix("jsonpath=") {
                 // --for=jsonpath='{.status.phase}'=Running
-                match expr.rsplit_once('=') {
-                    Some((path, want)) => {
+                match split_jsonpath_wait(expr) {
+                    (path, Some(want)) => {
                         jsonpath(path, &obj).first().map(|v| v.as_str()) == Some(want)
                     }
-                    None => !jsonpath(expr, &obj).is_empty(),
+                    (path, None) => !jsonpath(path, &obj).is_empty(),
                 }
             } else if condition == "create" {
                 true // get succeeded: it exists

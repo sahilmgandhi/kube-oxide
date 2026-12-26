@@ -210,3 +210,28 @@ fn patch_yaml_and_scale_expose_143() {
     assert_eq!(ports[0]["port"], 8080);
     assert!(expose_selector_ports(&json!({}), "Deployment", None, None, None).is_err());
 }
+
+#[test]
+fn wait_condition_case_observed_gen_and_jsonpath_split_146() {
+    let pod = json!({"metadata": {"generation": 2},
+        "status": {"conditions": [{"type": "Ready", "status": "False", "observedGeneration": 2}]}});
+    assert!(wait_condition_met(&pod, "Ready", "false"));
+    assert!(wait_condition_met(&pod, "ready", "FALSE"));
+    let stale = json!({"metadata": {"generation": 3},
+        "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]}});
+    assert!(!wait_condition_met(&stale, "Ready", "True"));
+    let stale_status = json!({"metadata": {"generation": 3},
+        "status": {"observedGeneration": 2,
+                   "conditions": [{"type": "Ready", "status": "True"}]}});
+    assert!(!wait_condition_met(&stale_status, "Ready", "True"));
+    assert_eq!(
+        split_jsonpath_wait(r#"{.status.conditions[?(@.type=="Ready")].status}"#),
+        (r#"{.status.conditions[?(@.type=="Ready")].status}"#, None)
+    );
+    assert_eq!(
+        split_jsonpath_wait("{.status.phase}=Running"),
+        ("{.status.phase}", Some("Running"))
+    );
+    assert!(validate_wait_for("banana").is_err());
+    assert!(validate_wait_for("condition=Ready").is_ok());
+}

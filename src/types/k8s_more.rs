@@ -185,6 +185,8 @@ parse_or_default!(StatusConditions);
 pub struct ConditionsStatus<'a> {
     #[serde(borrow, deserialize_with = "de_borrowed_opt_lenient_vec")]
     pub conditions: Option<Vec<Condition<'a>>>,
+    #[serde(rename = "observedGeneration", default)]
+    pub observed_generation: Option<i64>,
 }
 
 /// RoleBinding / ClusterRoleBinding share this shape.

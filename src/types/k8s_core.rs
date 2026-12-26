@@ -550,6 +550,8 @@ pub struct Condition<'a> {
     pub reason: Option<&'a str>,
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub message: Option<&'a str>,
+    #[serde(rename = "observedGeneration", default)]
+    pub observed_generation: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
