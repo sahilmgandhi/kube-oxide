@@ -49,3 +49,44 @@ fn set_image_missing_container_errors_137() {
         "busybox:3"
     );
 }
+
+#[test]
+fn unified_diff_duplicate_lines_and_hunks_142() {
+    // Exact #142 repro: removing one of two identical
+    // `protocol: TCP` lines must show, with hunk headers.
+    let live = "ports:\n- port: 80\n  protocol: TCP\n- port: 443\n  protocol: TCP\n";
+    let merged = "ports:\n- port: 80\n- port: 443\n  protocol: TCP\n";
+    let diff = unified_diff(live, merged);
+    assert!(diff.starts_with("@@ -1,5 +1,4 @@\n"), "{diff}");
+    assert!(diff.contains("-  protocol: TCP\n"), "{diff}");
+    assert_eq!(diff.matches("protocol: TCP").count(), 2, "{diff}");
+    // Identical inputs diff empty; a change far from another
+    // splits into two hunks with context.
+    assert_eq!(unified_diff(live, live), "");
+    let live: String = (0..30).map(|i| format!("line{i}\n")).collect();
+    let merged = live
+        .replace("line2\n", "changed2\n")
+        .replace("line27\n", "changed27\n");
+    let diff = unified_diff(&live, &merged);
+    assert_eq!(diff.matches("@@").count(), 4, "{diff}");
+    assert!(diff.contains("-line2\n+changed2\n"), "{diff}");
+    assert!(diff.contains(" line25\n"), "{diff}");
+}
+
+#[test]
+fn normalize_diff_obj_strips_managed_fields_142() {
+    let obj = json!({
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "web", "uid": "u1", "resourceVersion": "9",
+                     "managedFields": [{"manager": "kubectl"}],
+                     "annotations": {
+                         "kubectl.kubernetes.io/last-applied-configuration": "{}"}},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1}
+    });
+    let clean = normalize_diff_obj(&obj);
+    assert!(clean.pointer("/metadata/managedFields").is_none());
+    assert!(clean.pointer("/metadata/annotations").is_none());
+    assert!(clean.get("status").is_none());
+    assert_eq!(clean["spec"]["replicas"], 1);
+}

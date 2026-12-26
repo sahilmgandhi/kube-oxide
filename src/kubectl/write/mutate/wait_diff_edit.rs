@@ -122,91 +122,322 @@ pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
     }
 }
 
+/// Strip server-owned/noise fields before comparing LIVE vs
+/// MERGED (#142): managedFields above all (upstream strips it),
+/// plus uid/resourceVersion/etc. and the last-applied annotation
+/// (the merged object's copy is the new manifest, live's is the
+/// old one; the manifest content itself is what is compared).
+pub(crate) fn normalize_diff_obj(value: &Value) -> Value {
+    fn strip_nulls(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.retain(|_, v| !v.is_null());
+                for v in map.values_mut() {
+                    strip_nulls(v);
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    strip_nulls(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut clean = value.clone();
+    if let Some(meta) = clean.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        for key in [
+            "managedFields",
+            "uid",
+            "creationTimestamp",
+            "generation",
+            "resourceVersion",
+            "selfLink",
+        ] {
+            meta.remove(key);
+        }
+        if let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut()) {
+            ann.remove(LAST_APPLIED_ANNOTATION);
+            ann.remove("deployment.kubernetes.io/revision");
+        }
+        for key in ["annotations", "labels"] {
+            if meta
+                .get(key)
+                .and_then(|v| v.as_object())
+                .map(|m| m.is_empty())
+                .unwrap_or(false)
+            {
+                meta.remove(key);
+            }
+        }
+    }
+    if let Some(map) = clean.as_object_mut() {
+        map.remove("status");
+    }
+    strip_nulls(&mut clean);
+    clean
+}
+
+/// Real LCS unified diff with 3 lines of context (#142). The
+/// old set-membership check hid any added/removed line whose
+/// text appeared elsewhere (duplicate `protocol: TCP`).
+pub(crate) fn unified_diff(live: &str, merged: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Op {
+        Equal(usize, usize),
+        Delete(usize),
+        Add(usize),
+    }
+    let live_lines: Vec<&str> = live.lines().collect();
+    let merged_lines: Vec<&str> = merged.lines().collect();
+    let (n, m) = (live_lines.len(), merged_lines.len());
+    let mut ops: Vec<Op> = Vec::new();
+    if n.saturating_mul(m) > 25_000_000 {
+        // Pathologically large: a whole-file replace hunk is
+        // still a correct diff, unlike an O(n*m) table.
+        ops.extend((0..n).map(Op::Delete));
+        ops.extend((0..m).map(Op::Add));
+    } else {
+        // LCS lengths, flat (n+1) x (m+1).
+        let width = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * width];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * width + j] = if live_lines[i] == merged_lines[j] {
+                    lcs[(i + 1) * width + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if live_lines[i] == merged_lines[j] {
+                ops.push(Op::Equal(i, j));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+                ops.push(Op::Delete(i));
+                i += 1;
+            } else {
+                ops.push(Op::Add(j));
+                j += 1;
+            }
+        }
+        ops.extend((i..n).map(Op::Delete));
+        ops.extend((j..m).map(Op::Add));
+    }
+    if ops.iter().all(|op| matches!(op, Op::Equal(..))) {
+        return String::new();
+    }
+    // Hunks: changes with up to 3 context lines; equal runs
+    // longer than 6 split hunks.
+    const CONTEXT: usize = 3;
+    let mut out = String::new();
+    let mut idx = 0;
+    while idx < ops.len() {
+        // Skip leading equals beyond context before first change.
+        let first_change = ops[idx..]
+            .iter()
+            .position(|op| !matches!(op, Op::Equal(..)));
+        let Some(first_change) = first_change else {
+            break;
+        };
+        let start = idx + first_change.saturating_sub(CONTEXT);
+        let mut end = idx + first_change;
+        let mut last_change = end;
+        while end < ops.len() {
+            if matches!(ops[end], Op::Equal(..)) {
+                if end - last_change > 2 * CONTEXT {
+                    break;
+                }
+            } else {
+                last_change = end;
+            }
+            end += 1;
+        }
+        let hunk_end = (last_change + 1 + CONTEXT).min(ops.len());
+        let hunk = &ops[start..hunk_end];
+        let live_start = hunk
+            .iter()
+            .find_map(|op| match op {
+                Op::Equal(i, _) | Op::Delete(i) => Some(*i),
+                Op::Add(_) => None,
+            })
+            .unwrap_or(n);
+        let merged_start = hunk
+            .iter()
+            .find_map(|op| match op {
+                Op::Equal(_, j) | Op::Add(j) => Some(*j),
+                Op::Delete(_) => None,
+            })
+            .unwrap_or(m);
+        let live_count = hunk
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(..) | Op::Delete(_)))
+            .count();
+        let merged_count = hunk
+            .iter()
+            .filter(|op| matches!(op, Op::Equal(..) | Op::Add(_)))
+            .count();
+        let range = |start: usize, count: usize| {
+            // Unified format: 0-count ranges start at the line
+            // before; 1-count ranges omit the ",1".
+            let start = if count == 0 { start } else { start + 1 };
+            if count == 1 {
+                format!("{start}")
+            } else {
+                format!("{start},{count}")
+            }
+        };
+        out.push_str(&format!(
+            "@@ -{} +{} @@\n",
+            range(live_start, live_count),
+            range(merged_start, merged_count)
+        ));
+        for op in hunk {
+            match *op {
+                Op::Equal(i, _) => {
+                    out.push_str(&format!(" {}\n", crate::ui::clean_text(live_lines[i])))
+                }
+                Op::Delete(i) => {
+                    out.push_str(&format!("-{}\n", crate::ui::clean_text(live_lines[i])))
+                }
+                Op::Add(j) => {
+                    out.push_str(&format!("+{}\n", crate::ui::clean_text(merged_lines[j])))
+                }
+            }
+        }
+        idx = hunk_end;
+    }
+    out
+}
+
+/// `KUBECTL_EXTERNAL_DIFF`: run the command with live/merged
+/// temp files (0o700 dir, 0o600 files: manifests may be
+/// Secrets). Returns whether it reported differences (exit 1).
+fn run_external_diff(command: &str, live_yaml: &str, merged_yaml: &str) -> Result<bool> {
+    let mut parts = command.split_whitespace();
+    let Some(program) = parts.next() else {
+        bail!("error: KUBECTL_EXTERNAL_DIFF is empty");
+    };
+    let dir_guard = crate::fsutil::private_temp_dir("kubectl-oxide-diff")?;
+    let live_file = dir_guard.path().join("live.yaml");
+    let merged_file = dir_guard.path().join("merged.yaml");
+    crate::fsutil::write_private_file(&live_file, live_yaml.as_bytes())?;
+    crate::fsutil::write_private_file(&merged_file, merged_yaml.as_bytes())?;
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .arg(&live_file)
+        .arg(&merged_file)
+        .env_remove("KUBE_OXIDE_TOKEN")
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => bail!("error: external diff command exited with {status}"),
+    }
+}
+
 async fn cmd_diff_inner(opts: &GlobalOpts) -> Result<()> {
-    let super::typed::TypedCommand::Diff(_args) = &opts.typed else {
+    let super::typed::TypedCommand::Diff(args) = &opts.typed else {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
+    let field_manager = apply_field_manager(args.field_manager.as_deref());
+    let external_diff = std::env::var("KUBECTL_EXTERNAL_DIFF")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut exit = 0;
-    fn normalize(value: &Value) -> Value {
-        let mut clean = value.clone();
-        if let Some(meta) = clean.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-            for key in [
-                "managedFields",
-                "uid",
-                "creationTimestamp",
-                "generation",
-                "resourceVersion",
-                "selfLink",
-            ] {
-                meta.remove(key);
-            }
-            if let Some(ann) = meta.get_mut("annotations").and_then(|a| a.as_object_mut()) {
-                ann.remove("kubectl.kubernetes.io/last-applied-configuration");
-                ann.remove("deployment.kubernetes.io/revision");
-            }
-            for key in ["annotations", "labels"] {
-                if meta
-                    .get(key)
-                    .and_then(|v| v.as_object())
-                    .map(|m| m.is_empty())
-                    .unwrap_or(false)
-                {
-                    meta.remove(key);
-                }
-            }
-        }
-        if let Some(map) = clean.as_object_mut() {
-            map.remove("status");
-        }
-        clean
-    }
-    for obj in load_manifests_or_kustomize(opts).await? {
+    for mut obj in load_manifests_or_kustomize(opts).await? {
         let def = def_for_object(&client, &obj).await?;
         let ns = object_ns(opts, &client, &def, &obj);
+        if let Some(ns) = &ns {
+            obj["metadata"]["namespace"] = Value::String(ns.clone());
+        }
         let name = obj_name(&obj).to_string();
-        let live = match client.get(&def.gvr, ns.as_deref(), &name).await {
-            Ok(obj) => Some(obj),
-            Err(e) if e.to_string().contains("NotFound") || e.to_string().contains("404") => None,
-            Err(e) => return Err(e),
+        if name.is_empty() {
+            bail!("error: {} object has no metadata.name", def.kind);
+        }
+        let live = get_existing(&client, &def, ns.as_deref(), &name).await?;
+        // MERGED via server-side dry-run (#142): apiserver
+        // defaults, mutating webhooks, and unmodified live
+        // fields then match LIVE, so an unchanged manifest
+        // diffs empty instead of exiting 1 on defaulted fields.
+        let merged = if args.server_side {
+            server_side_apply(
+                &client,
+                &def,
+                ns.as_deref(),
+                &name,
+                &obj,
+                &field_manager,
+                args.force_conflicts,
+                true,
+            )
+            .await?
+        } else {
+            let prepared = prepare_client_apply_obj(&obj)?;
+            match &live {
+                Some(current) => {
+                    let patch = client_apply_patch(&prepared, current);
+                    if patch.as_object().map(|m| m.is_empty()).unwrap_or(false) {
+                        let mut merged = current.clone();
+                        apply_strategic_patch(&mut merged, &patch);
+                        merged
+                    } else {
+                        send_client_apply_patch(
+                            &client,
+                            &def,
+                            ns.as_deref(),
+                            &name,
+                            current,
+                            &patch,
+                            &field_manager,
+                            true,
+                        )
+                        .await?
+                    }
+                }
+                None => {
+                    create_client_apply(
+                        &client,
+                        &def,
+                        ns.as_deref(),
+                        prepared,
+                        &field_manager,
+                        true,
+                    )
+                    .await?
+                }
+            }
         };
         let live_yaml = live
             .as_ref()
-            .map(|v| crate::yaml::to_string(&normalize(v)).unwrap_or_default())
+            .map(|v| crate::yaml::to_string(&normalize_diff_obj(v)).unwrap_or_default())
             .unwrap_or_default();
-        let mut desired = normalize(&obj);
-        if let Some(ns) = &ns {
-            desired["metadata"]["namespace"] = Value::String(ns.clone());
+        let merged_yaml = crate::yaml::to_string(&normalize_diff_obj(&merged))?;
+        if live_yaml == merged_yaml {
+            continue;
         }
-        let desired_yaml = crate::yaml::to_string(&desired)?;
-        if live_yaml == desired_yaml {
+        if let Some(command) = &external_diff {
+            if run_external_diff(command, &live_yaml, &merged_yaml)? {
+                exit = 1;
+            }
             continue;
         }
         exit = 1;
-        println!(
-            "diff -u -N {}/{name} {}/{name}",
-            def.kind.to_lowercase(),
-            def.kind.to_lowercase()
-        );
-        // Simple line diff.
-        let live_lines: Vec<&str> = live_yaml.lines().collect();
-        let desired_lines: Vec<&str> = desired_yaml.lines().collect();
-        for line in &live_lines {
-            if !desired_lines.contains(line) {
-                if opts.color {
-                    println!("\x1b[31m-{}\x1b[0m", crate::ui::clean_text(line));
-                } else {
-                    println!("-{}", crate::ui::clean_text(line));
-                }
-            }
-        }
-        for line in &desired_lines {
-            if !live_lines.contains(line) {
-                if opts.color {
-                    println!("\x1b[32m+{}\x1b[0m", crate::ui::clean_text(line));
-                } else {
-                    println!("+{}", crate::ui::clean_text(line));
-                }
+        let label = format!("{}/{name}", def.kind.to_lowercase());
+        println!("diff -u -N {label} {label}");
+        println!("--- {label}");
+        println!("+++ {label}");
+        for line in unified_diff(&live_yaml, &merged_yaml).lines() {
+            if opts.color && line.starts_with('-') {
+                println!("\x1b[31m{line}\x1b[0m");
+            } else if opts.color && line.starts_with('+') {
+                println!("\x1b[32m{line}\x1b[0m");
+            } else {
+                println!("{line}");
             }
         }
     }
