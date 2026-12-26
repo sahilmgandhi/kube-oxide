@@ -68,6 +68,18 @@ if [ "${1:-}" = "--sbom" ]; then
   echo "== SBOM (CycloneDX from Cargo.lock)"
   mkdir -p dist
   python3 scripts/sbom.py > dist/sbom.cdx.json
+  # Default SBOM must not claim uncompiled FIPS crates or emit
+  # invalid SPDX `/` license expressions (#133).
+  python3 - <<'PYEOF'
+import json
+d = json.load(open("dist/sbom.cdx.json"))
+names = {c["name"] for c in d["components"]}
+assert "aws-lc-fips-sys" not in names, "FIPS crate in default SBOM"
+bad = [c["name"] for c in d["components"]
+       if any("/" in (l.get("expression") or "")
+              for l in c.get("licenses", []))]
+assert not bad, f"slash license expressions: {bad}"
+PYEOF
   echo "wrote dist/sbom.cdx.json"
 fi
 echo "all gates passed"
