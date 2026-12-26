@@ -25,9 +25,15 @@ helm-oxide template rel oci://registry-1.docker.io/bitnamicharts/redis:20.0.0
 ```
 
 Values merge from chart defaults, `--values` files, and `--set` /
-`--set-string`. Releases are stored as Helm v3 Secrets, so
+`--set-string`. A plain `upgrade` with no new values keeps the
+previous release's values; `--reuse-values` also keeps the old
+chart defaults, `--reset-then-reuse-values` takes the new ones.
+Releases are stored as Helm v3 Secrets by default
+(`HELM_DRIVER=configmap|memory` also work; `sql` does not), so
 `helm-oxide list` sees releases installed by real Helm and vice
-versa. CRDs install first; test hooks are skipped on install,
+versa. Install/upgrade/rollback record `pending-*` revisions
+before applying and `failed` on error; history is pruned to
+`--history-max` (default 10, `HELM_MAX_HISTORY` overrides). CRDs install first; test hooks are skipped on install,
 pre/post hooks run in order and wait
 (install/upgrade/uninstall/rollback; `--no-hooks` skips them). `.Files.Get` reads chart files.
 

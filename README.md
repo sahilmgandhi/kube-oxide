@@ -30,8 +30,8 @@ the system `git`.
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? It kept growing.
 
-Known gaps: Helm three-way merge on upgrade (existing objects are
-replaced wholesale, so out-of-band edits are not preserved);
+Known gaps: `HELM_DRIVER=sql` (Postgres release storage) is not
+supported — `secret` (default), `configmap`, and `memory` are;
 template integers do not distinguish Go `int` literals from
 `int64` values (`typeOf 1` reports `int64`, Helm reports `int`);
 `helm verify` needs a `gpg` binary for the signature check;
