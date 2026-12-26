@@ -663,7 +663,7 @@ pub(crate) fn kustomize_replacements(kust: &Value, docs: &mut [Value]) -> Result
     // are honored (#119).
     if let Some(replacements) = kust.get("replacements").and_then(|v| v.as_array()) {
         for replacement in replacements {
-            let source_value = replacement_source_value(replacement.get("source"), docs);
+            let source_value = replacement_source_value(replacement.get("source"), docs)?;
             if let (Some(value), Some(targets)) = (
                 source_value,
                 replacement.get("targets").and_then(|v| v.as_array()),
@@ -701,52 +701,46 @@ fn replacement_select_matches(select: Option<&Value>, doc: &Value) -> bool {
     }
 }
 
-fn replacement_source_value(source: Option<&Value>, docs: &[Value]) -> Option<Value> {
-    source.and_then(|src| {
-        let field = src
-            .get("fieldPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("metadata.name");
-        let mut value = if let Some(value) = src.get("value") {
-            Some(value.clone())
-        } else {
-            docs.iter()
-                .find(|doc| replacement_select_matches(Some(src), doc))
-                .and_then(|doc| get_field_path(doc, field).cloned())
-        }?;
-        // options: {delimiter, index} picks one piece of a
-        // delimited string (or one array element).
-        if let Some(options) = src.get("options") {
-            if let Some(delimiter) = options.get("delimiter").and_then(|v| v.as_str())
-                && let Some(text) = value.as_str()
-                && !delimiter.is_empty()
-            {
-                let parts: Vec<&str> = text.split(delimiter).collect();
-                let index = options.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
-                let idx = if index < 0 {
-                    parts.len() as i64 + index
-                } else {
-                    index
-                };
-                value = Value::String(
-                    parts
-                        .get(idx as usize)
-                        .map(|s| s.to_string())
-                        .unwrap_or_default(),
-                );
-            } else if let Some(index) = options.get("index").and_then(|v| v.as_i64())
-                && let Some(arr) = value.as_array()
-            {
-                let idx = if index < 0 {
-                    arr.len() as i64 + index
-                } else {
-                    index
-                };
-                value = arr.get(idx as usize).cloned().unwrap_or(Value::Null);
-            }
+fn replacement_source_value(source: Option<&Value>, docs: &[Value]) -> Result<Option<Value>> {
+    let Some(src) = source else { return Ok(None) };
+    let field = src
+        .get("fieldPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("metadata.name");
+    let Some(mut value) = (if let Some(value) = src.get("value") {
+        Some(value.clone())
+    } else {
+        docs.iter()
+            .find(|doc| replacement_select_matches(Some(src), doc))
+            .and_then(|doc| get_field_path(doc, field).cloned())
+    }) else {
+        return Ok(None);
+    };
+    // options: {delimiter, index} picks one piece of a
+    // delimited string (or one array element). #137: source
+    // index is strict — negative/out-of-bounds is an error,
+    // never a wrap to the last piece or an empty value.
+    if let Some(options) = src.get("options") {
+        if let Some(delimiter) = options.get("delimiter").and_then(|v| v.as_str())
+            && let Some(text) = value.as_str()
+            && !delimiter.is_empty()
+        {
+            let parts: Vec<&str> = text.split(delimiter).collect();
+            let index = options.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+            let Some(piece) = usize::try_from(index).ok().and_then(|i| parts.get(i)) else {
+                bail!("options.index {index} is out of bounds for value {text}");
+            };
+            value = Value::String(piece.to_string());
+        } else if let Some(index) = options.get("index").and_then(|v| v.as_i64())
+            && let Some(arr) = value.as_array()
+        {
+            let Some(elem) = usize::try_from(index).ok().and_then(|i| arr.get(i)) else {
+                bail!("options.index {index} is out of bounds for source array");
+            };
+            value = elem.clone();
         }
-        Some(value)
-    })
+    }
+    Ok(Some(value))
 }
 
 fn replacement_apply_target(target: &Value, value: &Value, docs: &mut [Value]) -> Result<()> {
@@ -793,16 +787,19 @@ fn replacement_apply_target(target: &Value, value: &Value, docs: &mut [Value]) -
                     if let (Some(delimiter), Some(text), Some(replacement)) =
                         (delimiter, existing.as_str(), value.as_str())
                     {
+                        // #137 upstream: target index < 0
+                        // prepends, index past the end appends,
+                        // otherwise replace that piece.
+                        let index = index.unwrap_or(0);
                         let mut parts: Vec<&str> = text.split(delimiter).collect();
-                        let idx = resolve_index(index.unwrap_or(0), parts.len());
-                        let Some(slot) = idx.and_then(|i| parts.get_mut(i)) else {
-                            bail!(
-                                "replacements: target index {} out of range for {field}",
-                                index.unwrap_or(0)
-                            );
-                        };
-                        *slot = replacement;
-                        new_value = Value::String(parts.join(delimiter));
+                        if index < 0 {
+                            new_value = Value::String(format!("{replacement}{delimiter}{text}"));
+                        } else if (index as usize) >= parts.len() {
+                            new_value = Value::String(format!("{text}{delimiter}{replacement}"));
+                        } else {
+                            parts[index as usize] = replacement;
+                            new_value = Value::String(parts.join(delimiter));
+                        }
                     } else if let (Some(index), Some(arr)) = (index, existing.as_array()) {
                         let mut arr = arr.clone();
                         let idx = resolve_index(index, arr.len());
@@ -1191,9 +1188,12 @@ mod tests {
 
     #[test]
     fn replacements_target_delimiter_index() {
+        // #137 upstream semantics: target index -1 prepends,
+        // index past the end appends (not last-piece / error).
         for (index, want) in [
             (1, "repo/app:v2.0"),
-            (-1, "repo/app:v2.0"),
+            (-1, "v2.0:repo/app:v1.0"),
+            (99, "repo/app:v1.0:v2.0"),
             (0, "v2.0/app:v1.0"),
         ] {
             let kust = json!({"replacements": [{
@@ -1216,14 +1216,31 @@ mod tests {
                 "index={index}"
             );
         }
-        // Out-of-range target index errors instead of clobbering.
-        let kust = json!({"replacements": [{
-            "source": {"value": "v2"},
-            "targets": [{"select": {"kind": "Deployment"},
-                         "fieldPaths": ["metadata.name"],
-                         "options": {"delimiter": ":", "index": 5}}]}]});
-        let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "a:b"}})];
-        assert!(kustomize_replacements(&kust, &mut docs).is_err());
+        // Exact #137 shapes: target -1 prepends, 99 appends.
+        for (index, want) in [(-1, "NEW-a-b"), (99, "a-b-NEW")] {
+            let kust = json!({"replacements": [{
+                "source": {"value": "NEW"},
+                "targets": [{"select": {"kind": "Deployment"},
+                             "fieldPaths": ["metadata.name"],
+                             "options": {"delimiter": "-", "index": index}}]}]});
+            let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "a-b"}})];
+            kustomize_replacements(&kust, &mut docs).unwrap();
+            assert_eq!(docs[0]["metadata"]["name"], want, "index={index}");
+        }
+        // Source index -1 / out of bounds errors (#137), it does
+        // not wrap to the last piece or yield an empty string.
+        for index in [-1, 99] {
+            let kust = json!({"replacements": [{
+                "source": {"value": "a/b/c",
+                           "options": {"delimiter": "/", "index": index}},
+                "targets": [{"select": {"kind": "Deployment"},
+                             "fieldPaths": ["metadata.name"]}]}]});
+            let mut docs = vec![json!({"kind": "Deployment", "metadata": {"name": "web"}})];
+            assert!(
+                kustomize_replacements(&kust, &mut docs).is_err(),
+                "source index={index}"
+            );
+        }
     }
 
     #[test]
