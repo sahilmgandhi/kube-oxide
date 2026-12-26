@@ -23,12 +23,15 @@ GNU/Linux) when available.
 
 import argparse
 import json
+import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 PROD_LIKE = re.compile(r"(prod|production|live)", re.IGNORECASE)
@@ -99,16 +102,25 @@ def hyperfine_median(argv, runs):
     """Median seconds via hyperfine, or None if unavailable/failed."""
     if not shutil.which("hyperfine"):
         return None
-    rc, out, _err, _elapsed = run(
-        ["hyperfine", "--warmup", "1", "--runs", str(runs),
-         "--export-json", "-", "--", *argv]
-    )
-    if rc != 0:
-        return None
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
+        tmp_path = tmp.name
     try:
-        return json.loads(out)["results"][0]["median"]
-    except (ValueError, KeyError, IndexError):
+        rc, _out, _err, _elapsed = run(
+            ["hyperfine", "--warmup", "1", "--runs", str(runs),
+             "--export-json", tmp_path, "--", shlex.join(argv)]
+        )
+        if rc != 0:
+            return None
+        with open(tmp_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data["results"][0]["median"]
+    except (OSError, ValueError, KeyError, IndexError):
         return None
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def row_count(output):
