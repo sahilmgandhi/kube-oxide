@@ -28,6 +28,12 @@ pub(crate) enum Node {
         name: String,
         body: Vec<Node>,
     },
+    /// `{{block}}` default body: registers only when no
+    /// `{{define}}` override exists (#151).
+    BlockDefault {
+        name: String,
+        body: Vec<Node>,
+    },
 }
 
 pub(crate) fn find_action_end(text: &str) -> Option<usize> {
@@ -185,7 +191,10 @@ fn parse_else_depth(
     let Some(rest) = keyword_split(term, "else") else {
         return Vec::new();
     };
-    if !rest.trim().is_empty() && keyword_split(rest, "if").is_none() {
+    if !rest.trim().is_empty()
+        && keyword_split(rest, "if").is_none()
+        && keyword_split(rest, "with").is_none()
+    {
         return vec![Node::Action(
             "fail \"unexpected argument after else\"".to_string(),
         )];
@@ -200,6 +209,17 @@ fn parse_else_depth(
         }
         let els = parse_else_depth(tokens, pos, term2, depth + 1);
         vec![Node::If { cond, then, els }]
+    } else if let Some(expr) = keyword_split(rest, "with") {
+        // Go: {{with .A}}..{{else with .B}}..{{end}} (#151).
+        let expr = expr.to_string();
+        let (body, term2) = parse_nodes_depth(tokens, pos, depth);
+        if term2.is_none() {
+            return vec![Node::Action(
+                "fail \"unexpected EOF: unclosed with\"".to_string(),
+            )];
+        }
+        let els = parse_else_depth(tokens, pos, term2, depth + 1);
+        vec![Node::With { expr, body, els }]
     } else {
         let (els, terminator) = parse_nodes_depth(tokens, pos, depth);
         if terminator.is_none() {
@@ -313,7 +333,7 @@ fn parse_nodes_depth(
                 ));
                 break;
             }
-            nodes.push(Node::Define {
+            nodes.push(Node::BlockDefault {
                 name: name.clone(),
                 body,
             });

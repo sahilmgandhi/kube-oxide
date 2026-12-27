@@ -21,6 +21,13 @@ pub(crate) fn collect_defines(nodes: &[Node], defines: &mut BTreeMap<String, Rc<
             Node::Define { name, body } => {
                 defines.insert(name.clone(), Rc::new(body.clone()));
             }
+            Node::BlockDefault { name, body } => {
+                // A define override wins over the block default
+                // regardless of collection order (#151).
+                defines
+                    .entry(name.clone())
+                    .or_insert_with(|| Rc::new(body.clone()));
+            }
             Node::If { then, els, .. }
             | Node::Range {
                 body: then, els, ..
@@ -406,10 +413,14 @@ impl Renderer {
                     budget_charge((text.len() / 64) as u64)?;
                     out.push_str(text);
                 }
-                Node::Define { name, body } => {
+                // Defines register at parse/collect time; executing
+                // one must not overwrite an override (#151).
+                Node::Define { .. } => {}
+                Node::BlockDefault { name, body } => {
                     self.defines
                         .borrow_mut()
-                        .insert(name.clone(), Rc::new(body.clone()));
+                        .entry(name.clone())
+                        .or_insert_with(|| Rc::new(body.clone()));
                 }
                 Node::Action(action) => self.render_action(action, ctx, root, out)?,
                 Node::If { cond, then, els } => self.render_if(cond, then, els, ctx, root, out)?,
