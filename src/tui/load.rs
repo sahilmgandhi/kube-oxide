@@ -308,6 +308,118 @@ async fn load_list(app: &mut App, runtime: &mut Runtime, client: &KubeClient, ns
     }
 }
 
+/// What to do with the document the editor just saved (#154).
+#[derive(Debug)]
+enum EditStep {
+    /// Identical to the original: nothing to apply.
+    NoChanges,
+    /// User exited the error-retry editor without changing
+    /// anything: abort instead of reopening forever.
+    AbortUnchanged,
+    /// Parse/identity/API error: reopen with `commented`
+    /// (error header + the user's edits, preserved).
+    Retry { msg: String, commented: String },
+    /// Valid edit of the same object, ready to replace.
+    Ready(serde_json::Value),
+}
+
+const EDIT_ERROR_HEADER: &str =
+    "# kube-oxide: edit failed; fix and save, or exit unchanged to abort\n";
+
+fn prepend_edit_error(edited: &str, msg: &str) -> String {
+    format!(
+        "{EDIT_ERROR_HEADER}# {}\n#\n{}",
+        msg.replace('\n', "\n# "),
+        strip_edit_error_header(edited)
+    )
+}
+
+fn strip_edit_error_header(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix(EDIT_ERROR_HEADER) else {
+        return text;
+    };
+    // Header is `# ...` comment lines terminated by a bare `#`.
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line == "#\n" || line == "#" {
+            return &rest[offset..];
+        }
+        if !line.starts_with('#') {
+            return text;
+        }
+    }
+    text
+}
+
+fn classify_edit(
+    edited: &str,
+    original: &str,
+    presented: &str,
+    name: &str,
+    ns: &str,
+    namespaced: bool,
+    kind: &str,
+) -> EditStep {
+    let stripped = strip_edit_error_header(edited);
+    if stripped == original {
+        return EditStep::NoChanges;
+    }
+    if edited == presented && presented != original {
+        return EditStep::AbortUnchanged;
+    }
+    let value: serde_json::Value = match crate::yaml::from_str(stripped) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("error parsing edited YAML: {e}");
+            return EditStep::Retry {
+                commented: prepend_edit_error(stripped, &msg),
+                msg,
+            };
+        }
+    };
+    // The edited document must still be the same object; a
+    // renamed/re-kinded document is not applied to the original.
+    if !value.is_object()
+        || obj_name(&value) != name
+        || (namespaced && obj_namespace(&value) != ns)
+        || crate::types::KubeObject::parse(&value)
+            .kind
+            .is_some_and(|k| k != kind && !kind.is_empty())
+    {
+        let msg = "edited YAML changed name/namespace/kind; no changes applied".to_string();
+        return EditStep::Retry {
+            commented: prepend_edit_error(stripped, &msg),
+            msg,
+        };
+    }
+    EditStep::Ready(value)
+}
+
+/// Editor precedence (#154): K9S_EDITOR -> KUBE_EDITOR ->
+/// VISUAL -> EDITOR -> vi; blank values are skipped.
+fn editor_from_vars(get: impl Fn(&str) -> Option<String>) -> String {
+    ["K9S_EDITOR", "KUBE_EDITOR", "VISUAL", "EDITOR"]
+        .into_iter()
+        .find_map(|k| get(k).filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into())
+}
+
+/// Why shell/attach must not be attempted, if any (#154):
+/// upstream checks the pod is Running and flashes an error
+/// instead of exec-ing into a Pending/Completed pod. A
+/// synthetic object without a phase (node shell) is allowed.
+fn shell_blocked_reason(obj: &serde_json::Value) -> Option<String> {
+    let pod = crate::types::Pod::parse(obj);
+    if pod.metadata.deletion_timestamp.is_some() {
+        return Some(format!("pod {} is terminating", obj_name(obj)));
+    }
+    match pod.status.phase {
+        Some("Running") | None => None,
+        Some(phase) => Some(format!("pod {} is {phase}, not Running", obj_name(obj))),
+    }
+}
+
 pub(crate) async fn edit_selected(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -334,95 +446,127 @@ pub(crate) async fn edit_selected(
     })
     .await
     .map_err(|e| anyhow::anyhow!("edit temp file task: {e}"))??;
-
-    if !edit_run_editor(terminal, app, &path).await? {
-        return Ok(());
-    }
-
-    // Capped, FIFO-safe read: the editor (or anything with write
-    // access to the temp dir) must not swap in a huge file, a
-    // FIFO, or a symlink to /dev/zero between the size check and
-    // the read.
-    let Some(edited) = crate::fsutil::read_text_capped(&path, 4 * 1024 * 1024) else {
-        app.error = Some("edited YAML too large or unreadable (>4 MiB); no changes applied".into());
-        return Ok(());
+    // Kept alive across every parse/replace attempt (#154);
+    // forgotten (not dropped) when edits must be preserved.
+    let mut dir_guard = Some(dir_guard);
+    let keep_copy = |app: &mut App, dir_guard: &mut Option<crate::fsutil::TempDir>, why: &str| {
+        if let Some(guard) = dir_guard.take() {
+            std::mem::forget(guard);
+        }
+        app.error = Some(format!(
+            "{why}; your edits are preserved at {}",
+            path.display()
+        ));
     };
-    // keep dir_guard alive across parse and replace (#154)
-    if edited == yaml {
-        app.status = "no changes".into();
-        return Ok(());
-    }
-    let value: serde_json::Value = match crate::yaml::from_str(&edited) {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = format!("error parsing edited YAML: {e}");
-            app.error = Some(msg.clone());
-            reopen_editor_with_error(terminal, app, &path, &edited, &msg).await;
+
+    // Retry loop like `kubectl edit`: a YAML typo or an API
+    // validation error reopens the editor with the error as
+    // comments and the user's edits intact, and the fixed
+    // document is re-read and applied. User YAML errors never
+    // propagate out of the event loop (#154).
+    let mut presented = yaml.clone();
+    loop {
+        if !edit_run_editor(terminal, app, &path).await? {
+            // Editor aborted/failed: preserve any edits made.
+            if let Some(edited) = crate::fsutil::read_text_capped(&path, 4 * 1024 * 1024)
+                && strip_edit_error_header(&edited) != yaml
+            {
+                let why = app.error.take().unwrap_or_else(|| app.status.clone());
+                keep_copy(app, &mut dir_guard, &why);
+            }
             return Ok(());
         }
-    };
-    // The edited document must still be the same object; a
-    // renamed/re-kinded document is not applied to the original.
-    if !value.is_object()
-        || obj_name(&value) != name
-        || (app.def.namespaced && obj_namespace(&value) != ns)
-        || crate::types::KubeObject::parse(&value)
-            .kind
-            .is_some_and(|k| k != app.def.kind && !app.def.kind.is_empty())
-    {
-        app.error = Some("edited YAML changed name/namespace/kind; no changes applied".into());
-        return Ok(());
-    }
-    // Honor a readOnly lockdown flipped in config while the
-    // editor was open (hot-reload only runs in the event loop).
-    let cfg = load_config_async(&runtime.cli).await;
-    let readonly_now = if runtime.cli.write {
-        false
-    } else if runtime.cli.readonly {
-        true
-    } else {
-        cfg.read_only
-    };
-    if readonly_now {
-        app.readonly = true;
-        app.status = "read-only mode: edit not applied".into();
-        return Ok(());
-    }
-    if runtime.demo {
-        app.status = format!("edited {name} (demo, not applied)");
-        return Ok(());
-    }
-    if let Some(client) = &runtime.client {
+        // Capped, FIFO-safe read: the editor (or anything with
+        // write access to the temp dir) must not swap in a huge
+        // file, a FIFO, or a symlink to /dev/zero.
+        let Some(edited) = crate::fsutil::read_text_capped(&path, 4 * 1024 * 1024) else {
+            keep_copy(
+                app,
+                &mut dir_guard,
+                "edited YAML too large or unreadable (>4 MiB); no changes applied",
+            );
+            return Ok(());
+        };
+        let value = match classify_edit(
+            &edited,
+            &yaml,
+            &presented,
+            &name,
+            &ns,
+            app.def.namespaced,
+            &app.def.kind,
+        ) {
+            EditStep::NoChanges => {
+                app.status = "no changes".into();
+                return Ok(());
+            }
+            EditStep::AbortUnchanged => {
+                let why = app.error.take().unwrap_or_else(|| "edit aborted".into());
+                keep_copy(app, &mut dir_guard, &why);
+                return Ok(());
+            }
+            EditStep::Retry { msg, commented } => {
+                app.error = Some(msg);
+                if crate::fsutil::write_private_file(&path, commented.as_bytes()).is_err() {
+                    keep_copy(app, &mut dir_guard, "could not rewrite edit file");
+                    return Ok(());
+                }
+                presented = commented;
+                continue;
+            }
+            EditStep::Ready(v) => v,
+        };
+        // Honor a readOnly lockdown flipped in config while the
+        // editor was open (hot-reload only runs in the event loop).
+        let cfg = load_config_async(&runtime.cli).await;
+        let readonly_now = if runtime.cli.write {
+            false
+        } else if runtime.cli.readonly {
+            true
+        } else {
+            cfg.read_only
+        };
+        if readonly_now {
+            app.readonly = true;
+            keep_copy(app, &mut dir_guard, "read-only mode: edit not applied");
+            return Ok(());
+        }
+        if runtime.demo {
+            app.status = format!("edited {name} (demo, not applied)");
+            return Ok(());
+        }
+        let Some(client) = &runtime.client else {
+            keep_copy(app, &mut dir_guard, "not connected; edit not applied");
+            return Ok(());
+        };
         let ns_opt = if app.def.namespaced {
             Some(ns.as_str())
         } else {
             None
         };
         match client.replace(&app.def.gvr, ns_opt, &name, value).await {
-            Ok(_) => app.status = format!("edited {name}"),
+            Ok(_) => {
+                app.status = format!("edited {name}");
+                break;
+            }
             Err(e) => {
+                // API validation/conflict: reopen with the error
+                // and the edits, same as a parse error.
                 let msg = format!("edit {name}: {e}");
                 app.error = Some(msg.clone());
-                reopen_editor_with_error(terminal, app, &path, &edited, &msg).await;
+                let commented = prepend_edit_error(&edited, &msg);
+                if crate::fsutil::write_private_file(&path, commented.as_bytes()).is_err() {
+                    keep_copy(app, &mut dir_guard, "could not rewrite edit file");
+                    return Ok(());
+                }
+                presented = commented;
+                continue;
             }
         }
     }
     drop(dir_guard);
     load(app, runtime).await;
     Ok(())
-}
-
-async fn reopen_editor_with_error(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    app: &mut App,
-    path: &std::path::Path,
-    edited: &str,
-    msg: &str,
-) {
-    // prepend error as YAML comments and reopen editor (#154)
-    let commented = format!("# {}\n#\n{}", msg.replace('\n', "\n# "), edited);
-    let _ = crate::fsutil::write_private_file(path, commented.as_bytes());
-    let _ = edit_run_editor(terminal, app, path).await;
 }
 
 async fn edit_run_editor(
@@ -433,25 +577,7 @@ async fn edit_run_editor(
     // Suspend TUI, run $EDITOR, resume.
     disable_raw_mode()?;
     leave_screen(terminal)?;
-    let editor = std::env::var("K9S_EDITOR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("KUBE_EDITOR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .or_else(|| {
-            std::env::var("VISUAL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .or_else(|| {
-            std::env::var("EDITOR")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .unwrap_or_else(|| "vi".into());
+    let editor = editor_from_vars(|k| std::env::var(k).ok());
     let mut parts = editor.split_whitespace();
     let program = parts.next().unwrap_or("vi").to_string();
     let editor_args: Vec<String> = parts.map(str::to_string).collect();
@@ -565,6 +691,12 @@ pub(crate) async fn shell_or_attach(
     let Some(client) = &runtime.client else {
         return Ok(());
     };
+    // Upstream flashes an error for a non-Running pod instead
+    // of attempting exec/attach (#154).
+    if let Some(reason) = shell_blocked_reason(&obj) {
+        app.error = Some(reason);
+        return Ok(());
+    }
     let attached_result = if attach {
         client.attach(&ns, &name, container.as_deref()).await
     } else {
@@ -1025,5 +1157,115 @@ mod tests {
         );
         // No spec/status at all: empty, not a panic.
         assert!(container_rows(&json!({})).is_empty());
+    }
+
+    const ORIGINAL: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n  namespace: default\ndata:\n  k: v\n";
+
+    fn classify(edited: &str, presented: &str) -> EditStep {
+        classify_edit(
+            edited,
+            ORIGINAL,
+            presented,
+            "cm",
+            "default",
+            true,
+            "ConfigMap",
+        )
+    }
+
+    #[test]
+    fn issue_154_edit_parse_error_retries_preserving_edits() {
+        // YAML typo: must not exit or lose edits; retry content
+        // carries the error as comments plus the user's text.
+        let typo = ORIGINAL.replace("  k: v", "   k: v\n  bad: [");
+        match classify(&typo, ORIGINAL) {
+            EditStep::Retry { msg, commented } => {
+                assert!(msg.contains("error parsing edited YAML"), "{msg}");
+                assert!(commented.contains("bad: ["), "{commented}");
+                assert!(commented.starts_with("# kube-oxide:"), "{commented}");
+                // User fixes the typo in the reopened editor: the
+                // fixed document (header still present) is Ready,
+                // so the loop re-applies instead of discarding it.
+                let fixed = commented
+                    .replace("   k: v", "  k: v")
+                    .replace("bad: [", "k2: v2");
+                match classify(&fixed, &commented) {
+                    EditStep::Ready(v) => assert_eq!(v["data"]["k2"], "v2"),
+                    other => panic!("expected Ready, got {other:?}"),
+                }
+                // Exiting the reopened editor unchanged aborts
+                // instead of looping forever.
+                assert!(matches!(
+                    classify(&commented, &commented),
+                    EditStep::AbortUnchanged
+                ));
+            }
+            other => panic!("expected Retry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue_154_edit_identity_and_no_change() {
+        assert!(matches!(classify(ORIGINAL, ORIGINAL), EditStep::NoChanges));
+        let renamed = ORIGINAL.replace("name: cm", "name: other");
+        match classify(&renamed, ORIGINAL) {
+            EditStep::Retry { msg, commented } => {
+                assert!(msg.contains("name/namespace/kind"), "{msg}");
+                assert!(commented.contains("name: other"));
+            }
+            other => panic!("expected Retry, got {other:?}"),
+        }
+        // Reverting to the original after an error is no-change,
+        // even with the error header still on top.
+        let commented = prepend_edit_error(ORIGINAL, "boom");
+        assert!(matches!(
+            classify(&commented, &commented),
+            EditStep::NoChanges
+        ));
+    }
+
+    #[test]
+    fn issue_154_editor_precedence() {
+        let pick = |vars: &[(&str, &str)]| {
+            editor_from_vars(|k| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(
+            pick(&[
+                ("K9S_EDITOR", "nvim"),
+                ("KUBE_EDITOR", "code -w"),
+                ("VISUAL", "vim"),
+                ("EDITOR", "nano"),
+            ]),
+            "nvim"
+        );
+        assert_eq!(
+            pick(&[("KUBE_EDITOR", "code -w"), ("VISUAL", "vim")]),
+            "code -w"
+        );
+        assert_eq!(pick(&[("VISUAL", "vim"), ("EDITOR", "nano")]), "vim");
+        assert_eq!(pick(&[("EDITOR", "nano")]), "nano");
+        assert_eq!(pick(&[("K9S_EDITOR", "  "), ("EDITOR", "nano")]), "nano");
+        assert_eq!(pick(&[]), "vi");
+    }
+
+    #[test]
+    fn issue_154_shell_blocked_unless_running() {
+        for phase in ["Pending", "Succeeded", "Failed", "Unknown"] {
+            let pod = json!({"metadata": {"name": "p"}, "status": {"phase": phase}});
+            let reason = shell_blocked_reason(&pod).expect(phase);
+            assert!(reason.contains(phase), "{reason}");
+        }
+        let running = json!({"metadata": {"name": "p"}, "status": {"phase": "Running"}});
+        assert_eq!(shell_blocked_reason(&running), None);
+        // Synthetic node-shell context has no phase: allowed.
+        let synthetic = json!({"metadata": {"name": "p"}, "spec": {"containers": []}});
+        assert_eq!(shell_blocked_reason(&synthetic), None);
+        let terminating = json!({"metadata": {"name": "p", "deletionTimestamp": "2026-01-01T00:00:00Z"},
+                                  "status": {"phase": "Running"}});
+        assert!(shell_blocked_reason(&terminating).is_some());
     }
 }
