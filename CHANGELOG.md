@@ -121,6 +121,12 @@ before upgrading scripts or muscle memory.
   Docker/Homebrew still wait on an official Rust 1.101 image
   (#141).
 
+## [1.4.1] - 2026-12-27
+
+Patch: RSA 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
+(Marvin Attack timing sidechannel) in `genPrivateKey "rsa"`;
+`cargo audit` is clean again.
+
 ## [1.3.1] - 2026-12-25
 
 ### Added
