@@ -68,39 +68,69 @@ python3 scripts/sbom.py > dist/sbom.cdx.json
 if [ "$FIPS" = 1 ]; then
   python3 scripts/sbom.py --fips > dist/sbom-fips.cdx.json
 fi
-for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-              x86_64-apple-darwin aarch64-apple-darwin; do
+TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+         x86_64-apple-darwin aarch64-apple-darwin)
+active=0
+for target in "${TARGETS[@]}"; do
+  rustup target list --installed | grep -qx "$target" && active=$((active+1))
+done
+[ "$active" -gt 0 ] || active=1
+JOBS=$(( $(nproc) / active )); [ "$JOBS" -lt 1 ] && JOBS=1
+
+# Release builds run concurrently: cargo serializes on its
+# target-dir lock, so each target gets its own --target-dir and a
+# jobs cap sized to the machine instead of 4 x nproc oversubscription.
+build_pids=()
+for target in "${TARGETS[@]}"; do
   if rustup target list --installed | grep -qx "$target"; then
-    echo "== $target"
-    if [[ "$target" == *-unknown-linux-gnu ]]; then
-      if ! command -v zig >/dev/null 2>&1 || ! command -v cargo-zigbuild >/dev/null 2>&1; then
-        echo "ERROR: Linux release builds require zig and cargo-zigbuild." >&2
-        echo "Install with: brew install zig && cargo install cargo-zigbuild --locked" >&2
-        exit 1
-      fi
-      if [ "$FIPS" = 1 ]; then
-        cargo zigbuild --release --locked --no-default-features --features fips --target "$target"
+    echo "== build $target"
+    (
+      if [[ "$target" == *-unknown-linux-gnu ]]; then
+        if ! command -v zig >/dev/null 2>&1 || ! command -v cargo-zigbuild >/dev/null 2>&1; then
+          echo "ERROR: Linux release builds require zig and cargo-zigbuild." >&2
+          echo "Install with: brew install zig && cargo install cargo-zigbuild --locked" >&2
+          exit 1
+        fi
+        if [ "$FIPS" = 1 ]; then
+          cargo zigbuild --release --locked -j "$JOBS" --no-default-features --features fips --target "$target" --target-dir "target/release-$target"
+        else
+          cargo zigbuild --release --locked -j "$JOBS" --target "$target" --target-dir "target/release-$target"
+        fi
       else
-        cargo zigbuild --release --locked --target "$target"
+        if [ "$FIPS" = 1 ]; then
+          cargo build --release --locked -j "$JOBS" --no-default-features --features fips --target "$target" --target-dir "target/release-$target"
+        else
+          cargo build --release --locked -j "$JOBS" --target "$target" --target-dir "target/release-$target"
+        fi
       fi
-    else
-      if [ "$FIPS" = 1 ]; then
-        cargo build --release --locked --no-default-features --features fips --target "$target"
-      else
-        cargo build --release --locked --target "$target"
-      fi
-    fi
+    ) &
+    build_pids+=($!)
+  else
+    echo "skip $target (rustup target add $target)"
+  fi
+done
+rc=0
+for pid in "${build_pids[@]}"; do wait "$pid" || rc=1; done
+if [ "$rc" != 0 ]; then
+  echo "ERROR: release build failed for one or more targets" >&2
+  exit 1
+fi
+
+for target in "${TARGETS[@]}"; do
+  if rustup target list --installed | grep -qx "$target"; then
+    TDIR="target/release-$target"
+    echo "== stage $target"
     stage="$(mktmp)"; track_tmp "$stage"
-    cp "target/$target/release/kube-oxide" "$stage/"
+    cp "$TDIR/$target/release/kube-oxide" "$stage/"
     # FIPS macOS builds ship the AWS-LC FIPS module dylib next to
     # the binary so @executable_path resolves without DYLD_LIBRARY_PATH
     if [ "$FIPS" = 1 ] && [[ "$target" == *apple-darwin* ]]; then
-      find "target/$target/release/build/aws-lc-fips-sys" -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
+      find "$TDIR/$target/release/build/aws-lc-fips-sys" -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
         while IFS= read -r dylib; do cp -f "$dylib" "$stage/"; done || true
       # Fail loudly (#141): a FIPS macOS tarball without the
       # dylib cannot start.
       if ! compgen -G "$stage/libaws_lc_fips*.dylib" >/dev/null; then
-        echo "ERROR: FIPS dylib not found under target/$target/release/build/aws-lc-fips-sys" >&2
+        echo "ERROR: FIPS dylib not found under $TDIR/$target/release/build/aws-lc-fips-sys" >&2
         exit 1
       fi
     fi
@@ -156,7 +186,7 @@ for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
     COPYFILE_DISABLE=1 tar -czf "dist/$TAR_NAME" \
       -C "$stage" "${stage_files[@]}"
   else
-    echo "skip $target (rustup target add $target)"
+    :
   fi
 done
 # SHA256SUMS covers the SBOM too, not just the tarballs.
