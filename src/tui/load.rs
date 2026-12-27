@@ -196,6 +196,18 @@ fn load_demo(app: &mut App, runtime: &Runtime) {
         {
             rows.retain(|o| obj_namespace(o) == ns);
         }
+        if let Some(sel) = &app.label_selector {
+            rows.retain(|o| {
+                let labels =
+                    crate::kubectl::labels_value(&crate::types::KubeObject::parse(o).metadata);
+                crate::kubectl::selector_matches(sel, &labels)
+            });
+        }
+        if let Some(sel) = &app.field_selector
+            && let Some(node) = sel.strip_prefix("spec.nodeName=")
+        {
+            rows.retain(|o| o.pointer("/spec/nodeName").and_then(|v| v.as_str()) == Some(node));
+        }
         app.set_rows(rows);
         if app.def.gvr.resource == "pods" {
             app.metrics = [
@@ -215,8 +227,60 @@ fn load_demo(app: &mut App, runtime: &Runtime) {
     }
 }
 
+/// Refresh pod/node metrics + header gauges (#156: also on a
+/// timer while a watch stream is open, not just on list).
+pub(crate) async fn refresh_metrics(app: &mut App, client: &KubeClient) {
+    if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+        let ns = if app.def.namespaced {
+            app.scope.as_option()
+        } else {
+            None
+        };
+        app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
+        if app.def.gvr.resource == "nodes" && !app.metrics.is_empty() {
+            let (mut cpu_used, mut cpu_total, mut mem_used, mut mem_total) = (0.0, 0.0, 0.0, 0.0);
+            for node in &app.rows {
+                if let Some((cpu, mem)) = app.metrics.get(obj_name(node)) {
+                    cpu_used += crate::util::parse_cpu_millis(cpu);
+                    mem_used += crate::util::parse_memory_bytes(mem);
+                }
+                let allocatable = crate::types::Node::parse(node).status.allocatable;
+                let alloc = |name: &str| {
+                    allocatable
+                        .as_ref()
+                        .and_then(|m| m.get(name))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0")
+                };
+                cpu_total += crate::util::parse_cpu_millis(alloc("cpu"));
+                mem_total += crate::util::parse_memory_bytes(alloc("memory"));
+            }
+            let pct = |used: f64, total: f64| {
+                if total > 0.0 {
+                    used / total * 100.0
+                } else {
+                    0.0
+                }
+            };
+            app.gauges = format!(
+                "CPU {:.0}%  MEM {:.0}%",
+                pct(cpu_used, cpu_total),
+                pct(mem_used, mem_total)
+            );
+        }
+    }
+}
+
 async fn load_list(app: &mut App, runtime: &mut Runtime, client: &KubeClient, ns: Option<&str>) {
-    match client.list_with_rv(&app.def.gvr, ns).await {
+    match client
+        .list_with_rv_selectors(
+            &app.def.gvr,
+            ns,
+            app.label_selector.as_deref(),
+            app.field_selector.as_deref(),
+        )
+        .await
+    {
         Ok((rows, rv)) => {
             app.set_rows(rows);
             if app.def.gvr.resource != "nodes" {
@@ -225,46 +289,7 @@ async fn load_list(app: &mut App, runtime: &mut Runtime, client: &KubeClient, ns
             if !matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
                 app.metrics.clear();
             }
-            if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
-                let ns = if app.def.namespaced {
-                    app.scope.as_option()
-                } else {
-                    None
-                };
-                app.metrics = client.metrics(&app.def.gvr.resource, ns).await;
-                if app.def.gvr.resource == "nodes" && !app.metrics.is_empty() {
-                    let (mut cpu_used, mut cpu_total, mut mem_used, mut mem_total) =
-                        (0.0, 0.0, 0.0, 0.0);
-                    for node in &app.rows {
-                        if let Some((cpu, mem)) = app.metrics.get(obj_name(node)) {
-                            cpu_used += crate::util::parse_cpu_millis(cpu);
-                            mem_used += crate::util::parse_memory_bytes(mem);
-                        }
-                        let allocatable = crate::types::Node::parse(node).status.allocatable;
-                        let alloc = |name: &str| {
-                            allocatable
-                                .as_ref()
-                                .and_then(|m| m.get(name))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0")
-                        };
-                        cpu_total += crate::util::parse_cpu_millis(alloc("cpu"));
-                        mem_total += crate::util::parse_memory_bytes(alloc("memory"));
-                    }
-                    let pct = |used: f64, total: f64| {
-                        if total > 0.0 {
-                            used / total * 100.0
-                        } else {
-                            0.0
-                        }
-                    };
-                    app.gauges = format!(
-                        "CPU {:.0}%  MEM {:.0}%",
-                        pct(cpu_used, cpu_total),
-                        pct(mem_used, mem_total)
-                    );
-                }
-            }
+            refresh_metrics(app, client).await;
             start_watch(app, runtime, rv).await;
         }
         Err(first_err) => {
@@ -615,11 +640,13 @@ pub(crate) async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option
     // resource+namespace must not keep the old cluster's watch
     // alive (#123).
     let key = format!(
-        "{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         app.context_name,
         app.cluster_url,
         app.def.gvr.to_string_k9s(),
-        app.scope.label()
+        app.scope.label(),
+        app.label_selector.as_deref().unwrap_or(""),
+        app.field_selector.as_deref().unwrap_or("")
     );
     if runtime.watch_key == key && runtime.watch_rx.is_some() {
         return;
@@ -630,7 +657,16 @@ pub(crate) async fn start_watch(app: &mut App, runtime: &mut Runtime, rv: Option
     } else {
         None
     };
-    match client.watch_stream(&app.def.gvr, ns.as_deref(), &rv).await {
+    match client
+        .watch_stream_selectors(
+            &app.def.gvr,
+            ns.as_deref(),
+            &rv,
+            app.label_selector.as_deref(),
+            app.field_selector.as_deref(),
+        )
+        .await
+    {
         Ok(stream) => {
             let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(4096);
             runtime.watch_rx = Some(rx);

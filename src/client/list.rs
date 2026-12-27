@@ -137,12 +137,24 @@ impl KubeClient {
         gvr: &Gvr,
         namespace: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
+        self.list_with_rv_selectors(gvr, namespace, None, None)
+            .await
+    }
+
+    /// List + resourceVersion with label/field selectors (#156).
+    pub async fn list_with_rv_selectors(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let mut items = Vec::new();
         let mut rv = None;
         let mut cont: Option<String> = None;
         let mut seen_cont = std::collections::HashSet::new();
         loop {
-            let mut path = format!("{}?limit=1000", gvr.collection_path(namespace));
+            let mut path = Self::list_path(gvr, namespace, selector, field_selector, None);
             if let Some(token) = &cont {
                 path.push_str(&format!("&continue={}", url_encode(token)));
             }

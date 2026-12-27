@@ -138,30 +138,105 @@ impl App {
                     }
                     return Some(Action::None);
                 }
-                // Enter on a deployment/statefulset/daemonset/job shows its pods.
-                if matches!(
-                    self.def.gvr.resource.as_str(),
-                    "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "jobs"
-                ) {
-                    if let Some(obj) = self.selected_obj().cloned() {
-                        let ns = obj_namespace(&obj).to_string();
-                        if !ns.is_empty() {
-                            self.scope = Scope::Namespace(ns);
-                        }
-                        let name = obj_name(&obj).to_string();
-                        if let Some(resolved) = resolve("pods", &self.user_aliases) {
-                            let action = self.goto(resolved);
-                            self.filter = name;
-                            return Some(action);
-                        }
-                    }
-                    return Some(Action::None);
+                // Enter drill-downs (#156): Node/Service/
+                // CronJob/CRD and selector-based workloads.
+                if let Some(action) = self.enter_drill_down() {
+                    return Some(action);
                 }
                 self.show_yaml();
                 Action::None
             }
             _ => return None,
         })
+    }
+
+    fn enter_drill_down(&mut self) -> Option<Action> {
+        let obj = self.selected_obj().cloned()?;
+        let name = obj_name(&obj).to_string();
+        let ns = obj_namespace(&obj).to_string();
+        let goto_pods = |app: &mut Self| -> Option<Action> {
+            let resolved = resolve("pods", &app.user_aliases)?;
+            Some(app.goto(resolved))
+        };
+        match self.def.gvr.resource.as_str() {
+            "nodes" => {
+                self.scope = Scope::All;
+                let action = goto_pods(self)?;
+                self.field_selector = Some(format!("spec.nodeName={name}"));
+                Some(action)
+            }
+            "services" => {
+                let selector = selector_string(obj.pointer("/spec/selector"))?;
+                if !ns.is_empty() {
+                    self.scope = Scope::Namespace(ns);
+                }
+                let action = goto_pods(self)?;
+                self.label_selector = Some(selector);
+                Some(action)
+            }
+            "cronjobs" => {
+                let uid = obj
+                    .pointer("/metadata/uid")
+                    .and_then(Value::as_str)?
+                    .to_string();
+                if !ns.is_empty() {
+                    self.scope = Scope::Namespace(ns);
+                }
+                let resolved = resolve("jobs", &self.user_aliases)?;
+                let action = self.goto(resolved);
+                self.owner_uid = Some(uid);
+                Some(action)
+            }
+            "customresourcedefinitions" => {
+                let group = obj.pointer("/spec/group").and_then(Value::as_str)?;
+                let plural = obj.pointer("/spec/names/plural").and_then(Value::as_str)?;
+                let kind = obj
+                    .pointer("/spec/names/kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or(plural);
+                let version = obj
+                    .pointer("/spec/versions/0/name")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.pointer("/spec/version").and_then(Value::as_str))
+                    .unwrap_or("v1");
+                let namespaced =
+                    obj.pointer("/spec/scope").and_then(Value::as_str) != Some("Cluster");
+                if !namespaced {
+                    self.scope = Scope::All;
+                }
+                self.push_history();
+                self.def = ResourceDef {
+                    kind: kind.to_string(),
+                    namespaced,
+                    aliases: &[],
+                    gvr: Gvr::new(group, version, plural),
+                };
+                self.special = None;
+                self.synthetic = None;
+                self.synthetic_context = None;
+                self.rows.clear();
+                self.selected = 0;
+                self.filter.clear();
+                self.label_selector = None;
+                self.field_selector = None;
+                self.owner_uid = None;
+                Some(Action::Load)
+            }
+            "deployments" | "statefulsets" | "daemonsets" | "replicasets" | "jobs" => {
+                if !ns.is_empty() {
+                    self.scope = Scope::Namespace(ns);
+                }
+                let selector = selector_string(obj.pointer("/spec/selector"))
+                    .or_else(|| selector_string(obj.pointer("/spec/template/metadata/labels")));
+                let action = goto_pods(self)?;
+                match selector {
+                    Some(selector) => self.label_selector = Some(selector),
+                    None => self.filter = name,
+                }
+                Some(action)
+            }
+            _ => None,
+        }
     }
 
     /// Sort by a named column (Shift-N/A/P/S/R, #153); pressing
@@ -449,6 +524,10 @@ impl App {
                     previous: false,
                     container: None,
                 },
+                PickerPurpose::PreviousLogs => Action::ShowLogs {
+                    previous: true,
+                    container: None,
+                },
             },
             1 => {
                 let container = Some(containers[0].clone());
@@ -457,6 +536,10 @@ impl App {
                     PickerPurpose::Attach => Action::Attach { container },
                     PickerPurpose::Namespace | PickerPurpose::Logs => Action::ShowLogs {
                         previous: false,
+                        container,
+                    },
+                    PickerPurpose::PreviousLogs => Action::ShowLogs {
+                        previous: true,
                         container,
                     },
                 }
@@ -513,6 +596,10 @@ impl App {
                     PickerPurpose::Attach => Action::Attach { container },
                     PickerPurpose::Logs => Action::ShowLogs {
                         previous: false,
+                        container,
+                    },
+                    PickerPurpose::PreviousLogs => Action::ShowLogs {
+                        previous: true,
                         container,
                     },
                     PickerPurpose::Namespace => {
@@ -599,6 +686,8 @@ impl App {
             h_offset,
             search,
             searching,
+            previous,
+            fullscreen,
             ..
         } = &mut self.mode
         else {
@@ -606,11 +695,18 @@ impl App {
         };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Table,
-            KeyCode::Char('f') => {
+            // Upstream: s=AutoScroll, f=FullScreen (#156).
+            KeyCode::Char('s') => {
                 *follow = !*follow;
                 if *follow {
                     *scroll = lines.len().saturating_sub(1);
                 }
+            }
+            KeyCode::Char('f') => *fullscreen = !*fullscreen,
+            KeyCode::Char('c') => return Some(Action::Copy(lines.join("\n"))),
+            KeyCode::Char('C') => {
+                lines.clear();
+                *scroll = 0;
             }
             KeyCode::Char('t') => {
                 *timestamps = !*timestamps;
@@ -618,6 +714,7 @@ impl App {
                     all_containers: false,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
+                    previous: *previous,
                 });
             }
             KeyCode::Char('a') => {
@@ -625,24 +722,28 @@ impl App {
                     all_containers: true,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
+                    previous: *previous,
                 });
             }
             KeyCode::Char('w') => *wrap = !*wrap,
             KeyCode::Char('l') | KeyCode::Right => *h_offset += 20,
             KeyCode::Char('h') | KeyCode::Left => *h_offset = h_offset.saturating_sub(20),
-            KeyCode::Char('1') => {
-                // Cycle since window: all -> 1m -> 5m -> 15m -> 1h -> all.
-                *since_seconds = match *since_seconds {
-                    None => Some(60),
-                    Some(60) => Some(300),
-                    Some(300) => Some(900),
-                    Some(900) => Some(3600),
+            // Upstream time ranges (#156): 0 tail/all,
+            // 1 head/all, 2=1m 3=5m 4=15m 5=30m 6=1h.
+            KeyCode::Char(c @ '0'..='6') => {
+                *since_seconds = match c {
+                    '2' => Some(60),
+                    '3' => Some(300),
+                    '4' => Some(900),
+                    '5' => Some(1800),
+                    '6' => Some(3600),
                     _ => None,
                 };
                 return Some(Action::ReloadLogs {
                     all_containers: false,
                     timestamps: *timestamps,
                     since_seconds: *since_seconds,
+                    previous: *previous,
                 });
             }
             KeyCode::Char('/') => {
@@ -689,7 +790,6 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('s') => return Some(Action::SaveLogs),
             KeyCode::Down | KeyCode::Char('j') => {
                 *follow = false;
                 if *scroll + 1 < lines.len() {
@@ -720,6 +820,22 @@ impl App {
         }
         Some(Action::None)
     }
+}
+
+/// `spec.selector` (flat map or `matchLabels`) as a label
+/// selector string; None when empty/absent (#156).
+fn selector_string(selector: Option<&Value>) -> Option<String> {
+    let map = selector?.as_object()?;
+    let labels = map
+        .get("matchLabels")
+        .and_then(Value::as_object)
+        .unwrap_or(map);
+    let mut parts: Vec<String> = labels
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
+        .collect();
+    parts.sort();
+    (!parts.is_empty()).then(|| parts.join(","))
 }
 
 #[cfg(test)]
@@ -795,5 +911,146 @@ mod tests {
             app.on_key(key(KeyCode::Enter)),
             Action::ScaleSelected(5)
         ));
+    }
+    #[test]
+    fn issue_156_enter_drill_downs() {
+        let app_for = |resource: &str, obj: Value| {
+            let def = registry()
+                .into_iter()
+                .find(|d| d.gvr.resource == resource)
+                .unwrap();
+            let mut app = App::new(def, Scope::All);
+            app.set_rows(vec![obj]);
+            app
+        };
+        // Node -> pods on node
+        let mut app = app_for("nodes", json!({"metadata": {"name": "node1"}}));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.def.gvr.resource, "pods");
+        assert_eq!(app.field_selector.as_deref(), Some("spec.nodeName=node1"));
+        // Service -> backing pods by selector
+        let mut app = app_for(
+            "services",
+            json!({"metadata": {"name": "web", "namespace": "prod"},
+                   "spec": {"selector": {"app": "web"}}}),
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.def.gvr.resource, "pods");
+        assert_eq!(app.label_selector.as_deref(), Some("app=web"));
+        assert_eq!(app.scope.as_option(), Some("prod"));
+        // Deployment api must not substring-match api-gateway pods:
+        // selector is used, filter stays empty.
+        let mut app = app_for(
+            "deployments",
+            json!({"metadata": {"name": "api", "namespace": "prod"},
+                   "spec": {"selector": {"matchLabels": {"app": "api"}}}}),
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.label_selector.as_deref(), Some("app=api"));
+        assert!(app.filter.is_empty());
+        // CronJob -> owned Jobs
+        let mut app = app_for(
+            "cronjobs",
+            json!({"metadata": {"name": "nightly", "namespace": "prod", "uid": "u1"}}),
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.def.gvr.resource, "jobs");
+        assert_eq!(app.owner_uid.as_deref(), Some("u1"));
+        app.set_rows(vec![
+            json!({"metadata": {"name": "nightly-1", "namespace": "prod",
+                    "ownerReferences": [{"uid": "u1"}]}}),
+            json!({"metadata": {"name": "other", "namespace": "prod",
+                    "ownerReferences": [{"uid": "u2"}]}}),
+        ]);
+        assert_eq!(app.visible_count(), 1);
+        // CRD -> CR instances
+        let mut app = app_for(
+            "customresourcedefinitions",
+            json!({"metadata": {"name": "widgets.example.com"},
+                   "spec": {"group": "example.com", "scope": "Namespaced",
+                            "names": {"plural": "widgets", "kind": "Widget"},
+                            "versions": [{"name": "v1alpha1"}]}}),
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.def.gvr.resource, "widgets");
+        assert_eq!(app.def.gvr.group, "example.com");
+        assert_eq!(app.def.gvr.version, "v1alpha1");
+        assert!(app.def.namespaced);
+    }
+
+    #[test]
+    fn issue_156_logs_keys() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.show_logs("Logs".into(), "one\ntwo");
+        if let Mode::Logs { previous, .. } = &mut app.mode {
+            *previous = true;
+        }
+        // s toggles autoscroll (follow), does not save.
+        assert_eq!(app.on_key(key(KeyCode::Char('s'))), Action::None);
+        assert!(matches!(app.mode, Mode::Logs { follow: false, .. }));
+        // f toggles fullscreen.
+        app.on_key(key(KeyCode::Char('f')));
+        assert!(matches!(
+            app.mode,
+            Mode::Logs {
+                fullscreen: true,
+                ..
+            }
+        ));
+        // Ctrl-s saves.
+        let ctrl_s = KeyEvent {
+            code: KeyCode::Char('s'),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(app.on_key(ctrl_s), Action::SaveLogs);
+        // t/a/2 reload keeping previous.
+        for k in ['t', 'a', '2', '6', '0'] {
+            let action = app.on_key(key(KeyCode::Char(k)));
+            assert!(
+                matches!(action, Action::ReloadLogs { previous: true, .. }),
+                "{k}: {action:?}"
+            );
+        }
+        assert!(matches!(
+            app.on_key(key(KeyCode::Char('2'))),
+            Action::ReloadLogs {
+                since_seconds: Some(60),
+                ..
+            }
+        ));
+        // c copies, Shift-C clears.
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('c'))),
+            Action::Copy("one\ntwo".into())
+        );
+        app.on_key(key(KeyCode::Char('C')));
+        assert!(matches!(&app.mode, Mode::Logs { lines, .. } if lines.is_empty()));
+        // p on multi-container pod opens picker.
+        app.mode = Mode::Table;
+        app.set_rows(vec![
+            json!({"metadata": {"name": "web", "namespace": "prod"},
+            "spec": {"containers": [{"name": "a"}, {"name": "b"}]}}),
+        ]);
+        app.on_key(key(KeyCode::Char('p')));
+        assert!(matches!(
+            app.mode,
+            Mode::Picker {
+                purpose: PickerPurpose::PreviousLogs,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::ShowLogs {
+                previous: true,
+                container: Some("a".into())
+            }
+        );
     }
 }

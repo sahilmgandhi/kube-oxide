@@ -186,7 +186,18 @@ pub fn draw(frame: &mut Frame, app: &App) {
         ),
         frame.area(),
     );
-    let header_h = if app.headless { 0 } else { 5 };
+    let logs_fullscreen = matches!(
+        app.mode,
+        Mode::Logs {
+            fullscreen: true,
+            ..
+        }
+    );
+    let header_h = if app.headless || logs_fullscreen {
+        0
+    } else {
+        5
+    };
     let crumbs_h = if app.crumbsless { 0 } else { 1 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -781,9 +792,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 Line::from(Span::styled(
                     if *follow {
-                        "<esc> back <f> pause <t> timestamps <a> all <w> wrap </> search <s> save"
+                        "<esc> back <s> autoscroll <f> fullscreen <t> timestamps <a> all <w> wrap </> search <ctrl-s> save"
                     } else {
-                        "<esc> back <f> follow <G> bottom <t> timestamps <a> all <w> wrap </> search <n/N> next/prev <s> save"
+                        "<esc> back <s> autoscroll <f> fullscreen <G> bottom <t> timestamps <a> all <w> wrap </> search <ctrl-s> save"
                     },
                     Style::default().fg(dim()),
                 ))
@@ -1057,6 +1068,8 @@ mod tests {
                 h_offset: 0,
                 search: evil.into(),
                 searching: true,
+                previous: false,
+                fullscreen: false,
             },
             Mode::Picker {
                 title: evil.into(),

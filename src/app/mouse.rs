@@ -142,6 +142,8 @@ impl App {
             h_offset: 0,
             search: String::new(),
             searching: false,
+            previous: false,
+            fullscreen: false,
         };
     }
 

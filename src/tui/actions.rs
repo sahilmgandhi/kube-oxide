@@ -275,8 +275,17 @@ async fn handle_action_b(
                 all_containers,
                 timestamps,
                 since_seconds,
+                previous,
             } => {
-                reload_logs(app, runtime, all_containers, timestamps, since_seconds).await;
+                reload_logs(
+                    app,
+                    runtime,
+                    all_containers,
+                    timestamps,
+                    since_seconds,
+                    previous,
+                )
+                .await;
                 Ok(false)
             }
             _ => unreachable!(),
@@ -588,6 +597,9 @@ pub(crate) async fn action_show_logs(
         ));
         if runtime.demo {
             app.show_logs(format!("Logs {ns}/{name}"), &demo::demo_logs(&name));
+            if let Mode::Logs { previous: p, .. } = &mut app.mode {
+                *p = previous;
+            }
         } else if previous {
             if let Some(client) = &runtime.client {
                 let body = match client
@@ -598,6 +610,9 @@ pub(crate) async fn action_show_logs(
                     Err(e) => format!("logs failed: {e}"),
                 };
                 app.show_logs(format!("Logs {ns}/{name} (previous)"), &body);
+                if let Mode::Logs { previous: p, .. } = &mut app.mode {
+                    *p = true;
+                }
             }
         } else if let Some(client) = &runtime.client {
             match client

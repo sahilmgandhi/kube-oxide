@@ -85,6 +85,13 @@ impl App {
     }
 
     fn on_key_ctrl(&mut self, key: KeyEvent) -> Option<Action> {
+        // Ctrl-s saves logs (upstream); plain s is AutoScroll (#156).
+        if key.code == KeyCode::Char('s')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(self.mode, Mode::Logs { .. })
+        {
+            return Some(Action::SaveLogs);
+        }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Some(Action::Quit);
         }
@@ -396,10 +403,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 if self.def.gvr.resource == "pods" && self.selected_obj().is_some() {
-                    return Some(Action::ShowLogs {
-                        previous: true,
-                        container: None,
-                    });
+                    return Some(self.pick_container(PickerPurpose::PreviousLogs));
                 }
             }
             KeyCode::Char('a') => {
@@ -747,6 +751,13 @@ impl App {
                     return Some(self.confirm_mutation(Mutation::Drain));
                 }
                 return Some(Action::Load);
+            }
+            KeyCode::Char('W') => {
+                self.wide_columns = !self.wide_columns;
+                self.status = format!(
+                    "wide columns: {}",
+                    if self.wide_columns { "on" } else { "off" }
+                );
             }
             KeyCode::Char('S') => self.sort_by_column("STATUS"),
             KeyCode::Char('R') => self.sort_by_column("READY"),

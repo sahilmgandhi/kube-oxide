@@ -3,12 +3,14 @@
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reload_logs(
     app: &mut App,
     runtime: &mut Runtime,
     all_containers: bool,
     timestamps: bool,
     since_seconds: Option<u64>,
+    previous: bool,
 ) {
     let Some((ns, name, containers)) = runtime.log_target.clone() else {
         return;
@@ -59,12 +61,67 @@ pub(crate) async fn reload_logs(
             &containers,
             timestamps,
             since_seconds,
+            previous,
         );
         return;
     }
     let Some(client) = &runtime.client else {
         return;
     };
+    if previous {
+        // Previous-container logs are one-shot; t/a/0-6 reloads
+        // must not silently switch to live logs (#156).
+        let mut body = String::new();
+        for container in &containers {
+            match client
+                .pod_logs_ts(
+                    &ns,
+                    &name,
+                    Some(container),
+                    Some(500),
+                    true,
+                    since_seconds,
+                    timestamps,
+                )
+                .await
+            {
+                Ok(text) => {
+                    if containers.len() > 1 {
+                        for line in text.lines() {
+                            body.push_str(&format!("[{container}] {line}\n"));
+                        }
+                    } else {
+                        body.push_str(&text);
+                    }
+                }
+                Err(e) => body.push_str(&format!("logs {container}: {e}\n")),
+            }
+        }
+        let (wrap, fullscreen) = match &app.mode {
+            Mode::Logs {
+                wrap, fullscreen, ..
+            } => (*wrap, *fullscreen),
+            _ => (false, false),
+        };
+        app.show_logs(format!("Logs {ns}/{name} (previous)"), &body);
+        if let Mode::Logs {
+            timestamps: ts,
+            wrap: w,
+            since_seconds: ss,
+            previous: p,
+            fullscreen: fs,
+            ..
+        } = &mut app.mode
+        {
+            *ts = timestamps;
+            *w = wrap;
+            *ss = since_seconds;
+            *p = true;
+            *fs = fullscreen;
+        }
+        runtime.log_target = Some((ns, name, containers));
+        return;
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
     runtime.log_rx = Some(rx);
     let mut tasks = Vec::new();
@@ -106,22 +163,30 @@ pub(crate) async fn reload_logs(
             let _ = task.await;
         }
     }));
-    let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
+    let (wrap, fullscreen) = match &app.mode {
+        Mode::Logs {
+            wrap, fullscreen, ..
+        } => (*wrap, *fullscreen),
+        _ => (false, false),
+    };
     app.show_logs(format!("Logs {ns}/{name}"), "");
     if let Mode::Logs {
         timestamps: ts,
         wrap: w,
         since_seconds: ss,
+        fullscreen: fs,
         ..
     } = &mut app.mode
     {
         *ts = timestamps;
         *w = wrap;
         *ss = since_seconds;
+        *fs = fullscreen;
     }
     runtime.log_target = Some((ns, name, containers));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reload_logs_demo(
     app: &mut App,
     _runtime: &mut Runtime,
@@ -130,24 +195,34 @@ fn reload_logs_demo(
     containers: &[String],
     timestamps: bool,
     since_seconds: Option<u64>,
+    previous: bool,
 ) {
     let body = containers
         .iter()
         .map(|c| format!("[{c}] {}", demo::demo_logs(name)))
         .collect::<Vec<_>>()
         .join("\n");
-    let wrap = matches!(&app.mode, Mode::Logs { wrap: true, .. });
+    let (wrap, fullscreen) = match &app.mode {
+        Mode::Logs {
+            wrap, fullscreen, ..
+        } => (*wrap, *fullscreen),
+        _ => (false, false),
+    };
     app.show_logs(format!("Logs {ns}/{name}"), &body);
     if let Mode::Logs {
         timestamps: ts,
         wrap: w,
         since_seconds: ss,
+        previous: p,
+        fullscreen: fs,
         ..
     } = &mut app.mode
     {
         *ts = timestamps;
         *w = wrap;
         *ss = since_seconds;
+        *p = previous;
+        *fs = fullscreen;
     }
 }
 
