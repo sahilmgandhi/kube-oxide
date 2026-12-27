@@ -16,14 +16,24 @@ If you know k9s, you know these. The short version:
   containers, `1` since-window, `h/l` horizontal scroll)
 - `s` shell on pods, scale on workloads, node shell on nodes
   (that one asks first; it starts a privileged pod)
-- `a` attach, `f` port-forward, `ctrl-r` restart rollout,
-  `c` cordon/uncordon, `D` drain, `K` kill, `t` trigger/rerun
-- `space` mark rows, `*` mark all, `ctrl-d` delete (bulk if marked)
-- `L` label, `A` annotate, `i` set image, `B` rollback,
-  `n` namespace picker, `0` all namespaces, `1-9` favorite namespaces
+- `a` attach, `f` port-forward, `ctrl-r` refresh,
+  `r` restart workload / drain node, `c`/`u` cordon/uncordon,
+  `D` drain, `K` kill, `t` trigger/rerun, `s`/`u` suspend cronjob
+  (mutations ask first)
+- `space` mark rows, `*` mark all, `ctrl-d` delete dialog
+  (`p` propagation Background/Foreground/Orphan/None, `f` force;
+  bulk if marked), `ctrl-k` force-kill pods
+- `L` label, `M` annotate, `i` set image, `B` rollback,
+  `n` copy namespace, `ctrl-n` namespace picker,
+  `0` all namespaces (RBAC permitting), `1-9` favorite namespaces
+- `shift-N/A/P/S/R` sort by NAME/AGE/NAMESPACE/STATUS/READY
+  (repeat toggles direction), `shift-O` toggle selected sort column
 - `b` benchmark a service, `Y` copy name, mouse scroll/click,
   double-click a row to open it, `ctrl-left/right` switch context
-- `r` refresh, `ctrl-c` quit
+- `ctrl-c` quit; node shell is opt-in (`featureGates.nodeShell: true`
+  or `K9S_FEATURE_GATE_NODE_SHELL=true`), pod from `k9s.shellPod`
+  (image/namespace/command/args/labels/imagePullSecrets/limits),
+  host `/` mounted read-only at `/host`
 
 Describe (`d`) shows the object with its events:
 
