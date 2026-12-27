@@ -32,31 +32,45 @@ if [ -n "$not_exec" ]; then
   echo "Fix: git update-index --chmod=+x scripts/*.sh scripts/*.py" >&2
   exit 1
 fi
-echo "== fmt"; cargo fmt --check
-echo "== clippy"; cargo clippy --locked --all-targets -- -D warnings
-echo "== test"; cargo test --locked
-# FIPS variant must at least compile (#55): `ring`/`fips` are
-# mutually exclusive and startup asserts the aws-lc-rs provider
-# reports FIPS mode. Needs Go, CMake, and a C compiler
-# (aws-lc-fips-sys builds AWS-LC from source); gate not skipped.
-echo "== fips build + test + smoke (#100: check alone never links)"
-cargo build --locked --no-default-features --features fips
-cargo test --locked --no-default-features --features fips
-# macOS: FIPS module is a dylib with an @rpath install name and
-# aws-lc-fips-sys leaves it under target/debug/build/.../artifacts/,
-# so running the binary directly (unlike cargo test, which sets
-# DYLD_FALLBACK_LIBRARY_PATH) crashes in dyld. build.rs copies it
-# next to the binary; do it again here in case that copy is stale
-# or was deleted. Linux links FIPS statically: no-op there.
-if [ "$(uname -s)" = Darwin ]; then
-  # Oldest first so the newest hash dir wins on name collisions.
-  find target/debug/build/aws-lc-fips-sys -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
-    while IFS= read -r dylib; do cp -f "$dylib" target/debug/; done || true
-fi
-./target/debug/kube-oxide --version
-echo "== fips dependency graph audit"
-if cargo tree --locked --no-default-features --features fips      | grep -Eq '^[[:space:]│├└─]*(ring|bcrypt|sha2) v'; then
-  echo "ERROR: non-FIPS crypto crate (ring/bcrypt/sha2) found in FIPS feature graph" >&2
+JOBS=$(( $(nproc) / 2 )); [ "$JOBS" -lt 1 ] && JOBS=1
+default_pid=""
+fips_pid=""
+(
+  echo "== fmt"
+  cargo fmt --check
+  echo "== clippy"
+  cargo clippy --locked --all-targets -j "$JOBS" -- -D warnings
+  echo "== test"
+  cargo test --locked -j "$JOBS"
+) &
+default_pid=$!
+(
+  echo "== fips build + test + smoke (#100: check alone never links)"
+  cargo build --locked --no-default-features --features fips -j "$JOBS" --target-dir target/fips-debug
+  cargo test --locked --no-default-features --features fips -j "$JOBS" --target-dir target/fips-debug
+  # macOS: FIPS module is a dylib with an @rpath install name and
+  # aws-lc-fips-sys leaves it under target/fips-debug/debug/build/.../artifacts/,
+  # so running the binary directly (unlike cargo test, which sets
+  # DYLD_FALLBACK_LIBRARY_PATH) crashes in dyld. build.rs copies it
+  # next to the binary; do it again here in case that copy is stale
+  # or was deleted. Linux links FIPS statically: no-op there.
+  if [ "$(uname -s)" = Darwin ]; then
+    # Oldest first so the newest hash dir wins on name collisions.
+    find target/fips-debug/debug/build/aws-lc-fips-sys -name 'libaws_lc_fips*.dylib' -type f 2>/dev/null |
+      while IFS= read -r dylib; do cp -f "$dylib" target/fips-debug/debug/; done || true
+  fi
+  ./target/fips-debug/debug/kube-oxide --version
+  echo "== fips dependency graph audit"
+  if cargo tree --locked --no-default-features --features fips      | grep -Eq '^[[:space:]│├└─]*(ring|bcrypt|sha2) v'; then
+    echo "ERROR: non-FIPS crypto crate (ring/bcrypt/sha2) found in FIPS feature graph" >&2
+    exit 1
+  fi
+) &
+fips_pid=$!
+rc=0
+for pid in "$default_pid" "$fips_pid"; do wait "$pid" || rc=1; done
+if [ "$rc" != 0 ]; then
+  echo "ERROR: one or more pre-release gate groups failed" >&2
   exit 1
 fi
 # On Linux also assert the binary has no ring_core symbols
