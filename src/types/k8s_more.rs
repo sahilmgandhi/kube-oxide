@@ -485,6 +485,8 @@ pub struct ExecCredentialStatus<'a> {
     pub client_certificate_data: Option<&'a str>,
     #[serde(deserialize_with = "de_borrowed_opt_str")]
     pub client_key_data: Option<&'a str>,
+    #[serde(deserialize_with = "de_borrowed_opt_str")]
+    pub expiration_timestamp: Option<&'a str>,
 }
 
 /// Legacy discovery: `/apis` APIGroupList.

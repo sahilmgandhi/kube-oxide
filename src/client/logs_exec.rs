@@ -165,7 +165,8 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .client
+            .current_client()
+            .await?
             .request_stream(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
@@ -253,7 +254,8 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .client
+            .current_client()
+            .await?
             .request_stream(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
@@ -269,7 +271,7 @@ impl KubeClient {
     ) -> Result<kube::api::AttachedProcess> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::{Api, AttachParams};
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let pods: Api<Pod> = Api::namespaced(self.current_client().await?, namespace);
         let params = AttachParams {
             container: container.map(|c| c.to_string()),
             stdin: true,
@@ -319,7 +321,7 @@ impl KubeClient {
     ) -> Result<kube::api::AttachedProcess> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::{Api, AttachParams};
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let pods: Api<Pod> = Api::namespaced(self.current_client().await?, namespace);
         let params = AttachParams {
             container: container.map(|c| c.to_string()),
             stdin,
@@ -358,7 +360,7 @@ impl KubeClient {
     ) -> Result<kube::api::AttachedProcess> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::{Api, AttachParams};
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let pods: Api<Pod> = Api::namespaced(self.current_client().await?, namespace);
         let params = AttachParams {
             container: container.map(|c| c.to_string()),
             stdin,
@@ -383,7 +385,7 @@ impl KubeClient {
     ) -> Result<kube::api::Portforwarder> {
         use k8s_openapi::api::core::v1::Pod;
         use kube::api::Api;
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let pods: Api<Pod> = Api::namespaced(self.current_client().await?, namespace);
         let forwarder = pods
             .portforward(pod, &[port])
             .await

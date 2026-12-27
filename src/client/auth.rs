@@ -37,12 +37,16 @@ pub(crate) fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
     out
 }
 
-/// Run a kubeconfig exec credential plugin exactly once and fold the
-/// result into the config. kube-rs otherwise invokes it repeatedly
-/// while building the client (auth layer + TLS identity), which is
-/// ~1s+ per extra `aws eks get-token` run (issue #8).
-/// Trade-off: the token is not auto-refreshed on expiry in a
-/// long-running process; restart/reconnect after it expires.
+/// Run a kubeconfig exec credential plugin once for this client
+/// generation and fold the result into the config. kube-rs
+/// otherwise invokes it repeatedly while building the client
+/// (auth layer + TLS identity), which is ~1s+ per extra
+/// `aws eks get-token` run (issue #8). The returned
+/// `expirationTimestamp` drives `ClientState` refresh (#146):
+/// before a later request, an expired/expiring credential is
+/// re-fetched and the kube-rs client rebuilt, so long-lived
+/// watch/log/port-forward/proxy processes survive token expiry
+/// for every new request or connection.
 /// Non-interactive exec plugins get this long to produce a
 /// credential; a hung plugin must not hang every command forever.
 /// Interactive plugins (a human may be typing a login/MFA
@@ -143,16 +147,16 @@ pub(crate) fn run_exec_plugin(
     }
 }
 
-pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
+pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<Option<i64>> {
     let Some(exec) = config.auth_info.exec.take() else {
-        return Ok(());
+        return Ok(None);
     };
     // Explicit token / client cert already wins; don't run the plugin.
     if config.auth_info.token.is_some()
         || config.auth_info.client_certificate_data.is_some()
         || config.auth_info.client_certificate.is_some()
     {
-        return Ok(());
+        return Ok(None);
     }
     let command = exec
         .command
@@ -189,6 +193,20 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
         if let Some(proxy) = &config.proxy_url {
             cluster["proxy-url"] =
                 Value::String(crate::util::strip_url_userinfo(&proxy.to_string()));
+        }
+        if let Some(name) = &config.tls_server_name {
+            cluster["tls-server-name"] = Value::String(name.clone());
+        }
+        // Cluster extension config for the plugin (#146):
+        // kube-rs surfaces it on exec.cluster, and an inline
+        // exec.config round-trips through ExecConfig.other.
+        if let Some(cfg) = exec
+            .cluster
+            .as_ref()
+            .and_then(|c| c.config.clone())
+            .or_else(|| exec.other.get("config").cloned())
+        {
+            cluster["config"] = cfg;
         }
         let info = serde_json::json!({
             "kind": "ExecCredential",
@@ -275,7 +293,50 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<()> {
             "exec-plugin response contained neither token nor client certificate"
         ));
     }
-    Ok(())
+    // A malformed expirationTimestamp cannot drive refresh;
+    // fail closed like client-go/kube-rs instead of silently
+    // caching the credential forever (#146).
+    match status.expiration_timestamp.filter(|s| !s.is_empty()) {
+        Some(ts) => crate::resource::parse_rfc3339_unix(ts)
+            .map(Some)
+            .ok_or_else(|| anyhow!("exec-plugin response has malformed expirationTimestamp")),
+        None => Ok(None),
+    }
+}
+
+/// Everything needed to mint a fresh client when an exec
+/// credential expires: the pre-resolution config (exec plugin
+/// intact, no resolved token/cert baked in) plus the current
+/// credential's expiry (#146).
+#[derive(Clone)]
+pub(crate) struct ExecRefresh {
+    pub(crate) template: Config,
+    pub(crate) expires_at: i64,
+}
+
+/// Refresh this far before expiry, matching kube-rs/client-go
+/// wiggle room so a request never starts with a token that
+/// expires mid-flight.
+pub(crate) const EXEC_REFRESH_MARGIN_SECS: i64 = 60;
+
+impl ExecRefresh {
+    pub(crate) fn due(&self, now: i64) -> bool {
+        now.saturating_add(EXEC_REFRESH_MARGIN_SECS) >= self.expires_at
+    }
+
+    /// Re-run the plugin against the template and build the
+    /// replacement client. On error nothing is mutated, so the
+    /// caller keeps the old client and the next request retries.
+    pub(crate) fn rebuild(&self) -> Result<(Client, Option<ExecRefresh>)> {
+        let mut config = self.template.clone();
+        let expires_at = resolve_exec_auth_once(&mut config)?;
+        let client = Client::try_from(config).context("building kubernetes client")?;
+        let refresh = expires_at.map(|expires_at| ExecRefresh {
+            template: self.template.clone(),
+            expires_at,
+        });
+        Ok((client, refresh))
+    }
 }
 
 /// Load one kubeconfig file, or a colon-separated list merged

@@ -67,19 +67,26 @@ impl KubeClient {
             config.default_namespace = ns.clone();
         }
         apply_cli_overrides(&mut config, cli)?;
+        set_user_agent_header(&mut config);
+        // Pre-resolution template for exec-credential refresh
+        // (#146): exec plugin intact, no resolved token/cert.
+        let template = config.clone();
         // Exec plugin runs (and sleeps polling) on a blocking
         // thread, not a Tokio worker (#121).
-        let mut config = tokio::task::spawn_blocking(move || {
-            resolve_exec_auth_once(&mut config)?;
-            Ok::<_, anyhow::Error>(config)
+        let (config, expires_at) = tokio::task::spawn_blocking(move || {
+            let expires_at = resolve_exec_auth_once(&mut config)?;
+            Ok::<_, anyhow::Error>((config, expires_at))
         })
         .await
         .map_err(|e| anyhow!("exec credential plugin task failed: {e}"))??;
         // Display/cache form only: never keep userinfo credentials.
         let cluster_url = normalize_cluster_url(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
-        set_user_agent_header(&mut config);
         let client = Client::try_from(config).context("building kubernetes client")?;
+        let refresh = expires_at.map(|expires_at| ExecRefresh {
+            template,
+            expires_at,
+        });
 
         let contexts = list_contexts(cli);
         let chosen = cli
@@ -118,7 +125,7 @@ impl KubeClient {
             .join(if cfg!(windows) { ";" } else { ":" });
 
         Ok(Self {
-            client,
+            state: std::sync::Arc::new(tokio::sync::Mutex::new(ClientState::new(client, refresh))),
             context_name,
             cluster_url,
             cluster_name,
@@ -223,7 +230,7 @@ impl KubeClient {
         set_user_agent_header(&mut config);
         let client = Client::try_from(config)?;
         Ok(Self {
-            client,
+            state: std::sync::Arc::new(tokio::sync::Mutex::new(ClientState::new(client, None))),
             context_name: "test".into(),
             cluster_url: crate::util::strip_url_userinfo(url),
             cluster_name: String::new(),
@@ -260,7 +267,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .header("content-type", content_type)
             .body(body)?;
-        let value: Value = self.client.request(req).await?;
+        let value: Value = self.current_client().await?.request(req).await?;
         Ok(value)
     }
 
@@ -283,7 +290,7 @@ impl KubeClient {
             builder = builder.header(name.as_str(), value.as_str());
         }
         let req = builder.body(kube::client::Body::from(body))?;
-        let res = self.client.send(req).await?;
+        let res = self.current_client().await?.send(req).await?;
         Ok(res)
     }
 
@@ -317,7 +324,8 @@ impl KubeClient {
             None => builder.body(Vec::new())?,
         };
         let value: Value = self
-            .client
+            .current_client()
+            .await?
             .request(req)
             .await
             .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))?;
@@ -331,7 +339,8 @@ impl KubeClient {
             .uri(path)
             .header("accept", accept)
             .body(Vec::new())?;
-        self.client
+        self.current_client()
+            .await?
             .request_text(req)
             .await
             .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))

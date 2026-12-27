@@ -216,7 +216,8 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .client
+            .current_client()
+            .await?
             .request_stream(req)
             .await
             .map_err(|e| anyhow!("watch {}: {e}", gvr.resource))?;
@@ -435,7 +436,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .header("content-type", "application/merge-patch+json")
             .body(serde_json::to_vec(&patch)?)?;
-        let value: Value = self.client.request(req).await?;
+        let value: Value = self.current_client().await?.request(req).await?;
         Ok(value)
     }
 }

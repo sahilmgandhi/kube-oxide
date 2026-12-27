@@ -302,9 +302,50 @@ pub struct DiscoveredResource {
     pub singular_name: String,
 }
 
+/// Current kube-rs client plus exec-credential refresh state
+/// (#146). Shared by every `KubeClient` clone (TUI tasks, watch
+/// reconnects, proxy connections) behind one async mutex, so
+/// concurrent requests trigger exactly one plugin re-run and
+/// then all proceed on the refreshed client.
+pub(crate) struct ClientState {
+    client: Client,
+    refresh: Option<ExecRefresh>,
+}
+
+impl ClientState {
+    pub(crate) fn new(client: Client, refresh: Option<ExecRefresh>) -> Self {
+        Self { client, refresh }
+    }
+
+    /// The client for a new request/connection, refreshing the
+    /// exec credential first when it is expired or within the
+    /// refresh margin. The lock is held across the plugin run
+    /// (on a blocking thread) so racing callers queue instead
+    /// of each spawning the plugin. A failed refresh keeps the
+    /// old client/expiry and errors this request; the next
+    /// request retries. Already-open streams keep the client
+    /// they started with — credentials cannot change mid-stream,
+    /// matching client-go; their reconnects come back here.
+    pub(crate) async fn current_client(&mut self) -> Result<Client> {
+        if self
+            .refresh
+            .as_ref()
+            .is_some_and(|r| r.due(crate::resource::now_unix()))
+        {
+            let refresh = self.refresh.clone().expect("checked above");
+            let (client, refresh) = tokio::task::spawn_blocking(move || refresh.rebuild())
+                .await
+                .map_err(|e| anyhow!("exec credential refresh task failed: {e}"))??;
+            self.client = client;
+            self.refresh = refresh;
+        }
+        Ok(self.client.clone())
+    }
+}
+
 #[derive(Clone)]
 pub struct KubeClient {
-    client: Client,
+    state: std::sync::Arc<tokio::sync::Mutex<ClientState>>,
     pub context_name: String,
     pub cluster_url: String,
     /// Kubeconfig identity for plugin vars (#155).
@@ -315,6 +356,16 @@ pub struct KubeClient {
     pub default_namespace: String,
     /// `--cache-dir` override for the discovery cache (#126).
     cache_dir: Option<String>,
+}
+
+impl KubeClient {
+    /// Client for a new request, with exec-credential refresh
+    /// applied first when due (#146). Every API entry point
+    /// goes through here; never cache the returned client
+    /// across requests in long-lived code.
+    pub(crate) async fn current_client(&self) -> Result<Client> {
+        self.state.lock().await.current_client().await
+    }
 }
 
 pub struct ContextInfo {

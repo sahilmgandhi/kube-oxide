@@ -47,6 +47,20 @@ fn exec_plugin_provide_cluster_info_env() {
         "case \"$KUBERNETES_EXEC_INFO\" in *127.0.0.1:6443*) printf '{\"status\":{\"token\":\"t\"}}';; *) exit 3;; esac",
     );
     resolve_exec_auth_once(&mut config).unwrap();
+
+    // Cluster config + tls-server-name ride along (#146).
+    let mut config = config_with_exec(
+        "case \"$KUBERNETES_EXEC_INFO\" in *'\"audience\":\"sts\"'*) ;; *) exit 3;; esac; case \"$KUBERNETES_EXEC_INFO\" in *'\"tls-server-name\":\"api.internal\"'*) printf '{\"status\":{\"token\":\"t\"}}';; *) exit 4;; esac",
+    );
+    config.tls_server_name = Some("api.internal".into());
+    config
+        .auth_info
+        .exec
+        .as_mut()
+        .unwrap()
+        .other
+        .insert("config".into(), serde_json::json!({"audience": "sts"}));
+    resolve_exec_auth_once(&mut config).unwrap();
 }
 
 #[test]
@@ -233,4 +247,70 @@ fn exec_plugin_relative_command_resolves_to_kubeconfig_dir() {
         command,
         dir.path().join("./bin/auth-plugin").to_string_lossy()
     );
+}
+
+#[tokio::test]
+async fn issue_146_exec_credential_refreshes_on_expiration_timestamp() {
+    let dir = crate::fsutil::private_temp_dir("exec-refresh-test").unwrap();
+    let counter = dir.path().join("count");
+    let script = format!(
+        "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n+1)); printf %s \"$n\" > '{}'; \
+         if [ \"$n\" = 1 ]; then exp=2000-01-01T00:00:00Z; else exp=2999-01-01T00:00:00Z; fi; \
+         printf '{{\"status\":{{\"token\":\"token-%s\",\"expirationTimestamp\":\"%s\"}}}}' \"$n\" \"$exp\"",
+        counter.display(),
+        counter.display()
+    );
+    let mut config = config_with_exec(&script);
+    let template = config.clone();
+    let expires_at = resolve_exec_auth_once(&mut config).unwrap();
+    assert_eq!(
+        expires_at,
+        crate::resource::parse_rfc3339_unix("2000-01-01T00:00:00Z")
+    );
+    let mut state = ClientState::new(
+        Client::try_from(config).unwrap(),
+        Some(ExecRefresh {
+            template,
+            expires_at: expires_at.unwrap(),
+        }),
+    );
+    state.current_client().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+    // The refreshed credential is far from expiry: no third run.
+    state.current_client().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
+}
+
+#[tokio::test]
+async fn issue_146_exec_refresh_failure_retries_and_malformed_expiry_errors() {
+    let mut config = config_with_exec(
+        "printf '{\"status\":{\"token\":\"t\",\"expirationTimestamp\":\"not-a-time\"}}'",
+    );
+    assert!(resolve_exec_auth_once(&mut config).is_err());
+
+    let dir = crate::fsutil::private_temp_dir("exec-refresh-retry-test").unwrap();
+    let counter = dir.path().join("count");
+    let script = format!(
+        "n=$(cat '{}' 2>/dev/null || echo 0); n=$((n+1)); printf %s \"$n\" > '{}'; \
+         if [ \"$n\" = 2 ]; then exit 1; fi; \
+         if [ \"$n\" = 1 ]; then exp=2000-01-01T00:00:00Z; else exp=2999-01-01T00:00:00Z; fi; \
+         printf '{{\"status\":{{\"token\":\"token-%s\",\"expirationTimestamp\":\"%s\"}}}}' \"$n\" \"$exp\"",
+        counter.display(),
+        counter.display()
+    );
+    let mut config = config_with_exec(&script);
+    let template = config.clone();
+    let expires_at = resolve_exec_auth_once(&mut config).unwrap().unwrap();
+    let mut state = ClientState::new(
+        Client::try_from(config).unwrap(),
+        Some(ExecRefresh {
+            template,
+            expires_at,
+        }),
+    );
+    // Failed refresh errors this request but stays due, so the
+    // next request retries instead of caching the dead token.
+    assert!(state.current_client().await.is_err());
+    state.current_client().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "3");
 }
