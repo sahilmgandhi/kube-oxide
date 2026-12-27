@@ -122,13 +122,7 @@ impl TlsOptions {
     }
 }
 
-/// One GET, redirects NOT followed (OCI handles 3xx itself so
-/// credentials are never forwarded to a redirect target).
-pub(crate) async fn get(url: &str, headers: &[(&str, &str)], opts: &Options) -> Result<Response> {
-    get_with_tls(url, headers, opts, None).await
-}
-
-/// `get` with per-request TLS overrides (registry login).
+/// One GET with per-request TLS overrides, redirects NOT followed.
 pub(crate) async fn get_with_tls(
     url: &str,
     headers: &[(&str, &str)],
@@ -141,6 +135,25 @@ pub(crate) async fn get_with_tls(
         .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
 }
 
+/// One request with a body (OCI push HEAD/POST/PUT, #149),
+/// redirects NOT followed. Same vetting/TLS as `get_with_tls`.
+pub(crate) async fn request_with_tls(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+) -> Result<Response> {
+    let redacted = crate::util::redact_url(url);
+    tokio::time::timeout(
+        opts.timeout,
+        request_inner(method, url, headers, body, opts, tls),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
+}
+
 /// GET following up to 5 redirects. `Authorization` is stripped
 /// when a redirect crosses hosts (curl behavior); scheme and
 /// internal-host rules are re-checked on every hop.
@@ -148,6 +161,20 @@ pub(crate) async fn get_follow(
     url: &str,
     headers: &[(&str, &str)],
     opts: &Options,
+) -> Result<Response> {
+    get_follow_with_tls(url, headers, opts, None, false).await
+}
+
+/// `get_follow` with per-request TLS overrides and, when
+/// `pass_credentials_all` is set (Helm repositories.yaml /
+/// `--pass-credentials-all`, #149), Authorization kept across
+/// cross-origin redirects. Default strips it, as before.
+pub(crate) async fn get_follow_with_tls(
+    url: &str,
+    headers: &[(&str, &str)],
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+    pass_credentials_all: bool,
 ) -> Result<Response> {
     let redacted = crate::util::redact_url(url);
     tokio::time::timeout(opts.timeout, async {
@@ -174,7 +201,7 @@ pub(crate) async fn get_follow(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let resp = get_inner(&current, &refs, &hop_opts, None).await?;
+            let resp = get_inner(&current, &refs, &hop_opts, tls).await?;
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
             }
@@ -227,12 +254,13 @@ pub(crate) async fn get_follow(
                     &next_parsed,
                     opts.block_private_dns,
                 );
-            if (next_parsed.https, &next_parsed.host, next_parsed.port)
-                != (
-                    current_parsed.https,
-                    &current_parsed.host,
-                    current_parsed.port,
-                )
+            if !pass_credentials_all
+                && (next_parsed.https, &next_parsed.host, next_parsed.port)
+                    != (
+                        current_parsed.https,
+                        &current_parsed.host,
+                        current_parsed.port,
+                    )
             {
                 // Cross-origin (incl. https->http downgrade and
                 // port change): credentials must not follow.
@@ -569,10 +597,19 @@ mod tests {
             block_private_dns: false,
             ..Default::default()
         };
-        let err = get_inner_with_proxy(url, &parsed, &[], &opts, None, Some(&proxy))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = get_inner_with_proxy(
+            "GET",
+            url,
+            &parsed,
+            &[],
+            Vec::new(),
+            &opts,
+            None,
+            Some(&proxy),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         server.abort();
         assert!(err.contains("403"), "{err}");
         let seen = seen.lock().unwrap().clone();
@@ -624,9 +661,18 @@ mod tests {
             block_private_dns: false,
             ..Default::default()
         };
-        let resp = get_inner_with_proxy(url, &parsed, &[], &opts, None, Some(&proxy))
-            .await
-            .unwrap();
+        let resp = get_inner_with_proxy(
+            "GET",
+            url,
+            &parsed,
+            &[],
+            Vec::new(),
+            &opts,
+            None,
+            Some(&proxy),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"ok");
         let (connect, request) = server.await.unwrap();
@@ -740,7 +786,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        assert!(get(&url, &[], &opts).await.is_err());
+        assert!(get_with_tls(&url, &[], &opts, None).await.is_err());
         let ca = TlsOptions {
             ca_pem: Some(cert_pem.clone()),
             ..Default::default()

@@ -203,6 +203,17 @@ pub(crate) async fn get_inner(
     opts: &Options,
     tls: Option<&TlsOptions>,
 ) -> Result<Response> {
+    request_inner("GET", url, headers, Vec::new(), opts, tls).await
+}
+
+pub(crate) async fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+) -> Result<Response> {
     let parsed = parse_url(url, opts.allow_http)?;
     for (name, value) in headers {
         if name.is_empty()
@@ -224,16 +235,29 @@ pub(crate) async fn get_inner(
         }
     }
     let proxy = proxy_for(&parsed)?;
-    get_inner_with_proxy(url, &parsed, headers, opts, tls, proxy.as_ref()).await
+    get_inner_with_proxy(
+        method,
+        url,
+        &parsed,
+        headers,
+        body,
+        opts,
+        tls,
+        proxy.as_ref(),
+    )
+    .await
 }
 
 /// `get_inner` with the proxy already chosen (tests inject a
 /// loopback proxy without mutating proxy environment, which
 /// parallel tests would observe).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn get_inner_with_proxy(
+    method: &str,
     url: &str,
     parsed: &Parsed,
     headers: &[(&str, &str)],
+    body: Vec<u8>,
     opts: &Options,
     tls: Option<&TlsOptions>,
     proxy: Option<&Proxy>,
@@ -260,7 +284,7 @@ pub(crate) async fn get_inner_with_proxy(
 
     let request_uri = parsed.path_and_query.clone();
     let mut builder = hyper::Request::builder()
-        .method("GET")
+        .method(method)
         .uri(&request_uri)
         .header("host", &parsed.authority)
         .header(
@@ -272,7 +296,7 @@ pub(crate) async fn get_inner_with_proxy(
         builder = builder.header(*name, *value);
     }
     let request = builder
-        .body(Full::new(Bytes::new()))
+        .body(Full::new(Bytes::from(body)))
         .map_err(|e| anyhow::anyhow!("Error: building request for {redacted}: {e}"))?;
 
     let response = if parsed.https {
