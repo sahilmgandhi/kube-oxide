@@ -388,6 +388,23 @@ fn shell_encode_value(value: &str, stack: &[ShellFrame], escaped: bool) -> Strin
 /// Match a plugin variable at the start of `text`: `$IMAGE`
 /// or `${IMAGE}`. Longest token first (`$NAME` is a prefix of
 /// `$NAMESPACE`). Returns (bytes consumed, value).
+/// `$!VAR` negation (#155): emit `$VAR` literally so the shell
+/// (or the command) sees its own variable, unsubstituted.
+/// Returns bytes consumed and the literal name.
+fn match_negated_var(text: &str) -> Option<(usize, &str)> {
+    let rest = text.strip_prefix("$!")?;
+    let len = rest
+        .char_indices()
+        .take_while(|(i, c)| c.is_ascii_alphanumeric() || *c == '_' || (*i > 0 && *c == '-'))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()?;
+    let name = &rest[..len];
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        .then_some((2 + len, name))
+}
+
 fn match_plugin_var<'a>(text: &str, vars: &[(&str, &'a str)]) -> Option<(usize, &'a str)> {
     if let Some(rest) = text.strip_prefix("${") {
         return vars
@@ -489,6 +506,12 @@ fn substitute_verbatim(text: &str, vars: &[(&str, &str)]) -> String {
     while let Some(pos) = rest.find('$') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
+        if let Some((consumed, name)) = match_negated_var(tail) {
+            out.push('$');
+            out.push_str(name);
+            rest = &tail[consumed..];
+            continue;
+        }
         match match_plugin_var(tail, vars) {
             Some((consumed, value)) => {
                 out.push_str(value);
@@ -611,6 +634,14 @@ impl ShellScanner {
         let rest = &text[self.i..];
         if !rest.starts_with('$') {
             return false;
+        }
+        if let Some((consumed, name)) = match_negated_var(rest) {
+            self.out.push('$');
+            self.out.push_str(name);
+            self.mark_heredoc_line_start();
+            self.i += consumed;
+            self.in_word = true;
+            return true;
         }
         let Some((consumed, value)) = match_plugin_var(rest, vars) else {
             return false;

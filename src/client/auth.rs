@@ -16,10 +16,19 @@ pub(crate) fn list_contexts(cli: &Cli) -> Vec<ContextInfo> {
         let current = current.clone().unwrap_or_default();
         for named in &kc.contexts {
             let ctx = named.context.clone().unwrap_or_default();
+            let user = ctx.user.clone().unwrap_or_default();
+            let groups = kc
+                .auth_infos
+                .iter()
+                .find(|a| a.name == user)
+                .and_then(|a| a.auth_info.as_ref())
+                .and_then(|info| info.impersonate_groups.clone())
+                .unwrap_or_default();
             out.push(ContextInfo {
                 name: named.name.clone(),
                 cluster: ctx.cluster.clone(),
-                user: ctx.user.clone().unwrap_or_default(),
+                user,
+                groups,
                 namespace: ctx.namespace.clone().unwrap_or_default(),
                 current: named.name == current,
             });

@@ -82,10 +82,15 @@ impl KubeClient {
         let client = Client::try_from(config).context("building kubernetes client")?;
 
         let contexts = list_contexts(cli);
+        let chosen = cli
+            .context
+            .as_deref()
+            .and_then(|name| contexts.iter().find(|c| c.name == name))
+            .or_else(|| contexts.iter().find(|c| c.current));
         let context_name = cli
             .context
             .clone()
-            .or_else(|| contexts.iter().find(|c| c.current).map(|c| c.name.clone()))
+            .or_else(|| chosen.map(|c| c.name.clone()))
             .unwrap_or_else(|| {
                 if cli.server.is_some() {
                     "server".to_string()
@@ -93,11 +98,33 @@ impl KubeClient {
                     "in-cluster".to_string()
                 }
             });
+        let cluster_name = cli
+            .cluster
+            .clone()
+            .or_else(|| chosen.map(|c| c.cluster.clone()))
+            .unwrap_or_default();
+        let user_name = cli
+            .user
+            .clone()
+            .or_else(|| cli.impersonate.clone())
+            .or_else(|| chosen.map(|c| c.user.clone()))
+            .unwrap_or_default();
+        let groups = if !cli.impersonate_group.is_empty() {
+            cli.impersonate_group.clone()
+        } else {
+            chosen.map(|c| c.groups.clone()).unwrap_or_default()
+        };
+        let kubeconfig_path = crate::util::kubeconfig_paths(cli.kubeconfig.as_deref())
+            .join(if cfg!(windows) { ";" } else { ":" });
 
         Ok(Self {
             client,
             context_name,
             cluster_url,
+            cluster_name,
+            user_name,
+            groups,
+            kubeconfig_path,
             default_namespace,
             cache_dir: cli.cache_dir.clone(),
         })
@@ -199,6 +226,10 @@ impl KubeClient {
             client,
             context_name: "test".into(),
             cluster_url: crate::util::strip_url_userinfo(url),
+            cluster_name: String::new(),
+            user_name: String::new(),
+            groups: Vec::new(),
+            kubeconfig_path: String::new(),
             default_namespace: namespace.to_string(),
             cache_dir: cli.cache_dir.clone(),
         })

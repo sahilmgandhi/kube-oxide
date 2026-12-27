@@ -9,14 +9,17 @@ use super::*;
 /// plugin path that forgets its own check cannot bypass it.
 /// (StopForward/Copy/ScreenDump/SaveLogs stay allowed: they only
 /// tear down or copy what is already on screen.)
-pub(crate) fn readonly_blocked(action: &Action) -> Option<&'static str> {
+pub(crate) fn readonly_blocked(app: &App, action: &Action) -> Option<&'static str> {
     Some(match action {
         Action::DeleteSelected { .. } => "delete",
         Action::Shell { .. } => "shell",
         Action::Attach { .. } => "attach",
         Action::PortForward { .. } => "port-forward",
         Action::Mutate(_) => "mutation",
-        Action::RunPlugin(_) => "plugins (they can mutate)",
+        // Only dangerous plugins are blocked read-only (#155).
+        Action::RunPlugin { idx, .. } if app.plugins.get(*idx).is_some_and(|p| p.dangerous) => {
+            "dangerous plugins"
+        }
         Action::BulkDelete { .. } => "delete",
         Action::BulkKill => "kill",
         Action::NodeShell => "node shell",
@@ -42,7 +45,7 @@ pub(crate) async fn handle_action(
     action: Action,
 ) -> Result<bool> {
     if app.readonly
-        && let Some(what) = readonly_blocked(&action)
+        && let Some(what) = readonly_blocked(app, &action)
     {
         app.status = format!("read-only mode: {what} disabled");
         return Ok(false);
@@ -83,7 +86,7 @@ async fn handle_action_a(
             | Action::Copy(_)
             | Action::ScreenDump
             | Action::DescribeEvents
-            | Action::RunPlugin(_)
+            | Action::RunPlugin { .. }
     ) {
         return None;
     }
@@ -165,8 +168,8 @@ async fn handle_action_a(
                 describe_with_events(app, runtime).await;
                 Ok(false)
             }
-            Action::RunPlugin(idx) => {
-                run_plugin(terminal, app, runtime, idx).await?;
+            Action::RunPlugin { idx, inputs } => {
+                run_plugin(terminal, app, runtime, idx, &inputs).await?;
                 Ok(false)
             }
             _ => unreachable!(),
@@ -446,6 +449,10 @@ async fn handle_action_d(
                         runtime.watch_retry_at = None;
                         app.context_name = client.context_name.clone();
                         app.cluster_url = client.cluster_url.clone();
+                        app.cluster_name = client.cluster_name.clone();
+                        app.user_name = client.user_name.clone();
+                        app.groups = client.groups.clone();
+                        app.kubeconfig_path = client.kubeconfig_path.clone();
                         if let Ok(version) = client.server_version().await {
                             app.server_version = version;
                         }
@@ -721,6 +728,25 @@ mod readonly_tests {
 
     #[test]
     fn readonly_gate_covers_mutating_actions() {
+        let def = crate::resource::registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  bad:\n    shortCut: Shift-Z\n    command: echo\n    dangerous: true\n  safe:\n    shortCut: Shift-X\n    command: echo\n",
+        );
+        // parse_plugins sorts by name: bad=0, safe=1.
+        assert!(
+            readonly_blocked(
+                &app,
+                &Action::RunPlugin {
+                    idx: 1,
+                    inputs: vec![]
+                }
+            )
+            .is_none()
+        );
         for action in [
             Action::DeleteSelected {
                 propagation: Propagation::Background,
@@ -732,7 +758,10 @@ mod readonly_tests {
                 local: 8080,
                 remote: 80,
             },
-            Action::RunPlugin(0),
+            Action::RunPlugin {
+                idx: 0,
+                inputs: vec![],
+            },
             Action::BulkDelete {
                 propagation: Propagation::Background,
                 force: false,
@@ -751,7 +780,7 @@ mod readonly_tests {
                 name: "web".into(),
             },
         ] {
-            assert!(readonly_blocked(&action).is_some(), "{action:?}");
+            assert!(readonly_blocked(&app, &action).is_some(), "{action:?}");
         }
         for action in [
             Action::Load,
@@ -761,7 +790,7 @@ mod readonly_tests {
             Action::SaveLogs,
             Action::Quit,
         ] {
-            assert!(readonly_blocked(&action).is_none(), "{action:?}");
+            assert!(readonly_blocked(&app, &action).is_none(), "{action:?}");
         }
     }
 }

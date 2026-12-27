@@ -21,6 +21,19 @@ fn substitution_is_single_pass() {
 }
 
 #[test]
+fn issue_155_negated_var_passes_through() {
+    let vars = [("$NAME", "web"), ("$HOME", "/root")];
+    assert_eq!(
+        substitute_plugin_vars("echo $NAME $!HOME $!NAME", &vars),
+        "echo web $HOME $NAME"
+    );
+    assert_eq!(
+        substitute_plugin_vars_shell("echo $NAME $!HOME", &vars, true),
+        "echo web $HOME"
+    );
+}
+
+#[test]
 fn shell_substitution_quotes_cluster_values() {
     // #110: a crafted image must not break out of the
     // plugin's `sh -c` string; normal refs pass through.

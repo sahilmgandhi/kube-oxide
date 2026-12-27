@@ -159,6 +159,9 @@ pub(crate) struct Runtime {
     /// When the next relist is due after a watch failure.
     watch_retry_at: Option<Instant>,
     forwards: Vec<Forward>,
+    /// Background plugin completion flashes (#155).
+    plugin_tx: tokio::sync::mpsc::Sender<(bool, String)>,
+    plugin_rx: tokio::sync::mpsc::Receiver<(bool, String)>,
     log_target: Option<(String, String, Vec<String>)>,
     fast_forwards: Vec<crate::config::FastForward>,
     /// `k9s.portForwardAddress` / `K9S_DEFAULT_PF_ADDRESS` (#152).
@@ -221,12 +224,13 @@ async fn run_tui(cli: Cli) -> Result<()> {
     }
     let refresh_secs = refresh_secs.max(0.5);
 
-    let (client, context_name, cluster_url, default_ns) = if cli.demo {
+    let (client, context_name, cluster_url, default_ns, identity) = if cli.demo {
         (
             None,
             "demo".to_string(),
             "demo".to_string(),
             "default".to_string(),
+            ("demo".to_string(), String::new(), Vec::new(), String::new()),
         )
     } else {
         let client = KubeClient::connect(&cli).await?;
@@ -234,8 +238,14 @@ async fn run_tui(cli: Cli) -> Result<()> {
             client.context_name.clone(),
             client.cluster_url.clone(),
             client.default_namespace.clone(),
+            (
+                client.cluster_name.clone(),
+                client.user_name.clone(),
+                client.groups.clone(),
+                client.kubeconfig_path.clone(),
+            ),
         );
-        (Some(client), info.0, info.1, info.2)
+        (Some(client), info.0, info.1, info.2, info.3)
     };
 
     let initial = cli
@@ -284,11 +294,15 @@ async fn run_tui(cli: Cli) -> Result<()> {
         initial_special,
         context_name,
         cluster_url,
+        identity,
         initial_unknown,
         initial: &initial,
     });
 
+    let (plugin_tx, plugin_rx) = tokio::sync::mpsc::channel(64);
     let mut runtime = Runtime {
+        plugin_tx,
+        plugin_rx,
         cli,
         client,
         demo: app.demo,
@@ -362,6 +376,7 @@ struct TuiAppInit<'a> {
     initial_special: Option<SpecialView>,
     context_name: String,
     cluster_url: String,
+    identity: (String, String, Vec<String>, String),
     initial_unknown: bool,
     initial: &'a str,
 }
@@ -375,6 +390,7 @@ fn run_tui_app(init: TuiAppInit<'_>) -> App {
         initial_special,
         context_name,
         cluster_url,
+        identity,
         initial_unknown,
         initial,
     } = init;
@@ -390,6 +406,10 @@ fn run_tui_app(init: TuiAppInit<'_>) -> App {
     app.demo = cli.demo;
     app.context_name = context_name;
     app.cluster_url = cluster_url;
+    app.cluster_name = identity.0;
+    app.user_name = identity.1;
+    app.groups = identity.2;
+    app.kubeconfig_path = identity.3;
     app.user_aliases = cfg.aliases.clone();
     app.favorite_namespaces = cfg.favorite_namespaces.clone();
     app.workload_resources = cfg.workload_resources.clone();
@@ -404,9 +424,10 @@ fn run_tui_app(init: TuiAppInit<'_>) -> App {
         .plugins
         .iter()
         .filter(|pl| {
-            BUILTIN_KEYS
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(&pl.shortcut))
+            !pl.override_
+                && BUILTIN_KEYS
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(&pl.shortcut))
         })
         .map(|pl| format!("{} ({})", pl.name, pl.shortcut))
         .collect();
@@ -601,6 +622,14 @@ async fn event_loop(
 
         if event_poll(terminal, app, runtime, &mut last_refresh, &mut last_click).await? {
             return Ok(());
+        }
+        // Background plugin completions (#155).
+        while let Ok((is_error, message)) = runtime.plugin_rx.try_recv() {
+            if is_error {
+                app.error = Some(message);
+            } else {
+                app.set_toast(message);
+            }
         }
         // Streamed log lines.
         if let Some(rx) = &mut runtime.log_rx {

@@ -307,6 +307,11 @@ pub struct KubeClient {
     client: Client,
     pub context_name: String,
     pub cluster_url: String,
+    /// Kubeconfig identity for plugin vars (#155).
+    pub cluster_name: String,
+    pub user_name: String,
+    pub groups: Vec<String>,
+    pub kubeconfig_path: String,
     pub default_namespace: String,
     /// `--cache-dir` override for the discovery cache (#126).
     cache_dir: Option<String>,
@@ -316,6 +321,7 @@ pub struct ContextInfo {
     pub name: String,
     pub cluster: String,
     pub user: String,
+    pub groups: Vec<String>,
     pub namespace: String,
     pub current: bool,
 }

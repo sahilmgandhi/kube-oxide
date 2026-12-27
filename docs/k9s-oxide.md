@@ -132,7 +132,8 @@ config directories. `kube-oxide/` directories take precedence if you
 want separate settings.
 
 **Is it safe to point at production?** Start with `--readonly`. It
-blocks every mutation, shell, and plugin. Without it, deletes and
+blocks every mutation and shell, and plugins marked `dangerous: true`
+(other plugins still run, like k9s). Without it, deletes and
 other destructive actions ask first.
 
 **Does it phone home?** No telemetry, no update checks. It only
