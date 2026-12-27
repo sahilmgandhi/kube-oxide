@@ -258,6 +258,7 @@ struct PreparedSubchart {
     key: String,
     values: Value,
     import_values: Option<Value>,
+    children: Vec<PreparedSubchart>,
 }
 
 fn prepare_subcharts(chart: &Chart, values: &Value) -> Result<Vec<PreparedSubchart>> {
@@ -273,66 +274,92 @@ fn prepare_subcharts_depth(
         bail!("error: subchart nesting too deep (cycle?)");
     }
     let deps = chart.meta().dependencies;
-    let mut used = vec![false; deps.len()];
     let mut out = Vec::new();
     let charts_dir = chart.dir.join("charts");
-    for subdir in subchart_paths(&charts_dir, &chart.ignore) {
-        let subchart = load_chart(&subdir)?;
-        // Aggregate cap: per-chart caps compose multiplicatively
-        // across siblings/nesting (100 x 128 MiB retained).
-        // Charge loaded template/file bytes to the shared chart
-        // budget so breadth is bounded like depth.
-        let loaded_bytes: usize = subchart
-            .templates
-            .iter()
-            .map(|(p, c)| p.len() + c.len())
-            .sum::<usize>()
-            + subchart.chart_yaml.len()
-            + subchart.values_yaml.len();
-        budget_charge((loaded_bytes / 8) as u64 + 1_000)?;
-        let key = subchart_key(chart, &subchart, &subdir);
-        // dependencies condition/tags: redis-ha.enabled etc.
-        if dependency_disabled(chart, &key, values) {
-            continue;
-        }
-        // Match this instance to a dependency declaration (for
-        // import-values); two aliases of one chart consume two
-        // declarations.
-        let dep_index = deps
-            .iter()
-            .enumerate()
-            .find(|(i, dep)| !used[*i] && dep.alias.as_deref() == Some(key.as_str()))
-            .or_else(|| {
-                deps.iter().enumerate().find(|(i, dep)| {
-                    !used[*i] && dep.name.as_deref() == Some(subchart.name.as_str())
-                })
-            })
-            .map(|(i, _)| i);
-        let import_values = dep_index.and_then(|i| {
-            used[i] = true;
-            deps[i].import_values.clone()
-        });
-        let mut sub_values = merge_values(&subchart.values, values.get(&key).unwrap_or(&json!({})));
-        if let Some(global) = values.get("global") {
-            let merged_global =
-                merge_values(sub_values.get("global").unwrap_or(&json!({})), global);
-            if let Some(obj) = sub_values.as_object_mut() {
-                obj.insert("global".into(), merged_global);
+    let subdirs = subchart_paths(&charts_dir, &chart.ignore);
+    let sibling_bases: Vec<String> = subdirs.iter().map(|d| subchart_base(d)).collect();
+    for subdir in &subdirs {
+        let subchart = load_chart(subdir)?;
+        // One entry can back several alias declarations (#150:
+        // two aliases, one packaged charts/redis-1.0.0.tgz);
+        // instantiate per declaration, cloning the loaded chart.
+        for (key, dep_index) in subchart_instances(chart, &subchart, subdir, &sibling_bases) {
+            // Aggregate cap: per-chart caps compose
+            // multiplicatively across siblings/nesting (100 x
+            // 128 MiB retained). Charge loaded template/file
+            // bytes to the shared chart budget so breadth is
+            // bounded like depth.
+            let loaded_bytes: usize = subchart
+                .templates
+                .iter()
+                .map(|(p, c)| p.len() + c.len())
+                .sum::<usize>()
+                + subchart.chart_yaml.len()
+                + subchart.values_yaml.len();
+            budget_charge((loaded_bytes / 8) as u64 + 1_000)?;
+            // dependencies condition/tags: redis-ha.enabled etc.
+            if dependency_disabled(chart, &key, values) {
+                continue;
             }
+            let import_values = dep_index.and_then(|i| deps[i].import_values.clone());
+            let mut sub_values =
+                merge_values(&subchart.values, values.get(&key).unwrap_or(&json!({})));
+            if let Some(global) = values.get("global") {
+                let merged_global =
+                    merge_values(sub_values.get("global").unwrap_or(&json!({})), global);
+                if let Some(obj) = sub_values.as_object_mut() {
+                    obj.insert("global".into(), merged_global);
+                }
+            }
+            // Recursively coalesce grandchildren defaults into
+            // this subchart's values (#138), then apply their
+            // import-values bottom-up (#150) so a grandchild
+            // export reaches this chart before the root imports
+            // from it.
+            let grandchildren = prepare_subcharts_depth(&subchart, &sub_values, depth + 1)?;
+            let sub_values = apply_import_values(
+                &coalesce_subchart_values(&sub_values, &grandchildren),
+                &grandchildren,
+            );
+            out.push(PreparedSubchart {
+                chart: subchart.clone(),
+                key,
+                values: sub_values,
+                import_values,
+                children: grandchildren,
+            });
         }
-        // Recursively coalesce grandchildren defaults into this
-        // subchart's values (#138), so the parent can read
-        // .Values.<sub>.<grandchild>.nested from values.yaml.
-        let grandchildren = prepare_subcharts_depth(&subchart, &sub_values, depth + 1)?;
-        let sub_values = coalesce_subchart_values(&sub_values, &grandchildren);
-        out.push(PreparedSubchart {
-            chart: subchart,
-            key,
-            values: sub_values,
-            import_values,
-        });
     }
     Ok(out)
+}
+
+/// Validate `values.schema.json` for a chart and, recursively,
+/// every enabled subchart against its coalesced values (#150:
+/// subchart schemas were never validated). Returns
+/// (chart name, errors) pairs for charts that failed.
+pub fn validate_chart_schemas(chart: &Chart, values: &Value) -> Result<Vec<(String, Vec<String>)>> {
+    let subs = prepare_subcharts(chart, values)?;
+    let effective = apply_import_values(&coalesce_subchart_values(values, &subs), &subs);
+    let mut failures = Vec::new();
+    validate_prepared_schemas(chart, &effective, &subs, &mut failures);
+    Ok(failures)
+}
+
+fn validate_prepared_schemas(
+    chart: &Chart,
+    values: &Value,
+    subs: &[PreparedSubchart],
+    failures: &mut Vec<(String, Vec<String>)>,
+) {
+    if let Some(schema) = &chart.values_schema {
+        let errors = crate::kubectl::validate_schema_root(values, schema, "values");
+        if !errors.is_empty() {
+            failures.push((chart.name.clone(), errors));
+        }
+    }
+    for sub in subs {
+        validate_prepared_schemas(&sub.chart, &sub.values, &sub.children, failures);
+    }
 }
 
 /// All CRD manifests for a chart: root `crds/` plus every
@@ -349,11 +376,17 @@ pub fn chart_crds(chart: &Chart, values: &Value) -> Result<Vec<String>> {
     for text in &chart.crds {
         push(text);
     }
-    for sub in prepare_subcharts(chart, values)? {
-        for text in chart_crds(&sub.chart, &sub.values)? {
-            push(&text);
+    fn collect_crds(subs: &[PreparedSubchart], out: &mut Vec<String>) {
+        for sub in subs {
+            for text in &sub.chart.crds {
+                if !out.contains(text) {
+                    out.push(text.clone());
+                }
+            }
+            collect_crds(&sub.children, out);
         }
     }
+    collect_crds(&prepare_subcharts(chart, values)?, &mut out);
     Ok(out)
 }
 
@@ -455,7 +488,15 @@ fn apply_import_values(values: &Value, subs: &[PreparedSubchart]) -> Value {
                         map.get("parent").and_then(Value::as_str),
                     ) && let Some(src) = value_at_path(&sub.values, child)
                     {
-                        set_value_at_path(&mut imported, parent, src.clone());
+                        if parent == "." {
+                            // Official Helm form (#150): merge
+                            // the child map at the parent root.
+                            if src.is_object() {
+                                imported = merge_values(&imported, src);
+                            }
+                        } else {
+                            set_value_at_path(&mut imported, parent, src.clone());
+                        }
                     }
                 }
                 _ => {}

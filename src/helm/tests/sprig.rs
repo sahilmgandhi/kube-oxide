@@ -483,3 +483,109 @@ fn issues_130_131_template_regressions() {
     .unwrap();
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn multi_alias_and_import_values_150() {
+    // #150: one charts/redis entry backs two aliases; import
+    // parent "." merges at root; grandchild imports propagate up.
+    let root = crate::fsutil::private_temp_dir("kube-oxide-150").unwrap();
+    let root = root.path().to_path_buf();
+    let write = |rel: &str, content: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Chart.yaml",
+        "apiVersion: v2\nname: parent\nversion: 1.0.0\ndependencies:\n  - name: redis\n    version: 1.0.0\n    alias: primary\n    import-values:\n      - child: data\n        parent: \".\"\n  - name: redis\n    version: 1.0.0\n    alias: secondary\n  - name: mid\n    version: 1.0.0\n    import-values:\n      - child: exported\n        parent: fromMid\n",
+    );
+    write(
+        "values.yaml",
+        "primary:\n  msg: one\nsecondary:\n  msg: two\n",
+    );
+    write(
+        "templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: parent\ndata:\n  importedRoot: {{ .Values.importedRoot }}\n  fromMid: {{ .Values.fromMid.val }}\n",
+    );
+    write(
+        "charts/redis/Chart.yaml",
+        "apiVersion: v2\nname: redis\nversion: 1.0.0\n",
+    );
+    write(
+        "charts/redis/values.yaml",
+        "msg: default\ndata:\n  importedRoot: yes-imported\n",
+    );
+    write(
+        "charts/redis/templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Chart.Name }}-{{ .Values.msg }}\n",
+    );
+    write(
+        "charts/mid/Chart.yaml",
+        "apiVersion: v2\nname: mid\nversion: 1.0.0\ndependencies:\n  - name: leaf\n    version: 1.0.0\n    import-values:\n      - child: deep\n        parent: exported\n",
+    );
+    write("charts/mid/values.yaml", "{}\n");
+    write(
+        "charts/mid/templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: mid\ndata:\n  exported: {{ .Values.exported.val }}\n",
+    );
+    write(
+        "charts/mid/charts/leaf/Chart.yaml",
+        "apiVersion: v2\nname: leaf\nversion: 1.0.0\n",
+    );
+    write(
+        "charts/mid/charts/leaf/values.yaml",
+        "deep:\n  val: deep-yes\n",
+    );
+    write(
+        "charts/mid/charts/leaf/templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: leaf\n",
+    );
+    let chart = load_chart(&root).unwrap();
+    let rendered = render_chart(&chart, "rel", "ns", &chart.values.clone(), 1, false).unwrap();
+    let all: String = rendered
+        .iter()
+        .map(|(path, content)| format!("{path}\n{content}\n"))
+        .collect();
+    assert!(all.contains("name: primary-one"), "{all}");
+    assert!(all.contains("name: secondary-two"), "{all}");
+    assert!(all.contains("importedRoot: yes-imported"), "{all}");
+    assert!(all.contains("fromMid: deep-yes"), "{all}");
+    assert!(all.contains("exported: deep-yes"), "{all}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn subchart_schema_and_malformed_schema_150() {
+    let root = crate::fsutil::private_temp_dir("kube-oxide-150-schema").unwrap();
+    let root = root.path().to_path_buf();
+    let write = |rel: &str, content: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Chart.yaml",
+        "apiVersion: v2\nname: parent\nversion: 1.0.0\ndependencies:\n  - name: sub\n    version: 1.0.0\n",
+    );
+    write("values.yaml", "sub:\n  port: notanint\n");
+    write("templates/cm.yaml", "kind: ConfigMap\n");
+    write(
+        "charts/sub/Chart.yaml",
+        "apiVersion: v2\nname: sub\nversion: 1.0.0\n",
+    );
+    write("charts/sub/values.yaml", "port: 80\n");
+    write(
+        "charts/sub/values.schema.json",
+        r##"{"$defs":{"port":{"type":"integer"}},"type":"object","properties":{"port":{"$ref":"#/$defs/port"}}}"##,
+    );
+    write("charts/sub/templates/cm.yaml", "kind: ConfigMap\n");
+    let chart = load_chart(&root).unwrap();
+    let failures = validate_chart_schemas(&chart, &chart.values).unwrap();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].0, "sub");
+    // Malformed schema fails chart load, not silently skipped.
+    write("values.schema.json", "{not json");
+    let err = load_chart(&root).unwrap_err().to_string();
+    assert!(err.contains("values.schema.json"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

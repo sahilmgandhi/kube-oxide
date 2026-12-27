@@ -168,34 +168,66 @@ pub struct Renderer {
 /// (#114). `helm dependency update` unpacks an aliased chart
 /// under `charts/<alias>`, but a hand-vendored `charts/<name>`
 /// with a single aliased dependency still keys by the alias.
-pub fn subchart_key(chart: &Chart, subchart: &Chart, subdir: &Path) -> String {
+/// Directory/archive base name of a subchart entry:
+/// `charts/<alias>`, `charts/<name>`, or packaged
+/// `charts/<name>-<version>.tgz`.
+pub fn subchart_base(subdir: &Path) -> String {
     let base = subdir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    // Packaged subcharts are `<name>-<version>.tgz`.
-    let base = base
-        .strip_suffix(".tgz")
+    base.strip_suffix(".tgz")
         .or_else(|| base.strip_suffix(".tar.gz"))
         .unwrap_or(&base)
-        .to_string();
+        .to_string()
+}
+
+/// Instances one `charts/` entry renders as: (values key,
+/// dependency declaration index). Two aliases of one chart
+/// backed by a single packaged `charts/redis-1.0.0.tgz` (what
+/// `helm dependency update` creates) instantiate once per alias
+/// declaration (#150); an entry already unpacked under an
+/// alias dir (`charts/primary`) is only that alias, and a
+/// plain entry whose aliases all have their own dirs renders
+/// nothing extra.
+pub fn subchart_instances(
+    chart: &Chart,
+    subchart: &Chart,
+    subdir: &Path,
+    sibling_bases: &[String],
+) -> Vec<(String, Option<usize>)> {
+    let base = subchart_base(subdir);
     let deps = chart.meta().dependencies;
-    if let Some(dep) = deps
+    if let Some((i, dep)) = deps
         .iter()
-        .find(|d| d.alias.as_deref() == Some(base.as_str()))
+        .enumerate()
+        .find(|(_, d)| d.alias.as_deref() == Some(base.as_str()))
     {
-        return dep.alias.clone().unwrap_or(base);
+        return vec![(dep.alias.clone().unwrap_or(base), Some(i))];
     }
-    let matching: Vec<_> = deps
+    let matching: Vec<(usize, &crate::types::ChartDependency)> = deps
         .iter()
-        .filter(|d| d.name.as_deref() == Some(subchart.name.as_str()))
+        .enumerate()
+        .filter(|(_, d)| d.name.as_deref() == Some(subchart.name.as_str()))
         .collect();
-    if matching.len() == 1
-        && let Some(alias) = &matching[0].alias
-    {
-        return alias.clone();
+    if matching.is_empty() {
+        return vec![(subchart.name.clone(), None)];
     }
-    subchart.name.clone()
+    matching
+        .into_iter()
+        .filter(|(_, dep)| match &dep.alias {
+            // Alias with its own charts/<alias> entry is
+            // instantiated by that entry, not this one.
+            Some(alias) => !sibling_bases.iter().any(|b| b == alias),
+            None => true,
+        })
+        .map(|(i, dep)| {
+            (
+                dep.alias.clone().unwrap_or_else(|| subchart.name.clone()),
+                Some(i),
+            )
+        })
+        .collect()
 }
 
 pub fn dependency_disabled(chart: &Chart, subchart_name: &str, values: &Value) -> bool {

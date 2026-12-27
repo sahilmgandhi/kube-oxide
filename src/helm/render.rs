@@ -180,11 +180,13 @@ impl Renderer {
         }
         let charts_dir = chart.dir.join("charts");
         {
-            for subdir in subchart_paths(&charts_dir, &chart.ignore) {
+            let subdirs = subchart_paths(&charts_dir, &chart.ignore);
+            let sibling_bases: Vec<String> = subdirs.iter().map(|d| subchart_base(d)).collect();
+            for subdir in &subdirs {
                 if files.len() > 20_000 {
                     return;
                 }
-                if let Ok(subchart) = load_chart(&subdir) {
+                if let Ok(subchart) = load_chart(subdir) {
                     // Same aggregate charge as prepare_subcharts:
                     // template-less siblings must not load free.
                     let loaded_bytes: usize = subchart
@@ -197,11 +199,16 @@ impl Renderer {
                     }
                     // Disabled subcharts contribute no defines either:
                     // their _helpers.tpl must not shadow the parent's.
-                    // Aliased dependencies key values by alias (#114).
-                    let key = subchart_key(chart, &subchart, &subdir);
-                    if dependency_disabled(chart, &key, values) {
+                    // Aliased dependencies key values by alias (#114);
+                    // one entry backing two aliases (#150) counts
+                    // as enabled if any alias is.
+                    let Some((key, _)) =
+                        subchart_instances(chart, &subchart, subdir, &sibling_bases)
+                            .into_iter()
+                            .find(|(key, _)| !dependency_disabled(chart, key, values))
+                    else {
                         continue;
-                    }
+                    };
                     let sub_values =
                         merge_values(&subchart.values, values.get(&key).unwrap_or(&json!({})));
                     Self::collect_files(&subchart, &sub_values, files, depth + 1);
