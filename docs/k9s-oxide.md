@@ -6,14 +6,20 @@ If you know k9s, you know these. The short version:
 
 - `:` command (`:po`, `:deploy`, `:svc`, `:ns`, `:ctx`, `:workloads`,
   `:pf`, `:quit`, full GVRs like `:apps/v1/deployments`, CRDs by name)
-- `/` filter: substring, `label=value`, `name:web`, `!inverse`,
-  `re:regex`, `fz:fuzzy`
+- `/` filter: case-insensitive regex over displayed columns,
+  `-f fuzzy`, `label=value`, `name:web`, `!inverse`
+- command tokens: `:po kube-system /web`, `:po -l app=web`,
+  `:po -f web`, `:po @context`, `:ctx <name>`, `:ns <name>`,
+  `:dir <path>` (also for `-c` / `view.active`)
 - `?` help, `j/k` move, `enter` drill in (pod → containers,
-  workload → pods), `[`/`]` back and forward
+  node/service/workload → pods by selector, cronjob → jobs,
+  CRD → instances), `[`/`]` back and forward
 - `d` describe with events, `y` YAML (`x` decodes secrets),
   `e` edit in `$EDITOR`
-- `l` logs (streaming, `f` follow, `t` timestamps, `a` all
-  containers, `1` since-window, `h/l` horizontal scroll)
+- `l` logs (streaming; `s` autoscroll, `f` fullscreen,
+  `ctrl-s` save, `c` copy, `C` clear, `0`-`6` time ranges,
+  `t` timestamps, `a` all containers, `h/l` horizontal scroll);
+  `p` previous logs (container picker on multi-container pods)
 - `s` shell on pods, scale on workloads, node shell on nodes
   (that one asks first; it starts a privileged pod)
 - `a` attach, `f` port-forward, `ctrl-r` refresh,
