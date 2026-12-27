@@ -48,10 +48,14 @@ impl KrewPlugin {
         self.spec.version.as_deref().unwrap_or("")
     }
     pub fn source_index(&self) -> Option<&str> {
+        // Upstream normalizes an empty source name to the
+        // default index (#157); surface it as None so callers
+        // apply their default instead of building "/<name>".
         self.status
             .as_ref()
             .and_then(|s| s.source.as_ref())
             .and_then(|s| s.name.as_deref())
+            .filter(|name| !name.is_empty())
     }
     pub fn set_source_index(&mut self, index: &str) {
         self.status.get_or_insert_with(Default::default).source = Some(KrewSource {
