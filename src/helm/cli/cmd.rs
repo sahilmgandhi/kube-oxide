@@ -43,6 +43,7 @@ pub(crate) fn validate_helm_positionals(
         ("help", _) => (0, usize::MAX, "[COMMAND...]"),
         ("create", _) => (1, 1, "NAME"),
         ("pull", _) => (1, 1, "CHART"),
+        ("push", _) => (2, 2, "CHART.tgz oci://HOST[/REPO]"),
         ("dependency" | "dependencies", _) => (0, 1, "[CHART]"),
         ("verify", _) => (1, 1, "CHART.tgz"),
         ("registry", Some("login" | "logout")) => (1, 1, "HOST"),
@@ -159,7 +160,7 @@ pub(crate) async fn cmd_helm(opts: &GlobalOpts) -> Result<()> {
                 bail!(
                     "error: unknown helm subcommand \"{raw_sub}\" (template, lint, show, \
                      install, upgrade, uninstall, list, history, status, get, rollback, \
-                     repo, search, package, pull, create, env, dependency, test, registry, \
+                     repo, search, package, pull, push, create, env, dependency, test, registry, \
                      plugin, verify, completion, help){plugin_list}"
                 )
             }
@@ -365,6 +366,7 @@ async fn helm_dispatch_b(
             | "completion"
             | "create"
             | "pull"
+            | "push"
             | "dependency"
             | "dependencies"
             | "test"
@@ -400,7 +402,7 @@ async fn helm_dispatch_b(
         }
         "completion" => {
             let shell = args.first().map(|s| s.as_str()).unwrap_or("bash");
-            let commands = "template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull dependency dependencies test registry plugin verify completion help";
+            let commands = "template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help";
             match shell {
                 "bash" => println!(
                     "_helm_oxide() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{commands}\" -- \"$cur\") )\n}}\ncomplete -F _helm_oxide helm-oxide h-o"
@@ -424,6 +426,7 @@ async fn helm_dispatch_b(
         }
         "create" => helm_cmd_create(opts, sub, args, namespace).await,
         "pull" => helm_cmd_pull(opts, sub, args, namespace).await,
+        "push" => helm_cmd_push(opts, args).await,
         "dependency" | "dependencies" => helm_cmd_dependency(opts, sub, args, namespace).await,
         "test" => helm_cmd_test(opts, sub, args, namespace).await,
         "registry" => helm_cmd_registry(opts, args).await,
@@ -535,7 +538,9 @@ pub(crate) async fn helm_cmd_template(
     // returns {}), except `template --dry-run=server`, which
     // contacts the cluster so lookups resolve live.
     let lookup = if sub == "template" && opts.dry_run.as_deref() == Some("server") {
-        Some(helm_lookup_fn(connect(opts).await?))
+        let client = connect(opts).await?;
+        helm_refresh_live_capabilities(opts, &client).await?;
+        Some(helm_lookup_fn(client))
     } else {
         None
     };
@@ -554,7 +559,7 @@ pub(crate) async fn helm_cmd_template(
     if helm_template_lint(opts, sub, &chart, &manifests, &chart_path)? {
         return Ok(());
     }
-    helm_template_output(opts, manifests, &chart)?;
+    helm_template_output(opts, manifests, &chart, &values)?;
     Ok(())
 }
 
@@ -590,7 +595,7 @@ fn helm_template_show(
         }
         "readme" => print!("{}", crate::ui::clean_for_terminal(&chart.readme)),
         "crds" => {
-            for crd in &chart.crds {
+            for crd in &crate::helm::chart_crds(chart, &chart.values)? {
                 println!("---");
                 print!("{}", crate::ui::clean_for_terminal(crd));
                 if !crd.ends_with('\n') {
@@ -616,7 +621,7 @@ fn helm_template_show(
                 println!("---");
                 print!("{}", crate::ui::clean_for_terminal(&chart.readme));
             }
-            for crd in &chart.crds {
+            for crd in &crate::helm::chart_crds(chart, &chart.values)? {
                 println!("---");
                 print!("{}", crate::ui::clean_for_terminal(crd));
                 if !crd.ends_with('\n') {
@@ -731,11 +736,13 @@ fn helm_template_output(
     opts: &GlobalOpts,
     manifests: Vec<(String, String)>,
     chart: &crate::helm::Chart,
+    values: &Value,
 ) -> Result<()> {
     let show_only = opts.typed.helm().show_only();
     let output_dir = opts.typed.helm().output_dir();
     if opts.typed.helm().include_crds() {
-        for crd in &chart.crds {
+        // Root + enabled subchart CRDs (#149).
+        for crd in &crate::helm::chart_crds(chart, values)? {
             println!("---");
             print!("{}", crate::ui::clean_for_terminal(crd));
             if !crd.ends_with('\n') {
@@ -776,6 +783,35 @@ fn helm_template_output(
             println!();
         }
     }
+    Ok(())
+}
+
+/// Populate `.Capabilities` from live cluster discovery
+/// (#149): real KubeVersion plus every GroupVersion and
+/// GroupVersion/Kind (incl. CRDs). Explicit --kube-version /
+/// --api-versions flags still win/are appended.
+pub(crate) async fn helm_refresh_live_capabilities(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+) -> Result<()> {
+    let version = match opts.typed.helm().kube_version() {
+        Some(v) => Some(v.to_string()),
+        None => Some(client.server_version().await?),
+    };
+    let mut versions = client.api_versions().await?;
+    for resource in client.discover_resources().await? {
+        let gv = if resource.gvr.group.is_empty() {
+            resource.gvr.version.clone()
+        } else {
+            format!("{}/{}", resource.gvr.group, resource.gvr.version)
+        };
+        versions.push(format!("{gv}/{}", resource.kind));
+        versions.push(gv);
+    }
+    versions.extend(opts.typed.helm().api_versions());
+    versions.sort();
+    versions.dedup();
+    crate::helm::set_capabilities(version, versions);
     Ok(())
 }
 

@@ -401,3 +401,55 @@ fn load_chart_honors_helmignore() {
         "{rendered:?}"
     );
 }
+
+#[test]
+fn issue_149_kube_version_and_subchart_crds() {
+    let root = crate::fsutil::private_temp_dir("kube-oxide-149").unwrap();
+    let chart = root.path().join("chart");
+    let write = |rel: &str, content: &str| {
+        let path = chart.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Chart.yaml",
+        "apiVersion: v2\nname: probe\nversion: 1.0.0\nkubeVersion: \">=1.99.0\"\ndependencies:\n- name: sub\n  version: 1.0.0\n  condition: sub.enabled\n",
+    );
+    write("values.yaml", "sub:\n  enabled: true\n");
+    write(
+        "templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n",
+    );
+    write(
+        "crds/root.yaml",
+        "kind: CustomResourceDefinition\nmetadata:\n  name: roots.example.com\n",
+    );
+    write(
+        "charts/sub/Chart.yaml",
+        "apiVersion: v2\nname: sub\nversion: 1.0.0\n",
+    );
+    write("charts/sub/values.yaml", "enabled: true\n");
+    write(
+        "charts/sub/templates/cm.yaml",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: sub\n",
+    );
+    write(
+        "charts/sub/crds/sub.yaml",
+        "kind: CustomResourceDefinition\nmetadata:\n  name: subs.example.com\n",
+    );
+    let loaded = load_chart(&chart).unwrap();
+    // kubeVersion >=1.99 vs default v1.32 capabilities: refused.
+    let err = render_chart(&loaded, "rel", "ns", &loaded.values.clone(), 1, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("kubeVersion"), "{err}");
+    // Root + enabled subchart CRDs; disabled subchart contributes none.
+    let crds = chart_crds(&loaded, &loaded.values).unwrap();
+    assert_eq!(crds.len(), 2, "{crds:?}");
+    assert!(crds.iter().any(|c| c.contains("subs.example.com")));
+    let disabled = chart_crds(&loaded, &json!({"sub": {"enabled": false}})).unwrap();
+    assert_eq!(disabled.len(), 1, "{disabled:?}");
+    // ** in .helmignore is rejected like upstream.
+    write(".helmignore", "**/*.pem\n");
+    assert!(load_chart(&chart).is_err());
+}

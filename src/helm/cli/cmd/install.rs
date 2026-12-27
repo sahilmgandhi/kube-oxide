@@ -88,7 +88,8 @@ pub(crate) async fn helm_cmd_install(
     };
     helm_create_release(&client, &release).await?;
     let apply_result = async {
-        helm_install_crds(opts, &client, &chart).await?;
+        // CRDs were installed pre-render on fresh installs
+        // (#149); upgrades skip crds/ like upstream.
         helm_install_apply(
             opts,
             &client,
@@ -241,6 +242,19 @@ async fn helm_install_render(
     });
     let (values, config) = helm_values_async(opts.clone(), chart.clone(), reuse).await?;
     let revision = latest.as_ref().map(|r| r.version()).unwrap_or(0) + 1;
+    // Live capabilities + CRDs before rendering (#149):
+    // fresh installs install root+subchart CRDs first so
+    // discovery (and .Capabilities) sees them; upgrades skip
+    // crds/ unless --install is creating the release
+    // (operation == "install" covers that).
+    if let Some(client) = &client
+        && opts.dry_run.as_deref() != Some("client")
+    {
+        if operation == "install" && opts.dry_run.is_none() {
+            helm_install_crds(opts, client, &chart, &values).await?;
+        }
+        helm_refresh_live_capabilities(opts, client).await?;
+    }
     // Client dry-run renders offline (`lookup` returns {});
     // a real install/upgrade or `--dry-run=server` resolves
     // lookups against the cluster, like Helm.
@@ -355,11 +369,12 @@ async fn helm_install_crds(
     opts: &GlobalOpts,
     client: &KubeClient,
     chart: &crate::helm::Chart,
+    values: &Value,
 ) -> Result<()> {
     if opts.typed.helm().skip_crds() {
         return Ok(());
     }
-    for crd_text in &chart.crds {
+    for crd_text in &crate::helm::chart_crds(chart, values)? {
         for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())]) {
             if let Ok(def) = def_for_object(client, &object).await {
                 let name = obj_name(&object).to_string();

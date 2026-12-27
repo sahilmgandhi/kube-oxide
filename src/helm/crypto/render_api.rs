@@ -62,7 +62,10 @@ pub(crate) fn api_versions_json() -> Value {
             .flat_map(|v| v.split(','))
             .filter(|v| !v.is_empty())
         {
-            versions.push(Value::String(version.to_string()));
+            let value = Value::String(version.to_string());
+            if !versions.contains(&value) {
+                versions.push(value);
+            }
         }
     }
     Value::Array(versions)
@@ -207,6 +210,29 @@ pub fn render_chart_opts_library(
     if !allow_library && chart.meta().type_.as_deref() == Some("library") {
         bail!("Error: library charts are not installable");
     }
+    // Chart.yaml kubeVersion constraint vs .Capabilities
+    // (#149): upstream refuses incompatible charts; lint warns.
+    if let Some(constraint) = chart.meta().kube_version.as_deref()
+        && !constraint.trim().is_empty()
+    {
+        let current = kube_version_json()["Version"]
+            .as_str()
+            .unwrap_or("v1.32.0")
+            .trim_start_matches('v')
+            .split(['+', '-'])
+            .next()
+            .unwrap_or("1.32.0")
+            .to_string();
+        if !semver_satisfies(constraint, &current) {
+            if allow_library {
+                eprintln!("WARNING: chart requires kubeVersion {constraint}, current is {current}");
+            } else {
+                bail!(
+                    "Error: chart requires kubeVersion: {constraint} which is incompatible with Kubernetes {current}"
+                );
+            }
+        }
+    }
     // One budget for the whole chart (all files + subcharts),
     // not a fresh allowance per template file.
     let _budget = chart_budget_guard();
@@ -305,6 +331,28 @@ fn prepare_subcharts_depth(
             values: sub_values,
             import_values,
         });
+    }
+    Ok(out)
+}
+
+/// All CRD manifests for a chart: root `crds/` plus every
+/// enabled subchart's, recursively (#149). Disabled
+/// dependencies (condition/tags) contribute nothing.
+/// Identical texts are deduped, order preserved.
+pub fn chart_crds(chart: &Chart, values: &Value) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |text: &String| {
+        if !out.contains(text) {
+            out.push(text.clone());
+        }
+    };
+    for text in &chart.crds {
+        push(text);
+    }
+    for sub in prepare_subcharts(chart, values)? {
+        for text in chart_crds(&sub.chart, &sub.values)? {
+            push(&text);
+        }
     }
     Ok(out)
 }
