@@ -537,6 +537,9 @@ fn help_usage_helm(sub: &str) -> Option<&'static str> {
         "pull" => {
             "helm pull CHART [--version V] [-d DIR] [--untar] [--untardir DIR] [--plain-http] [--username U] [--password P]"
         }
+        "push" => {
+            "helm push CHART.tgz oci://HOST[/REPO] [--plain-http] [--ca-file FILE] [--cert-file FILE] [--key-file FILE] [--insecure-skip-tls-verify]"
+        }
         "create" => "helm create NAME",
         "env" => "helm env",
         "dependency" | "dependencies" => "helm dependency list|update|build CHART",
@@ -710,6 +713,7 @@ fn help_usage_cmd_b(cmd: &str) -> Option<Option<&'static str>> {
                 "search",
                 "package",
                 "pull",
+                "push",
                 "create",
                 "env",
                 "dependency",

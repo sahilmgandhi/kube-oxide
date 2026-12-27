@@ -102,6 +102,11 @@ pub struct OciPlatform {
 pub struct DockerConfig {
     #[serde(deserialize_with = "de_opt_spec_map")]
     pub auths: Option<Vec<(String, DockerAuthEntry)>>,
+    /// Docker credential-helper configuration (#149).
+    #[serde(rename = "credsStore", deserialize_with = "de_opt_string")]
+    pub creds_store: Option<String>,
+    #[serde(rename = "credHelpers", deserialize_with = "de_opt_string_map")]
+    pub cred_helpers: BTreeMap<String, Option<String>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -117,6 +122,10 @@ impl DockerConfig {
 pub struct DockerAuthEntry {
     #[serde(deserialize_with = "de_opt_string")]
     pub auth: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub username: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub password: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -455,6 +464,38 @@ pub struct HelmRepository {
         skip_serializing_if = "Option::is_none"
     )]
     pub password: Option<String>,
+    /// repositories.yaml TLS/credential fields (#149),
+    /// persisted by `repo add` and honored on downloads.
+    #[serde(
+        rename = "caFile",
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ca_file: Option<String>,
+    #[serde(
+        rename = "certFile",
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cert_file: Option<String>,
+    #[serde(
+        rename = "keyFile",
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub key_file: Option<String>,
+    #[serde(
+        rename = "insecure_skip_tls_verify",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub insecure_skip_tls_verify: bool,
+    #[serde(
+        rename = "pass_credentials_all",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub pass_credentials_all: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

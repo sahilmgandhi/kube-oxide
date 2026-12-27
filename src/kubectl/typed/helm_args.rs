@@ -33,6 +33,22 @@ pub struct HelmChartArgs {
     pub api_versions: Vec<String>,
     #[arg(long = "plain-http")]
     pub plain_http: bool,
+    #[arg(long)]
+    pub devel: bool,
+    #[arg(long)]
+    pub verify: bool,
+    #[arg(long)]
+    pub keyring: Option<String>,
+    #[arg(long = "ca-file")]
+    pub ca_file: Option<String>,
+    #[arg(long = "cert-file")]
+    pub cert_file: Option<String>,
+    #[arg(long = "key-file")]
+    pub key_file: Option<String>,
+    #[arg(skip)]
+    pub insecure_skip_tls_verify: bool,
+    #[arg(long = "pass-credentials-all")]
+    pub pass_credentials_all: bool,
 }
 impl HelmChartArgs {
     pub fn from_opts(o: &GlobalOpts) -> Self {
@@ -50,6 +66,14 @@ impl HelmChartArgs {
             kube_version: v(o, &["--kube-version"]),
             api_versions: vs(o, "--api-versions"),
             plain_http: b(o, &["--plain-http"]),
+            devel: b(o, &["--devel"]),
+            verify: b(o, &["--verify"]),
+            keyring: v(o, &["--keyring"]),
+            ca_file: v(o, &["--ca-file"]),
+            cert_file: v(o, &["--cert-file"]),
+            key_file: v(o, &["--key-file"]),
+            insecure_skip_tls_verify: b(o, &["--insecure-skip-tls-verify"]),
+            pass_credentials_all: b(o, &["--pass-credentials-all"]),
         }
     }
 }
@@ -304,6 +328,22 @@ typed_args!(HelmPullArgs, "helm-oxide pull", HelmCommonArgs, |o| {
     #[arg(long = "plain-http")]
     plain_http: bool = b(o, &["--plain-http"]),
     #[arg(long)]
+    devel: bool = b(o, &["--devel"]),
+    #[arg(long)]
+    verify: bool = b(o, &["--verify"]),
+    #[arg(long)]
+    keyring: Option<String> = v(o, &["--keyring"]),
+    #[arg(long = "ca-file")]
+    ca_file: Option<String> = v(o, &["--ca-file"]),
+    #[arg(long = "cert-file")]
+    cert_file: Option<String> = v(o, &["--cert-file"]),
+    #[arg(long = "key-file")]
+    key_file: Option<String> = v(o, &["--key-file"]),
+    #[arg(skip)]
+    insecure_skip_tls_verify: bool = b(o, &["--insecure-skip-tls-verify"]),
+    #[arg(long = "pass-credentials-all")]
+    pass_credentials_all: bool = b(o, &["--pass-credentials-all"]),
+    #[arg(long)]
     untar: bool = b(o, &["--untar"]),
     #[arg(long)]
     untardir: Option<String> = v(o, &["--untardir"]),
@@ -315,6 +355,19 @@ typed_args!(HelmPullArgs, "helm-oxide pull", HelmCommonArgs, |o| {
     password: Option<String> = v(o, &["--password"]),
     #[arg(short, long)]
     destination: Option<String> = v(o, &["-d", "--destination"]),
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(HelmPushArgs, "helm-oxide push", HelmCommonArgs, |o| {
+    #[arg(long = "plain-http")]
+    plain_http: bool = b(o, &["--plain-http"]),
+    #[arg(long = "ca-file")]
+    ca_file: Option<String> = v(o, &["--ca-file"]),
+    #[arg(long = "cert-file")]
+    cert_file: Option<String> = v(o, &["--cert-file"]),
+    #[arg(long = "key-file")]
+    key_file: Option<String> = v(o, &["--key-file"]),
+    #[arg(skip)]
+    insecure_skip_tls_verify: bool = b(o, &["--insecure-skip-tls-verify"]),
     args: Vec<String> = pos_skip(o, 1),
 });
 typed_args!(HelmCreateArgs, "helm-oxide create", HelmCommonArgs, |o| {
@@ -418,6 +471,16 @@ typed_args!(HelmRepoAddArgs, "helm-oxide repo add", HelmCommonArgs, |o| {
     username: Option<String> = v(o, &["--username"]),
     #[arg(long)]
     password: Option<String> = v(o, &["--password"]),
+    #[arg(long = "ca-file")]
+    ca_file: Option<String> = v(o, &["--ca-file"]),
+    #[arg(long = "cert-file")]
+    cert_file: Option<String> = v(o, &["--cert-file"]),
+    #[arg(long = "key-file")]
+    key_file: Option<String> = v(o, &["--key-file"]),
+    #[arg(skip)]
+    insecure_skip_tls_verify: bool = b(o, &["--insecure-skip-tls-verify"]),
+    #[arg(long = "pass-credentials-all")]
+    pass_credentials_all: bool = b(o, &["--pass-credentials-all"]),
     args: Vec<String> = pos_skip(o, 2),
 });
 typed_args!(HelmRepoListArgs, "helm-oxide repo list", HelmCommonArgs, |o| {
@@ -578,6 +641,7 @@ pub enum HelmCommand {
     SearchRepo(HelmSearchRepoArgs),
     Package(HelmPackageArgs),
     Pull(HelmPullArgs),
+    Push(HelmPushArgs),
     Create(HelmCreateArgs),
     Env(HelmEnvArgs),
     Dependency(HelmDependencyCommand),
@@ -604,6 +668,7 @@ impl HelmCommand {
             Some("search") => Self::SearchRepo(HelmSearchRepoArgs::from_opts(o)),
             Some("package") => Self::Package(HelmPackageArgs::from_opts(o)),
             Some("pull") => Self::Pull(HelmPullArgs::from_opts(o)),
+            Some("push") => Self::Push(HelmPushArgs::from_opts(o)),
             Some("create") => Self::Create(HelmCreateArgs::from_opts(o)),
             Some("env") => Self::Env(HelmEnvArgs::from_opts(o)),
             Some("dependency" | "dependencies") => {
@@ -636,6 +701,7 @@ impl HelmCommand {
             Self::SearchRepo(_) => "search",
             Self::Package(_) => "package",
             Self::Pull(_) => "pull",
+            Self::Push(_) => "push",
             Self::Create(_) => "create",
             Self::Env(_) => "env",
             Self::Dependency(_) => "dependency",
@@ -668,6 +734,7 @@ impl HelmCommand {
             Self::SearchRepo(a) => &a.args,
             Self::Package(a) => &a.args,
             Self::Pull(a) => &a.args,
+            Self::Push(a) => &a.args,
             Self::Create(a) => &a.args,
             Self::Env(a) => &a.args,
             Self::Dependency(a) => a.args(),
@@ -706,10 +773,58 @@ impl HelmCommand {
         }
     }
     pub fn oci_devel(&self) -> bool {
-        false
+        match self {
+            Self::Pull(a) => a.devel,
+            _ => self.chart().is_some_and(|c| c.devel),
+        }
+    }
+    /// `--verify`/`--keyring` for chart downloads (#149).
+    pub fn chart_verify(&self) -> (bool, Option<String>) {
+        match self {
+            Self::Pull(a) => (a.verify, a.keyring.clone()),
+            _ => self
+                .chart()
+                .map(|c| (c.verify, c.keyring.clone()))
+                .unwrap_or((false, None)),
+        }
+    }
+    /// Chart-download TLS flags (#149): (insecure, ca, cert, key).
+    pub fn chart_tls(&self) -> (bool, Option<String>, Option<String>, Option<String>) {
+        match self {
+            Self::Push(a) => (
+                a.insecure_skip_tls_verify,
+                a.ca_file.clone(),
+                a.cert_file.clone(),
+                a.key_file.clone(),
+            ),
+            Self::Pull(a) => (
+                a.insecure_skip_tls_verify,
+                a.ca_file.clone(),
+                a.cert_file.clone(),
+                a.key_file.clone(),
+            ),
+            _ => self
+                .chart()
+                .map(|c| {
+                    (
+                        c.insecure_skip_tls_verify,
+                        c.ca_file.clone(),
+                        c.cert_file.clone(),
+                        c.key_file.clone(),
+                    )
+                })
+                .unwrap_or((false, None, None, None)),
+        }
+    }
+    pub fn pass_credentials_all(&self) -> bool {
+        match self {
+            Self::Pull(a) => a.pass_credentials_all,
+            _ => self.chart().is_some_and(|c| c.pass_credentials_all),
+        }
     }
     pub fn oci_plain_http(&self) -> bool {
         match self {
+            Self::Push(a) => a.plain_http,
             Self::Pull(a) => a.plain_http,
             _ => self.chart().is_some_and(|c| c.plain_http),
         }

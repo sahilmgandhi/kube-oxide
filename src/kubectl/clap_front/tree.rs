@@ -402,6 +402,7 @@ pub(super) fn command_tree_c(command: &str) -> Option<Command> {
                 ),
                 leaf::<HelmPackageArgs>("package", command, full),
                 leaf::<HelmPullArgs>("pull", command, full),
+                leaf::<HelmPushArgs>("push", command, full),
                 leaf::<HelmCreateArgs>("create", command, full),
                 leaf::<HelmEnvArgs>("env", command, full),
                 leaf::<HelmVersionArgs>("version", command, full),
