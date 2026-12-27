@@ -7,6 +7,9 @@ pub(crate) struct OciClient {
     pub(crate) bearer: Option<String>,
     pub(crate) basic: Option<String>, // base64 user:pass
     pub(crate) plain_http: bool,
+    pub(crate) tls: crate::http_client::TlsOptions,
+    /// Token scope actions: "pull" or "pull,push" (#149).
+    pub(crate) scope_actions: &'static str,
 }
 
 impl OciClient {
@@ -16,8 +19,25 @@ impl OciClient {
         accept: &str,
         max_bytes: u64,
     ) -> Result<HttpResponse> {
+        self.request("GET", url, accept, Vec::new(), None, max_bytes)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn request(
+        &mut self,
+        method: &str,
+        url: &str,
+        accept: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<HttpResponse> {
         let auth_header;
         let mut headers: Vec<(&str, &str)> = vec![("Accept", accept)];
+        if let Some(content_type) = content_type {
+            headers.push(("Content-Type", content_type));
+        }
         if let Some(token) = &self.bearer {
             auth_header = format!("Bearer {token}");
             headers.push(("Authorization", &auth_header));
@@ -25,7 +45,17 @@ impl OciClient {
             auth_header = format!("Basic {basic}");
             headers.push(("Authorization", &auth_header));
         }
-        let resp = oci_http_get_proto(url, &headers, max_bytes, self.plain_http).await?;
+        let resp = oci_http_request_vetted(
+            method,
+            url,
+            &headers,
+            body.clone(),
+            max_bytes,
+            self.plain_http,
+            !self.plain_http,
+            Some(&self.tls),
+        )
+        .await?;
         if resp.status != 401 {
             return Ok(resp);
         }
@@ -42,8 +72,8 @@ impl OciClient {
         if let Some(service) = field("service") {
             params.push(format!("service={}", url_query_escape(&service)));
         }
-        let scope =
-            field("scope").unwrap_or_else(|| format!("repository:{}:pull", self.repository));
+        let scope = field("scope")
+            .unwrap_or_else(|| format!("repository:{}:{}", self.repository, self.scope_actions));
         params.push(format!("scope={}", url_query_escape(&scope)));
         token_url.push(if token_url.contains('?') { '&' } else { '?' });
         token_url.push_str(&params.join("&"));
@@ -70,6 +100,7 @@ impl OciClient {
             1024 * 1024,
             self.plain_http,
             block_private,
+            Some(&self.tls),
         )
         .await?;
         if token_resp.status != 200 {
@@ -88,11 +119,20 @@ impl OciClient {
         let token = token.as_str();
         self.bearer = Some(token.to_string());
         let auth = format!("Bearer {token}");
-        oci_http_get_proto(
+        let mut retry_headers: Vec<(&str, &str)> =
+            vec![("Accept", accept), ("Authorization", &auth)];
+        if let Some(content_type) = content_type {
+            retry_headers.push(("Content-Type", content_type));
+        }
+        oci_http_request_vetted(
+            method,
             url,
-            &[("Accept", accept), ("Authorization", &auth)],
+            &retry_headers,
+            body,
             max_bytes,
             self.plain_http,
+            !self.plain_http,
+            Some(&self.tls),
         )
         .await
     }
@@ -157,6 +197,7 @@ impl OciClient {
                 max_bytes,
                 self.plain_http,
                 block_private,
+                Some(&self.tls),
             )
             .await?;
             current = location;
@@ -210,17 +251,26 @@ pub(crate) async fn oci_client_for(parsed: &OciRef, opts: &OciOpts) -> OciClient
             })
             .unwrap_or(false);
     let scheme = if plain { "http" } else { "https" };
+    let host = oci_registry_host(&parsed.host);
+    // Docker Hub official images live under library/ (#149).
+    let repository = if host == "registry-1.docker.io" && !parsed.repository.contains('/') {
+        format!("library/{}", parsed.repository)
+    } else {
+        parsed.repository.clone()
+    };
     let basic = match (&opts.username, &opts.password) {
         (Some(user), Some(pass)) => Some(b64_encode(format!("{user}:{pass}").as_bytes())),
-        _ => oci_stored_auth(&parsed.host, plain).await,
+        _ => oci_stored_auth(&host, plain).await,
     };
     OciClient {
-        host: parsed.host.clone(),
-        base: format!("{scheme}://{}/v2/{}", parsed.host, parsed.repository),
-        repository: parsed.repository.clone(),
+        base: format!("{scheme}://{host}/v2/{repository}"),
+        host,
+        repository,
         bearer: None,
         basic,
         plain_http: plain,
+        tls: opts.tls.clone(),
+        scope_actions: "pull",
     }
 }
 
@@ -229,56 +279,112 @@ pub(crate) async fn oci_client_for(parsed: &OciRef, opts: &OciOpts) -> OciClient
 pub async fn list_oci_tags(chart_ref: &str, opts: &OciOpts) -> Result<Vec<String>> {
     let parsed = parse_oci_ref(chart_ref)?;
     let mut client = oci_client_for(&parsed, opts).await;
-    let url = format!("{}/tags/list?n=1000", client.base);
-    let resp = client
-        .get_follow(&url, "application/json", 4 * 1024 * 1024)
-        .await?;
-    if resp.status != 200 {
-        bail!(
-            "Error: listing tags for {chart_ref} failed (HTTP {})",
-            resp.status
-        );
+    list_oci_tags_client(&mut client, chart_ref).await
+}
+
+/// Tag listing following `Link: <...>; rel="next"` pagination
+/// (#149), bounded and deduped.
+async fn list_oci_tags_client(client: &mut OciClient, chart_ref: &str) -> Result<Vec<String>> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut url = format!("{}/tags/list?n=1000", client.base);
+    for _ in 0..100 {
+        let resp = client
+            .get_follow(&url, "application/json", 4 * 1024 * 1024)
+            .await?;
+        if resp.status != 200 {
+            bail!(
+                "Error: listing tags for {chart_ref} failed (HTTP {})",
+                resp.status
+            );
+        }
+        let json: Value = serde_json::from_slice(&resp.body).unwrap_or(json!({}));
+        for tag in crate::types::OciTags::parse(&json).tags {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        let Some(next) = resp.header("link").and_then(|link| oci_link_next(&link)) else {
+            return Ok(tags);
+        };
+        url = crate::http_client::resolve_redirect(&url, &next)?;
     }
-    let json: Value = serde_json::from_slice(&resp.body).unwrap_or(json!({}));
-    Ok(crate::types::OciTags::parse(&json).tags)
+    bail!("Error: listing tags for {chart_ref}: too many pages")
+}
+
+/// Extract the `rel="next"` target from an OCI Link header.
+pub(crate) fn oci_link_next(link: &str) -> Option<String> {
+    for part in link.split(',') {
+        let part = part.trim();
+        if part.contains("rel=\"next\"") || part.contains("rel=next") {
+            let start = part.find('<')? + 1;
+            let end = part[start..].find('>')? + start;
+            return Some(part[start..end].to_string());
+        }
+    }
+    None
+}
+
+/// Highest tag satisfying a SemVer constraint (#149).
+pub(crate) fn oci_select_tag(tags: &[String], constraint: &str, devel: bool) -> Option<String> {
+    let mut candidates: Vec<&String> = tags
+        .iter()
+        .filter(|tag| {
+            let version = tag.trim_start_matches('v');
+            let (_, _, _, prerelease, _) = crate::helm::parse_semver_parts(version);
+            (devel || prerelease.is_empty() || constraint.contains('-'))
+                && crate::helm::semver_satisfies(constraint, version)
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        let key = |tag: &String| {
+            let (major, minor, patch, prerelease, _) =
+                crate::helm::parse_semver_parts(tag.trim_start_matches('v'));
+            (major, minor, patch, prerelease.is_empty(), prerelease)
+        };
+        key(a).cmp(&key(b)).then(a.cmp(b))
+    });
+    candidates.pop().map(|tag| tag.to_string())
+}
+
+fn oci_version_is_constraint(version: &str) -> bool {
+    version.contains(['^', '~', '<', '>', '=', '*', '|', ',', ' '])
+        || version.ends_with(".x")
+        || version.ends_with(".*")
 }
 
 pub async fn fetch_oci_chart_bytes(chart_ref: &str, opts: &OciOpts) -> Result<Vec<u8>> {
     let parsed = parse_oci_ref(chart_ref)?;
     let mut client = oci_client_for(&parsed, opts).await;
-    if let Some(version) = &opts.version {
+    // --version may be a SemVer constraint (#149): resolve it
+    // against the (paginated) tag list; exact tags/digests and
+    // non-SemVer tags keep working as literal references.
+    let mut version = opts.version.clone();
+    if let Some(want) = &version
+        && !want.starts_with("sha256:")
+        && (oci_version_is_constraint(want)
+            || crate::helm::valid_semver(want.trim_start_matches('v')))
+    {
+        let tags = list_oci_tags_client(&mut client, chart_ref).await?;
+        match oci_select_tag(&tags, want, opts.devel) {
+            Some(tag) => version = Some(tag),
+            None if oci_version_is_constraint(want) => {
+                bail!("Error: no tag of {chart_ref} satisfies version {want}")
+            }
+            None => {}
+        }
+    }
+    if let Some(version) = &version {
         oci_validate_reference(version)?;
     }
-    let reference = match opts.version.clone().or(parsed.reference) {
+    let reference = match version.or(parsed.reference) {
         Some(reference) => reference,
         None => {
-            // No tag: pick the highest semver-ish tag, like `helm pull`
-            // resolving the latest chart version.
-            let url = format!("{}/tags/list?n=1000", client.base);
-            let resp = client
-                .get_follow(&url, "application/json", 4 * 1024 * 1024)
-                .await?;
-            if resp.status != 200 {
-                bail!(
-                    "Error: listing tags for {chart_ref} failed (HTTP {}); specify --version",
-                    resp.status
-                );
-            }
-            let json: Value = serde_json::from_slice(&resp.body).unwrap_or(json!({}));
-            let mut tags: Vec<String> = crate::types::OciTags::parse(&json).tags;
-            // Skip attestation/signature tags (sha256-*.sig etc.).
-            tags.retain(|tag| {
-                let tag = tag.trim_start_matches('v');
-                tag.contains('.') && tag.chars().all(|c| c.is_ascii_digit() || c == '.')
-            });
-            let semver_key = |tag: &str| -> Vec<u64> {
-                tag.trim_start_matches('v')
-                    .split(['.', '-'])
-                    .map(|part| part.parse().unwrap_or(0))
-                    .collect()
-            };
-            tags.sort_by(|a, b| semver_key(a).cmp(&semver_key(b)).then(a.cmp(b)));
-            tags.pop().ok_or_else(|| {
+            // No tag: pick the highest stable semver tag
+            // (prereleases only with --devel), like `helm pull`.
+            let tags = list_oci_tags_client(&mut client, chart_ref)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}; specify --version"))?;
+            oci_select_tag(&tags, "*", opts.devel).ok_or_else(|| {
                 anyhow::anyhow!("Error: no tags found for {chart_ref}; specify --version")
             })?
         }
@@ -408,4 +514,174 @@ async fn fetch_oci_manifest(
         break parsed;
     };
     Ok(manifest)
+}
+
+/// `helm push <chart.tgz> oci://host[/repo]` (#149): upload
+/// config + chart layer blobs, then PUT the manifest tagged
+/// with the chart version. Repository is `<repo>/<chart name>`
+/// unless it already ends with the chart name. Returns the
+/// pushed reference and manifest digest.
+pub async fn push_oci_chart(
+    chart_bytes: &[u8],
+    chart_ref: &str,
+    opts: &OciOpts,
+) -> Result<(String, String)> {
+    let chart = crate::helm::load_chart_bytes(chart_bytes)?;
+    if !valid_oci_chart_name(&chart.name) || chart.version.is_empty() {
+        bail!("Error: invalid chart name or version for push");
+    }
+    oci_validate_reference(&chart.version)?;
+    let parsed = parse_oci_ref(chart_ref)?;
+    if parsed.reference.is_some() {
+        bail!("Error: helm push target must not carry a tag or digest: {chart_ref}");
+    }
+    let mut client = oci_client_for(&parsed, opts).await;
+    client.scope_actions = "pull,push";
+    if !client.repository.ends_with(&format!("/{}", chart.name)) && client.repository != chart.name
+    {
+        client.repository = format!("{}/{}", client.repository, chart.name);
+        let scheme = if client.plain_http { "http" } else { "https" };
+        client.base = format!("{scheme}://{}/v2/{}", client.host, client.repository);
+    }
+    // Config blob: chart metadata JSON, Helm's config media type.
+    let meta = crate::types::ChartMeta::from_yaml(&chart.chart_yaml).unwrap_or_default();
+    let config = serde_json::to_vec(&json!({
+        "name": chart.name,
+        "version": chart.version,
+        "appVersion": chart.app_version,
+        "description": chart.description,
+        "apiVersion": meta.api_version.clone().unwrap_or_else(|| "v2".into()),
+        "type": meta.type_.clone().unwrap_or_default(),
+        "kubeVersion": meta.kube_version.clone().unwrap_or_default(),
+    }))?;
+    let config_digest = format!("sha256:{}", crate::util::sha256_hex(&config));
+    let layer_digest = format!("sha256:{}", crate::util::sha256_hex(chart_bytes));
+    oci_push_blob(&mut client, &config, &config_digest).await?;
+    oci_push_blob(&mut client, chart_bytes, &layer_digest).await?;
+    let manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "artifactType": "application/vnd.cncf.helm.chart.config.v1+json",
+        "config": {
+            "mediaType": "application/vnd.cncf.helm.chart.config.v1+json",
+            "digest": config_digest,
+            "size": config.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+            "digest": layer_digest,
+            "size": chart_bytes.len(),
+            "annotations": {
+                "org.opencontainers.image.title": format!("{}-{}.tgz", chart.name, chart.version),
+            },
+        }],
+        "annotations": {
+            "org.opencontainers.image.title": chart.name,
+            "org.opencontainers.image.version": chart.version,
+        },
+    }))?;
+    let manifest_digest = format!("sha256:{}", crate::util::sha256_hex(&manifest));
+    let url = format!("{}/manifests/{}", client.base, chart.version);
+    let resp = client
+        .request(
+            "PUT",
+            &url,
+            "application/json",
+            manifest,
+            Some("application/vnd.oci.image.manifest.v1+json"),
+            4 * 1024 * 1024,
+        )
+        .await?;
+    if resp.status != 201 && resp.status != 200 {
+        bail!(
+            "Error: pushing manifest for {chart_ref} failed (HTTP {})",
+            resp.status
+        );
+    }
+    Ok((
+        format!(
+            "oci://{}/{}:{}",
+            client.host, client.repository, chart.version
+        ),
+        manifest_digest,
+    ))
+}
+
+fn valid_oci_chart_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Upload one blob if absent: HEAD, then POST upload session
+/// and PUT with digest (monolithic).
+async fn oci_push_blob(client: &mut OciClient, bytes: &[u8], digest: &str) -> Result<()> {
+    let head_url = format!("{}/blobs/{digest}", client.base);
+    let resp = client
+        .request("HEAD", &head_url, "*/*", Vec::new(), None, 1024 * 1024)
+        .await?;
+    if resp.status == 200 {
+        return Ok(());
+    }
+    let post_url = format!("{}/blobs/uploads/", client.base);
+    let resp = client
+        .request(
+            "POST",
+            &post_url,
+            "application/json",
+            Vec::new(),
+            None,
+            4 * 1024 * 1024,
+        )
+        .await?;
+    if resp.status != 202 && resp.status != 201 {
+        bail!("Error: starting blob upload failed (HTTP {})", resp.status);
+    }
+    let location = resp
+        .header("location")
+        .ok_or_else(|| anyhow::anyhow!("Error: blob upload response has no Location"))?;
+    let mut put_url = crate::http_client::resolve_redirect(&post_url, &location)?;
+    // Upload Location is server-supplied: same SSRF rules as
+    // redirects (no internal/metadata targets, no downgrade).
+    oci_validate_url(&put_url, client.plain_http)?;
+    if let Some(host) = oci_url_host(&put_url)
+        && oci_host_is_internal(&host)
+        && !oci_same_authority(&client.host, client.plain_http, &put_url)
+    {
+        bail!("Error: refusing blob upload to internal host: {host}");
+    }
+    put_url.push(if put_url.contains('?') { '&' } else { '?' });
+    put_url.push_str(&format!("digest={digest}"));
+    // Cross-authority upload URLs (S3 presigned) must not get
+    // registry credentials; same-authority keeps auth via the
+    // normal request path.
+    let resp = if oci_same_authority(&client.host, client.plain_http, &put_url) {
+        client
+            .request(
+                "PUT",
+                &put_url,
+                "application/json",
+                bytes.to_vec(),
+                Some("application/octet-stream"),
+                4 * 1024 * 1024,
+            )
+            .await?
+    } else {
+        oci_http_request_vetted(
+            "PUT",
+            &put_url,
+            &[("Content-Type", "application/octet-stream")],
+            bytes.to_vec(),
+            4 * 1024 * 1024,
+            client.plain_http,
+            true,
+            Some(&client.tls),
+        )
+        .await?
+    };
+    if resp.status != 201 && resp.status != 200 && resp.status != 202 {
+        bail!("Error: uploading blob failed (HTTP {})", resp.status);
+    }
+    Ok(())
 }

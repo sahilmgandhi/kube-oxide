@@ -10,6 +10,21 @@ pub struct OciOpts {
     pub plain_http: bool,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// `--devel`: prerelease tags eligible for --version ranges.
+    pub devel: bool,
+    /// `--ca-file/--cert-file/--key-file/--insecure-skip-tls-verify`.
+    pub tls: crate::http_client::TlsOptions,
+}
+
+/// Registry authority normalization (#149): Docker Hub aliases
+/// map to the real registry host, like upstream Helm/ORAS.
+pub(crate) fn oci_registry_host(host: &str) -> String {
+    match oci_normalize_host(host).as_deref() {
+        Some("docker.io" | "index.docker.io" | "registry.docker.io") => {
+            "registry-1.docker.io".to_string()
+        }
+        _ => host.to_string(),
+    }
 }
 
 pub(crate) struct OciRef {

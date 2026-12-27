@@ -422,3 +422,162 @@ async fn realm_to_other_loopback_port_not_contacted() {
         "token realm on another loopback port was contacted"
     );
 }
+
+#[test]
+fn issue_149_oci_normalization_helpers_and_semver() {
+    assert_eq!(oci_registry_host("docker.io"), "registry-1.docker.io");
+    assert_eq!(oci_registry_host("index.docker.io"), "registry-1.docker.io");
+    assert_eq!(oci_registry_host("ghcr.io"), "ghcr.io");
+    // credHelpers per-host beats credsStore; path helpers refused.
+    let config = json!({
+        "credsStore": "desktop",
+        "credHelpers": {"123456789012.dkr.ecr.us-east-1.amazonaws.com": "ecr-login"}
+    });
+    assert_eq!(
+        oci_credential_helper_name(&config, "123456789012.dkr.ecr.us-east-1.amazonaws.com")
+            .as_deref(),
+        Some("ecr-login")
+    );
+    assert_eq!(
+        oci_credential_helper_name(&config, "ghcr.io").as_deref(),
+        Some("desktop")
+    );
+    let evil = json!({"credsStore": "../../bin/sh"});
+    assert_eq!(oci_credential_helper_name(&evil, "ghcr.io"), None);
+    // username/password auths entries (Docker config shape).
+    let config = json!({"auths": {"ghcr.io": {"username": "alice", "password": "secret"}}});
+    assert_eq!(
+        oci_stored_auth_from(&config, "ghcr.io", false).as_deref(),
+        Some(b64_encode(b"alice:secret").as_str())
+    );
+    // Link pagination header.
+    assert_eq!(
+        oci_link_next("</v2/app/tags/list?n=1000&last=1.0.0>; rel=\"next\"").as_deref(),
+        Some("/v2/app/tags/list?n=1000&last=1.0.0")
+    );
+    assert_eq!(oci_link_next("</v2/app/tags/list>; rel=\"last\""), None);
+    // SemVer constraint tag selection, prerelease gating.
+    let tags: Vec<String> = ["2.0.0-rc.1", "1.5.0", "1.0.0", "latest"]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    assert_eq!(
+        oci_select_tag(&tags, "^1.0.0", false).as_deref(),
+        Some("1.5.0")
+    );
+    assert_eq!(oci_select_tag(&tags, "*", false).as_deref(), Some("1.5.0"));
+    assert_eq!(
+        oci_select_tag(&tags, "*", true).as_deref(),
+        Some("2.0.0-rc.1")
+    );
+    assert_eq!(oci_select_tag(&tags, "^3.0.0", false), None);
+}
+
+#[tokio::test]
+#[cfg(not(feature = "fips"))]
+async fn issue_149_oci_push_mock_registry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Minimal chart tgz.
+    let chart_yaml = b"apiVersion: v2\nname: app\nversion: 1.2.3\n";
+    let mut tar_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(chart_yaml.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "app/Chart.yaml", &chart_yaml[..])
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_seen = seen.clone();
+    let server = tokio::spawn(async move {
+        // HEAD config, POST, PUT config, HEAD layer, POST, PUT
+        // layer, PUT manifest.
+        for _ in 0..7 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            // Read headers, then content-length body.
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let content_length: usize = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0);
+            let body_have = buf
+                .len()
+                .saturating_sub(header_end.map(|i| i + 4).unwrap_or(0));
+            let mut remaining = content_length.saturating_sub(body_have);
+            while remaining > 0 {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                remaining = remaining.saturating_sub(n);
+            }
+            let request_line = head.lines().next().unwrap_or("").to_string();
+            server_seen.lock().unwrap().push(request_line.clone());
+            let response = if request_line.starts_with("HEAD") {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if request_line.starts_with("POST") {
+                "HTTP/1.1 202 Accepted\r\nlocation: /v2/charts/app/blobs/uploads/uuid-1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 201 Created\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            };
+            let _ = sock.write_all(response.as_bytes()).await;
+        }
+    });
+    let opts = OciOpts {
+        plain_http: true,
+        ..Default::default()
+    };
+    let (reference, digest) = push_oci_chart(
+        &tar_bytes,
+        &format!("oci://127.0.0.1:{}/charts", addr.port()),
+        &opts,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        reference,
+        format!("oci://127.0.0.1:{}/charts/app:1.2.3", addr.port())
+    );
+    assert!(digest.starts_with("sha256:"));
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen[0].starts_with("HEAD /v2/charts/app/blobs/sha256:"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[1].starts_with("POST /v2/charts/app/blobs/uploads/"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[2].starts_with("PUT /v2/charts/app/blobs/uploads/uuid-1?digest=sha256:"),
+        "{seen:?}"
+    );
+    assert!(
+        seen[6].starts_with("PUT /v2/charts/app/manifests/1.2.3"),
+        "{seen:?}"
+    );
+}

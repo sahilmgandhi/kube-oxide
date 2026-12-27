@@ -864,6 +864,35 @@ pub(crate) async fn helm_cmd_pull(
     Ok(())
 }
 
+/// `helm push <chart.tgz> oci://host[/repo]` (#149).
+pub(crate) async fn helm_cmd_push(opts: &GlobalOpts, args: &[String]) -> Result<()> {
+    let (chart_path, target) = match args {
+        [chart, target] => (chart.clone(), target.clone()),
+        _ => bail!("error: helm push CHART.tgz oci://HOST[/REPO]"),
+    };
+    if !target.starts_with("oci://") {
+        bail!("Error: helm push target must be an oci:// reference: {target}");
+    }
+    let bytes =
+        crate::fsutil::read_bytes_capped(std::path::Path::new(&chart_path), 512 * 1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("Error: cannot read chart archive {chart_path}"))?;
+    let (insecure, ca, cert, key) = opts.typed.helm().chart_tls();
+    let tls = tls_options_from(insecure, ca.as_deref(), cert.as_deref(), key.as_deref())?;
+    let (reference, digest) = crate::helm::push_oci_chart(
+        &bytes,
+        &target,
+        &crate::helm::OciOpts {
+            plain_http: opts.typed.helm().oci_plain_http(),
+            tls,
+            ..Default::default()
+        },
+    )
+    .await?;
+    println!("Pushed: {reference}");
+    println!("Digest: {digest}");
+    Ok(())
+}
+
 /// Copy a chart directory tree into `dest/<chart_name>/`
 /// verbatim (binary files included), skipping symlinks, special
 /// files, and `.git`, with entry/size caps.

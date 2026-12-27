@@ -1,15 +1,6 @@
 use super::*;
 
-pub(crate) async fn oci_http_get_proto(
-    url: &str,
-    headers: &[(&str, &str)],
-    max_bytes: u64,
-    plain_http: bool,
-) -> Result<HttpResponse> {
-    oci_http_get_vetted(url, headers, max_bytes, plain_http, !plain_http).await
-}
-
-/// Like `oci_http_get_proto`, but the caller decides private-DNS
+/// GET with caller-decided the caller decides private-DNS
 /// vetting: server-supplied URLs (redirect hops, token realms)
 /// that leave the registry origin are vetted even under
 /// `plain_http`, so a hostname resolving to loopback/LAN cannot
@@ -20,6 +11,32 @@ pub(crate) async fn oci_http_get_vetted(
     max_bytes: u64,
     plain_http: bool,
     block_private_dns: bool,
+    tls: Option<&crate::http_client::TlsOptions>,
+) -> Result<HttpResponse> {
+    oci_http_request_vetted(
+        "GET",
+        url,
+        headers,
+        Vec::new(),
+        max_bytes,
+        plain_http,
+        block_private_dns,
+        tls,
+    )
+    .await
+}
+
+/// `oci_http_get_vetted` with method/body for OCI push (#149).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn oci_http_request_vetted(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    max_bytes: u64,
+    plain_http: bool,
+    block_private_dns: bool,
+    tls: Option<&crate::http_client::TlsOptions>,
 ) -> Result<HttpResponse> {
     oci_validate_url(url, plain_http)?;
     for (name, value) in headers {
@@ -33,15 +50,18 @@ pub(crate) async fn oci_http_get_vetted(
     // In-process hyper/rustls (#83): redirects are NOT followed
     // here; callers handle 3xx so credentials are never forwarded
     // to a redirect target (e.g. S3 blob storage).
-    crate::http_client::get(
+    crate::http_client::request_with_tls(
+        method,
         url,
         headers,
+        body,
         &crate::http_client::Options {
             max_bytes,
             timeout: std::time::Duration::from_secs(120),
             allow_http: plain_http,
             block_private_dns,
         },
+        tls,
     )
     .await
 }
@@ -68,17 +88,57 @@ pub(crate) fn url_query_escape(value: &str) -> String {
 /// not go over plain HTTP either, except to loopback/localhost
 /// where plain HTTP is the local-registry login shape.
 pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<String> {
-    // No absolute HOME: do not read registry credentials from
-    // a cwd-relative `.config/helm` a checkout could plant.
-    let config_home = match std::env::var("HELM_CONFIG_HOME") {
-        Ok(dir) => PathBuf::from(dir),
-        Err(_) => crate::util::home_dir()?.join(".config/helm"),
+    for path in oci_registry_config_paths() {
+        let Some(config) = read_registry_config_json(&path).await else {
+            continue;
+        };
+        if let Some(auth) = oci_stored_auth_from(&config, host, plain_http) {
+            return Some(auth);
+        }
+        // credHelpers (per-host) / credsStore (global) (#149):
+        // docker-credential-<helper> get, server URL on stdin.
+        if let Some(auth) = oci_credential_helper_auth(&config, host, plain_http).await {
+            return Some(auth);
+        }
+    }
+    None
+}
+
+/// Registry config search order (#149): HELM_REGISTRY_CONFIG,
+/// Helm registry config (HELM_CONFIG_HOME / XDG_CONFIG_HOME /
+/// ~/.config/helm), then Docker config (DOCKER_CONFIG /
+/// ~/.docker). Only absolute paths: a cwd-relative config a
+/// checkout could plant must not supply credentials/helpers.
+pub(crate) fn oci_registry_config_paths() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if path.is_absolute() && !out.contains(&path) {
+            out.push(path);
+        }
     };
-    // Capped read: the config lives in a user-writable dir and
-    // a planted/huge file must not be buffered whole.
-    let file = tokio::fs::File::open(config_home.join("registry/config.json"))
-        .await
-        .ok()?;
+    if let Ok(file) = std::env::var("HELM_REGISTRY_CONFIG") {
+        push(PathBuf::from(file));
+    }
+    if let Ok(dir) = std::env::var("HELM_CONFIG_HOME") {
+        push(PathBuf::from(dir).join("registry/config.json"));
+    }
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        push(PathBuf::from(dir).join("helm/registry/config.json"));
+    }
+    if let Some(home) = crate::util::home_dir() {
+        push(home.join(".config/helm/registry/config.json"));
+    }
+    if let Ok(dir) = std::env::var("DOCKER_CONFIG") {
+        push(PathBuf::from(dir).join("config.json"));
+    }
+    if let Some(home) = crate::util::home_dir() {
+        push(home.join(".docker/config.json"));
+    }
+    out
+}
+
+async fn read_registry_config_json(path: &std::path::Path) -> Option<Value> {
+    let file = tokio::fs::File::open(path).await.ok()?;
     if file.metadata().await.map(|m| m.len()).unwrap_or(u64::MAX) > 16 * 1024 * 1024 {
         return None;
     }
@@ -91,8 +151,67 @@ pub(crate) async fn oci_stored_auth(host: &str, plain_http: bool) -> Option<Stri
     if bytes.len() > 16 * 1024 * 1024 {
         return None;
     }
-    let config: Value = serde_json::from_slice(&bytes).ok()?;
-    oci_stored_auth_from(&config, host, plain_http)
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Helper name from config: bare name only, never a path.
+pub(crate) fn oci_credential_helper_name(config: &Value, host: &str) -> Option<String> {
+    let parsed = crate::types::DockerConfig::parse(config);
+    let target = oci_normalize_host(host)?;
+    let mut helper = None;
+    for (key, value) in &parsed.cred_helpers {
+        let key_host = key
+            .split_once("://")
+            .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+            .unwrap_or(key);
+        if oci_normalize_host(key_host).as_deref() == Some(target.as_str()) {
+            helper = value.clone();
+        }
+    }
+    let helper = helper.or(parsed.creds_store)?;
+    let valid = !helper.is_empty()
+        && helper.len() <= 128
+        && helper
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    valid.then_some(helper)
+}
+
+async fn oci_credential_helper_auth(
+    config: &Value,
+    host: &str,
+    plain_http: bool,
+) -> Option<String> {
+    let helper = oci_credential_helper_name(config, host)?;
+    let program = format!("docker-credential-{helper}");
+    let server = format!("{}://{host}", if plain_http { "http" } else { "https" });
+    let mut child = tokio::process::Command::new(&program)
+        .arg("get")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(server.as_bytes()).await;
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > 1024 * 1024 {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let username = doc.get("Username").and_then(Value::as_str)?;
+    let secret = doc.get("Secret").and_then(Value::as_str)?;
+    if username.is_empty() {
+        return None;
+    }
+    // Identity-token helpers report <token> as username; the
+    // secret is then a bearer-ish password Helm passes as basic.
+    Some(b64_encode(format!("{username}:{secret}").as_bytes()))
 }
 
 pub(crate) fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool) -> Option<String> {
@@ -109,8 +228,16 @@ pub(crate) fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool)
     // after normalization in any config Helm writes).
     let mut best: Option<(u8, String)> = None;
     for (key, entry) in auths {
-        let Some(auth) = entry.auth.as_deref().filter(|auth| !auth.is_empty()) else {
-            continue;
+        let owned_auth;
+        let auth = match entry.auth.as_deref().filter(|auth| !auth.is_empty()) {
+            Some(auth) => auth,
+            None => match (&entry.username, &entry.password) {
+                (Some(user), Some(pass)) => {
+                    owned_auth = b64_encode(format!("{user}:{pass}").as_bytes());
+                    &owned_auth
+                }
+                _ => continue,
+            },
         };
         let (priority, authority) = if let Some((scheme, rest)) = key.split_once("://") {
             let scheme_ok = if plain_http {

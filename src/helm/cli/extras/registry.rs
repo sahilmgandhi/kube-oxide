@@ -65,6 +65,7 @@ pub(crate) const HELM_BUILTIN_SUBCOMMANDS: &[&str] = &[
     "env",
     "create",
     "pull",
+    "push",
     "dependency",
     "dependencies",
     "test",
