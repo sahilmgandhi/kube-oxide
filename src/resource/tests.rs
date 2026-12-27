@@ -361,3 +361,24 @@ fn events_k8s_io_fields() {
         _ => panic!("expected resource"),
     }
 }
+
+#[test]
+fn issue_156_filter_regex_fuzzy_and_cells() {
+    let obj = json!({"metadata": {"name": "web-1", "namespace": "default",
+        "labels": {"app": "web"}}, "status": {"phase": "Running"}});
+    assert!(matches_filter(&obj, "CrashLoop|web"));
+    assert!(matches_filter(&obj, "-f wb1"));
+    assert!(matches_filter_with_cells(
+        &obj,
+        "Running",
+        &["web-1".into(), "Running".into()]
+    ));
+    assert!(matches_filter_with_cells(
+        &obj,
+        "CrashLoop|Error",
+        &["CrashLoopBackOff".into()]
+    ));
+    // Invalid regex falls back to literal substring, not match-nothing.
+    let obj2 = json!({"metadata": {"name": "a[b", "namespace": "default"}});
+    assert!(matches_filter(&obj2, "a[b"));
+}

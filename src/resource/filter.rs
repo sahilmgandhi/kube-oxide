@@ -13,6 +13,12 @@ pub(crate) fn validate_filter(filter: &str) -> Result<(), String> {
 }
 
 pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
+    matches_filter_with_cells(obj, filter, &[])
+}
+
+/// Like `matches_filter`, plus the rendered row cells so
+/// `/Running` / `/CrashLoop|Error` match STATUS etc. (#156).
+pub(crate) fn matches_filter_with_cells(obj: &Value, filter: &str, cells: &[String]) -> bool {
     let f = filter.trim();
     if f.is_empty() {
         return true;
@@ -22,7 +28,7 @@ pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
     // until the stack overflows.
     let bangs = f.chars().take_while(|c| *c == '!').count();
     if bangs > 0 {
-        let matched = matches_filter(obj, &f[bangs..]);
+        let matched = matches_filter_with_cells(obj, &f[bangs..], cells);
         return if bangs % 2 == 1 { !matched } else { matched };
     }
     let label_selector = f.starts_with("-l ") || f.starts_with("-l=");
@@ -47,6 +53,12 @@ pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
         return crate::kubectl::selector_matches(f, &labels);
     }
     let mut haystacks = vec![obj_name(obj).to_string(), obj_namespace(obj).to_string()];
+    haystacks.extend(cells.iter().cloned());
+    if cells.is_empty()
+        && let Some(phase) = obj.pointer("/status/phase").and_then(Value::as_str)
+    {
+        haystacks.push(phase.to_string());
+    }
     for (k, v) in crate::types::KubeObject::parse(obj)
         .metadata
         .label_entries()
@@ -66,8 +78,12 @@ pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
             .map(|re| haystacks.iter().any(|h| re.is_match(h)))
             .unwrap_or(false);
     }
-    // Fuzzy subsequence: "fz:wb1" matches "web-abc".
-    if let Some(pattern) = f.strip_prefix("fz:") {
+    // Fuzzy subsequence: "fz:wb1" or upstream "-f wb1" (#156).
+    let fuzzy = f
+        .strip_prefix("fz:")
+        .or_else(|| f.strip_prefix("-f ").map(str::trim))
+        .or_else(|| f.strip_prefix("-f=").map(str::trim));
+    if let Some(pattern) = fuzzy {
         let pattern = pattern.to_lowercase();
         return haystacks.iter().any(|h| {
             let mut chars = pattern.chars();
@@ -83,8 +99,16 @@ pub(crate) fn matches_filter(obj: &Value, filter: &str) -> bool {
             next.is_none()
         });
     }
-    let needle = f.to_lowercase();
-    haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
+    // Plain `/pattern` is a case-insensitive regex upstream
+    // (#156); an invalid regex falls back to literal substring
+    // so `/a[b` still finds the pod named `a[b`.
+    match crate::util::cached_regex(&format!("(?i)(?:{f})")) {
+        Ok(re) => haystacks.iter().any(|h| re.is_match(h)),
+        Err(_) => {
+            let needle = f.to_lowercase();
+            haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
+        }
+    }
 }
 
 /// Percent-encode one URL path segment (names/namespaces/GVR parts
