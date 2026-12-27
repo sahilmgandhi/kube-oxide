@@ -589,3 +589,144 @@ fn subchart_schema_and_malformed_schema_150() {
     assert!(err.contains("values.schema.json"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn issue_151_template_sprig_parity() {
+    // 1. YAML/JSON-loaded numbers are Go float64.
+    assert_eq!(
+        render(r#"{{ $v := fromYaml "port: 8080" }}{{ printf "%.0f" $v.port }} {{ kindIs "float64" $v.port }} {{ typeOf $v.port }}"#).unwrap(),
+        "8080 true float64"
+    );
+    assert_eq!(
+        render(r#"{{ $v := fromJson "{\"port\": 8080}" }}{{ printf "%.0f" $v.port }} {{ kindIs "float64" $v.port }}"#).unwrap(),
+        "8080 true"
+    );
+    // Template integer literals stay int.
+    assert_eq!(
+        render(r#"{{ printf "%d" 3 }} {{ kindIs "float64" 3 }}"#).unwrap(),
+        "3 false"
+    );
+    // 2. semverCompare prerelease + invalid constraint.
+    assert_eq!(
+        render(r#"{{ semverCompare ">=1.0.0" "1.2.0-alpha.1" }}"#).unwrap(),
+        "false"
+    );
+    assert_eq!(
+        render(r#"{{ semverCompare "<1.25.0" "1.25.0-rc.1" }}"#).unwrap(),
+        "false"
+    );
+    assert_eq!(
+        render(r#"{{ semverCompare "*" "1.2.0-alpha.1" }}"#).unwrap(),
+        "false"
+    );
+    assert_eq!(
+        render(r#"{{ semverCompare ">=1.2.0-alpha.1" "1.2.0-alpha.2" }}"#).unwrap(),
+        "true"
+    );
+    assert_eq!(
+        render(r#"{{ semverCompare ">=1.2.0-0" "1.5.0-alpha.1" }}"#).unwrap(),
+        "true"
+    );
+    assert!(render(r#"{{ semverCompare "bogus" "1.0.0" }}"#).is_err());
+    assert!(render(r#"{{ semverCompare ">=1.0.0" "bogus" }}"#).is_err());
+    // 3. else with + block override.
+    assert_eq!(
+        render(
+            r#"{{ with .Values.missing }}A{{ else with .Values.d }}B{{ .a }}{{ else }}C{{ end }}"#
+        )
+        .unwrap(),
+        "B1"
+    );
+    assert_eq!(
+        render_with_defines(
+            r#"{{ block "msg" . }}default{{ end }}"#,
+            &[("msg", "custom")]
+        )
+        .unwrap(),
+        "custom"
+    );
+    assert_eq!(
+        render(r#"{{ block "msg2" . }}default{{ end }}"#).unwrap(),
+        "default"
+    );
+    // 4. Missing functions.
+    assert_eq!(
+        render(r#"{{ html "<a>&'\"" }}"#).unwrap(),
+        "&lt;a&gt;&amp;&#39;&#34;"
+    );
+    assert_eq!(
+        render(r#"{{ js "a'b<c>" }}"#).unwrap(),
+        r"a\'b\u003Cc\u003E"
+    );
+    assert_eq!(render(r#"{{ call "upper" "abc" }}"#).unwrap(), "ABC");
+    assert_eq!(
+        render(r#"{{ dict "a" (list 1 2) | toYamlPretty }}"#).unwrap(),
+        "a:\n  - 1\n  - 2"
+    );
+    assert_eq!(
+        render(r#"{{ dict "a" 1 | mustToToml }}"#).unwrap(),
+        "a = 1\n"
+    );
+    assert_eq!(
+        render(r#"{{ dict "a" "<b>" | toPrettyRawJson }}"#).unwrap(),
+        "{\n  \"a\": \"<b>\"\n}"
+    );
+    assert_eq!(
+        render(r#"{{ dict "a" "<b>" | mustToPrettyRawJson }}"#).unwrap(),
+        "{\n  \"a\": \"<b>\"\n}"
+    );
+    assert_eq!(
+        render(r#"{{ mustToDuration "2h30m" }}"#).unwrap(),
+        "2h30m0s"
+    );
+    assert_eq!(render(r#"{{ mustToDuration "1.5" }}"#).unwrap(), "1.5s");
+    assert!(render(r#"{{ mustToDuration "bogus" }}"#).is_err());
+    assert_eq!(
+        render(r#"{{ mustToDuration "36h" | durationDays }}"#).unwrap(),
+        "1.5"
+    );
+    assert_eq!(
+        render(r#"{{ mustToDuration "90m" | durationHours }}"#).unwrap(),
+        "1.5"
+    );
+    assert_eq!(
+        render(r#"{{ mustToDuration "1s" | durationMilliseconds }}"#).unwrap(),
+        "1000"
+    );
+    assert_eq!(
+        render(r#"{{ durationRoundTo "1h15m30s" "10m" }}"#).unwrap(),
+        "1h20m0s"
+    );
+    assert_eq!(
+        render(r#"{{ durationTruncateTo "1h15m30s" "10m" }}"#).unwrap(),
+        "1h10m0s"
+    );
+    // AES round-trip + Sprig known ciphertext decrypts.
+    assert_eq!(
+        render(r#"{{ encryptAES "secretkey" "plaintext" | decryptAES "secretkey" }}"#).unwrap(),
+        "plaintext"
+    );
+    assert_eq!(
+        render(r#"{{ "30tEfhuJSVRhpG97XCuWgz2okj7L8vQ1s6V9zVUPeDQ=" | decryptAES "secretkey" }}"#)
+            .unwrap(),
+        "plaintext"
+    );
+    // 5. Sentinel leak + cross-numeric equality.
+    for f in [
+        "toJson",
+        "toPrettyJson",
+        "mustToPrettyJson",
+        "toRawJson",
+        "mustToRawJson",
+        "toPrettyRawJson",
+    ] {
+        let out = render(&format!(r#"{{{{ b64dec "/w==" | {f} }}}}"#)).unwrap();
+        assert!(!out.contains("__kube_oxide_bytes_b64__"), "{f}: {out}");
+    }
+    assert_eq!(render(r#"{{ has 1 (list 1.0) }}"#).unwrap(), "true");
+    assert_eq!(render(r#"{{ list 1 1.0 2 | uniq | len }}"#).unwrap(), "2");
+    assert_eq!(
+        render(r#"{{ deepEqual (list 1) (list 1.0) }}"#).unwrap(),
+        "true"
+    );
+}

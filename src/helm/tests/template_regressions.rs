@@ -207,10 +207,10 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
     );
     assert!(out.contains("ecdsa:-----BEGIN PRIVATE KEY-----"), "{out}");
     assert!(out.contains("ed25519:-----BEGIN PRIVATE KEY-----"), "{out}");
-    // Ring cannot generate RSA/DSA keys: clear error, not a
-    // silently wrong key type. (FIPS/aws-lc builds do RSA.)
-    #[cfg(not(feature = "fips"))]
-    assert!(render(r#"{{ genPrivateKey "rsa" }}"#).is_err());
+    // genPrivateKey "rsa" works in default builds too (#151:
+    // RustCrypto rsa; FIPS builds use aws-lc-rs via rcgen).
+    let rsa = render(r#"{{ genPrivateKey "rsa" }}"#).unwrap();
+    assert!(rsa.contains("PRIVATE KEY-----"), "{rsa}");
     assert!(render(r#"{{ genPrivateKey "dsa" }}"#).is_err());
     assert!(render(r#"{{ genCA "ca" 0 }}"#).is_err());
     // buildCustomCert round-trips base64 PEM like sprig.
