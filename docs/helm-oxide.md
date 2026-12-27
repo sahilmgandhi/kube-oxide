@@ -76,21 +76,38 @@ URL itself, while redirects to a different origin stay vetted.
 
 ## Benchmarks
 
-Re-measured 2026-12-20 on the single multicall `kube-oxide`
-release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
-uncommitted tree on 9626bdd), median of 9-25 runs against a
-localhost mock apiserver / synthetic fixtures. VM absolutes are
-not comparable to the old Apple M4 Max numbers; upstream
-binaries were run on the same VM (kubectl v1.32.2, helm
-v3.17.3, k9s v0.60.0), so ratios are the signal.
-Chart versions: ingress-nginx 4.12.1, grafana 8.10.4,
-cert-manager v1.22.0, argo-cd 10.20.12 (pulled 2026-12-20;
-document counts matched upstream for all four).
+Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
 
-| Metric | helm v3.17.3 | helm-oxide |
-|---|---|---|
-| Startup (`version`) | 48.8 ms / 41.9 MiB | **2.6 ms / 8.8 MiB** |
-| template ingress-nginx | 70.8 ms | **22.1 ms** |
-| template grafana | 73.7 ms | **28.6 ms** |
-| template cert-manager | 92.6 ms | **34.6 ms** |
-| template argo-cd | 390.7 ms | **373.8 ms** |
+Live operations used local k3s with 10 installed releases.
+
+| Metric | Helm v4.3.3 | helm-oxide |
+|---|---:|---:|
+| Startup (`version`) | 21.29 ± 0.69 ms / 44.7 MiB | **6.15 ± 0.39 ms / 14.5 MiB** |
+| k3s `list -A` (10 releases) | 37.59 ± 1.41 ms / 47.6 MiB | **13.70 ± 1.14 ms / 18.6 MiB** |
+| k3s `status` | 42.11 ± 2.18 ms / 50.9 MiB | **13.61 ± 2.28 ms / 18.3 MiB** |
+| k3s `history` (4 revisions) | 36.76 ± 0.90 ms / 47.5 MiB | **13.50 ± 0.25 ms / 18.4 MiB** |
+| k3s install + uninstall | 148.29 ± 2.34 ms / 63.6 MiB | **65.07 ± 8.49 ms / 20.5 MiB** |
+| `lint` ingress-nginx | 71.40 ± 3.06 ms / 49.8 MiB | **30.34 ± 0.43 ms / 20.5 MiB** |
+| `search repo nginx` (7 repos) | 473.86 ± 2.46 ms / 193.0 MiB | **339.54 ± 2.55 ms / 65.7 MiB** |
+| `repo list` | 29.85 ± 0.65 ms / 44.8 MiB | **8.77 ± 0.42 ms / 14.9 MiB** |
+
+`template` on unpacked chart directories (`.tgz` input adds
+roughly 15-60 ms here because archives are unpacked to disk;
+upstream untars in memory):
+
+| Chart | Helm v4.3.3 | helm-oxide |
+|---|---:|---:|
+| metrics-server 3.14.0 | 37.36 ± 0.88 ms / 46.8 MiB | **12.58 ± 0.94 ms / 17.1 MiB** |
+| kube-state-metrics 9.2.0 | 38.87 ± 1.14 ms / 47.1 MiB | **14.60 ± 0.39 ms / 18.6 MiB** |
+| cert-manager v1.22.0 | 64.27 ± 7.67 ms / 54.2 MiB | **33.04 ± 0.79 ms / 27.2 MiB** |
+| ingress-nginx 4.15.1 | 47.71 ± 0.74 ms / 47.8 MiB | **29.20 ± 0.83 ms / 20.6 MiB** |
+| traefik 43.4.0 | 58.32 ± 1.11 ms / 52.7 MiB | **42.90 ± 0.66 ms / 41.8 MiB** |
+| vault 0.35.0 | 44.46 ± 0.76 ms / 48.2 MiB | 47.41 ± 4.36 ms / 21.4 MiB |
+| argo-cd 10.20.14 | 138.88 ± 1.82 ms / 87.7 MiB | 256.53 ± 9.87 ms / 42.9 MiB |
+| kube-prometheus-stack 96.11.0 | 133.99 ± 2.17 ms / 89.3 MiB | 993.64 ± 30.64 ms / 122.2 MiB |
+
+Honest tradeoff: small and medium charts render faster with
+much less RAM, but giant umbrella charts are slower than Go
+`text/template` today (argo-cd 0.54x, kube-prometheus-stack
+0.13x). Diff template output against upstream Helm for your
+charts either way.

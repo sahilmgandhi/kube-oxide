@@ -20,21 +20,21 @@ Installed plugins are executables — only install ones you trust.
 
 ## Benchmarks
 
-Re-measured 2026-12-20 on the single multicall `kube-oxide`
-release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
-uncommitted tree on 9626bdd), median of 9-25 runs against a
-localhost mock apiserver / synthetic fixtures. VM absolutes are
-not comparable to the old Apple M4 Max numbers; upstream
-binaries were run on the same VM (kubectl v1.32.2, helm
-v3.17.3, k9s v0.60.0), so ratios are the signal.
-Synthetic 280-plugin index on disk.
+Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
 
-| Command | Mean (median) | RSS |
-|---|---|---|
-| version | 2.5 ms | 8.9 MiB |
-| list | 2.6 ms | 7.2 MiB |
-| search (280 plugins) | 24.2 ms | 8.4 MiB |
-| info ctx (280-plugin index) | 3.0 ms | 7.8 MiB |
+Against a real 444-plugin krew-index clone.
 
-`info` reads the single plugin manifest file; `search` parses
-every manifest in the index, which is why it is ~8x slower.
+| Command | Krew v0.5.0 | krew-oxide |
+|---|---:|---:|
+| `version` | 4.54 ± 0.35 ms / 14.1 MiB | **3.60 ± 0.28 ms / 9.9 MiB** |
+| `list` | 4.72 ± 0.49 ms / 14.3 MiB | **3.69 ± 0.27 ms / 10.9 MiB** |
+| `info ctx` | 4.89 ± 0.30 ms / 14.4 MiB | **3.84 ± 0.39 ms / 11.0 MiB** |
+| `search ctx` (444 plugins) | 60.73 ± 2.36 ms / 22.7 MiB | **38.68 ± 0.71 ms / 15.0 MiB** |
+| `search` (full catalog) | 68.34 ± 1.60 ms / 22.1 MiB | **39.94 ± 0.47 ms / 15.1 MiB** |
+| `index list` | 11.42 ± 0.70 ms / 13.8 MiB | **3.90 ± 0.20 ms / 10.1 MiB** |
+| `install --manifest --archive` | 8.95 ± 1.51 ms / 14.8 MiB | 16.72 ± 1.68 ms / 11.6 MiB |
+| `uninstall` | 6.68 ± 0.57 ms / 14.2 MiB | 7.42 ± 3.38 ms / 10.0 MiB |
+
+`info` reads one plugin manifest; `search` parses the whole
+index. Local-archive install is the exception: slower than
+upstream, still less RAM.

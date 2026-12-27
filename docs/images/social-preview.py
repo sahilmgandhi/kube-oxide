@@ -3,9 +3,8 @@
 
 Run: python3 docs/images/social-preview.py
 Needs Pillow and DejaVu fonts. Claims are deliberately soft:
-startup figures in docs/index.html were measured on the
-pre-multicall builds, so no size/speed multiplier is printed
-here until the single binary is re-measured. The PNG itself is
+no size/speed multiplier is printed here; the measured
+figures live in docs/index.html and the per-tool docs (#160). The PNG itself is
 gitignored (docs/images/*.png); upload it in the GitHub repo
 settings (Social preview) by hand after regenerating.
 """

@@ -26,18 +26,15 @@ Known gaps are listed in the [README](../README.md).
 
 ## Benchmarks
 
-Re-measured 2026-12-20 on the single multicall `kube-oxide`
-release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
-uncommitted tree on 9626bdd), median of 9-25 runs against a
-localhost mock apiserver / synthetic fixtures. VM absolutes are
-not comparable to the old Apple M4 Max numbers; upstream
-binaries were run on the same VM (kubectl v1.32.2, helm
-v3.17.3, k9s v0.60.0), so ratios are the signal.
+Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
 
-| Command | Median | RSS |
-|---|---|---|
-| ctx (20 contexts) | 3.4 ms | 7.3 MiB |
-| kubecm merge (5 files) | 4.9 ms | — |
-| capacity (5 nodes, 1k pods, mock) | 42.6 ms | 24.6 MiB |
-| popeye -A (1k pods, mock) | 58.4 ms | 24.4 MiB |
-| conform (1 Deployment, offline) | 8.0 ms | 9.7 MiB |
+Local k3s unless noted.
+
+| Command | Mean ± SD | Peak RSS |
+|---|---:|---:|
+| `ctx` (list contexts) | 3.68 ± 0.51 ms | 9.3 MiB |
+| `ns` (list namespaces) | 8.61 ± 2.12 ms | 12.8 MiB |
+| `tree deployment/coredns` | 35.26 ± 1.04 ms | 14.8 MiB |
+| `capacity` (node allocation) | 8.97 ± 1.21 ms | 13.6 MiB |
+| `popeye` (cluster lint) | 16.26 ± 3.94 ms | 13.8 MiB |
+| `conform` (offline YAML) | 4.66 ± 0.38 ms | 11.6 MiB |

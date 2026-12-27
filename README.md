@@ -27,6 +27,25 @@ Downloads (Helm charts/repos/OCI, Krew plugins) are in-process
 HTTPS — no `curl`/`helm`/`tar` subprocess; Krew index sync uses
 the system `git`.
 
+## Benchmarks
+
+Measured 2026-12-26 (#160) on an Apple M4 Max, macOS arm64,
+against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew
+v0.5.0 on the same machine:
+
+| Metric | Upstream | kube-oxide |
+|---|---:|---:|
+| Binary size (all four tools) | 254.90 MiB combined | **15.94 MiB** |
+| k9s startup / TUI render, 1k pods | 30.39 ms / 747 ms | **3.53 ms / 35 ms** |
+| kubectl startup / `get po -A`, 10k pods | 19.10 ms / 391.47 ms | **3.19 ms / 61.59 ms** |
+| Helm startup / k3s `list -A` | 21.29 ms / 37.59 ms | **6.15 ms / 13.70 ms** |
+| Krew `search` (444 plugins) | 60.73 ms | **38.68 ms** |
+| MCP warm `list(pods)` call | — | **1.60 ms** |
+
+Full tables, methodology, and the honest tradeoffs (giant
+umbrella-chart templating and 10k-pod jsonpath memory) are in
+the per-tool docs linked below.
+
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? It kept growing.
 

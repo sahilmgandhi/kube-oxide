@@ -55,27 +55,24 @@ And `:pulse` is the at-a-glance health check:
 
 ## Benchmarks
 
-Re-measured 2026-12-20 on the single multicall `kube-oxide`
-release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
-uncommitted tree on 9626bdd), median of 9-25 runs against a
-localhost mock apiserver / synthetic fixtures. VM absolutes are
-not comparable to the old Apple M4 Max numbers; upstream
-binaries were run on the same VM (kubectl v1.32.2, helm
-v3.17.3, k9s v0.60.0), so ratios are the signal.
-Reproduce with `python3 scripts/benchmark.py --k9s /path/to/k9s`
-(mock apiserver, median of 3 TUI runs).
+Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
+
+One 15.94 MiB multicall binary replaces 254.90 MiB of upstream
+k9s + kubectl + Helm + Krew binaries (16.0x smaller).
 
 | Metric | k9s v0.60.0 | k9s-oxide |
-|---|---|---|
-| Binary size | 139.4 MB | **16.3 MB** (one binary for all four tools) |
-| Startup (`version`) | ~79 ms | **~3.1 ms** |
-| TUI first pods render, 1k pods | 544 ms / 110 MB | **55 ms / 30 MB** |
-| TUI first pods render, 10k pods | 2888 ms / 187 MB | **595 ms / 181 MB** |
-| TUI first render, `--demo` | — (no demo mode) | **8 ms / 9.4 MB** |
+|---|---:|---:|
+| Binary size | 127.06 MiB | **15.94 MiB** (all four tools) |
+| Startup (`--version`) | 30.39 ± 0.99 ms / 74.3 MiB | **3.53 ± 0.26 ms / 8.6 MiB** |
+| TUI first render, 100 pods | 702 ms / 93 MB | **18 ms / 15 MB** |
+| TUI first render, 1,000 pods | 747 ms / 100 MB | **35 ms / 28 MB** |
+| TUI first render, 5,000 pods | 781 ms / 136 MB | **144 ms / 89 MB** |
+| TUI first render, 10,000 pods | 778 ms / 182 MB | **285 ms / 155 MB** |
 
-Take these with the usual caveats. The mock apiserver is not a
-real cluster, and k9s does more work at startup than we do
-(discovery, RBAC checks, CRD informers).
+The mock apiserver is not a real cluster, and k9s does more
+work at startup than we do (discovery, RBAC checks, CRD
+informers). Reproduce with
+`python3 scripts/benchmark.py --k9s /path/to/k9s`.
 
 ## Terminal multiplexers
 

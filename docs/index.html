@@ -49,15 +49,15 @@ img{max-width:100%;border:1px solid var(--border);border-radius:8px}
 footer{color:var(--muted);margin-top:48px;font-size:14px}
 </style>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"kube-oxide","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"1.2.0","license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://www.sahilmgandhi.com/kube-oxide/","downloadUrl":"https://github.com/sahilmgandhi/kube-oxide/releases","description":"kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"kube-oxide","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"1.4.0","license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://www.sahilmgandhi.com/kube-oxide/","downloadUrl":"https://github.com/sahilmgandhi/kube-oxide/releases","description":"kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 </head>
 <body>
 <main>
 <h1>kube-<span class="oxide">oxide</span></h1>
 <p class="tag">k9s, kubectl, helm, and krew, in Rust. Same keybindings, same config files, one much smaller, faster binary.</p>
-<p>Latest release: <a href="https://github.com/sahilmgandhi/kube-oxide/releases">v1.2.0</a>
-(2026-12-25) — see the
+<p>Latest release: <a href="https://github.com/sahilmgandhi/kube-oxide/releases">v1.4.0</a>
+(2026-12-26) — see the
 <a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/CHANGELOG.md">changelog</a>.</p>
 
 <h2>Install</h2>
@@ -95,22 +95,18 @@ krew-oxide search ctx</code></pre>
 
 <h2>Benchmarks</h2>
 <table>
-<tr><th>Metric</th><th>k9s v0.60.0</th><th>k9s-oxide</th></tr>
-<tr><td>Startup</td><td>43.1 ms</td><td><strong>4.9 ms (8.8x)</strong></td></tr>
-<tr><td>TUI render, 10k pods</td><td>—</td><td><strong>247 ms / 152 MB</strong></td></tr>
+<tr><th>Metric</th><th>Upstream</th><th>kube-oxide</th></tr>
+<tr><td>Binary size, all four tools</td><td>254.90 MiB combined</td><td><strong>15.94 MiB (16.0x smaller)</strong></td></tr>
+<tr><td>k9s startup / TUI render, 1k pods</td><td>30.39 ms / 747 ms</td><td><strong>3.53 ms / 35 ms</strong></td></tr>
+<tr><td>k9s TUI render, 10k pods</td><td>778 ms / 182 MB</td><td><strong>285 ms / 155 MB</strong></td></tr>
+<tr><td>kubectl startup / <code>get po -A</code>, 10k pods</td><td>19.10 ms / 391.47 ms</td><td><strong>3.19 ms / 61.59 ms</strong></td></tr>
+<tr><td>kubectl remote <code>get pods -A</code> (326 pods, 335 ms RTT)</td><td>1394.36 ms</td><td><strong>1088.98 ms</strong></td></tr>
+<tr><td>Helm startup / k3s <code>list -A</code></td><td>21.29 ms / 37.59 ms</td><td><strong>6.15 ms / 13.70 ms</strong></td></tr>
+<tr><td>Helm template ingress-nginx (unpacked)</td><td>47.71 ms</td><td><strong>29.20 ms</strong></td></tr>
+<tr><td>Krew <code>search</code> (444 plugins)</td><td>60.73 ms</td><td><strong>38.68 ms</strong></td></tr>
+<tr><td>MCP warm <code>list(pods)</code> call</td><td>—</td><td><strong>1.60 ms</strong></td></tr>
 </table>
-<table>
-<tr><th>Metric</th><th>kubectl</th><th>kubectl-oxide</th></tr>
-<tr><td>Startup (<code>version --client</code>)</td><td>57.8 ms</td><td><strong>2.4 ms</strong></td></tr>
-<tr><td><code>get po -A</code> 10k pods (mock)</td><td>577.2 ms / 80.4 MiB</td><td><strong>127.9 ms / 19.1 MiB</strong></td></tr>
-</table>
-<table>
-<tr><th>Metric</th><th>helm v3.17.3</th><th>helm-oxide</th></tr>
-<tr><td>Startup (<code>version</code>)</td><td>48.8 ms</td><td><strong>2.6 ms</strong></td></tr>
-<tr><td>template ingress-nginx 4.12.1</td><td>70.8 ms</td><td><strong>22.1 ms</strong></td></tr>
-<tr><td>template argo-cd 10.20.12</td><td>390.7 ms</td><td><strong>373.8 ms</strong></td></tr>
-</table>
-<p>Re-measured 2026-12-20 on the single multicall kube-oxide release binary as it was then, in a Linux VM (shared vCPU, uncommitted tree on 9626bdd), median of 9-25 runs, localhost mock apiserver; upstream kubectl v1.32.2 / helm v3.17.3 on the same VM. The binary and the code have both grown since; treat these as dated ratios, not current absolutes. VM absolutes are not comparable to bare-metal numbers either.</p>
+<p>Measured 2026-12-26 (issue #160) on an Apple M4 Max (16-core, 64 GB), macOS 27.2.1 arm64, master at 4693748f, against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine; hyperfine means, localhost mock apiserver and local k3s where noted. Honest tradeoffs: giant umbrella charts (argo-cd, kube-prometheus-stack) template slower than upstream Helm today, and 10k-pod jsonpath uses more RAM. Full tables are in the per-tool docs.</p>
 
 <h2>Screenshots</h2>
 <h3>Pods view</h3>

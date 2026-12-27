@@ -49,18 +49,25 @@ against a `--write` server, if you actually need them.
 
 ## Benchmarks
 
-Re-measured 2026-12-20 on the single multicall `kube-oxide`
-release binary (16.3 MB) in a Linux VM (shared vCPU, x86_64;
-uncommitted tree on 9626bdd), median of 9-25 runs against a
-localhost mock apiserver / synthetic fixtures. VM absolutes are
-not comparable to the old Apple M4 Max numbers; upstream
-binaries were run on the same VM (kubectl v1.32.2, helm
-v3.17.3, k9s v0.60.0), so ratios are the signal.
-Demo data (`--demo`), no cluster.
+Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
 
-| Command | Median | RSS |
-|---|---|---|
-| pulse -o json | 3.9 ms | 7.9 MiB |
-| list po -A -o json | 3.8 ms | 8.1 MiB |
-| sanitize -A -o json | 3.9 ms | 7.5 MiB |
-| mcp init+list+call | 4.3 ms | — |
+Agent CLI against local k3s:
+
+| Command | Mean ± SD | Peak RSS |
+|---|---:|---:|
+| `list pods -A -o json` | 12.35 ± 1.36 ms | 13.6 MiB |
+| `list pods -A -o yaml` | 12.04 ± 2.70 ms | 13.7 MiB |
+| `pulse -o json` | 16.82 ± 1.53 ms | 13.4 MiB |
+| `events -A -o json` | 13.30 ± 0.75 ms | 14.2 MiB |
+| `describe deploy coredns` | 12.91 ± 0.66 ms | 13.4 MiB |
+| `--demo pulse -o json` (offline) | 6.21 ± 0.31 ms | 10.8 MiB |
+
+MCP server over stdio (median, local k3s):
+
+| Operation | Median |
+|---|---:|
+| Cold spawn to `initialize` | 8.97 ms |
+| Cold spawn to `tools/list` | 9.15 ms |
+| Cold spawn to first `tools/call(list pods)` | 13.13 ms |
+| Warm `tools/call(list pods)` | **1.60 ms** |
+| Warm `tools/call(pulse)` | 9.59 ms |
