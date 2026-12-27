@@ -290,6 +290,7 @@ impl App {
             idx,
             target,
             plugin,
+            inputs,
             ..
         } = &self.mode
         else {
@@ -298,6 +299,7 @@ impl App {
         let idx = *idx;
         let target = target.clone();
         let plugin = plugin.clone();
+        let inputs = inputs.clone();
         self.mode = Mode::Table;
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
@@ -312,7 +314,7 @@ impl App {
                     self.status = "cancelled: plugin changed".into();
                     Action::None
                 } else {
-                    Action::RunPlugin(idx)
+                    Action::RunPlugin { idx, inputs }
                 }
             }
             _ => {

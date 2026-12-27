@@ -303,8 +303,35 @@ pub struct K9sPluginSpec {
     pub confirm: bool,
     #[serde(deserialize_with = "de_bool_default")]
     pub dangerous: bool,
+    #[serde(rename = "override", deserialize_with = "de_bool_default")]
+    pub override_: bool,
+    #[serde(deserialize_with = "de_bool_default")]
+    pub overwrite_output: bool,
+    #[serde(deserialize_with = "de_string_list")]
+    pub pipes: Vec<String>,
+    #[serde(deserialize_with = "de_spec_list")]
+    pub inputs: Vec<K9sPluginInputSpec>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// One `inputs:` entry (#155): prompted before the plugin runs,
+/// referenced in args as `$INPUT_<NAME>`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct K9sPluginInputSpec {
+    #[serde(deserialize_with = "de_string_default")]
+    pub name: String,
+    #[serde(deserialize_with = "de_string_default")]
+    pub label: String,
+    #[serde(rename = "type", deserialize_with = "de_string_default")]
+    pub input_type: String,
+    #[serde(deserialize_with = "de_bool_default")]
+    pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    #[serde(deserialize_with = "de_string_list")]
+    pub options: Vec<String>,
 }
 
 /// `hotkeys.yaml`: `hotKeys:` (standard), `hotkeys:`, or bare.
@@ -348,6 +375,8 @@ pub struct K9sHotkeySpec {
     pub description: String,
     #[serde(deserialize_with = "de_string_default")]
     pub command: String,
+    #[serde(rename = "override", deserialize_with = "de_bool_default")]
+    pub override_: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

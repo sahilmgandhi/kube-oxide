@@ -727,6 +727,25 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Prompt { label, input, .. } => {
             footer_prompt(clean_text(&format!("{label}: ")), input)
         }
+        Mode::PluginInputs {
+            idx,
+            current,
+            input,
+            ..
+        } => {
+            let spec = app.plugins.get(*idx).and_then(|p| p.inputs.get(*current));
+            let label = match spec {
+                Some(spec) if spec.input_type == "dropdown" && !spec.options.is_empty() => {
+                    format!("{} [{}] (tab cycles): ", spec.label, spec.options.join("|"))
+                }
+                Some(spec) if spec.input_type == "bool" => {
+                    format!("{} (y/n): ", spec.label)
+                }
+                Some(spec) => format!("{}: ", spec.label),
+                None => "plugin input: ".to_string(),
+            };
+            footer_prompt(clean_text(&label), input)
+        }
         Mode::PortForward { input, hint, .. } => footer_prompt(
             clean_text(&format!("Port-forward local:remote [{hint}]: ")),
             input,

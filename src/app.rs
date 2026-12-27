@@ -129,6 +129,16 @@ pub enum Mode {
         /// Plugin identity pinned at confirm time: a config
         /// hot-reload must not swap in a different command.
         plugin: (String, String, Vec<String>),
+        inputs: Vec<(String, String)>,
+    },
+    /// Plugin `inputs:` prompts (#155), one field at a time.
+    PluginInputs {
+        idx: usize,
+        target: String,
+        plugin: (String, String, Vec<String>),
+        values: Vec<(String, String)>,
+        current: usize,
+        input: String,
     },
     Scale {
         input: String,
@@ -259,7 +269,10 @@ pub enum Action {
     Copy(String),
     ScreenDump,
     DescribeEvents,
-    RunPlugin(usize),
+    RunPlugin {
+        idx: usize,
+        inputs: Vec<(String, String)>,
+    },
     BulkDelete {
         propagation: Propagation,
         force: bool,
@@ -318,6 +331,12 @@ pub struct App {
     pub demo: bool,
     pub context_name: String,
     pub cluster_url: String,
+    /// Kubeconfig identity for plugin vars (#155): cluster/user
+    /// names (not URLs), impersonation groups, kubeconfig path.
+    pub cluster_name: String,
+    pub user_name: String,
+    pub groups: Vec<String>,
+    pub kubeconfig_path: String,
     pub server_version: String,
     pub user_aliases: Vec<(String, String)>,
     pub history: Vec<(ResourceDef, Scope, Option<SpecialView>)>,
@@ -640,12 +659,118 @@ mod tests {
     fn plugin_and_hotkey_matching() {
         let mut app = app_with_pods();
         app.plugins = crate::config::parse_plugins(
-            "plugins:\n  dive:\n    shortCut: Shift-L\n    scopes: [pods]\n    command: dive\n",
+            "plugins:\n  dive:\n    shortCut: Shift-L\n    override: true\n    scopes: [pods]\n    command: dive\n",
         );
-        assert_eq!(app.on_key(key(KeyCode::Char('L'))), Action::RunPlugin(0));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('L'))),
+            Action::RunPlugin {
+                idx: 0,
+                inputs: vec![]
+            }
+        );
         app.hotkeys = crate::config::parse_hotkeys("hotKeys:\n  shift-1:\n    command: svc\n");
         // '!' is shift-1 on US layout; key_name gives Shift-! so no match.
         assert_eq!(key_name(key(KeyCode::Char('L'))), "Shift-L");
+    }
+
+    #[test]
+    fn issue_155_plugin_scopes_override_readonly() {
+        // scopes match shortnames/singulars/kind, not just plural.
+        for scope in ["po", "pod", "Pod", "pods", "all"] {
+            let mut app = app_with_pods();
+            app.plugins = crate::config::parse_plugins(&format!(
+                "plugins:\n  x:\n    shortCut: Shift-X\n    scopes: [{scope}]\n    command: echo\n"
+            ));
+            assert_eq!(
+                app.on_key(key(KeyCode::Char('X'))),
+                Action::RunPlugin {
+                    idx: 0,
+                    inputs: vec![]
+                },
+                "scope {scope}"
+            );
+        }
+        // override: true wins over built-in Ctrl-D; without it the
+        // built-in delete dialog wins over a plugin on `d`.
+        let mut app = app_with_pods();
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  x:\n    shortCut: Ctrl-D\n    override: true\n    scopes: [po]\n    command: echo\n",
+        );
+        assert_eq!(
+            app.on_key(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Action::RunPlugin {
+                idx: 0,
+                inputs: vec![]
+            }
+        );
+        let mut app = app_with_pods();
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  x:\n    shortCut: d\n    scopes: [po]\n    command: echo\n",
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::DescribeEvents);
+        // Read-only blocks only dangerous plugins.
+        let mut app = app_with_pods();
+        app.readonly = true;
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  safe:\n    shortCut: Shift-X\n    scopes: [po]\n    command: echo\n  bad:\n    shortCut: Shift-Z\n    scopes: [po]\n    command: echo\n    dangerous: true\n",
+        );
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('X'))),
+            Action::RunPlugin {
+                idx: 1,
+                inputs: vec![]
+            }
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('Z'))), Action::None);
+        assert!(app.status.contains("read-only"), "{}", app.status);
+        // Hotkeys follow the same override rule.
+        let mut app = app_with_pods();
+        app.hotkeys = crate::config::parse_hotkeys(
+            "hotKeys:\n  x:\n    shortCut: Ctrl-R\n    override: true\n    command: svc\n",
+        );
+        app.on_key(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.def.gvr.resource, "services");
+        let mut app = app_with_pods();
+        app.hotkeys =
+            crate::config::parse_hotkeys("hotKeys:\n  x:\n    shortCut: d\n    command: svc\n");
+        assert_eq!(app.on_key(key(KeyCode::Char('d'))), Action::DescribeEvents);
+        assert_eq!(app.def.gvr.resource, "pods");
+    }
+
+    #[test]
+    fn issue_155_plugin_inputs_flow() {
+        let mut app = app_with_pods();
+        app.plugins = crate::config::parse_plugins(
+            "plugins:\n  x:\n    shortCut: Shift-X\n    scopes: [po]\n    command: echo\n    args: [$INPUT_MESSAGE, $INPUT_COUNT, $INPUT_FLAG, $INPUT_ENV]\n    inputs:\n      - name: message\n        type: string\n        required: true\n        default: hello\n      - name: count\n        type: number\n        required: true\n      - name: flag\n        type: bool\n      - name: env\n        type: dropdown\n        options: [dev, staging]\n",
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('X'))), Action::None);
+        assert!(matches!(app.mode, Mode::PluginInputs { current: 0, .. }));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+        for c in "abc".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+        assert!(matches!(app.mode, Mode::PluginInputs { current: 1, .. }));
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Backspace));
+        }
+        app.on_key(key(KeyCode::Char('3')));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.on_key(key(KeyCode::Enter)), Action::None);
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::RunPlugin {
+                idx: 0,
+                inputs: vec![
+                    ("message".into(), "hello".into()),
+                    ("count".into(), "3".into()),
+                    ("flag".into(), "true".into()),
+                    ("env".into(), "staging".into()),
+                ],
+            }
+        );
     }
 
     #[test]
@@ -715,11 +840,13 @@ mod tests {
             background: false,
             confirm: false,
             dangerous: false,
+            ..Default::default()
         }];
         app.hotkeys = vec![crate::config::Hotkey {
             key: String::new(),
             description: String::new(),
             command: "quit".into(),
+            ..Default::default()
         }];
         app.keybindings = vec![(String::new(), "Ctrl-D".into())];
         assert_eq!(app.on_key(key(KeyCode::Down)), Action::None);

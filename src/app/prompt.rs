@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Initial value shown for a plugin input prompt (#155).
+fn plugin_input_prefill(spec: &crate::config::PluginInput) -> String {
+    if !spec.default.is_empty() {
+        return spec.default.clone();
+    }
+    match spec.input_type.as_str() {
+        "bool" => "false".into(),
+        "dropdown" => spec.options.first().cloned().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 impl App {
     pub(crate) fn on_key_prompt(&mut self, key: KeyEvent) -> Action {
         let Mode::Prompt {
@@ -61,6 +73,247 @@ impl App {
         Action::None
     }
 
+    /// Does one `scopes:` entry name the current view? Plural,
+    /// singular, kind, shortnames/aliases, user aliases, and
+    /// GVR forms (`apps/v1/deployments`) all match (#155).
+    fn scope_matches_one(&self, scope: &str) -> bool {
+        let scope = scope.trim();
+        if scope.eq_ignore_ascii_case("all") {
+            return true;
+        }
+        if scope.eq_ignore_ascii_case("containers") {
+            return self.special == Some(SpecialView::Containers);
+        }
+        let def = &self.def;
+        let name_matches = |name: &str| {
+            name.eq_ignore_ascii_case(&def.gvr.resource)
+                || name.eq_ignore_ascii_case(&def.kind)
+                || def.aliases.iter().any(|a| name.eq_ignore_ascii_case(a))
+                || self.user_aliases.iter().any(|(alias, target)| {
+                    alias.eq_ignore_ascii_case(name)
+                        && (target.eq_ignore_ascii_case(&def.gvr.resource)
+                            || target.eq_ignore_ascii_case(&def.kind)
+                            || def.aliases.iter().any(|a| target.eq_ignore_ascii_case(a)))
+                })
+        };
+        if let Some((gv, resource)) = scope.rsplit_once('/') {
+            let (group, version) = match gv.rsplit_once('/') {
+                Some((g, v)) => (g, v),
+                None => ("", gv),
+            };
+            return name_matches(resource)
+                && group.eq_ignore_ascii_case(&def.gvr.group)
+                && version.eq_ignore_ascii_case(&def.gvr.version);
+        }
+        if let Some((resource, group)) = scope.split_once('.') {
+            return name_matches(resource) && group.eq_ignore_ascii_case(&def.gvr.group);
+        }
+        name_matches(scope)
+    }
+
+    fn plugin_scope_matches(&self, plugin: &crate::config::Plugin) -> bool {
+        // `!scope` excludes a view even under `all`.
+        if plugin
+            .scopes
+            .iter()
+            .filter_map(|s| s.trim().strip_prefix('!'))
+            .any(|s| self.scope_matches_one(s))
+        {
+            return false;
+        }
+        plugin.scopes.is_empty()
+            || plugin
+                .scopes
+                .iter()
+                .filter(|s| !s.trim().starts_with('!'))
+                .any(|s| self.scope_matches_one(s))
+    }
+
+    /// Built-in table keys a plugin/hotkey may only take with
+    /// `override: true` (#155), in `key_name` pressed form.
+    fn is_builtin_key(pressed: &str) -> bool {
+        const BUILTIN: &[&str] = &[
+            "Ctrl-C", "Ctrl-E", "Ctrl-G", "Ctrl-A", "Ctrl-D", "Ctrl-K", "Ctrl-N", "Ctrl-R",
+            "Ctrl-S", ":", "/", "?", "[", "]", "-", "j", "k", "g", "Shift-G", "n", "0", "d",
+            "Shift-Y", "y", "x", "e", "l", "p", "a", "s", "b", "f", "c", "Shift-D", "Shift-K", "t",
+            "u", "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", " ", "Shift-L", "Shift-A",
+            "Shift-N", "Shift-P", "Shift-M", "i", "Shift-B", "r", "Shift-S", "Shift-R", "Shift-O",
+            "q",
+        ];
+        BUILTIN.iter().any(|k| k.eq_ignore_ascii_case(pressed))
+    }
+
+    /// Start a plugin: inputs first, then confirm, then run.
+    /// Read-only blocks only `dangerous: true` (#155).
+    fn start_plugin(&mut self, idx: usize, inputs: Vec<(String, String)>) -> Action {
+        let Some(plugin) = self.plugins.get(idx).cloned() else {
+            return Action::None;
+        };
+        if self.readonly && plugin.dangerous {
+            self.status = format!("read-only mode: dangerous plugin {} disabled", plugin.name);
+            return Action::None;
+        }
+        let identity = (
+            plugin.name.clone(),
+            plugin.command.clone(),
+            plugin.args.clone(),
+        );
+        if inputs.is_empty() && !plugin.inputs.is_empty() {
+            let first = &plugin.inputs[0];
+            self.mode = Mode::PluginInputs {
+                idx,
+                target: self.target_key().unwrap_or_default(),
+                plugin: identity,
+                values: Vec::new(),
+                current: 0,
+                input: plugin_input_prefill(first),
+            };
+            return Action::None;
+        }
+        if plugin.confirm || plugin.dangerous {
+            self.mode = Mode::ConfirmPlugin {
+                label: if plugin.dangerous {
+                    format!("run DANGEROUS plugin {}?", plugin.name)
+                } else {
+                    format!("run plugin {}?", plugin.name)
+                },
+                idx,
+                target: self.target_key().unwrap_or_default(),
+                plugin: identity,
+                inputs,
+            };
+            return Action::None;
+        }
+        Action::RunPlugin { idx, inputs }
+    }
+
+    pub(crate) fn on_key_plugin_inputs(&mut self, key: KeyEvent) -> Action {
+        let Mode::PluginInputs {
+            idx,
+            target,
+            plugin: identity,
+            values,
+            current,
+            input,
+        } = &mut self.mode
+        else {
+            return Action::None;
+        };
+        let idx = *idx;
+        let Some(plugin) = self.plugins.get(idx).cloned() else {
+            self.mode = Mode::Table;
+            return Action::None;
+        };
+        let Some(spec) = plugin.inputs.get(*current).cloned() else {
+            self.mode = Mode::Table;
+            return Action::None;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Table;
+                self.status = "plugin cancelled".into();
+            }
+            KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                let dir = if key.code == KeyCode::Up { -1 } else { 1 };
+                if spec.input_type == "bool" {
+                    *input = if input.eq_ignore_ascii_case("true") {
+                        "false".into()
+                    } else {
+                        "true".into()
+                    };
+                } else if spec.input_type == "dropdown" && !spec.options.is_empty() {
+                    let pos = spec.options.iter().position(|o| o == input).unwrap_or(0);
+                    let next = (pos as i64 + dir).rem_euclid(spec.options.len() as i64);
+                    *input = spec.options[next as usize].clone();
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter => {
+                let value = input.trim().to_string();
+                let valid = match spec.input_type.as_str() {
+                    "number" => {
+                        value.is_empty() && !spec.required
+                            || value.parse::<f64>().is_ok_and(|n| n.is_finite())
+                    }
+                    "bool" => matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "false" | "yes" | "no" | "1" | "0"
+                    ),
+                    "dropdown" => {
+                        spec.options.is_empty() || spec.options.iter().any(|o| o == &value)
+                    }
+                    _ => !spec.required || !value.is_empty(),
+                };
+                if !valid {
+                    self.status = format!("{}: invalid {} value", spec.label, spec.input_type);
+                    return Action::None;
+                }
+                let value = if spec.input_type == "bool" {
+                    matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1").to_string()
+                } else {
+                    value
+                };
+                values.push((spec.name.clone(), value));
+                *current += 1;
+                if let Some(next) = plugin.inputs.get(*current) {
+                    *input = plugin_input_prefill(next);
+                } else {
+                    let values = std::mem::take(values);
+                    let target = target.clone();
+                    let identity = identity.clone();
+                    self.mode = Mode::Table;
+                    let current_identity = self
+                        .plugins
+                        .get(idx)
+                        .map(|p| (p.name.clone(), p.command.clone(), p.args.clone()));
+                    if self.target_key().unwrap_or_default() != target {
+                        self.status = SELECTION_CHANGED.into();
+                        return Action::None;
+                    }
+                    if current_identity.as_ref() != Some(&identity) {
+                        self.status = "cancelled: plugin changed".into();
+                        return Action::None;
+                    }
+                    // Inputs collected: confirm (if any), then run.
+                    let plugin = self.plugins[idx].clone();
+                    if plugin.confirm || plugin.dangerous {
+                        self.mode = Mode::ConfirmPlugin {
+                            label: if plugin.dangerous {
+                                format!("run DANGEROUS plugin {}?", plugin.name)
+                            } else {
+                                format!("run plugin {}?", plugin.name)
+                            },
+                            idx,
+                            target,
+                            plugin: identity,
+                            inputs: values,
+                        };
+                        return Action::None;
+                    }
+                    return Action::RunPlugin {
+                        idx,
+                        inputs: values,
+                    };
+                }
+            }
+            KeyCode::Char(c) => {
+                if spec.input_type == "bool" {
+                    match c {
+                        ' ' | 'y' | 'Y' | 't' | 'T' => *input = "true".into(),
+                        'n' | 'N' | 'f' | 'F' => *input = "false".into(),
+                        _ => {}
+                    }
+                } else if input.len() < 4096 {
+                    input.push(c);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
     pub(crate) fn match_plugin_or_hotkey(&mut self, key: KeyEvent) -> Option<Action> {
         let pressed = key_name(key);
         // An empty shortcut (missing shortCut in config) must not
@@ -84,38 +337,21 @@ impl App {
                 }
             }
         }
-        for (idx, plugin) in self.plugins.iter().enumerate() {
+        let builtin = Self::is_builtin_key(&pressed);
+        for (idx, plugin) in self.plugins.clone().iter().enumerate() {
             if !plugin.shortcut.is_empty()
                 && key_binding_matches(&plugin.shortcut, &pressed)
-                && (plugin.scopes.is_empty()
-                    || plugin.scopes.iter().any(|s| {
-                        s == &self.def.gvr.resource
-                            || s == "all"
-                            || (s == "containers" && self.special == Some(SpecialView::Containers))
-                    }))
+                && self.plugin_scope_matches(plugin)
+                && (plugin.override_ || !builtin)
             {
-                if plugin.confirm || plugin.dangerous {
-                    self.mode = Mode::ConfirmPlugin {
-                        label: if plugin.dangerous {
-                            format!("run DANGEROUS plugin {}?", plugin.name)
-                        } else {
-                            format!("run plugin {}?", plugin.name)
-                        },
-                        idx,
-                        target: self.target_key().unwrap_or_default(),
-                        plugin: (
-                            plugin.name.clone(),
-                            plugin.command.clone(),
-                            plugin.args.clone(),
-                        ),
-                    };
-                    return Some(Action::None);
-                }
-                return Some(Action::RunPlugin(idx));
+                return Some(self.start_plugin(idx, Vec::new()));
             }
         }
         for hotkey in self.hotkeys.clone() {
-            if !hotkey.key.is_empty() && key_binding_matches(&hotkey.key, &pressed) {
+            if !hotkey.key.is_empty()
+                && key_binding_matches(&hotkey.key, &pressed)
+                && (hotkey.override_ || !builtin)
+            {
                 return Some(self.goto_command(&hotkey.command));
             }
         }

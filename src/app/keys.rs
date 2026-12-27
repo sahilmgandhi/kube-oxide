@@ -23,6 +23,11 @@ impl App {
         if let Some(action) = self.on_key_mode(key) {
             return action;
         }
+        // Plugins/hotkeys first: `override: true` takes even
+        // built-in Ctrl keys; without it built-ins win (#155).
+        if let Some(action) = self.match_plugin_or_hotkey(key) {
+            return action;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
@@ -70,9 +75,6 @@ impl App {
             KeyCode::Char('s') if ctrl => return Action::ScreenDump,
             _ => {}
         }
-        if let Some(action) = self.match_plugin_or_hotkey(key) {
-            return action;
-        }
         if let Some(action) = self.on_key_table1(key, ctrl) {
             return action;
         }
@@ -110,7 +112,8 @@ impl App {
                 | Mode::Filter { input }
                 | Mode::Scale { input, .. }
                 | Mode::PortForward { input, .. }
-                | Mode::Prompt { input, .. } => {
+                | Mode::Prompt { input, .. }
+                | Mode::PluginInputs { input, .. } => {
                     input.clear();
                     if matches!(self.mode, Mode::Filter { .. }) {
                         self.filter.clear();
@@ -149,6 +152,7 @@ impl App {
             Mode::ConfirmDelete { .. } => return Some(self.on_key_confirm(key)),
             Mode::ConfirmAction { .. } => return Some(self.on_key_confirm_action(key)),
             Mode::ConfirmPlugin { .. } => return Some(self.on_key_confirm_plugin(key)),
+            Mode::PluginInputs { .. } => return Some(self.on_key_plugin_inputs(key)),
             Mode::ConfirmNodeShell { node, .. } => {
                 let node = node.clone();
                 self.mode = Mode::Table;
@@ -188,6 +192,7 @@ impl App {
                 | Mode::Scale { .. }
                 | Mode::PortForward { .. }
                 | Mode::Prompt { .. }
+                | Mode::PluginInputs { .. }
                 | Mode::Text {
                     searching: true,
                     ..
