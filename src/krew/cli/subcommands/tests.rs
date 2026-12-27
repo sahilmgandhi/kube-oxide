@@ -41,6 +41,7 @@ fn install_archive_swaps_store_and_preserves_old_on_failure() {
             "https://example.com/foo.tar.gz",
             bytes,
             &manifest,
+            "linux",
         )
     };
     install(
@@ -59,7 +60,7 @@ fn install_archive_swaps_store_and_preserves_old_on_failure() {
         b"v2"
     );
     assert!(!store_file(root.path(), "foo", "stale.txt").exists());
-    // Versioned layout: store/foo/<version>-<sha>/ only.
+    // Upstream layout: store/foo/<version>/ only (#157).
     let version_dir = store_file(root.path(), "foo", "kubectl-foo");
     let version_dir = version_dir
         .parent()
@@ -68,8 +69,7 @@ fn install_archive_swaps_store_and_preserves_old_on_failure() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    assert!(version_dir.starts_with("unknown-"), "{version_dir}");
-    assert_eq!(version_dir.len(), "unknown-".len() + 64);
+    assert_eq!(version_dir, "unknown");
     assert_eq!(
         std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
         b"v2"
@@ -140,6 +140,7 @@ fn already_installed_and_legacy_layout_migration() {
         "https://example.com/foo.tar.gz",
         &plugin_tgz(&[("kubectl-foo", b"new")]),
         &manifest,
+        "linux",
     )
     .unwrap();
     assert!(!root.path().join("store/foo/kubectl-foo").exists());
@@ -154,7 +155,7 @@ fn already_installed_and_legacy_layout_migration() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    assert!(dir_name.starts_with("v1.2.3-"), "{dir_name}");
+    assert_eq!(dir_name, "v1.2.3");
     assert_eq!(
         std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
         b"new"
@@ -617,6 +618,7 @@ fn install_with(
         "https://example.com/foo.tar.gz",
         bytes,
         &crate::types::KrewPlugin::default(),
+        "linux",
     )
 }
 
@@ -819,6 +821,7 @@ fn zip_modes_not_group_or_other_writable() {
         "https://example.com/foo.zip",
         &bytes,
         &crate::types::KrewPlugin::default(),
+        "linux",
     )
     .unwrap();
     let mode = std::fs::metadata(store_file(root.path(), "foo", "helper"))
@@ -860,6 +863,7 @@ fn krew_os_arch_env_overrides_and_tar_xz_install() {
         "https://example.com/foo.tar.xz",
         &bytes,
         &crate::types::KrewPlugin::default(),
+        "linux",
     )
     .unwrap();
     assert_eq!(
@@ -907,5 +911,235 @@ async fn krew_install_manifest_and_archive_local() {
         krew_cmd_install(&opts, &[], root.path(), &root.path().join("index/default"))
             .await
             .is_err()
+    );
+}
+
+fn mapping_platform(mappings: &[(&str, &str)]) -> crate::types::KrewPlatform {
+    crate::types::KrewPlatform {
+        files: mappings
+            .iter()
+            .map(|(from, to)| crate::types::KrewFileMapping {
+                from: Some((*from).into()),
+                to: Some((*to).into()),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn issue157_files_mappings_direct_rename_and_clean_staging() {
+    // Krew's own manifest shape: ./<file> renamed to `krew`,
+    // unmatched archive files discarded.
+    let root = crate::fsutil::private_temp_dir("krew-157-rename").unwrap();
+    let platform = mapping_platform(&[("./krew-darwin_amd64", "krew")]);
+    install_with(
+        root.path(),
+        &platform,
+        "krew",
+        &plugin_tgz(&[
+            ("krew-darwin_amd64", b"bin-bytes"),
+            ("LICENSE", b"license"),
+            ("extra/junk", b"junk"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(store_file(root.path(), "foo", "krew")).unwrap(),
+        b"bin-bytes"
+    );
+    assert!(!store_file(root.path(), "foo", "LICENSE").exists());
+    assert!(!store_file(root.path(), "foo", "extra").exists());
+
+    // foo/foo -> . must not rename onto the existing foo/ dir.
+    let root = crate::fsutil::private_temp_dir("krew-157-nested").unwrap();
+    let platform = mapping_platform(&[("foo/foo", ".")]);
+    install_with(
+        root.path(),
+        &platform,
+        "foo",
+        &plugin_tgz(&[("foo/foo", b"nested"), ("foo/other", b"other")]),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(store_file(root.path(), "foo", "foo")).unwrap(),
+        b"nested"
+    );
+
+    // ./ glob matches and lands under the `to` directory.
+    let root = crate::fsutil::private_temp_dir("krew-157-glob").unwrap();
+    let platform = mapping_platform(&[("./*.sh", "scripts"), ("kubectl-foo", ".")]);
+    install_with(
+        root.path(),
+        &platform,
+        "kubectl-foo",
+        &plugin_tgz(&[
+            ("a.sh", b"a"),
+            ("b.sh", b"b"),
+            ("kubectl-foo", b"bin"),
+            ("README", b"readme"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(store_file(root.path(), "foo", "scripts/a.sh")).unwrap(),
+        b"a"
+    );
+    assert_eq!(
+        std::fs::read(store_file(root.path(), "foo", "scripts/b.sh")).unwrap(),
+        b"b"
+    );
+    assert!(!store_file(root.path(), "foo", "README").exists());
+
+    // Zero glob matches is an error, not a silent no-op.
+    let root = crate::fsutil::private_temp_dir("krew-157-nomatch").unwrap();
+    let platform = mapping_platform(&[("./nope*", ".")]);
+    let err = install_with(
+        root.path(),
+        &platform,
+        "kubectl-foo",
+        &plugin_tgz(&[("kubectl-foo", b"bin")]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("no files"), "{err}");
+}
+
+#[test]
+fn issue157_archive_sniffing_ignores_extension() {
+    use std::io::Write;
+    // ZIP served from an extensionless asset URL.
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+    writer.start_file("kubectl-foo", options).unwrap();
+    writer.write_all(b"zip-bin").unwrap();
+    let zip_bytes = writer.finish().unwrap().into_inner();
+    let root = crate::fsutil::private_temp_dir("krew-157-zip").unwrap();
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo",
+        "https://example.com/api/assets/12345",
+        &zip_bytes,
+        &crate::types::KrewPlugin::default(),
+        "linux",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+        b"zip-bin"
+    );
+
+    // gzip-tar whose URI ends in .zip: magic bytes win.
+    let root = crate::fsutil::private_temp_dir("krew-157-gz").unwrap();
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo",
+        "https://example.com/download?file=plugin.zip",
+        &plugin_tgz(&[("kubectl-foo", b"gz-bin")]),
+        &crate::types::KrewPlugin::default(),
+        "linux",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+        b"gz-bin"
+    );
+
+    // Raw (uncompressed) tar with no extension.
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_ustar();
+    header.set_size(7);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "kubectl-foo", &b"tar-bin"[..])
+        .unwrap();
+    let tar_bytes = builder.into_inner().unwrap();
+    let root = crate::fsutil::private_temp_dir("krew-157-tar").unwrap();
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo",
+        "/tmp/downloaded_blob",
+        &tar_bytes,
+        &crate::types::KrewPlugin::default(),
+        "linux",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo")).unwrap(),
+        b"tar-bin"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue157_store_layout_relative_link_and_empty_source() {
+    let root = crate::fsutil::private_temp_dir("krew-157-layout").unwrap();
+    let mut manifest = crate::types::KrewPlugin::default();
+    manifest.spec.version = Some("v1.2.3".into());
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo",
+        "https://example.com/foo.tar.gz",
+        &plugin_tgz(&[("kubectl-foo", b"v1")]),
+        &manifest,
+        "linux",
+    )
+    .unwrap();
+    // Upstream layout: store/<plugin>/<version>/, no sha suffix.
+    assert_eq!(
+        std::fs::read(root.path().join("store/foo/v1.2.3/kubectl-foo")).unwrap(),
+        b"v1"
+    );
+    // Relative bin symlink survives moving KREW_ROOT.
+    let link = std::fs::read_link(root.path().join("bin/kubectl-foo")).unwrap();
+    assert_eq!(
+        link,
+        std::path::PathBuf::from("../store/foo/v1.2.3/kubectl-foo")
+    );
+    // Legacy receipt with empty source name reads as default.
+    let receipt: crate::types::KrewPlugin = crate::yaml::from_str(
+        "metadata:\n  name: foo\nspec:\n  version: v1.2.3\nstatus:\n  source:\n    name: \"\"\n",
+    )
+    .unwrap();
+    assert_eq!(receipt.source_index(), None);
+}
+
+#[test]
+fn issue157_windows_bin_name_gets_exe() {
+    assert_eq!(
+        plugin_name_to_bin("foo-bar", "windows"),
+        "kubectl-foo_bar.exe"
+    );
+    assert_eq!(plugin_name_to_bin("foo-bar", "linux"), "kubectl-foo_bar");
+    let root = crate::fsutil::private_temp_dir("krew-157-win").unwrap();
+    krew_install_archive(
+        root.path(),
+        "foo",
+        None,
+        &crate::types::KrewPlatform::default(),
+        "kubectl-foo.exe",
+        "https://example.com/foo.zip",
+        &plugin_tgz(&[("kubectl-foo.exe", b"win-bin")]),
+        &crate::types::KrewPlugin::default(),
+        "windows",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(root.path().join("bin/kubectl-foo.exe")).unwrap(),
+        b"win-bin"
     );
 }

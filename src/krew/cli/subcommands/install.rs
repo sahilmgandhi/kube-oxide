@@ -139,6 +139,17 @@ pub(crate) fn print_krew_caveats(manifest: &crate::types::KrewPlugin) {
     }
 }
 
+/// `bin/` link name for a plugin: `kubectl-<name>` with
+/// dashes as underscores, plus `.exe` on Windows (#157).
+pub(crate) fn plugin_name_to_bin(name: &str, os: &str) -> String {
+    let base = format!("kubectl-{}", name.replace('-', "_"));
+    if os == "windows" {
+        format!("{base}.exe")
+    } else {
+        base
+    }
+}
+
 /// Receipt + bin link prove a same-version install: receipt
 /// version/source match the manifest and `bin/kubectl-<name>`
 /// resolves to a file inside `store/<name>/` (versioned or
@@ -164,7 +175,7 @@ pub(crate) fn krew_already_installed(
     }
     let link = root
         .join("bin")
-        .join(format!("kubectl-{}", name.replace('-', "_")));
+        .join(plugin_name_to_bin(name, &krew_os_arch().0));
     let (Ok(target), Ok(store)) = (
         link.canonicalize(),
         root.join(format!("store/{name}")).canonicalize(),
@@ -280,6 +291,7 @@ pub(crate) async fn krew_install_manifest(
         &archive_uri,
         &archive_bytes,
         manifest,
+        &os,
     )?;
     eprintln!("Installed plugin: {name}");
     if archive_path.is_none() {
@@ -305,41 +317,46 @@ pub(crate) fn krew_install_archive(
     uri: &str,
     archive_bytes: &[u8],
     manifest: &crate::types::KrewPlugin,
+    os: &str,
 ) -> Result<()> {
-    // Versioned store layout (#24): store/<name>/<version>-<sha>/
-    // where sha is the archive sha256. Receipts and the bin
-    // symlink are layout-independent; legacy store/<name>/<bin>
-    // installs keep working (already-installed check, uninstall)
-    // and are pruned as siblings after a successful reinstall.
+    // Upstream store layout (#157): store/<name>/<version>/.
+    // Legacy store/<name>/<bin> and <version>-<sha> installs
+    // keep working (already-installed check, uninstall) and
+    // are pruned as siblings after a successful reinstall.
     let plugin_dir = root.join(format!("store/{name}"));
     if let Ok(meta) = std::fs::symlink_metadata(&plugin_dir)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         bail!("error: plugin store {name} is not a directory");
     }
-    let final_store = plugin_dir.join(krew_store_version_dir(manifest, archive_bytes));
+    let final_store = plugin_dir.join(krew_store_version_dir(manifest));
     if let Ok(meta) = std::fs::symlink_metadata(&final_store)
         && (meta.file_type().is_symlink() || !meta.is_dir())
     {
         bail!("error: plugin store {name} is not a directory");
     }
     std::fs::create_dir_all(&plugin_dir)?;
-    // Extract into a fresh staging dir (never over a previous
-    // install: stale files, planted symlinks, and a half-written
-    // store on failure all came from extracting in place).
+    // Extract into a fresh download staging dir (never over a
+    // previous install: stale files, planted symlinks, and a
+    // half-written store on failure all came from extracting
+    // in place). With files: mappings, matched entries move
+    // into a separate clean install staging dir and unmatched
+    // archive files are discarded, like upstream (#157).
     let staging = root.join(format!(
         "store/.staging-{name}-{}-{}",
         std::process::id(),
         crate::fsutil::random_suffix()
     ));
     std::fs::create_dir(&staging)?;
-    let store = staging.clone();
-    let install_result = krew_extract_archive(&store, bin, uri, archive_bytes, platform);
-    if let Err(e) = install_result {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-    krew_install_finish(
+    let install_result = krew_extract_archive(&staging, bin, uri, archive_bytes, platform);
+    let staging = match install_result {
+        Ok(staging) => staging,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    let finish = krew_install_finish(
         root,
         name,
         index_name,
@@ -347,20 +364,53 @@ pub(crate) fn krew_install_archive(
         manifest,
         &final_store,
         &staging,
-    )?;
-    Ok(())
+        os,
+    );
+    if finish.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    finish
 }
 
+/// Unpack into `download` staging; with files: mappings,
+/// move matches into a fresh sibling install staging dir
+/// (returned) and drop the download dir. Without mappings
+/// the download dir itself is the install staging.
 fn krew_extract_archive(
-    store: &std::path::Path,
+    download: &std::path::Path,
     bin: &str,
     uri: &str,
     archive_bytes: &[u8],
     platform: &crate::types::KrewPlatform,
-) -> Result<()> {
-    let _uri_path = uri.split(['?', '#']).next().unwrap_or(uri);
-    krew_unpack_archive(store, uri, archive_bytes)?;
-    krew_apply_file_mappings(store, platform)?;
+) -> Result<std::path::PathBuf> {
+    krew_unpack_archive(download, uri, archive_bytes)?;
+    let store = if platform.files.is_empty() {
+        download.to_path_buf()
+    } else {
+        let install = download.with_file_name(format!(
+            "{}.install",
+            download.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let moved = std::fs::create_dir(&install)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| krew_apply_file_mappings(download, &install, platform));
+        if let Err(e) = moved {
+            let _ = std::fs::remove_dir_all(&install);
+            return Err(e);
+        }
+        let _ = std::fs::remove_dir_all(download);
+        install
+    };
+    // Bin validation failure must not leak the install
+    // staging dir (the caller only knows the download dir).
+    if let Err(e) = validate_staged_bin(&store, bin) {
+        let _ = std::fs::remove_dir_all(&store);
+        return Err(e);
+    }
+    Ok(store)
+}
+
+fn validate_staged_bin(store: &std::path::Path, bin: &str) -> Result<()> {
     if bin.is_empty()
         || bin.starts_with('/')
         || bin.contains('\\')
@@ -384,8 +434,7 @@ fn sniff_archive_format(bytes: &[u8], uri: &str) -> &'static str {
     // Sniff magic bytes first (#157); fall back to extension only.
     if bytes.len() >= 4
         && &bytes[0..2] == b"PK"
-        && (bytes[2] == 3 || bytes[2] == 5)
-        && bytes[3] == 4
+        && matches!((bytes[2], bytes[3]), (3, 4) | (5, 6) | (7, 8))
     {
         return "zip";
     }
@@ -472,21 +521,19 @@ fn krew_unpack_archive(store: &std::path::Path, uri: &str, archive_bytes: &[u8])
         // tar parser before per-entry accounting runs, so a
         // gzip bomb there must not expand unbounded. Slack
         // covers headers/padding around the extracted cap.
-        let lower = uri_path.to_ascii_lowercase();
-        let reader: Box<dyn std::io::Read> =
-            if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-                // .tar.xz (#125): no xz decoder in-tree; stream
-                // through the system xz with capped output. The
-                // archive bytes are checksum-verified already
-                // (or user-supplied via --archive).
-                Box::new(std::io::Cursor::new(xz_decompress_capped(archive_bytes)?))
-            } else if lower.ends_with(".tar") {
-                Box::new(std::io::Cursor::new(archive_bytes.to_vec()))
-            } else {
-                Box::new(flate2::read::GzDecoder::new(std::io::Cursor::new(
-                    archive_bytes,
-                )))
-            };
+        let reader: Box<dyn std::io::Read> = if format == "xz-tar" {
+            // .tar.xz (#125): no xz decoder in-tree; stream
+            // through the system xz with capped output. The
+            // archive bytes are checksum-verified already
+            // (or user-supplied via --archive).
+            Box::new(std::io::Cursor::new(xz_decompress_capped(archive_bytes)?))
+        } else if format == "tar" {
+            Box::new(std::io::Cursor::new(archive_bytes.to_vec()))
+        } else {
+            Box::new(flate2::read::GzDecoder::new(std::io::Cursor::new(
+                archive_bytes,
+            )))
+        };
         let limited = std::io::Read::take(reader, 512 * 1024 * 1024 + 128 * 1024 * 1024);
         let mut tar = tar::Archive::new(limited);
         // Never group/other-writable, whatever the umask.
@@ -569,18 +616,30 @@ fn xz_decompress_capped(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Apply files: from/to mappings from the download staging
+/// dir into the clean install staging dir, upstream
+/// move.go semantics (#157): a literal existing `from` is a
+/// direct move (`to` is the target path, or basename under
+/// the root when `to == "."`); otherwise `from` is a glob
+/// whose matches land under `to`, erroring on zero matches.
 fn krew_apply_file_mappings(
-    store: &std::path::Path,
+    download: &std::path::Path,
+    install: &std::path::Path,
     platform: &crate::types::KrewPlatform,
 ) -> Result<()> {
-    // Honor files: from/to mappings (glob * in from) inside the
-    // staging store, before bin validation.
     if platform.files.len() > 1000 {
         bail!("error: too many files mappings in plugin manifest");
     }
+    // Normalize leading ./ and repeated / in from and to.
+    let normalize = |path: &str| -> String {
+        path.split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     for mapping in &platform.files {
-        let from = mapping.from.as_deref().unwrap_or("");
-        let to = mapping.to.as_deref().unwrap_or(".");
+        let from_raw = mapping.from.as_deref().unwrap_or("");
+        let to_raw = mapping.to.as_deref().unwrap_or(".");
         // Backslash is a separator on Windows, and a drive
         // prefix (`C:...`) is absolute there; both must be
         // refused on every platform. Length/component caps
@@ -596,26 +655,83 @@ fn krew_apply_file_mappings(
                     .get(1..2)
                     .is_some_and(|c| c == ":" && path[..1].chars().all(|c| c.is_ascii_alphabetic()))
         };
-        if unsafe_path(from) || unsafe_path(to) {
+        if unsafe_path(from_raw) || unsafe_path(to_raw) {
             bail!("error: unsafe files mapping in plugin manifest");
         }
-        let mut matches = Vec::new();
-        collect_glob(store, from, &mut matches);
-        for matched in matches {
-            let dest_dir = store.join(to);
-            std::fs::create_dir_all(&dest_dir)?;
-            if let Some(file_name) = matched.file_name() {
-                let dest = dest_dir.join(file_name);
-                if matched != dest {
-                    std::fs::rename(&matched, &dest)
-                        .or_else(|_| std::fs::copy(&matched, &dest).map(|_| ()))?;
-                }
+        let from = normalize(from_raw);
+        let to = normalize(to_raw);
+        let dest_for = |base: &str| -> std::path::PathBuf {
+            if to.is_empty() {
+                install.join(base)
+            } else if base.is_empty() {
+                install.join(&to)
+            } else {
+                install.join(&to).join(base)
             }
+        };
+        let literal = download.join(&from);
+        if !from.is_empty() && literal.symlink_metadata().is_ok() {
+            // Direct move: `to` names the target itself.
+            let dest = if to.is_empty() {
+                dest_for(from.rsplit('/').next().unwrap_or(&from))
+            } else {
+                install.join(&to)
+            };
+            copy_recursive(&literal, &dest)?;
+            continue;
+        }
+        if from.is_empty() {
+            // from: "." moves the whole archive contents.
+            for entry in std::fs::read_dir(download)? {
+                let entry = entry?;
+                copy_recursive(
+                    &entry.path(),
+                    &dest_for(&entry.file_name().to_string_lossy()),
+                )?;
+            }
+            continue;
+        }
+        let mut matches = Vec::new();
+        collect_glob(download, &from, &mut matches);
+        if matches.is_empty() {
+            bail!("error: no files match files mapping from \"{from_raw}\"");
+        }
+        matches.sort();
+        for matched in matches {
+            let Some(file_name) = matched.file_name() else {
+                continue;
+            };
+            copy_recursive(&matched, &dest_for(&file_name.to_string_lossy()))?;
         }
     }
     Ok(())
 }
 
+/// Copy a file or directory tree (rename across staging dirs
+/// can hit EXDEV; copy always works). Links are refused:
+/// extraction already rejects them, so one here is planted.
+fn copy_recursive(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        bail!("error: links not allowed in plugin archive");
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dest)?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn krew_install_finish(
     root: &std::path::Path,
     name: &str,
@@ -624,6 +740,7 @@ fn krew_install_finish(
     manifest: &crate::types::KrewPlugin,
     final_store: &std::path::Path,
     staging: &std::path::Path,
+    os: &str,
 ) -> Result<()> {
     let plugin_dir = root.join(format!("store/{name}"));
     // Swap staging into place; keep the old store until the new
@@ -653,19 +770,32 @@ fn krew_install_finish(
     }
     let bin_dir = root.join("bin");
     std::fs::create_dir_all(&bin_dir)?;
-    let link = bin_dir.join(format!("kubectl-{}", name.replace('-', "_")));
+    let link = bin_dir.join(plugin_name_to_bin(name, os));
     let target = final_store.join(bin);
-    // Absolute canonical target: a relative KREW_ROOT would make
-    // a relative symlink resolve from bin/ and break.
-    let canonical_target = target.canonicalize().unwrap_or(target);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&canonical_target, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
     }
+    // Relative symlink (../store/<name>/<version>/<bin>),
+    // upstream-style, so moving KREW_ROOT keeps it working
+    // (#157). bin/ and store/ are siblings under root.
+    let version_dir = final_store
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let relative_target = std::path::PathBuf::from("..")
+        .join("store")
+        .join(name)
+        .join(&version_dir)
+        .join(bin);
     let _ = std::fs::remove_file(&link);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&canonical_target, &link)?;
+    std::os::unix::fs::symlink(&relative_target, &link)?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&relative_target, &link)
+        .or_else(|_| std::fs::hard_link(&target, &link))
+        .or_else(|_| std::fs::copy(&target, &link).map(|_| ()))?;
     let receipts = root.join("receipts");
     std::fs::create_dir_all(&receipts)?;
     let mut receipt: crate::types::KrewReceipt = manifest.clone();
@@ -696,12 +826,9 @@ fn krew_install_finish(
     Ok(())
 }
 
-/// `<version>-<archive sha256>` store directory name; the
-/// version is sanitized to one safe path segment.
-pub(crate) fn krew_store_version_dir(
-    manifest: &crate::types::KrewPlugin,
-    archive_bytes: &[u8],
-) -> String {
+/// Upstream store directory name: the plugin version,
+/// sanitized to one safe path segment (#157).
+pub(crate) fn krew_store_version_dir(manifest: &crate::types::KrewPlugin) -> String {
     let version: String = manifest
         .version()
         .chars()
@@ -714,10 +841,9 @@ pub(crate) fn krew_store_version_dir(
         })
         .collect();
     let version = version.trim_matches(['.', '-']);
-    let version = if version.is_empty() {
-        "unknown"
+    if version.is_empty() {
+        "unknown".to_string()
     } else {
-        version
-    };
-    format!("{version}-{}", sha256_hex(archive_bytes))
+        version.to_string()
+    }
 }

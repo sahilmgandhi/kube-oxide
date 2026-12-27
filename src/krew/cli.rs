@@ -217,9 +217,10 @@ pub(crate) async fn cmd_krew(opts: &GlobalOpts) -> Result<()> {
                 } else if store.exists() {
                     std::fs::remove_dir_all(&store)?;
                 }
-                let _ = std::fs::remove_file(
-                    root.join(format!("bin/kubectl-{}", name.replace('-', "_"))),
-                );
+                for os in ["linux", "windows"] {
+                    let _ =
+                        std::fs::remove_file(root.join("bin").join(plugin_name_to_bin(name, os)));
+                }
                 std::fs::remove_file(root.join(format!("receipts/{name}.yaml")))?;
                 eprintln!("Uninstalled plugin: {name}");
             }
