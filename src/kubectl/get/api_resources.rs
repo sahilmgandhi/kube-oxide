@@ -331,12 +331,112 @@ pub(crate) async fn cmd_cluster_info(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// `--for`/`--types` predicate shared by the initial list and
+/// every streamed watch event (#146): a streamed event that
+/// would have been filtered out of the list must not print.
+struct EventFilter {
+    /// (input type, resolved Kind, name)
+    for_object: Option<(String, String, String)>,
+    types: Vec<String>,
+}
+
+impl EventFilter {
+    fn matches(&self, opts: &GlobalOpts, event: &Value) -> bool {
+        if filter_objects(opts, vec![event.clone()]).is_empty() {
+            return false;
+        }
+        if let Some((input, resolved, name)) = &self.for_object {
+            let (kind, event_name) = crate::resource::event_object(event);
+            if event_name != Some(name.as_str())
+                || !kind.is_some_and(|k| {
+                    k.eq_ignore_ascii_case(resolved) || k.eq_ignore_ascii_case(input)
+                })
+            {
+                return false;
+            }
+        }
+        self.types.is_empty()
+            || t::Event::parse(event)
+                .and_then(|ev| ev.type_)
+                .is_some_and(|ty| self.types.iter().any(|w| w.eq_ignore_ascii_case(ty)))
+    }
+}
+
+/// `-o json|yaml` rendering for events (#146): the initial
+/// list is a `v1 List`, each streamed watch event is the single
+/// Event object — never the table form. `None` for other
+/// output modes, which keep their existing printers.
+pub(crate) fn events_structured_output(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    events: &[Value],
+    single: bool,
+) -> Result<Option<String>> {
+    let Some(output @ ("json" | "yaml")) = opts.output.as_deref() else {
+        return Ok(None);
+    };
+    let filled: Vec<FilledItem> = events
+        .iter()
+        .map(|obj| FilledItem::new(def, obj, !opts.show_managed_fields))
+        .collect();
+    let text = if output == "json" {
+        json_items_string(&filled, single)?
+    } else {
+        yaml_items_string(&filled, single)?
+    };
+    let text = if color_enabled() {
+        if output == "json" {
+            colorize_json(&text, true)
+        } else {
+            colorize_yaml(&text, true)
+        }
+    } else {
+        text
+    };
+    Ok(Some(if text.ends_with('\n') {
+        text
+    } else {
+        format!("{text}\n")
+    }))
+}
+
+/// Print events in the requested format, initial list
+/// (`single=false`) or one streamed watch event
+/// (`single=true`). Table/wide keep the events table; every
+/// other `-o` format goes through the generic printer (#146).
+fn print_events(
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    events: &[Value],
+    single: bool,
+    no_headers: bool,
+) -> Result<()> {
+    if let Some(text) = events_structured_output(opts, def, events, single)? {
+        print!("{text}");
+        return Ok(());
+    }
+    match opts.output.as_deref() {
+        None | Some("wide") => {
+            let (headers, rows) = events_table(events, opts.all_namespaces, now_unix());
+            print_table(&headers, &rows, no_headers);
+            Ok(())
+        }
+        Some(_) => print_objects(opts, def, events, single),
+    }
+}
+
 pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Events(args) = &opts.typed else {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
     let gvr = Gvr::new("", "v1", "events");
+    let def = ResourceDef {
+        gvr: gvr.clone(),
+        kind: "Event".into(),
+        namespaced: true,
+        aliases: &[],
+    };
     // Context namespace, not hardcoded "default" (#120).
     let ns_owned;
     let ns = if opts.all_namespaces {
@@ -355,81 +455,146 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
             });
         Some(ns_owned.as_str())
     };
-    let mut events = filter_objects(opts, client.list(&gvr, ns).await?);
     // --for TYPE/NAME: resolve shortnames/plurals to Kind (#146).
-    if let Some(for_object) = &args.for_object {
-        let (kind, name) = for_object
-            .split_once('/')
-            .ok_or_else(|| anyhow::anyhow!("error: --for must be TYPE/NAME"))?;
-        let resolved = resolve_def(&client, kind)
-            .await
-            .map(|d| d.kind)
-            .unwrap_or_else(|_| kind.to_string());
-        events.retain(|e| {
-            let (ekind, ename) = crate::resource::event_object(e);
-            ename == Some(name)
-                && ekind.is_some_and(|k| {
-                    k.eq_ignore_ascii_case(&resolved) || k.eq_ignore_ascii_case(kind)
-                })
-        });
-    }
-    // --types Normal,Warning
-    if let Some(types) = &args.types {
-        let wanted: Vec<&str> = types.split(',').map(str::trim).collect();
-        events.retain(|e| {
-            t::Event::parse(e)
-                .and_then(|ev| ev.type_)
-                .is_some_and(|t| wanted.iter().any(|w| w.eq_ignore_ascii_case(t)))
-        });
-    }
+    let for_object = match &args.for_object {
+        Some(for_object) => {
+            let (kind, name) = for_object
+                .split_once('/')
+                .ok_or_else(|| anyhow::anyhow!("error: --for must be TYPE/NAME"))?;
+            let resolved = resolve_def(&client, kind)
+                .await
+                .map(|d| d.kind)
+                .unwrap_or_else(|_| kind.to_string());
+            Some((kind.to_string(), resolved, name.to_string()))
+        }
+        None => None,
+    };
+    let filter = EventFilter {
+        for_object,
+        types: args
+            .types
+            .as_deref()
+            .map(|types| types.split(',').map(|t| t.trim().to_string()).collect())
+            .unwrap_or_default(),
+    };
+    // Collection resourceVersion (not the newest filtered
+    // item's): watching from a filtered item replays events
+    // already shown, and from "0" replays everything (#146).
+    let (listed, list_rv) = client.list_with_rv(&gvr, ns).await?;
+    let mut events: Vec<Value> = listed
+        .into_iter()
+        .filter(|e| filter.matches(opts, e))
+        .collect();
     // Sort by last seen (lastTimestamp/eventTime), not creation.
     events.sort_by(|a, b| {
         let ta = crate::resource::event_last_seen(a).unwrap_or("");
         let tb = crate::resource::event_last_seen(b).unwrap_or("");
         ta.cmp(tb)
     });
-    if opts.output.is_some() && !opts.watch {
-        let def = ResourceDef {
-            gvr: gvr.clone(),
-            kind: "Event".into(),
-            namespaced: true,
-            aliases: &[],
-        };
-        return print_objects(opts, &def, &events, false);
+    print_events(opts, &def, &events, false, opts.no_headers)?;
+    if !opts.watch {
+        return Ok(());
     }
-    let now = now_unix();
-    let (headers, rows) = events_table(&events, opts.all_namespaces, now);
-    print_table(&headers, &rows, opts.no_headers);
-    if opts.watch {
-        // Stream new events as they arrive (#146).
-        let rv = events
-            .iter()
-            .filter_map(|e| e.pointer("/metadata/resourceVersion")?.as_str())
-            .filter_map(|v| v.parse::<u64>().ok())
-            .max()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "0".into());
-        let stream = client.watch_stream(&gvr, ns, &rv).await?;
+    let rv = rv_or_max_item(&events, list_rv);
+    watch_events(&client, opts, &def, ns, &filter, rv).await
+}
+
+/// Stream new events as they arrive, in the same format and
+/// under the same filters as the initial list (#146).
+/// Reconnect like `get -w`: server timeouts resume from the
+/// last seen resourceVersion, 410/expired relists for a
+/// fresh one without re-printing, and a watch that only
+/// ever fails gives up instead of looping forever.
+async fn watch_events(
+    client: &KubeClient,
+    opts: &GlobalOpts,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    filter: &EventFilter,
+    mut rv: String,
+) -> Result<()> {
+    let gvr = &def.gvr;
+    let mut failures = 0u32;
+    loop {
+        let stream = match client.watch_stream(gvr, ns, &rv).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                failures += 1;
+                if failures > 20 {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let (items, fresh) = client.list_with_rv(gvr, ns).await?;
+                rv = rv_or_max_item(&items, fresh);
+                continue;
+            }
+        };
         use futures::StreamExt;
         let mut lines = stream;
-        while let Some(line) = lines.next().await {
-            let line = line?;
-            let Ok(doc) = serde_json::from_str::<Value>(&line) else {
-                continue;
+        let mut relist = false;
+        let mut progress = false;
+        while let Some(item) = lines.next().await {
+            let line = match item {
+                Ok(line) => line,
+                Err(_) => {
+                    relist = true;
+                    break;
+                }
             };
-            let Some(obj) = doc.get("object").cloned() else {
-                continue;
-            };
-            if doc.get("type").and_then(|v| v.as_str()) == Some("ERROR") {
-                bail!("error: events watch failed");
+            match classify_watch_line(&line) {
+                WatchLine::Bookmark(new_rv) => {
+                    if let Some(new_rv) = new_rv {
+                        rv = new_rv;
+                    }
+                    progress = true;
+                }
+                WatchLine::Expired => {
+                    relist = true;
+                    break;
+                }
+                WatchLine::Error(message) => {
+                    bail!(
+                        "error: events watch failed: {}",
+                        crate::ui::clean_text(&message)
+                    );
+                }
+                WatchLine::Object(obj) => {
+                    progress = true;
+                    if let Some(new_rv) = obj
+                        .pointer("/metadata/resourceVersion")
+                        .and_then(|v| v.as_str())
+                    {
+                        rv = new_rv.to_string();
+                    }
+                    if !filter.matches(opts, &obj) {
+                        continue;
+                    }
+                    // YAML documents need a separator between
+                    // the initial List and each streamed Event.
+                    if opts.output.as_deref() == Some("yaml") {
+                        println!("---");
+                    }
+                    print_events(opts, def, &[obj], true, true)?;
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                WatchLine::Ignore => {}
             }
-            let (headers, rows) = events_table(&[obj], opts.all_namespaces, now_unix());
-            print_table(&headers, &rows, true);
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
         }
+        if progress {
+            failures = 0;
+        } else {
+            failures += 1;
+            if failures > 20 {
+                bail!("error: events watch failed: too many reconnects");
+            }
+        }
+        if relist {
+            let (items, fresh) = client.list_with_rv(gvr, ns).await?;
+            rv = rv_or_max_item(&items, fresh);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    Ok(())
 }
 
 /// Events table; `-A` prepends NAMESPACE like upstream (#132).
@@ -513,5 +678,63 @@ mod events_tests {
         assert_eq!(headers[0], "LAST SEEN");
         assert_eq!(headers.len(), 5);
         assert_eq!(rows[0].len(), 5);
+    }
+
+    #[test]
+    fn issue_146_events_watch_json_yaml_output() {
+        let def = ResourceDef {
+            gvr: Gvr::new("", "v1", "events"),
+            kind: "Event".into(),
+            namespaced: true,
+            aliases: &[],
+        };
+        let events = vec![json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "e1", "namespace": "prod"},
+            "type": "Warning", "reason": "BackOff",
+            "involvedObject": {"kind": "Pod", "name": "web"},
+            "message": "restarting"})];
+        let mut opts = GlobalOpts {
+            watch: true,
+            output: Some("json".into()),
+            ..Default::default()
+        };
+        let initial = events_structured_output(&opts, &def, &events, false)
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(parsed["kind"], "List");
+        assert_eq!(parsed["items"][0]["metadata"]["name"], "e1");
+        let streamed = events_structured_output(&opts, &def, &events, true)
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&streamed).unwrap();
+        assert_eq!(parsed["kind"], "Event");
+        assert_eq!(parsed["metadata"]["name"], "e1");
+
+        opts.output = Some("yaml".into());
+        let initial = events_structured_output(&opts, &def, &events, false)
+            .unwrap()
+            .unwrap();
+        assert!(initial.contains("kind: List"), "{initial}");
+        let streamed = events_structured_output(&opts, &def, &events, true)
+            .unwrap()
+            .unwrap();
+        assert!(streamed.contains("kind: Event"), "{streamed}");
+        assert!(!streamed.contains("LAST SEEN"), "{streamed}");
+
+        // Streamed events obey the same --for/--types filter
+        // as the initial list.
+        let filter = EventFilter {
+            for_object: Some(("po".into(), "Pod".into(), "web".into())),
+            types: vec!["warning".into()],
+        };
+        assert!(filter.matches(&opts, &events[0]));
+        let mut other = events[0].clone();
+        other["involvedObject"]["name"] = json!("api");
+        assert!(!filter.matches(&opts, &other));
+        let mut normal = events[0].clone();
+        normal["type"] = json!("Normal");
+        assert!(!filter.matches(&opts, &normal));
     }
 }
