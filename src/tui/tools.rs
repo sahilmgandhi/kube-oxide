@@ -432,8 +432,19 @@ pub(crate) async fn node_shell(
             app.error = Some(format!("node shell debug pod {pod_name} NOT deleted: {e}"));
         }
     }
+    // Shell failure flashes in the TUI, never exits it (#154);
+    // load() clears app.error, so restore it afterwards.
+    if let Err(e) = shell_result
+        && app.error.is_none()
+    {
+        app.error = Some(e.to_string());
+    }
+    let error = app.error.take();
     load(app, runtime).await;
-    shell_result
+    if error.is_some() {
+        app.error = error;
+    }
+    Ok(())
 }
 
 pub(crate) async fn config_mtime(cli: &Cli) -> Option<std::time::SystemTime> {

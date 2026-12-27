@@ -103,11 +103,21 @@ async fn handle_action_a(
                 container,
             } => action_show_logs(app, runtime, previous, container).await,
             Action::Shell { container } => {
-                let _ = shell_or_attach(terminal, app, runtime, container, false).await;
+                // A shell failure flashes in the TUI; it never
+                // terminates the session (#154).
+                if let Err(e) = shell_or_attach(terminal, app, runtime, container, false).await
+                    && app.error.is_none()
+                {
+                    app.error = Some(e.to_string());
+                }
                 Ok(false)
             }
             Action::Attach { container } => {
-                let _ = shell_or_attach(terminal, app, runtime, container, true).await;
+                if let Err(e) = shell_or_attach(terminal, app, runtime, container, true).await
+                    && app.error.is_none()
+                {
+                    app.error = Some(e.to_string());
+                }
                 Ok(false)
             }
             Action::PortForward { local, remote } => {
@@ -330,7 +340,11 @@ async fn handle_action_c(
                 Ok(false)
             }
             Action::NodeShell => {
-                node_shell(terminal, app, runtime).await?;
+                if let Err(e) = node_shell(terminal, app, runtime).await
+                    && app.error.is_none()
+                {
+                    app.error = Some(e.to_string());
+                }
                 Ok(false)
             }
             Action::Benchmark(url) => {
@@ -379,7 +393,13 @@ async fn handle_action_d(
     let result: Result<bool> = async {
         match action {
             Action::EditSelected => {
-                edit_selected(terminal, app, runtime).await?;
+                // Edit errors flash in the TUI; they never
+                // terminate the session (#154).
+                if let Err(e) = edit_selected(terminal, app, runtime).await
+                    && app.error.is_none()
+                {
+                    app.error = Some(e.to_string());
+                }
                 Ok(false)
             }
             Action::WorkloadRestart {
