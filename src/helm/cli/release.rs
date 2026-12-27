@@ -4,11 +4,9 @@
 use super::*;
 
 /// Release storage driver (`HELM_DRIVER`, #148). Upstream
-/// Helm defaults to `secret`; `configmap` and `memory` are
-/// supported here too. `sql` (Postgres via
-/// `HELM_DRIVER_SQL_CONNECTION_STRING`) is recognized but not
-/// implemented — it errors loudly instead of silently reading
-/// Secrets (recorded in the README known gaps).
+/// Helm defaults to `secret`; `configmap`, `memory`, and
+/// `sql` (Postgres via `HELM_DRIVER_SQL_CONNECTION_STRING`,
+/// see `sql_driver`) are supported here too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HelmDriver {
     Secret,
@@ -35,10 +33,7 @@ pub(crate) fn helm_driver() -> Result<HelmDriver> {
 /// or mutating anything (#148).
 pub(crate) fn helm_validate_driver() -> Result<()> {
     match helm_driver()? {
-        HelmDriver::Sql => bail!(
-            "Error: HELM_DRIVER=sql is not supported by helm-oxide \
-             (no Postgres release storage); use secret, configmap, or memory"
-        ),
+        HelmDriver::Sql => sql_validate(),
         _ => Ok(()),
     }
 }
@@ -48,10 +43,7 @@ fn helm_driver_resource(driver: HelmDriver) -> Result<&'static str> {
         HelmDriver::Secret => Ok("secrets"),
         HelmDriver::ConfigMap => Ok("configmaps"),
         HelmDriver::Memory => bail!("Error: memory driver has no cluster resource"),
-        HelmDriver::Sql => bail!(
-            "Error: HELM_DRIVER=sql is not supported by helm-oxide \
-             (no Postgres release storage); use secret, configmap, or memory"
-        ),
+        HelmDriver::Sql => bail!("Error: sql driver has no cluster resource"),
     }
 }
 
@@ -68,6 +60,9 @@ pub(crate) async fn helm_releases(
     namespace: Option<&str>,
 ) -> Result<Vec<crate::types::HelmRelease>> {
     let driver = helm_driver()?;
+    if driver == HelmDriver::Sql {
+        return sql_releases(namespace).await;
+    }
     if driver == HelmDriver::Memory {
         let mut releases: Vec<_> = helm_memory_store()
             .lock()
@@ -253,6 +248,9 @@ pub(crate) async fn helm_store_release(
     release: &crate::types::HelmRelease,
 ) -> Result<()> {
     let driver = helm_driver()?;
+    if driver == HelmDriver::Sql {
+        return sql_store(release, false).await;
+    }
     if driver == HelmDriver::Memory {
         let mut store = helm_memory_store()
             .lock()
@@ -302,6 +300,9 @@ pub(crate) async fn helm_create_release(
     release: &crate::types::HelmRelease,
 ) -> Result<()> {
     let driver = helm_driver()?;
+    if driver == HelmDriver::Sql {
+        return sql_store(release, true).await;
+    }
     if driver == HelmDriver::Memory {
         let mut store = helm_memory_store()
             .lock()
@@ -343,6 +344,9 @@ pub(crate) async fn helm_delete_release(
     version: u64,
 ) -> Result<()> {
     let driver = helm_driver()?;
+    if driver == HelmDriver::Sql {
+        return sql_delete(namespace, release_name, version).await;
+    }
     if driver == HelmDriver::Memory {
         helm_memory_store()
             .lock()

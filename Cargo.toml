@@ -67,10 +67,18 @@ aws-lc-rs = { version = "1", optional = true, features = ["fips"] }
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }
 rsa = { version = "0.9", optional = true, features = ["pem", "getrandom"] }
+# Helm SQL storage driver (HELM_DRIVER=sql, #148): Postgres
+# wire protocol + rustls TLS. Optional/ring-only: the SCRAM/MD5
+# auth in postgres-protocol links sha2/md-5, which the FIPS
+# graph must not contain, so fips builds fail closed on sql.
+tokio-postgres = { version = "0.7", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true }
+# Chain-only verification for sslmode=verify-ca (sql driver).
+rustls-webpki = { version = "0.103", optional = true }
 
 [features]
 default = ["ring"]
-ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "dep:aes", "dep:cbc", "dep:rsa", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "dep:aes", "dep:cbc", "dep:rsa", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls-webpki", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:

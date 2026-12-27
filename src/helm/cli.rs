@@ -13,6 +13,7 @@ mod extras;
 mod hooks;
 mod release;
 mod repo;
+mod sql_driver;
 mod subcommands;
 pub(crate) use apply::*;
 pub(crate) use cmd::*;
@@ -20,6 +21,7 @@ pub(crate) use extras::*;
 pub(crate) use hooks::*;
 pub(crate) use release::*;
 pub(crate) use repo::*;
+pub(crate) use sql_driver::*;
 pub(crate) use subcommands::*;
 
 #[cfg(test)]
