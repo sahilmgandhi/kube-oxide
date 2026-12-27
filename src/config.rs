@@ -198,6 +198,9 @@ pub fn config_watch_files() -> Vec<PathBuf> {
 pub fn config_watch_files_for(cluster: Option<&str>, context: Option<&str>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in all_dirs() {
+        if let Ok(entries) = std::fs::read_dir(dir.join("plugins")) {
+            files.extend(entries.flatten().map(|e| e.path()));
+        }
         for file in [
             "config.yaml",
             "plugins.yaml",
@@ -435,10 +438,10 @@ impl AppConfig {
             }
             cfg.aliases_path = Some(path);
         }
-        if let Some(path) = first_existing(&all_dirs(), "plugins.yaml")
-            && let Some(text) = read_config_file(&path)
-        {
-            cfg.plugins = parse_plugins(&text);
+        // Global plugins merge across config/data dirs and
+        // their `plugins/` subdirs; earlier dirs win (#155).
+        for dir in all_dirs().iter().rev() {
+            cfg.plugins = merge_plugins(cfg.plugins, load_plugins_from(dir));
         }
         if let Some(path) = first_existing(&all_dirs(), "hotkeys.yaml")
             && let Some(text) = read_config_file(&path)
@@ -485,9 +488,7 @@ impl AppConfig {
             if let Some(text) = read_config_file(&cluster_dir.join("aliases.yaml")) {
                 cfg.aliases = merge_aliases(cfg.aliases, parse_aliases(&text));
             }
-            if let Some(text) = read_config_file(&cluster_dir.join("plugins.yaml")) {
-                cfg.plugins = merge_plugins(cfg.plugins, parse_plugins(&text));
-            }
+            cfg.plugins = merge_plugins(cfg.plugins, load_plugins_from(&cluster_dir));
             if let Some(text) = read_config_file(&cluster_dir.join("hotkeys.yaml")) {
                 cfg.hotkeys = merge_hotkeys(cfg.hotkeys, parse_hotkeys(&text));
             }
@@ -504,9 +505,7 @@ impl AppConfig {
                 if let Some(text) = read_config_file(&ctx_dir.join("aliases.yaml")) {
                     cfg.aliases = merge_aliases(cfg.aliases, parse_aliases(&text));
                 }
-                if let Some(text) = read_config_file(&ctx_dir.join("plugins.yaml")) {
-                    cfg.plugins = merge_plugins(cfg.plugins, parse_plugins(&text));
-                }
+                cfg.plugins = merge_plugins(cfg.plugins, load_plugins_from(&ctx_dir));
                 if let Some(text) = read_config_file(&ctx_dir.join("views.yaml")) {
                     cfg.views = merge_views(cfg.views, parse_views(&text));
                 }
@@ -1057,7 +1056,7 @@ pub fn load_skin(name: &str) -> Palette {
     bundled_skin(name).map(parse_skin).unwrap_or_default()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plugin {
     pub name: String,
     pub shortcut: String,
@@ -1068,6 +1067,115 @@ pub struct Plugin {
     pub background: bool,
     pub confirm: bool,
     pub dangerous: bool,
+    /// `override: true`: win over the built-in key (#155).
+    pub override_: bool,
+    /// `overwriteOutput: true`: background stdout replaces the
+    /// generic success flash (#155).
+    pub overwrite_output: bool,
+    /// `pipes:` shell commands the plugin output flows through.
+    pub pipes: Vec<String>,
+    pub inputs: Vec<PluginInput>,
+}
+
+/// One plugin `inputs:` prompt (#155), max 5 upstream.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginInput {
+    pub name: String,
+    pub label: String,
+    /// string | number | bool | dropdown
+    pub input_type: String,
+    pub required: bool,
+    pub default: String,
+    pub options: Vec<String>,
+}
+
+fn plugin_from_spec(name: String, spec: crate::types::K9sPluginSpec) -> Option<Plugin> {
+    if spec.short_cut.trim().is_empty() || spec.command.trim().is_empty() {
+        return None;
+    }
+    Some(Plugin {
+        name,
+        shortcut: spec.short_cut,
+        description: spec.description,
+        scopes: spec.scopes,
+        command: spec.command,
+        args: spec.args,
+        background: spec.background,
+        confirm: spec.confirm,
+        dangerous: spec.dangerous,
+        override_: spec.override_,
+        overwrite_output: spec.overwrite_output,
+        pipes: spec.pipes,
+        inputs: spec
+            .inputs
+            .into_iter()
+            .filter(|i| !i.name.trim().is_empty())
+            .take(5)
+            .map(|i| PluginInput {
+                label: if i.label.is_empty() {
+                    i.name.clone()
+                } else {
+                    i.label
+                },
+                name: i.name,
+                input_type: if i.input_type.is_empty() {
+                    "string".into()
+                } else {
+                    i.input_type.to_ascii_lowercase()
+                },
+                required: i.required,
+                default: match i.default {
+                    Some(serde_json::Value::String(v)) => v,
+                    Some(serde_json::Value::Bool(v)) => v.to_string(),
+                    Some(serde_json::Value::Number(v)) => v.to_string(),
+                    _ => String::new(),
+                },
+                options: i.options,
+            })
+            .collect(),
+    })
+}
+
+/// Parse one `plugins/<name>.yaml` file: a bare plugin spec
+/// (upstream shape), or a `plugins:` map (#155).
+pub fn parse_plugin_file(name: &str, text: &str) -> Vec<Plugin> {
+    let mapped = parse_plugins(text);
+    if !mapped.is_empty() {
+        return mapped;
+    }
+    let Ok(spec) = crate::yaml::from_str_strict::<crate::types::K9sPluginSpec>(text) else {
+        return Vec::new();
+    };
+    plugin_from_spec(name.to_string(), spec)
+        .into_iter()
+        .collect()
+}
+
+/// Plugins from one config dir: `plugins.yaml` merged with
+/// `plugins/*.yaml|yml` (dir files win on name, #155).
+fn load_plugins_from(dir: &std::path::Path) -> Vec<Plugin> {
+    let mut plugins = read_config_file(&dir.join("plugins.yaml"))
+        .map(|text| parse_plugins(&text))
+        .unwrap_or_default();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("plugins"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "yaml" || e == "yml"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    for file in files.into_iter().take(MAX_CONFIG_ENTRIES) {
+        let Some(name) = file.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(text) = read_config_file(&file) {
+            plugins = merge_plugins(plugins, parse_plugin_file(name, &text));
+        }
+    }
+    plugins
 }
 
 /// Parse k9s `plugins.yaml`.
@@ -1078,29 +1186,19 @@ pub fn parse_plugins(text: &str) -> Vec<Plugin> {
     let mut out: Vec<Plugin> = file
         .into_entries()
         .into_iter()
-        .filter(|(_, spec)| !spec.short_cut.trim().is_empty() && !spec.command.trim().is_empty())
-        .map(|(name, spec)| Plugin {
-            name,
-            shortcut: spec.short_cut,
-            description: spec.description,
-            scopes: spec.scopes,
-            command: spec.command,
-            args: spec.args,
-            background: spec.background,
-            confirm: spec.confirm,
-            dangerous: spec.dangerous,
-        })
+        .filter_map(|(name, spec)| plugin_from_spec(name, spec))
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.truncate(MAX_CONFIG_ENTRIES);
     out
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hotkey {
     pub key: String,
     pub description: String,
     pub command: String,
+    pub override_: bool,
 }
 
 /// Parse k9s `hotkeys.yaml`.
@@ -1123,6 +1221,7 @@ pub fn parse_hotkeys(text: &str) -> Vec<Hotkey> {
                 key: spec.short_cut.unwrap_or(key),
                 description: spec.description,
                 command: spec.command,
+                override_: spec.override_,
             }
         })
         .collect();
@@ -1738,5 +1837,54 @@ k9s:
                 .any(|f| f.ends_with("clusters/prod/prod/hotkeys.yaml")),
             "{files:?}"
         );
+    }
+
+    #[test]
+    fn issue_155_plugin_fields_and_dir() {
+        let plugins = parse_plugins(
+            "plugins:\n  x:\n    shortCut: Ctrl-D\n    override: true\n    overwriteOutput: true\n    background: true\n    scopes: [po, deploy]\n    command: kubectl\n    args: [get, po]\n    pipes: [grep fred, wc -l]\n    inputs:\n      - name: message\n        label: Message\n        type: string\n        required: true\n        default: hello\n      - name: env\n        type: dropdown\n        default: staging\n        options: [dev, staging]\n",
+        );
+        assert_eq!(plugins.len(), 1);
+        let plugin = &plugins[0];
+        assert!(plugin.override_ && plugin.overwrite_output && plugin.background);
+        assert_eq!(plugin.pipes, vec!["grep fred", "wc -l"]);
+        assert_eq!(plugin.inputs.len(), 2);
+        assert_eq!(plugin.inputs[0].default, "hello");
+        assert!(plugin.inputs[0].required);
+        assert_eq!(plugin.inputs[1].options, vec!["dev", "staging"]);
+        let file = parse_plugin_file(
+            "blee",
+            "shortCut: g\ndescription: blee\nscopes: [po]\ncommand: kubectl\nargs: [get, po]\npipes: [grep fred]\n",
+        );
+        assert_eq!(file.len(), 1);
+        assert_eq!(file[0].name, "blee");
+        assert_eq!(file[0].pipes, vec!["grep fred"]);
+        let dir =
+            std::env::temp_dir().join(format!("kube-oxide-plugins-155-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(
+            dir.join("plugins.yaml"),
+            "plugins:\n  a:\n    shortCut: Shift-A\n    command: echo\n  b:\n    shortCut: Shift-B\n    command: echo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins/b.yaml"),
+            "shortCut: Shift-C\ncommand: echo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugins/c.yml"),
+            "shortCut: Shift-D\ncommand: echo\n",
+        )
+        .unwrap();
+        let loaded = load_plugins_from(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded.iter().find(|p| p.name == "b").unwrap().shortcut,
+            "Shift-C"
+        );
+        assert!(loaded.iter().any(|p| p.name == "c"));
     }
 }
