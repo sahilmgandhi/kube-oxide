@@ -30,8 +30,10 @@ the system `git`.
 This started as an experiment: how much of k9s can one generic engine
 cover, and what does that buy you? It kept growing.
 
-Known gaps: `HELM_DRIVER=sql` (Postgres release storage) is not
-supported — `secret` (default), `configmap`, and `memory` are;
+Known gaps: `HELM_DRIVER=sql` (Postgres release storage) works
+in the default build but not the FIPS build (Postgres SCRAM/MD5
+auth is not FIPS-validated); `secret` (default), `configmap`,
+and `memory` work in both;
 template integers do not distinguish Go `int` literals from
 `int64` values (`typeOf 1` reports `int64`, Helm reports `int`);
 `helm verify` needs a `gpg` binary for the signature check;

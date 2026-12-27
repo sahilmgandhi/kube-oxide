@@ -29,7 +29,9 @@ Values merge from chart defaults, `--values` files, and `--set` /
 previous release's values; `--reuse-values` also keeps the old
 chart defaults, `--reset-then-reuse-values` takes the new ones.
 Releases are stored as Helm v3 Secrets by default
-(`HELM_DRIVER=configmap|memory` also work; `sql` does not), so
+(`HELM_DRIVER=configmap|memory|sql` also work; `sql` is
+Postgres via `HELM_DRIVER_SQL_CONNECTION_STRING`, upstream
+`releases_v1` schema, default build only — not FIPS), so
 `helm-oxide list` sees releases installed by real Helm and vice
 versa. Install/upgrade/rollback record `pending-*` revisions
 before applying and `failed` on error; history is pruned to
