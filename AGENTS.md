@@ -73,6 +73,32 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 - `src/main.rs` + `src/multicall.rs` — single `kube-oxide` multicall binary,
   dispatched by argv[0] symlink name or `kube-oxide <tool>` selector.
 
+## Versioning (SemVer)
+
+kube-oxide follows [Semantic Versioning](https://semver.org/).
+The public surface is the CLI: commands, flags, exit codes,
+config files, environment variables, output formats scripts may
+parse, and documented behavior. Pick the bump by the largest
+change in the release:
+
+- **Major (`x.0.0`)** — breaking changes: removing or renaming
+  a command/flag/config key, changing a default or output format
+  in a way that breaks existing scripts or workflows, or
+  dropping a supported platform/toolchain. Note the break and
+  the migration path in the CHANGELOG.
+- **Minor (`1.x.0`)** — backward-compatible features: new
+  commands, flags, config options, or parity surface. Behavior
+  changes that align with upstream (kubectl/Helm/k9s/Krew) and
+  fix incorrect behavior belong here too, but call them out
+  under "Changed" in the CHANGELOG so users are not surprised.
+- **Patch (`1.4.x`)** — backward-compatible fixes only: bug and
+  security fixes, performance, docs. No new surface.
+
+When unsure between minor and patch, choose minor if anything
+user-visible was added; when unsure between major and minor,
+ask the owner. (Pre-1.0 history followed the usual 0.x rule
+where minor releases could break; that no longer applies.)
+
 ## Releasing a new version
 1. Write the CHANGELOG.md section for the version (`## [x.y.z] - YYYY-MM-DD`) and push it in small commits. release.sh refuses to ship without it and uses it as the GitHub release notes.
 2. Pull, then restore script exec bits if snapshot pushes stripped them: `chmod +x scripts/*.sh scripts/*.py` (both globs).
