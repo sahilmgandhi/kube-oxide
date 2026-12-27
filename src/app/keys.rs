@@ -578,7 +578,14 @@ impl App {
         match key.code {
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = c as usize - '1' as usize;
-                if let Some(ns) = self.favorite_namespaces.get(idx).cloned() {
+                // Upstream persists "all" in favorites but skips
+                // it when binding 1-9 (#152).
+                let favorites: Vec<&String> = self
+                    .favorite_namespaces
+                    .iter()
+                    .filter(|ns| !crate::config::is_all_namespaces(ns))
+                    .collect();
+                if let Some(ns) = favorites.get(idx).map(|ns| (*ns).clone()) {
                     self.scope = Scope::Namespace(ns.clone());
                     self.status = format!("namespace: {ns}");
                     return Some(Action::Load);
@@ -748,5 +755,16 @@ mod tests {
         assert_eq!(app.selected, 0);
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(app.selected, 2);
+    }
+    #[test]
+    fn issue_152_favorite_all_is_skipped() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.favorite_namespaces = vec!["all".into(), "default".into()];
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.scope, Scope::Namespace("default".into()));
     }
 }

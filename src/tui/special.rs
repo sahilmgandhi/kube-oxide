@@ -35,7 +35,7 @@ pub(crate) async fn load_special(app: &mut App, runtime: &mut Runtime) {
             app.synthetic = Some((vec!["TYPE".into(), "PATH".into(), "STATUS".into()], rows));
         }
         Some(SpecialView::ScreenDumps) => {
-            let dir = screen_dump_dir(&runtime.cli);
+            let dir = screen_dump_dir(&runtime.cli, runtime.screen_dump_dir.as_deref());
             let mut rows = Vec::new();
             if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
                 while rows.len() < 10_000

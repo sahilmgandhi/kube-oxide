@@ -141,7 +141,8 @@ async fn handle_action_a(
                 Ok(false)
             }
             Action::ScreenDump => {
-                match screen_dump(terminal, &runtime.cli).await {
+                match screen_dump(terminal, &runtime.cli, runtime.screen_dump_dir.as_deref()).await
+                {
                     Ok(path) => app.status = format!("screen dump: {}", path.display()),
                     Err(e) => app.error = Some(format!("screen dump: {e}")),
                 }
@@ -390,6 +391,39 @@ async fn handle_action_d(
                         app.favorite_namespaces = cfg.favorite_namespaces.clone();
                         app.workload_resources = cfg.workload_resources.clone();
                         runtime.fast_forwards = cfg.fast_forwards.clone();
+                        runtime.port_forward_address = cfg.port_forward_address.clone();
+                        runtime.screen_dump_dir = cfg.screen_dump_dir.clone();
+                        // Per-context skin, namespace scope, and a
+                        // clean navigation stack for the new
+                        // context (#152): no stale dev skin/ns or
+                        // `[` back into the old cluster's state.
+                        app.palette = if runtime.cli.invert {
+                            cfg.palette.inverted()
+                        } else {
+                            cfg.palette
+                        };
+                        app.scope = if runtime.cli.all_namespaces {
+                            Scope::All
+                        } else if let Some(ns) = runtime
+                            .cli
+                            .namespace
+                            .clone()
+                            .or_else(|| cfg.default_namespace.clone())
+                        {
+                            Scope::from_namespace(ns)
+                        } else {
+                            let ns = runtime
+                                .client
+                                .as_ref()
+                                .map(|c| c.default_namespace.clone())
+                                .unwrap_or_default();
+                            Scope::from_namespace(ns)
+                        };
+                        app.history.clear();
+                        app.forward_history.clear();
+                        app.marked.clear();
+                        app.selected = 0;
+                        app.mode = Mode::Table;
                         app.rows.clear();
                         app.special = None;
                         app.synthetic = None;

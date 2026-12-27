@@ -113,10 +113,14 @@ pub(crate) async fn run_capped(
 /// 0o700 on use: dumps may contain decoded Secrets, and a
 /// predictable /tmp path could be pre-created by another local
 /// user to DoS the feature (#65/#76).
-pub(crate) fn screen_dump_dir(cli: &Cli) -> std::path::PathBuf {
+pub(crate) fn screen_dump_dir(
+    cli: &Cli,
+    configured: Option<&std::path::Path>,
+) -> std::path::PathBuf {
     cli.screen_dump_dir
         .clone()
         .map(std::path::PathBuf::from)
+        .or_else(|| configured.map(std::path::Path::to_path_buf))
         .unwrap_or_else(|| {
             crate::config::data_dirs()
                 .into_iter()
@@ -129,6 +133,7 @@ pub(crate) fn screen_dump_dir(cli: &Cli) -> std::path::PathBuf {
 pub(crate) async fn screen_dump(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     cli: &Cli,
+    configured: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf> {
     let buffer = terminal.current_buffer_mut().clone();
     let area = buffer.area;
@@ -141,7 +146,7 @@ pub(crate) async fn screen_dump(
         text.push_str(line.trim_end());
         text.push('\n');
     }
-    let dir = screen_dump_dir(cli);
+    let dir = screen_dump_dir(cli, configured);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

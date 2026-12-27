@@ -29,6 +29,16 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// `"all"`/`""` is the all-namespaces sentinel, never a
+    /// literal namespace (#152).
+    pub fn from_namespace(ns: impl Into<String>) -> Self {
+        let ns = ns.into();
+        if crate::config::is_all_namespaces(&ns) {
+            Scope::All
+        } else {
+            Scope::Namespace(ns)
+        }
+    }
     pub fn label(&self) -> String {
         match self {
             Scope::All => "all".into(),

@@ -64,6 +64,23 @@ pub struct K9sConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub default_namespace: Option<String>,
+    /// Per-context skin directly under `k9s:` (#152); wins over
+    /// `ui.skin`, loses to `K9S_SKIN`.
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skin: Option<String>,
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub port_forward_address: Option<String>,
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub screen_dump_dir: Option<String>,
     #[serde(
         deserialize_with = "de_opt_struct",
         skip_serializing_if = "Option::is_none"

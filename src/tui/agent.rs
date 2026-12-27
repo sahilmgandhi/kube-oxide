@@ -34,6 +34,13 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         .namespace
         .clone()
         .or_else(|| cfg.default_namespace.clone());
+    // `namespace.active: all` means all namespaces, not a
+    // literal namespace named "all" (#152).
+    let all_namespaces = cli.all_namespaces
+        || configured_ns
+            .as_deref()
+            .is_some_and(crate::config::is_all_namespaces);
+    let configured_ns = configured_ns.filter(|ns| !crate::config::is_all_namespaces(ns));
     let agent = crate::agent::Agent {
         client,
         demo: cli.demo,
@@ -43,20 +50,20 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         // CLI --show-secrets is explicit; MCP additionally needs
         // --write, and read-only always redacts (#45).
         show_secrets: cli.show_secrets && !readonly && (!is_mcp || cli.write),
-        default_namespace: if cli.all_namespaces {
+        default_namespace: if all_namespaces {
             None
         } else {
             configured_ns.clone()
         },
     };
     let default_ns_owned = configured_ns.clone().unwrap_or_else(|| context_ns.clone());
-    let ns = if cli.all_namespaces {
+    let ns = if all_namespaces {
         None
     } else {
         Some(default_ns_owned.as_str())
     };
     let default_ns = default_ns_owned.as_str();
-    let object_ns = if cli.all_namespaces {
+    let object_ns = if all_namespaces {
         None
     } else {
         Some(default_ns)
@@ -509,7 +516,7 @@ pub(crate) async fn print_info(cli: &Cli) {
             .as_ref()
             .map(|p| crate::ui::clean_text(&p.display().to_string()))
             .unwrap_or_else(|| {
-                "none found (checked K9S_CONFIG_DIR, kube-oxide/ then k9s/ XDG and macOS dirs)"
+                "none found (K9S_CONFIG_DIR exclusively when set, else kube-oxide/ then k9s/ XDG and macOS dirs)"
                     .into()
             })
     );

@@ -161,6 +161,10 @@ pub(crate) struct Runtime {
     forwards: Vec<Forward>,
     log_target: Option<(String, String, Vec<String>)>,
     fast_forwards: Vec<crate::config::FastForward>,
+    /// `k9s.portForwardAddress` / `K9S_DEFAULT_PF_ADDRESS` (#152).
+    port_forward_address: Option<String>,
+    /// `k9s.screenDumpDir` (#152); CLI flag wins.
+    screen_dump_dir: Option<std::path::PathBuf>,
 }
 
 pub(crate) struct Forward {
@@ -265,9 +269,9 @@ async fn run_tui(cli: Cli) -> Result<()> {
     let scope = if cli.all_namespaces {
         Scope::All
     } else if let Some(ns) = cli.namespace.clone().or(cfg.default_namespace.clone()) {
-        Scope::Namespace(ns)
+        Scope::from_namespace(ns)
     } else if def.namespaced {
-        Scope::Namespace(default_ns)
+        Scope::from_namespace(default_ns)
     } else {
         Scope::All
     };
@@ -298,6 +302,8 @@ async fn run_tui(cli: Cli) -> Result<()> {
         forwards: Vec::new(),
         log_target: None,
         fast_forwards: cfg.fast_forwards.clone(),
+        port_forward_address: cfg.port_forward_address.clone(),
+        screen_dump_dir: cfg.screen_dump_dir.clone(),
     };
 
     if let Some(client) = &runtime.client {
@@ -685,6 +691,8 @@ async fn event_config_reload(
             };
         }
         runtime.fast_forwards = cfg.fast_forwards.clone();
+        runtime.port_forward_address = cfg.port_forward_address.clone();
+        runtime.screen_dump_dir = cfg.screen_dump_dir.clone();
         // readOnly must hot-reload too: flipping it in config
         // is a lockdown action, not a restart-required one.
         // CLI --write/--readonly still win over config.

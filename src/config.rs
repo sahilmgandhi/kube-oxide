@@ -3,7 +3,8 @@
 //! carries over.
 //!
 //! Paths (like k9s v0.60):
-//! - `$K9S_CONFIG_DIR` wins when set.
+//! - `$K9S_CONFIG_DIR`, when set, is used exclusively
+//!   (config and data; no XDG/home fallthrough, #152).
 //! - config + aliases/plugins/views/hotkeys/keybindings/skins:
 //!   `$XDG_CONFIG_HOME/k9s/` (fallback `~/.config/k9s/`), with the
 //!   legacy `$XDG_DATA_HOME/k9s/` (fallback `~/.local/share/k9s/`)
@@ -50,6 +51,10 @@ pub struct AppConfig {
     /// Where config was loaded from, for `info`.
     pub config_path: Option<PathBuf>,
     pub aliases_path: Option<PathBuf>,
+    /// `k9s.portForwardAddress` / `K9S_DEFAULT_PF_ADDRESS` (#152).
+    pub port_forward_address: Option<String>,
+    /// `k9s.screenDumpDir` (#152); `--screen-dump-dir` wins.
+    pub screen_dump_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -78,6 +83,8 @@ impl Default for AppConfig {
             keybindings: Vec::new(),
             config_path: None,
             aliases_path: None,
+            port_forward_address: None,
+            screen_dump_dir: None,
         }
     }
 }
@@ -108,7 +115,7 @@ fn macos_dirs() -> Vec<PathBuf> {
 }
 
 /// Sanitize cluster/context path segments matching upstream
-/// SanitizeContextSubpath: replace all [:]+ with '-' (#152).
+/// SanitizeContextSubpath: replace all [:/]+ with '-' (#152).
 fn sanitize_context_segment(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_colon = false;
@@ -181,7 +188,14 @@ pub fn config_watch_files_for(cluster: Option<&str>, context: Option<&str>) -> V
     if let (Some(cluster), Some(context)) = (cluster, context)
         && let Some(cluster_dir) = cluster_context_dir(&cluster)
     {
-        for file in ["config.yaml", "views.yaml", "aliases.yaml"] {
+        for file in [
+            "config.yaml",
+            "views.yaml",
+            "aliases.yaml",
+            "plugins.yaml",
+            "hotkeys.yaml",
+            "keybindings.yaml",
+        ] {
             files.push(cluster_dir.join(file));
         }
         let ctx_sanitized = sanitize_context_segment(&context);
@@ -191,6 +205,7 @@ pub fn config_watch_files_for(cluster: Option<&str>, context: Option<&str>) -> V
                 "aliases.yaml",
                 "plugins.yaml",
                 "views.yaml",
+                "hotkeys.yaml",
                 "keybindings.yaml",
             ] {
                 files.push(ctx_dir.join(file));
@@ -218,13 +233,20 @@ fn dedup(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn config_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(dir) = std::env::var("K9S_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        dirs.push(PathBuf::from(dir));
+fn k9s_config_dir() -> Option<String> {
+    std::env::var("K9S_CONFIG_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+}
+
+/// Upstream: a set `K9S_CONFIG_DIR` is used exclusively for
+/// config, skins, clusters, screen dumps, and benchmarks
+/// (#152) — no fallthrough to XDG/home dirs.
+fn config_dirs_from(k9s_config_dir: Option<String>) -> Vec<PathBuf> {
+    if let Some(dir) = k9s_config_dir {
+        return vec![PathBuf::from(dir)];
     }
+    let mut dirs = Vec::new();
     if let Some(base) = xdg_dir("XDG_CONFIG_HOME", ".config") {
         dirs.push(base.join("kube-oxide"));
         dirs.push(base.join("k9s"));
@@ -233,13 +255,72 @@ pub fn config_dirs() -> Vec<PathBuf> {
     dedup(dirs)
 }
 
-pub fn data_dirs() -> Vec<PathBuf> {
+pub fn config_dirs() -> Vec<PathBuf> {
+    config_dirs_from(k9s_config_dir())
+}
+
+fn data_dirs_from(k9s_config_dir: Option<String>) -> Vec<PathBuf> {
+    if let Some(dir) = k9s_config_dir {
+        return vec![PathBuf::from(dir)];
+    }
     let mut dirs = match xdg_dir("XDG_DATA_HOME", ".local/share") {
         Some(base) => vec![base.join("kube-oxide"), base.join("k9s")],
         None => Vec::new(),
     };
     dirs.extend(macos_dirs());
     dedup(dirs)
+}
+
+pub fn data_dirs() -> Vec<PathBuf> {
+    data_dirs_from(k9s_config_dir())
+}
+
+/// `"all"` (and `""`) is k9s's all-namespaces sentinel, never a
+/// literal namespace name (#152).
+pub fn is_all_namespaces(ns: &str) -> bool {
+    ns.is_empty() || ns == "all"
+}
+
+/// Merge per-context entries over global ones, key-overriding
+/// on collision (#152).
+fn merge_by<T>(mut base: Vec<T>, overlay: Vec<T>, key: impl Fn(&T) -> &str) -> Vec<T> {
+    for item in overlay {
+        if let Some(slot) = base.iter_mut().find(|b| key(b) == key(&item)) {
+            *slot = item;
+        } else {
+            base.push(item);
+        }
+    }
+    base.truncate(MAX_CONFIG_ENTRIES);
+    base
+}
+
+fn merge_aliases(
+    base: Vec<(String, String)>,
+    overlay: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut merged = merge_by(base, overlay, |(k, _)| k);
+    merged.sort();
+    merged
+}
+
+fn merge_plugins(base: Vec<Plugin>, overlay: Vec<Plugin>) -> Vec<Plugin> {
+    merge_by(base, overlay, |p| &p.name)
+}
+
+fn merge_hotkeys(base: Vec<Hotkey>, overlay: Vec<Hotkey>) -> Vec<Hotkey> {
+    merge_by(base, overlay, |h| &h.key)
+}
+
+fn merge_views(base: Vec<CustomView>, overlay: Vec<CustomView>) -> Vec<CustomView> {
+    merge_by(base, overlay, |v| &v.key)
+}
+
+fn merge_keybindings(
+    base: Vec<(String, String)>,
+    overlay: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    merge_by(base, overlay, |(k, _)| k)
 }
 
 /// All dirs searched for aliases/plugins/views/hotkeys/keybindings/
@@ -366,10 +447,19 @@ impl AppConfig {
                 cfg.apply_yaml(&text);
             }
             if let Some(text) = read_config_file(&cluster_dir.join("views.yaml")) {
-                cfg.views = parse_views(&text);
+                cfg.views = merge_views(cfg.views, parse_views(&text));
             }
             if let Some(text) = read_config_file(&cluster_dir.join("aliases.yaml")) {
-                cfg.aliases = parse_aliases(&text);
+                cfg.aliases = merge_aliases(cfg.aliases, parse_aliases(&text));
+            }
+            if let Some(text) = read_config_file(&cluster_dir.join("plugins.yaml")) {
+                cfg.plugins = merge_plugins(cfg.plugins, parse_plugins(&text));
+            }
+            if let Some(text) = read_config_file(&cluster_dir.join("hotkeys.yaml")) {
+                cfg.hotkeys = merge_hotkeys(cfg.hotkeys, parse_hotkeys(&text));
+            }
+            if let Some(text) = read_config_file(&cluster_dir.join("keybindings.yaml")) {
+                cfg.keybindings = merge_keybindings(cfg.keybindings, parse_keybindings(&text));
             }
             // Traversal in K9S_CONTEXT skips per-context files
             // (cluster-level files above still applied).
@@ -379,16 +469,19 @@ impl AppConfig {
                     cfg.apply_yaml(&text);
                 }
                 if let Some(text) = read_config_file(&ctx_dir.join("aliases.yaml")) {
-                    cfg.aliases = parse_aliases(&text);
+                    cfg.aliases = merge_aliases(cfg.aliases, parse_aliases(&text));
                 }
                 if let Some(text) = read_config_file(&ctx_dir.join("plugins.yaml")) {
-                    cfg.plugins = parse_plugins(&text);
+                    cfg.plugins = merge_plugins(cfg.plugins, parse_plugins(&text));
                 }
                 if let Some(text) = read_config_file(&ctx_dir.join("views.yaml")) {
-                    cfg.views = parse_views(&text);
+                    cfg.views = merge_views(cfg.views, parse_views(&text));
+                }
+                if let Some(text) = read_config_file(&ctx_dir.join("hotkeys.yaml")) {
+                    cfg.hotkeys = merge_hotkeys(cfg.hotkeys, parse_hotkeys(&text));
                 }
                 if let Some(text) = read_config_file(&ctx_dir.join("keybindings.yaml")) {
-                    cfg.keybindings = parse_keybindings(&text);
+                    cfg.keybindings = merge_keybindings(cfg.keybindings, parse_keybindings(&text));
                 }
             }
         }
@@ -411,6 +504,11 @@ impl AppConfig {
         {
             cfg.skin = Some(skin.clone());
             cfg.palette = load_skin(&skin);
+        }
+        if let Ok(addr) = std::env::var("K9S_DEFAULT_PF_ADDRESS")
+            && !addr.is_empty()
+        {
+            cfg.port_forward_address = Some(addr);
         }
         if std::env::var("K9S_READ_ONLY").is_ok_and(|v| {
             matches!(
@@ -504,6 +602,18 @@ impl AppConfig {
             if let Some(v) = ui.enable_mouse {
                 self.mouse = v;
             }
+        }
+        // Top-level `k9s.skin` (per-context) wins over `ui.skin`
+        // in the same file; a later file wins over an earlier
+        // one either way (#152).
+        if let Some(v) = k9s.skin.filter(|v| !v.trim().is_empty()) {
+            self.skin = Some(v);
+        }
+        if let Some(v) = k9s.port_forward_address.filter(|v| !v.trim().is_empty()) {
+            self.port_forward_address = Some(v);
+        }
+        if let Some(v) = k9s.screen_dump_dir.filter(|v| !v.trim().is_empty()) {
+            self.screen_dump_dir = Some(PathBuf::from(v));
         }
     }
 }
@@ -1442,5 +1552,82 @@ k9s:
         assert!(read_config_file(&path).is_none());
         std::fs::write(&path, "k9s: {}\n").unwrap();
         assert!(read_config_file(&path).is_some());
+    }
+    #[test]
+    fn issue_152_context_config_parity() {
+        // 1. EKS/OpenShift sanitization: [:/]+ -> '-'.
+        assert_eq!(
+            sanitize_context_segment("arn:aws:eks:us-east-1:123:cluster/prod"),
+            "arn-aws-eks-us-east-1-123-cluster-prod"
+        );
+        assert_eq!(
+            sanitize_context_segment("default/api-host:6443/user"),
+            "default-api-host-6443-user"
+        );
+        // 3+6. Per-context k9s.skin, portForwardAddress, screenDumpDir.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml(
+            "k9s:\n  skin: red\n  portForwardAddress: 0.0.0.0\n  screenDumpDir: /tmp/dumps\n  ui:\n    skin: dracula\n",
+        );
+        assert_eq!(cfg.skin.as_deref(), Some("red"));
+        assert_eq!(cfg.port_forward_address.as_deref(), Some("0.0.0.0"));
+        assert_eq!(
+            cfg.screen_dump_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/dumps"))
+        );
+        // 4. K9S_CONFIG_DIR is exclusive for config and data.
+        let only = vec![PathBuf::from("/tmp/clean")];
+        assert_eq!(config_dirs_from(Some("/tmp/clean".into())), only);
+        assert_eq!(data_dirs_from(Some("/tmp/clean".into())), only);
+        // 5. Per-context files merge over global, key-overriding.
+        let aliases = merge_aliases(
+            parse_aliases("aliases:\n  a1: pods\n  a2: deployments\n"),
+            parse_aliases("aliases:\n  a2: services\n"),
+        );
+        assert_eq!(
+            aliases,
+            vec![
+                ("a1".to_string(), "pods".to_string()),
+                ("a2".to_string(), "services".to_string())
+            ]
+        );
+        let views = merge_views(
+            parse_views(
+                "views:\n  v1/pods:\n    columns: [NAME]\n  v1/services:\n    columns: [NAME]\n",
+            ),
+            parse_views("views:\n  v1/pods:\n    columns: [NAME, STATUS]\n"),
+        );
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views.iter().find(|v| v.key == "v1/pods").unwrap().columns,
+            vec!["NAME", "STATUS"]
+        );
+        let plugins = merge_plugins(
+            parse_plugins(
+                "plugins:\n  a:\n    shortCut: Shift-A\n    command: a\n  b:\n    shortCut: Shift-B\n    command: b\n",
+            ),
+            parse_plugins("plugins:\n  b:\n    shortCut: Shift-C\n    command: c\n"),
+        );
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins.iter().find(|p| p.name == "b").unwrap().command, "c");
+        let hotkeys = merge_hotkeys(
+            parse_hotkeys(
+                "hotKeys:\n  a:\n    shortCut: Shift-A\n    command: pods\n  b:\n    shortCut: Shift-B\n    command: services\n",
+            ),
+            parse_hotkeys("hotKeys:\n  b:\n    shortCut: Shift-B\n    command: deployments\n"),
+        );
+        assert_eq!(hotkeys.len(), 2);
+        assert_eq!(
+            hotkeys.iter().find(|h| h.key == "Shift-B").unwrap().command,
+            "deployments"
+        );
+        // Watch list includes per-context hotkeys.yaml.
+        let files = config_watch_files_for(Some("prod"), Some("prod"));
+        assert!(
+            files
+                .iter()
+                .any(|f| f.ends_with("clusters/prod/prod/hotkeys.yaml")),
+            "{files:?}"
+        );
     }
 }

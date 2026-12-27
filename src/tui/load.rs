@@ -659,9 +659,23 @@ pub(crate) async fn start_forward(
     };
     let ns = obj_namespace(&obj).to_string();
     let mut pod = obj_name(&obj).to_string();
+    // `k9s.portForwardAddress` / `K9S_DEFAULT_PF_ADDRESS`
+    // (#152); unset binds dual loopback below.
+    let pf_address = runtime
+        .port_forward_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.strip_prefix('[')
+                .and_then(|a| a.strip_suffix(']'))
+                .unwrap_or(a)
+                .to_string()
+        });
     if runtime.demo {
+        let host = pf_address.as_deref().unwrap_or("localhost");
         app.status =
-            format!("port-forward localhost:{local} -> {ns}/{pod}:{remote} (demo, not bound)");
+            format!("port-forward {host}:{local} -> {ns}/{pod}:{remote} (demo, not bound)");
         return;
     }
     let Some(client) = runtime.client.clone() else {
@@ -678,16 +692,23 @@ pub(crate) async fn start_forward(
         app.error = Some(format!("local port {local} already forwarding"));
         return;
     }
-    // Bind IPv4 and IPv6 loopback (k9s #4398: IPv6-only clients
-    // reported the port unavailable when only 127.0.0.1 was bound).
-    let listener_v4 = match tokio::net::TcpListener::bind(("127.0.0.1", local)).await {
+    // Configured address binds exactly that interface;
+    // otherwise bind IPv4 and IPv6 loopback (k9s #4398:
+    // IPv6-only clients reported the port unavailable when
+    // only 127.0.0.1 was bound).
+    let bind_host = pf_address.as_deref().unwrap_or("127.0.0.1");
+    let listener_v4 = match tokio::net::TcpListener::bind((bind_host, local)).await {
         Ok(listener) => listener,
         Err(e) => {
-            app.error = Some(format!("bind 127.0.0.1:{local}: {e}"));
+            app.error = Some(format!("bind {bind_host}:{local}: {e}"));
             return;
         }
     };
-    let listener_v6 = tokio::net::TcpListener::bind(("::1", local)).await.ok();
+    let listener_v6 = if pf_address.is_some() {
+        None
+    } else {
+        tokio::net::TcpListener::bind(("::1", local)).await.ok()
+    };
     let forward_ns = ns.clone();
     let forward_pod = pod.clone();
     let task = tokio::spawn(async move {
@@ -735,7 +756,8 @@ pub(crate) async fn start_forward(
         remote,
         task,
     });
-    app.status = format!("forwarding localhost:{local} -> {ns}/{pod}:{remote} (:pf to manage)");
+    let host = pf_address.as_deref().unwrap_or("localhost");
+    app.status = format!("forwarding {host}:{local} -> {ns}/{pod}:{remote} (:pf to manage)");
 }
 
 async fn start_forward_service(
