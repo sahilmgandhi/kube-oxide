@@ -2,7 +2,7 @@
 
 `helm-oxide` (`h-o`) is a Rust port of Helm: template, lint, show,
 install, upgrade, uninstall, list, history, status, get, rollback,
-repo add/list/update/remove, search repo/hub, package, pull, create,
+repo add/list/update/remove, search repo/hub, package, pull, push, create,
 dependency list/update/build, registry login/logout, plugin, verify,
 test, env, completion, version. Installed plugins run as
 `helm-oxide <plugin> [args...]` (args passed through verbatim,
@@ -44,7 +44,24 @@ for your chart before trusting it, and treat release mutations as
 experimental (see the maturity tiers in the README). Cluster
 `lookup` resolves live on install/upgrade and
 `template --dry-run=server`, and returns `{}` offline, like Helm.
-`.helmignore` is honored on chart load and `package`. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
+Live operations also populate `.Capabilities` from cluster
+discovery (real KubeVersion, every GroupVersion and
+GroupVersion/Kind incl. CRDs), install root+subchart CRDs
+before rendering on fresh installs, and enforce Chart.yaml
+`kubeVersion`. Repo chart `--version`/`--devel`/`--verify`
+and repositories.yaml TLS/`pass_credentials_all` are honored;
+OCI pulls honor Docker/Helm registry config incl.
+`credsStore`/`credHelpers`, `docker.io` normalization, TLS
+flags, and SemVer `--version` constraints, and `helm push`
+uploads chart archives to OCI registries.
+`.helmignore` is honored on chart load and `package`, with one
+deliberate deviation from upstream Helm: negation is
+gitignore-style last-match-wins (`*.key` then `!keep.key`
+re-includes `keep.key`), where upstream's first-match
+whitelist semantics make that form keep nothing and a lone
+`!templates/keep.yaml` package only that file. Here a lone
+`!pattern` re-includes matches and ignores nothing else.
+`**` patterns are rejected, like upstream. OCI charts (`oci://host/repo/chart[:tag]`, `--version`,
 `--plain-http`, `--username`/`--password` or stored
 `helm registry login` credentials) pull via the registry HTTP API
 with anonymous token flow and layer digest verification.

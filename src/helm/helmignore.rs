@@ -1,8 +1,8 @@
 use super::*;
 
-/// One `.helmignore` pattern (gitignore-shaped, like upstream
-/// Helm): `*`/`?`/`[...]` within a path segment, `**` across
-/// segments, a trailing `/` for directories only, a leading `/`
+/// One `.helmignore` pattern: `*`/`?`/`[...]` within a path
+/// segment (`**` is rejected at load, like upstream Helm), a
+/// trailing `/` for directories only, a leading `/`
 /// (or any interior `/`) anchoring to the chart root, and `!`
 /// negation. A pattern without `/` matches the basename at any
 /// depth; matching a directory excludes its contents unless a
@@ -265,6 +265,18 @@ impl HelmIgnore {
                             dir.display()
                         )
                     })?;
+                // Upstream rejects `**` (#149): a chart using it
+                // fails in real Helm, so fail here too instead
+                // of packaging differently.
+                if text
+                    .lines()
+                    .any(|line| !line.trim_start().starts_with('#') && line.contains("**"))
+                {
+                    bail!(
+                        "error: loading chart {}: .helmignore pattern contains ** (unsupported by Helm)",
+                        dir.display()
+                    );
+                }
                 let parsed = parse_helmignore(&text);
                 if parsed.len() > 4096 {
                     bail!(
