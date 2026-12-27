@@ -164,37 +164,49 @@ impl App {
         })
     }
 
-    pub(crate) fn request_mutation(&mut self, mutation: Mutation) -> Action {
-        if self.readonly {
-            self.status = format!("read-only mode: {} disabled", mutation.label());
-            return Action::None;
-        }
-        if self.target_obj().is_none() {
-            return Action::None;
-        }
-        let resource = self.def.gvr.resource.as_str();
-        let ok = match &mutation {
-            Mutation::Restart => matches!(resource, "deployments" | "statefulsets" | "daemonsets"),
-            Mutation::Cordon(_) | Mutation::Drain => resource == "nodes",
-            Mutation::Kill => true,
-            Mutation::TriggerCronJob | Mutation::ToggleSuspendCronJob => resource == "cronjobs",
-            Mutation::RerunJob => resource == "jobs",
-            Mutation::Rollback => resource == "deployments",
-            Mutation::Label { .. } => true,
-            Mutation::SetImage(_) => {
-                matches!(resource, "deployments" | "statefulsets" | "daemonsets")
+    /// Sort by a named column (Shift-N/A/P/S/R, #153); pressing
+    /// the same column again toggles direction.
+    pub(crate) fn sort_by_column(&mut self, name: &str) {
+        let cols = self.columns();
+        match cols.iter().position(|c| c == name) {
+            Some(idx) if self.sort_col == Some(idx) => {
+                self.sort_reverse = !self.sort_reverse;
+                self.status = format!(
+                    "sort: {name}{}",
+                    if self.sort_reverse { " (desc)" } else { "" }
+                );
             }
-        };
-        if !ok {
-            self.status = format!("{} not available on {resource}", mutation.label());
-            return Action::None;
+            Some(idx) => {
+                self.sort_col = Some(idx);
+                self.sort_reverse = false;
+                self.status = format!("sort: {name}");
+            }
+            None => self.status = format!("no {name} column in this view"),
         }
-        Action::Mutate(mutation)
     }
 
     pub(crate) fn confirm_mutation(&mut self, mutation: Mutation) -> Action {
         if self.readonly {
             self.status = format!("read-only mode: {} disabled", mutation.label());
+            return Action::None;
+        }
+        // Restart from :workloads: the row is synthetic, so pin
+        // the workload identity instead of an object key (#153).
+        if mutation == Mutation::Restart
+            && let Some((resource, namespace, name)) = self.workload_target()
+        {
+            if !matches!(
+                resource.as_str(),
+                "deployments" | "statefulsets" | "daemonsets"
+            ) {
+                self.status = format!("restart not available on {resource}");
+                return Action::None;
+            }
+            self.mode = Mode::ConfirmAction {
+                label: format!("{} {namespace}/{name}?", mutation.label()),
+                mutation,
+                target: format!("workload:{resource}/{namespace}/{name}"),
+            };
             return Action::None;
         }
         if let Some(obj) = self.target_obj() {
@@ -240,6 +252,8 @@ impl App {
                 let bulk = mutation == Mutation::Kill && !self.marked.is_empty();
                 let current = if bulk {
                     self.marked_key()
+                } else if let Some((resource, namespace, name)) = self.workload_target() {
+                    format!("workload:{resource}/{namespace}/{name}")
                 } else {
                     self.target_key().unwrap_or_default()
                 };
@@ -247,7 +261,19 @@ impl App {
                     self.status = SELECTION_CHANGED.into();
                     Action::None
                 } else if bulk {
-                    Action::BulkDelete
+                    // Kill means grace 0, not graceful bulk
+                    // delete (#153).
+                    Action::BulkKill
+                } else if let Some(rest) = target.strip_prefix("workload:") {
+                    let mut parts = rest.splitn(3, '/');
+                    match (parts.next(), parts.next(), parts.next()) {
+                        (Some(resource), Some(namespace), Some(name)) => Action::WorkloadRestart {
+                            resource: resource.to_string(),
+                            namespace: namespace.to_string(),
+                            name: name.to_string(),
+                        },
+                        _ => Action::None,
+                    }
                 } else {
                     Action::Mutate(mutation)
                 }
@@ -301,9 +327,21 @@ impl App {
             self.status = "read-only mode: delete disabled".into();
             return Action::None;
         }
-        if let Some(obj) = self.selected_obj() {
+        if !self.marked.is_empty() {
+            self.mode = Mode::ConfirmDelete {
+                target: self.marked_key(),
+                bulk: true,
+                propagation: Propagation::Background,
+                force: false,
+            };
+        } else if let Some(obj) = self.selected_obj() {
             let target = object_key(obj);
-            self.mode = Mode::ConfirmDelete { target };
+            self.mode = Mode::ConfirmDelete {
+                target,
+                bulk: false,
+                propagation: Propagation::Background,
+                force: false,
+            };
         }
         Action::None
     }
@@ -728,7 +766,7 @@ mod tests {
         assert!(
             matches!(
                 action,
-                Action::DeleteSelected | Action::BulkDelete | Action::Mutate(_)
+                Action::DeleteSelected { .. } | Action::BulkDelete { .. } | Action::Mutate(_)
             ),
             "{action:?}"
         );

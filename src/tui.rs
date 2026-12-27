@@ -4,7 +4,7 @@
 use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
-use crate::app::{Action, App, Mode, Mutation, Scope};
+use crate::app::{Action, App, Mode, Mutation, Propagation, Scope};
 use crate::cli::{Cli, Sub};
 use crate::client::{KubeClient, list_contexts};
 use crate::config::AppConfig;
@@ -422,6 +422,7 @@ fn run_tui_app(init: TuiAppInit<'_>) -> App {
     app.keybindings = cfg.keybindings.clone();
     app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
     app.node_shell = cfg.node_shell;
+    app.shell_pod = cfg.shell_pod.clone();
     app.splash = !cli.splashless && !cfg.splashless;
     app.palette = if cli.invert {
         cfg.palette.inverted()
@@ -671,6 +672,7 @@ async fn event_config_reload(
         app.keybindings = cfg.keybindings.clone();
         app.no_exit_on_ctrl_c = cfg.no_exit_on_ctrl_c;
         app.node_shell = cfg.node_shell;
+        app.shell_pod = cfg.shell_pod.clone();
         app.favorite_namespaces = cfg.favorite_namespaces.clone();
         app.workload_resources = cfg.workload_resources.clone();
         app.palette = if runtime.cli.invert {

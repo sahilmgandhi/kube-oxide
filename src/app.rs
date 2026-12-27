@@ -108,6 +108,10 @@ pub enum Mode {
         /// delete that clamps selection to the next row must not
         /// turn the confirmation into deleting that row instead.
         target: String,
+        /// Delete the marked set instead of the selected row.
+        bulk: bool,
+        propagation: Propagation,
+        force: bool,
     },
     ConfirmAction {
         label: String,
@@ -145,6 +149,41 @@ pub enum Mode {
         kind: PromptKind,
         target: Option<String>,
     },
+}
+
+/// Delete propagation policy (k9s delete dialog, #153).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Propagation {
+    Background,
+    Foreground,
+    Orphan,
+    None,
+}
+
+impl Propagation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Propagation::Background => "Background",
+            Propagation::Foreground => "Foreground",
+            Propagation::Orphan => "Orphan",
+            Propagation::None => "None",
+        }
+    }
+    /// DeleteOptions value; `None` omits the field (server default).
+    pub fn as_option(self) -> Option<&'static str> {
+        match self {
+            Propagation::None => None,
+            other => Some(other.label()),
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Propagation::Background => Propagation::Foreground,
+            Propagation::Foreground => Propagation::Orphan,
+            Propagation::Orphan => Propagation::None,
+            Propagation::None => Propagation::Background,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,7 +236,10 @@ pub enum Action {
     None,
     Quit,
     Load,
-    DeleteSelected,
+    DeleteSelected {
+        propagation: Propagation,
+        force: bool,
+    },
     ShowLogs {
         previous: bool,
         container: Option<String>,
@@ -218,7 +260,14 @@ pub enum Action {
     ScreenDump,
     DescribeEvents,
     RunPlugin(usize),
-    BulkDelete,
+    BulkDelete {
+        propagation: Propagation,
+        force: bool,
+    },
+    /// Force-delete (grace 0) the marked set (#153).
+    BulkKill,
+    /// Switch to all namespaces; RBAC-gated at dispatch (#153).
+    AllNamespaces,
     ReloadLogs {
         all_containers: bool,
         timestamps: bool,
@@ -265,6 +314,7 @@ pub struct App {
     pub readonly: bool,
     pub no_exit_on_ctrl_c: bool,
     pub node_shell: bool,
+    pub shell_pod: crate::config::ShellPodConfig,
     pub demo: bool,
     pub context_name: String,
     pub cluster_url: String,
@@ -575,8 +625,15 @@ mod tests {
             state: KeyEventState::NONE,
         };
         app.on_key(ctrl_d);
-        assert!(matches!(app.mode, Mode::ConfirmAction { .. }));
-        assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::BulkDelete);
+        // Marked ctrl-d opens the bulk delete dialog (#153).
+        assert!(matches!(app.mode, Mode::ConfirmDelete { bulk: true, .. }));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::BulkDelete {
+                propagation: Propagation::Background,
+                force: false
+            }
+        );
     }
 
     #[test]

@@ -104,6 +104,12 @@ pub struct K9sConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub feature_gates: Option<K9sFeatureGates>,
+    /// k9s `shellPod:` node-shell pod overrides (#153).
+    #[serde(
+        deserialize_with = "de_opt_struct",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shell_pod: Option<K9sShellPod>,
     /// Unimplemented k9s knobs (thresholds, logger, ...) are kept
     /// verbatim so a round-trip would not drop them.
     #[serde(flatten)]
@@ -147,6 +153,55 @@ pub struct K9sFeatureGates {
         skip_serializing_if = "Option::is_none"
     )]
     pub node_shell: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// `k9s.shellPod` (#153): every field optional, defaults are
+/// applied by `crate::config::ShellPodConfig`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct K9sShellPod {
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image: Option<String>,
+    #[serde(
+        deserialize_with = "de_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub namespace: Option<String>,
+    #[serde(
+        deserialize_with = "de_opt_string_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub command: Option<Vec<String>>,
+    #[serde(
+        deserialize_with = "de_opt_string_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub args: Option<Vec<String>>,
+    #[serde(
+        deserialize_with = "de_opt_string_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub labels: BTreeMap<String, Option<String>>,
+    #[serde(
+        deserialize_with = "de_opt_string_list",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image_pull_secrets: Option<Vec<String>>,
+    #[serde(
+        deserialize_with = "de_opt_string_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub limits: BTreeMap<String, Option<String>>,
+    #[serde(
+        deserialize_with = "de_opt_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_path_volume: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }

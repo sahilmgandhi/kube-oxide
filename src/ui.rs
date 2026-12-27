@@ -818,15 +818,32 @@ fn draw_confirm_label(frame: &mut Frame, label: &str) {
 }
 
 fn draw_confirm(frame: &mut Frame, app: &App) {
-    let area = centered_rect(60, 7, frame.area());
-    let name = app
-        .selected_obj()
-        .map(|o| format!("{}/{}", crate::resource::obj_namespace(o), obj_name(o)))
-        .unwrap_or_default();
+    let area = centered_rect(60, 8, frame.area());
+    let (bulk, propagation, force) = match &app.mode {
+        Mode::ConfirmDelete {
+            bulk,
+            propagation,
+            force,
+            ..
+        } => (*bulk, *propagation, *force),
+        _ => (false, crate::app::Propagation::Background, false),
+    };
+    let name = if bulk {
+        format!("{} marked objects", app.marked.len())
+    } else {
+        app.selected_obj()
+            .map(|o| format!("{}/{}", crate::resource::obj_namespace(o), obj_name(o)))
+            .unwrap_or_default()
+    };
     let text = vec![
         Line::from(clean_text(&format!("Delete {} {name}?", app.def.kind))),
+        Line::from(format!(
+            "Propagation: {}    Force (grace 0): {}",
+            propagation.label(),
+            if force { "yes" } else { "no" }
+        )),
         Line::from(""),
-        Line::from("<y/enter> confirm    <esc> cancel"),
+        Line::from("<p> propagation  <f> force  <y/enter> confirm  <esc> cancel"),
     ];
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -1045,6 +1062,9 @@ mod tests {
         // Confirm-delete dialog shows the object name.
         app.mode = Mode::ConfirmDelete {
             target: crate::app::object_key(&app.rows[0]),
+            bulk: false,
+            propagation: crate::app::Propagation::Background,
+            force: false,
         };
         let text = render(&app);
         assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");

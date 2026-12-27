@@ -306,6 +306,68 @@ pub(crate) async fn benchmark(app: &mut App, url: &str) {
     }
 }
 
+/// Node-shell debug pod from `k9s.shellPod` (#153): configured
+/// image/namespace/command/args/labels/pull secrets/limits, host
+/// `/` mounted read-only at `/host` unless disabled.
+pub(crate) fn node_shell_pod(
+    cfg: &crate::config::ShellPodConfig,
+    node_name: &str,
+    pod_name: &str,
+) -> serde_json::Value {
+    let mut labels: serde_json::Map<String, serde_json::Value> = cfg
+        .labels
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+        .collect();
+    labels.insert(
+        "app.kubernetes.io/managed-by".into(),
+        serde_json::json!("kube-oxide"),
+    );
+    labels.insert("kube-oxide/node-shell".into(), serde_json::json!("true"));
+    let (command, args) = if cfg.command.is_empty() && cfg.args.is_empty() {
+        (vec!["sleep".to_string()], vec!["3600".to_string()])
+    } else {
+        (cfg.command.clone(), cfg.args.clone())
+    };
+    let mut container = serde_json::json!({
+        "name": "shell",
+        "image": cfg.image,
+        "command": command,
+        "args": args,
+        "securityContext": {"privileged": true},
+    });
+    if !cfg.limits.is_empty() {
+        container["resources"] = serde_json::json!({"limits": cfg.limits});
+    }
+    let mut spec = serde_json::json!({
+        "nodeName": node_name,
+        "hostNetwork": true,
+        "hostPID": true,
+        "restartPolicy": "Never",
+        "tolerations": [{"operator": "Exists"}],
+        "containers": [container],
+    });
+    if !cfg.image_pull_secrets.is_empty() {
+        spec["imagePullSecrets"] = serde_json::json!(
+            cfg.image_pull_secrets
+                .iter()
+                .map(|name| serde_json::json!({"name": name}))
+                .collect::<Vec<_>>()
+        );
+    }
+    if cfg.host_path_volume {
+        spec["containers"][0]["volumeMounts"] =
+            serde_json::json!([{"name": "host", "mountPath": "/host", "readOnly": true}]);
+        spec["volumes"] = serde_json::json!([{"name": "host", "hostPath": {"path": "/"}}]);
+    }
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": pod_name, "namespace": cfg.namespace, "labels": labels},
+        "spec": spec,
+    })
+}
+
 pub(crate) async fn node_shell(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
@@ -329,30 +391,12 @@ pub(crate) async fn node_shell(
             .map(|d| d.as_secs())
             .unwrap_or(0)
     );
-    let pod = serde_json::json!({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {"name": pod_name, "namespace": "default", "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
-        "spec": {
-            "nodeName": node_name,
-            "hostNetwork": true,
-            "hostPID": true,
-            "restartPolicy": "Never",
-            "tolerations": [{"operator": "Exists"}],
-            "containers": [{
-                "name": "shell",
-                "image": "busybox:1.37",
-                "command": ["sleep", "3600"],
-                "securityContext": {"privileged": true},
-                "volumeMounts": [{"name": "host", "mountPath": "/host"}]
-            }],
-            "volumes": [{"name": "host", "hostPath": {"path": "/"}}]
-        }
-    });
+    let namespace = app.shell_pod.namespace.clone();
+    let pod = node_shell_pod(&app.shell_pod, &node_name, &pod_name);
     let pods_gvr = crate::resource::Gvr::new("", "v1", "pods");
     app.status = format!("starting node shell pod on {node_name} ...");
     terminal.draw(|frame| crate::ui::draw(frame, app))?;
-    if let Err(e) = client.create(&pods_gvr, Some("default"), pod).await {
+    if let Err(e) = client.create(&pods_gvr, Some(&namespace), pod).await {
         app.error = Some(format!("node shell pod: {e}"));
         return Ok(());
     }
@@ -360,7 +404,7 @@ pub(crate) async fn node_shell(
     let mut running = false;
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Ok(current) = client.get(&pods_gvr, Some("default"), &pod_name).await
+        if let Ok(current) = client.get(&pods_gvr, Some(&namespace), &pod_name).await
             && crate::types::Pod::parse(&current).status.phase == Some("Running")
         {
             running = true;
@@ -370,7 +414,7 @@ pub(crate) async fn node_shell(
     let mut shell_result = Ok(());
     if running {
         app.synthetic_context = Some(serde_json::json!({
-            "metadata": {"name": pod_name, "namespace": "default", "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
+            "metadata": {"name": pod_name, "namespace": namespace, "labels": {"app.kubernetes.io/managed-by": "kube-oxide", "kube-oxide/node-shell": "true"}},
             "spec": {"containers": [{"name": "shell"}]}
         }));
         // Capture, don't `?`: the privileged debug pod must be
@@ -380,7 +424,7 @@ pub(crate) async fn node_shell(
     } else {
         app.error = Some("node shell pod did not reach Running".into());
     }
-    match client.delete(&pods_gvr, Some("default"), &pod_name).await {
+    match client.delete(&pods_gvr, Some(&namespace), &pod_name).await {
         Ok(()) => {
             app.status = format!("node shell on {node_name} done, debug pod deleted");
         }
@@ -579,5 +623,48 @@ mod benchmark_tests {
         ] {
             assert!(parse_benchmark_url(bad).is_none(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod node_shell_tests {
+    use super::*;
+
+    #[test]
+    fn issue_153_node_shell_pod_uses_shell_pod_config() {
+        let mut cfg = crate::config::ShellPodConfig::default();
+        // Default: host / mounted read-only.
+        let pod = node_shell_pod(&cfg, "node1", "shell-1");
+        assert_eq!(
+            pod.pointer("/spec/containers/0/volumeMounts/0/readOnly"),
+            Some(&serde_json::json!(true))
+        );
+        cfg.image = "internal.reg/debug:1".into();
+        cfg.namespace = "ops".into();
+        cfg.command = vec!["sleep".into()];
+        cfg.args = vec!["7200".into()];
+        cfg.labels.insert("team".into(), "core".into());
+        cfg.image_pull_secrets = vec!["regcred".into()];
+        cfg.limits.insert("cpu".into(), "500m".into());
+        let pod = node_shell_pod(&cfg, "node1", "shell-1");
+        assert_eq!(pod["metadata"]["namespace"], "ops");
+        assert_eq!(pod["metadata"]["labels"]["team"], "core");
+        assert_eq!(
+            pod.pointer("/spec/containers/0/image").unwrap(),
+            "internal.reg/debug:1"
+        );
+        assert_eq!(pod.pointer("/spec/containers/0/args/0").unwrap(), "7200");
+        assert_eq!(
+            pod.pointer("/spec/imagePullSecrets/0/name").unwrap(),
+            "regcred"
+        );
+        assert_eq!(
+            pod.pointer("/spec/containers/0/resources/limits/cpu")
+                .unwrap(),
+            "500m"
+        );
+        cfg.host_path_volume = false;
+        let pod = node_shell_pod(&cfg, "node1", "shell-1");
+        assert!(pod.pointer("/spec/volumes").is_none());
     }
 }

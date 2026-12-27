@@ -21,6 +21,35 @@ use std::path::PathBuf;
 /// scanned on every keypress/render.
 const MAX_CONFIG_ENTRIES: usize = 1000;
 
+/// Node-shell debug pod settings (`k9s.shellPod`, #153).
+#[derive(Clone, Debug)]
+pub struct ShellPodConfig {
+    pub image: String,
+    pub namespace: String,
+    pub command: Vec<String>,
+    pub args: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub image_pull_secrets: Vec<String>,
+    pub limits: std::collections::BTreeMap<String, String>,
+    /// Mount host `/` at `/host` (read-only).
+    pub host_path_volume: bool,
+}
+
+impl Default for ShellPodConfig {
+    fn default() -> Self {
+        Self {
+            image: "busybox:1.37".into(),
+            namespace: "default".into(),
+            command: Vec::new(),
+            args: Vec::new(),
+            labels: std::collections::BTreeMap::new(),
+            image_pull_secrets: Vec::new(),
+            limits: std::collections::BTreeMap::new(),
+            host_path_volume: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub refresh_rate_secs: f64,
@@ -34,8 +63,11 @@ pub struct AppConfig {
     pub splashless: bool,
     pub mouse: bool,
     pub no_exit_on_ctrl_c: bool,
-    /// featureGates.nodeShell; explicit false disables node shell.
+    /// featureGates.nodeShell; opt-in, defaults to false like
+    /// upstream (#153). K9S_FEATURE_GATE_NODE_SHELL overrides.
     pub node_shell: bool,
+    /// k9s.shellPod node-shell pod overrides (#153).
+    pub shell_pod: ShellPodConfig,
     /// (alias, target) from aliases.yaml.
     pub aliases: Vec<(String, String)>,
     pub favorite_namespaces: Vec<String>,
@@ -71,7 +103,8 @@ impl Default for AppConfig {
             splashless: false,
             mouse: true,
             no_exit_on_ctrl_c: false,
-            node_shell: true,
+            node_shell: false,
+            shell_pod: ShellPodConfig::default(),
             aliases: Vec::new(),
             favorite_namespaces: Vec::new(),
             workload_resources: Vec::new(),
@@ -518,7 +551,18 @@ impl AppConfig {
         }) {
             cfg.read_only = true;
         }
+        cfg.apply_node_shell_env(std::env::var("K9S_FEATURE_GATE_NODE_SHELL").ok().as_deref());
         cfg
+    }
+
+    /// `K9S_FEATURE_GATE_NODE_SHELL` overrides config (#153);
+    /// unrecognized values are ignored.
+    pub fn apply_node_shell_env(&mut self, value: Option<&str>) {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("true" | "1" | "yes" | "on") => self.node_shell = true,
+            Some("false" | "0" | "no" | "off") => self.node_shell = false,
+            _ => {}
+        }
     }
 
     /// Apply a k9s `config.yaml`. Tolerant: unknown keys are ignored, so a
@@ -582,6 +626,36 @@ impl AppConfig {
             && let Some(v) = gates.node_shell
         {
             self.node_shell = v;
+        }
+        if let Some(pod) = k9s.shell_pod {
+            if let Some(v) = pod.image.filter(|v| !v.trim().is_empty()) {
+                self.shell_pod.image = v;
+            }
+            if let Some(v) = pod.namespace.filter(|v| !v.trim().is_empty()) {
+                self.shell_pod.namespace = v;
+            }
+            if let Some(v) = pod.command {
+                self.shell_pod.command = v;
+            }
+            if let Some(v) = pod.args {
+                self.shell_pod.args = v;
+            }
+            for (k, v) in pod.labels {
+                if let Some(v) = v {
+                    self.shell_pod.labels.insert(k, v);
+                }
+            }
+            if let Some(v) = pod.image_pull_secrets {
+                self.shell_pod.image_pull_secrets = v;
+            }
+            for (k, v) in pod.limits {
+                if let Some(v) = v {
+                    self.shell_pod.limits.insert(k, v);
+                }
+            }
+            if let Some(v) = pod.host_path_volume {
+                self.shell_pod.host_path_volume = v;
+            }
         }
         if let Some(ui) = k9s.ui {
             if let Some(v) = ui.skin {
@@ -1342,6 +1416,41 @@ k9s:
             "plugins:\n  nuke:\n    shortCut: Shift-N\n    command: kubectl\n    dangerous: true\n",
         );
         assert!(plugins[0].dangerous);
+    }
+
+    #[test]
+    fn issue_153_node_shell_default_off_env_and_shell_pod() {
+        // Upstream featureGates.nodeShell defaults to false.
+        assert!(!AppConfig::default().node_shell);
+        // K9S_FEATURE_GATE_NODE_SHELL overrides config both ways;
+        // garbage values are ignored (fail closed stays off).
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml("k9s:\n  featureGates:\n    nodeShell: true\n");
+        assert!(cfg.node_shell);
+        cfg.apply_node_shell_env(Some("false"));
+        assert!(!cfg.node_shell);
+        cfg.apply_node_shell_env(Some("true"));
+        assert!(cfg.node_shell);
+        cfg.apply_node_shell_env(Some("banana"));
+        assert!(cfg.node_shell);
+        // k9s.shellPod parses into AppConfig.
+        let mut cfg = AppConfig::default();
+        cfg.apply_yaml(
+            "k9s:\n  shellPod:\n    image: internal.reg/debug:1\n    namespace: ops\n    command: [sleep]\n    args: [\"7200\"]\n    labels:\n      team: core\n    imagePullSecrets: [regcred]\n    limits:\n      cpu: 500m\n      memory: 512Mi\n",
+        );
+        assert_eq!(cfg.shell_pod.image, "internal.reg/debug:1");
+        assert_eq!(cfg.shell_pod.namespace, "ops");
+        assert_eq!(cfg.shell_pod.command, vec!["sleep"]);
+        assert_eq!(cfg.shell_pod.args, vec!["7200"]);
+        assert_eq!(
+            cfg.shell_pod.labels.get("team").map(|s| s.as_str()),
+            Some("core")
+        );
+        assert_eq!(cfg.shell_pod.image_pull_secrets, vec!["regcred"]);
+        assert_eq!(
+            cfg.shell_pod.limits.get("cpu").map(|s| s.as_str()),
+            Some("500m")
+        );
     }
 
     #[test]

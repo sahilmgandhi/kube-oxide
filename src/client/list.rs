@@ -331,11 +331,30 @@ impl KubeClient {
         name: &str,
         propagation_policy: &str,
     ) -> Result<()> {
-        let body = serde_json::json!({
+        self.delete_with_options(gvr, namespace, name, Some(propagation_policy), false)
+            .await
+    }
+
+    /// Delete with explicit propagation policy (`None` omits the
+    /// field) and optional force (grace period 0) (#153).
+    pub async fn delete_with_options(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        name: &str,
+        propagation_policy: Option<&str>,
+        force: bool,
+    ) -> Result<()> {
+        let mut body = serde_json::json!({
             "kind": "DeleteOptions",
             "apiVersion": "v1",
-            "propagationPolicy": propagation_policy
         });
+        if let Some(policy) = propagation_policy {
+            body["propagationPolicy"] = serde_json::json!(policy);
+        }
+        if force {
+            body["gracePeriodSeconds"] = serde_json::json!(0);
+        }
         self.request_json(
             Method::DELETE,
             &gvr.object_path(namespace, name),
@@ -343,6 +362,38 @@ impl KubeClient {
         )
         .await?;
         Ok(())
+    }
+
+    /// SelfSubjectAccessReview: may the current user `verb` the
+    /// resource (cluster-wide when `namespace` is empty)? (#153)
+    pub async fn can_i(
+        &self,
+        verb: &str,
+        group: &str,
+        resource: &str,
+        namespace: &str,
+    ) -> Result<bool> {
+        let body = serde_json::json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": {"resourceAttributes": {
+                "verb": verb,
+                "group": group,
+                "resource": resource,
+                "namespace": namespace,
+            }}
+        });
+        let resp = self
+            .request_json(
+                Method::POST,
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                Some(body),
+            )
+            .await?;
+        Ok(crate::types::SelfSubjectAccessReview::parse(&resp)
+            .status
+            .allowed
+            .unwrap_or(false))
     }
 
     /// Replace an object (edit flow). Caller supplies the full object

@@ -11,13 +11,14 @@ use super::*;
 /// tear down or copy what is already on screen.)
 pub(crate) fn readonly_blocked(action: &Action) -> Option<&'static str> {
     Some(match action {
-        Action::DeleteSelected => "delete",
+        Action::DeleteSelected { .. } => "delete",
         Action::Shell { .. } => "shell",
         Action::Attach { .. } => "attach",
         Action::PortForward { .. } => "port-forward",
         Action::Mutate(_) => "mutation",
         Action::RunPlugin(_) => "plugins (they can mutate)",
-        Action::BulkDelete => "delete",
+        Action::BulkDelete { .. } => "delete",
+        Action::BulkKill => "kill",
         Action::NodeShell => "node shell",
         Action::Benchmark(_) => "benchmark",
         Action::HelmRollback => "helm rollback",
@@ -72,7 +73,7 @@ async fn handle_action_a(
         Action::None
             | Action::Quit
             | Action::Load
-            | Action::DeleteSelected
+            | Action::DeleteSelected { .. }
             | Action::ShowLogs { .. }
             | Action::Shell { .. }
             | Action::Attach { .. }
@@ -94,7 +95,9 @@ async fn handle_action_a(
                 load(app, runtime).await;
                 Ok(false)
             }
-            Action::DeleteSelected => action_delete_selected(app, runtime).await,
+            Action::DeleteSelected { propagation, force } => {
+                action_delete_selected(app, runtime, propagation, force).await
+            }
             Action::ShowLogs {
                 previous,
                 container,
@@ -171,32 +174,88 @@ async fn handle_action_b(
 ) -> Option<Result<bool>> {
     if !matches!(
         action,
-        Action::BulkDelete | Action::PickNamespace | Action::ReloadLogs { .. }
+        Action::BulkDelete { .. }
+            | Action::BulkKill
+            | Action::PickNamespace
+            | Action::AllNamespaces
+            | Action::ReloadLogs { .. }
     ) {
         return None;
     }
     let result: Result<bool> = async {
         match action {
-            Action::BulkDelete => {
-                bulk_delete(app, runtime).await;
+            Action::BulkDelete { propagation, force } => {
+                bulk_delete(app, runtime, propagation, force).await;
+                Ok(false)
+            }
+            Action::BulkKill => {
+                bulk_kill(app, runtime).await;
+                Ok(false)
+            }
+            Action::AllNamespaces => {
+                // RBAC gate (#153): only flip to cluster-wide
+                // scope when listing namespaces is allowed.
+                let allowed = if runtime.demo {
+                    true
+                } else if let Some(client) = &runtime.client {
+                    client
+                        .can_i("list", "", "namespaces", "")
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if allowed {
+                    app.scope = Scope::All;
+                    app.status = "all namespaces".into();
+                    load(app, runtime).await;
+                } else {
+                    app.status =
+                        "all namespaces denied (RBAC): staying in current namespace".into();
+                }
                 Ok(false)
             }
             Action::PickNamespace => {
-                let namespaces = list_or_demo(runtime, "", "v1", "namespaces", None).await;
-                let mut items = vec!["all".to_string()];
-                items.extend(
-                    namespaces
-                        .iter()
-                        .map(|n| obj_name(n).to_string())
-                        .collect::<Vec<_>>(),
-                );
-                app.mode = Mode::Picker {
-                    title: "Select namespace".into(),
-                    items,
-                    selected: 0,
-                    purpose: crate::app::PickerPurpose::Namespace,
-                    target: None,
+                // Namespace-scoped users cannot list namespaces;
+                // fall back to configured favorites (#153).
+                let listed = if runtime.demo {
+                    Some(list_or_demo(runtime, "", "v1", "namespaces", None).await)
+                } else if let Some(client) = &runtime.client {
+                    let gvr = crate::resource::Gvr::new("", "v1", "namespaces");
+                    client.list(&gvr, None).await.ok()
+                } else {
+                    None
                 };
+                let items = match listed {
+                    Some(namespaces) => {
+                        let mut items = vec!["all".to_string()];
+                        items.extend(
+                            namespaces
+                                .iter()
+                                .map(|n| obj_name(n).to_string())
+                                .collect::<Vec<_>>(),
+                        );
+                        items
+                    }
+                    None => app
+                        .favorite_namespaces
+                        .iter()
+                        .filter(|ns| !crate::config::is_all_namespaces(ns))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                };
+                if items.is_empty() {
+                    app.status =
+                        "cannot list namespaces (RBAC) and no favoriteNamespaces configured".into();
+                } else {
+                    app.mode = Mode::Picker {
+                        title: "Select namespace".into(),
+                        items,
+                        selected: 0,
+                        purpose: crate::app::PickerPurpose::Namespace,
+                        target: None,
+                    };
+                }
                 Ok(false)
             }
             Action::ReloadLogs {
@@ -383,6 +442,7 @@ async fn handle_action_d(
                             cfg.read_only
                         };
                         app.node_shell = cfg.node_shell;
+                        app.shell_pod = cfg.shell_pod.clone();
                         app.plugins = cfg.plugins.clone();
                         app.hotkeys = cfg.hotkeys.clone();
                         app.views = cfg.views.clone();
@@ -442,7 +502,12 @@ async fn handle_action_d(
     Some(result)
 }
 
-pub(crate) async fn action_delete_selected(app: &mut App, runtime: &mut Runtime) -> Result<bool> {
+pub(crate) async fn action_delete_selected(
+    app: &mut App,
+    runtime: &mut Runtime,
+    propagation: Propagation,
+    force: bool,
+) -> Result<bool> {
     if let Some(obj) = app.selected_obj().cloned() {
         let ns = obj_namespace(&obj).to_string();
         let name = obj_name(&obj).to_string();
@@ -456,7 +521,10 @@ pub(crate) async fn action_delete_selected(app: &mut App, runtime: &mut Runtime)
             } else {
                 None
             };
-            match client.delete(&app.def.gvr, ns_opt, &name).await {
+            match client
+                .delete_with_options(&app.def.gvr, ns_opt, &name, propagation.as_option(), force)
+                .await
+            {
                 Ok(()) => app.set_toast(format!("deleted {name}")),
                 Err(e) => app.error = Some(format!("delete {name}: {e}")),
             }
@@ -634,7 +702,10 @@ mod readonly_tests {
     #[test]
     fn readonly_gate_covers_mutating_actions() {
         for action in [
-            Action::DeleteSelected,
+            Action::DeleteSelected {
+                propagation: Propagation::Background,
+                force: false,
+            },
             Action::Shell { container: None },
             Action::Attach { container: None },
             Action::PortForward {
@@ -642,7 +713,11 @@ mod readonly_tests {
                 remote: 80,
             },
             Action::RunPlugin(0),
-            Action::BulkDelete,
+            Action::BulkDelete {
+                propagation: Propagation::Background,
+                force: false,
+            },
+            Action::BulkKill,
             Action::NodeShell,
             Action::Benchmark("http://svc/".into()),
             Action::HelmRollback,

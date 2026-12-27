@@ -418,7 +418,12 @@ async fn mutation_e(
     Some(result)
 }
 
-pub(crate) async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
+pub(crate) async fn bulk_delete(
+    app: &mut App,
+    runtime: &mut Runtime,
+    propagation: Propagation,
+    force: bool,
+) {
     let objects = app.marked_objects();
     let count = objects.len();
     if runtime.demo {
@@ -442,7 +447,13 @@ pub(crate) async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
                 None
             };
             if client
-                .delete(&app.def.gvr, ns_opt, obj_name(obj))
+                .delete_with_options(
+                    &app.def.gvr,
+                    ns_opt,
+                    obj_name(obj),
+                    propagation.as_option(),
+                    force,
+                )
                 .await
                 .is_ok()
             {
@@ -450,6 +461,44 @@ pub(crate) async fn bulk_delete(app: &mut App, runtime: &mut Runtime) {
             }
         }
         app.status = format!("deleted {deleted}/{count} marked");
+    }
+    app.marked.clear();
+    load(app, runtime).await;
+}
+
+/// Force-delete (grace 0) every marked object (#153).
+pub(crate) async fn bulk_kill(app: &mut App, runtime: &mut Runtime) {
+    let objects = app.marked_objects();
+    let count = objects.len();
+    if runtime.demo {
+        let keys: Vec<String> = objects
+            .iter()
+            .map(|o| format!("{}/{}", obj_namespace(o), obj_name(o)))
+            .collect();
+        app.rows
+            .retain(|o| !keys.contains(&format!("{}/{}", obj_namespace(o), obj_name(o))));
+        app.marked.clear();
+        app.status = format!("killed {count} marked (demo)");
+        return;
+    }
+    if let Some(client) = &runtime.client {
+        let mut killed = 0;
+        for obj in &objects {
+            let ns = obj_namespace(obj).to_string();
+            let ns_opt = if app.def.namespaced {
+                Some(ns.as_str())
+            } else {
+                None
+            };
+            if client
+                .kill(&app.def.gvr, ns_opt, obj_name(obj))
+                .await
+                .is_ok()
+            {
+                killed += 1;
+            }
+        }
+        app.status = format!("killed {killed}/{count} marked");
     }
     app.marked.clear();
     load(app, runtime).await;

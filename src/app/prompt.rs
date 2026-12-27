@@ -400,25 +400,53 @@ impl App {
     }
 
     pub(crate) fn on_key_confirm(&mut self, key: KeyEvent) -> Action {
+        // Delete dialog options (#153): p/tab cycles propagation
+        // (Background/Foreground/Orphan/None), f toggles force
+        // (grace 0). Only y/enter confirms, esc/n cancels.
         match key.code {
+            KeyCode::Char('p') | KeyCode::Tab => {
+                if let Mode::ConfirmDelete { propagation, .. } = &mut self.mode {
+                    *propagation = propagation.next();
+                }
+                Action::None
+            }
+            KeyCode::Char('f') => {
+                if let Mode::ConfirmDelete { force, .. } = &mut self.mode {
+                    *force = !*force;
+                }
+                Action::None
+            }
             KeyCode::Char('y') | KeyCode::Enter => {
-                let target = match &self.mode {
-                    Mode::ConfirmDelete { target } => target.clone(),
-                    _ => String::new(),
+                let (target, bulk, propagation, force) = match &self.mode {
+                    Mode::ConfirmDelete {
+                        target,
+                        bulk,
+                        propagation,
+                        force,
+                    } => (target.clone(), *bulk, *propagation, *force),
+                    _ => (String::new(), false, Propagation::Background, false),
                 };
                 self.mode = Mode::Table;
-                if self.selected_obj().map(object_key).as_deref() != Some(target.as_str()) {
+                let current = if bulk {
+                    self.marked_key()
+                } else {
+                    self.selected_obj().map(object_key).unwrap_or_default()
+                };
+                if current != target {
                     self.status = SELECTION_CHANGED.into();
                     Action::None
+                } else if bulk {
+                    Action::BulkDelete { propagation, force }
                 } else {
-                    Action::DeleteSelected
+                    Action::DeleteSelected { propagation, force }
                 }
             }
-            _ => {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
                 self.mode = Mode::Table;
                 self.status = "delete cancelled".into();
                 Action::None
             }
+            _ => Action::None,
         }
     }
 

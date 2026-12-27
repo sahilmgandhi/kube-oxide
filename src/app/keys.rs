@@ -39,16 +39,30 @@ impl App {
                 if self.special == Some(SpecialView::PortForwards) {
                     return Action::StopForward;
                 }
-                if !self.marked.is_empty() {
-                    if self.readonly {
-                        self.status = "read-only mode: delete disabled".into();
-                        return Action::None;
-                    }
-                    return self.confirm_mutation(Mutation::Kill);
-                }
+                // Graceful delete dialog (propagation/force
+                // options), bulk when rows are marked (#153).
                 return self.request_delete();
             }
-            KeyCode::Char('k') if ctrl => return self.request_delete(),
+            KeyCode::Char('k') if ctrl => {
+                // Upstream Ctrl-k: immediate force-kill (grace 0)
+                // on pods, single or marked (#153).
+                if self.def.gvr.resource != "pods" || self.special.is_some() {
+                    self.status = "kill (ctrl-k) works on pods".into();
+                    return Action::None;
+                }
+                if self.readonly {
+                    self.status = "read-only mode: kill disabled".into();
+                    return Action::None;
+                }
+                if !self.marked.is_empty() {
+                    return Action::BulkKill;
+                }
+                if self.selected_obj().is_some() {
+                    return Action::Mutate(Mutation::Kill);
+                }
+                return Action::None;
+            }
+            KeyCode::Char('n') if ctrl => return Action::PickNamespace,
             KeyCode::Char('r') if ctrl => {
                 // Ctrl-r is read-only Refresh on every view (#153)
                 return Action::Load;
@@ -286,11 +300,23 @@ impl App {
                     self.selected = count - 1;
                 }
             }
-            KeyCode::Char('n') => return Some(Action::PickNamespace),
+            KeyCode::Char('n') => {
+                // Upstream n copies the selected namespace;
+                // the picker moved to ctrl-n (#153).
+                if let Some(obj) = self.target_obj() {
+                    let ns = obj_namespace(&obj);
+                    if !ns.is_empty() {
+                        self.status = format!("copied namespace {ns}");
+                        return Some(Action::Copy(ns.to_string()));
+                    }
+                }
+                self.status = "no namespace on selected row (ctrl-n picks)".into();
+            }
             KeyCode::Char('0') => {
-                self.scope = Scope::All;
-                self.status = "all namespaces".into();
-                return Some(Action::Load);
+                // RBAC-gated at dispatch (#153): a namespace-
+                // scoped user must not flip into cluster-wide
+                // lists that only 403.
+                return Some(Action::AllNamespaces);
             }
             KeyCode::Enter => return Some(self.on_enter()),
             KeyCode::Char('d') => {
@@ -388,6 +414,10 @@ impl App {
     fn on_key_table1_c(&mut self, key: KeyEvent) -> Option<Action> {
         match key.code {
             KeyCode::Char('s') => {
+                if self.def.gvr.resource == "cronjobs" && self.selected_obj().is_some() {
+                    // Upstream cronjob s = suspend/resume (#153).
+                    return Some(self.confirm_mutation(Mutation::ToggleSuspendCronJob));
+                }
                 if let Some((resource, namespace, name)) = self.workload_target() {
                     if self.readonly {
                         self.status = "read-only mode: scale disabled".into();
@@ -547,7 +577,7 @@ impl App {
                         .selected_obj()
                         .map(|o| crate::types::Node::parse(o).spec.unschedulable)
                         .unwrap_or(false);
-                    return Some(self.request_mutation(Mutation::Cordon(!unschedulable)));
+                    return Some(self.confirm_mutation(Mutation::Cordon(!unschedulable)));
                 }
                 self.status = "cordon works on nodes".into();
             }
@@ -559,15 +589,18 @@ impl App {
             }
             KeyCode::Char('K') => return Some(self.confirm_mutation(Mutation::Kill)),
             KeyCode::Char('t') => match self.def.gvr.resource.as_str() {
-                "cronjobs" => return Some(self.request_mutation(Mutation::TriggerCronJob)),
-                "jobs" => return Some(self.request_mutation(Mutation::RerunJob)),
+                "cronjobs" => return Some(self.confirm_mutation(Mutation::TriggerCronJob)),
+                "jobs" => return Some(self.confirm_mutation(Mutation::RerunJob)),
                 _ => self.status = "t triggers cronjobs / reruns jobs".into(),
             },
             KeyCode::Char('u') => {
-                if self.def.gvr.resource == "cronjobs" {
-                    return Some(self.request_mutation(Mutation::ToggleSuspendCronJob));
+                if self.def.gvr.resource == "nodes" {
+                    return Some(self.confirm_mutation(Mutation::Cordon(false)));
                 }
-                self.status = "u suspends/resumes cronjobs".into();
+                if self.def.gvr.resource == "cronjobs" {
+                    return Some(self.confirm_mutation(Mutation::ToggleSuspendCronJob));
+                }
+                self.status = "u uncords nodes / suspends cronjobs".into();
             }
             _ => return None,
         }
@@ -636,7 +669,10 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('A') => {
+            KeyCode::Char('A') => self.sort_by_column("AGE"),
+            KeyCode::Char('N') => self.sort_by_column("NAME"),
+            KeyCode::Char('P') => self.sort_by_column("NAMESPACE"),
+            KeyCode::Char('M') => {
                 if self.readonly {
                     self.status = "read-only mode: annotate disabled".into();
                 } else if self.target_obj().is_some() {
@@ -691,29 +727,38 @@ impl App {
                 self.status = "rollback works on deployments".into();
             }
             KeyCode::Char('r') => {
-                if self.workload_target().is_some() {
-                    // r on restartable workloads opens Restart confirmation (#153)
+                // r restarts restartable workloads / drains nodes,
+                // always behind a confirmation; elsewhere it is
+                // refresh like ctrl-r (#153).
+                if self.workload_target().is_some()
+                    || matches!(
+                        self.def.gvr.resource.as_str(),
+                        "deployments" | "statefulsets" | "daemonsets"
+                    ) && self.selected_obj().is_some()
+                {
                     return Some(self.confirm_mutation(Mutation::Restart));
+                }
+                if self.def.gvr.resource == "nodes" && self.selected_obj().is_some() {
+                    return Some(self.confirm_mutation(Mutation::Drain));
                 }
                 return Some(Action::Load);
             }
-            KeyCode::Char('S') => {
-                let cols = self.columns().len();
-                if cols > 0 {
-                    let next = match self.sort_col {
-                        None => Some(0),
-                        Some(c) if c + 1 < cols => Some(c + 1),
-                        Some(_) => None,
-                    };
-                    self.sort_col = next;
-                    self.status = match next {
-                        Some(c) => format!("sort: {}", self.columns()[c]),
-                        None => "sort: name".into(),
-                    };
+            KeyCode::Char('S') => self.sort_by_column("STATUS"),
+            KeyCode::Char('R') => self.sort_by_column("READY"),
+            KeyCode::Char('O') => {
+                // Sort by the selected (current sort) column;
+                // repeat toggles direction (#153).
+                match self.sort_col {
+                    Some(_) => {
+                        self.sort_reverse = !self.sort_reverse;
+                        let col = self.columns()[self.sort_col.unwrap()].clone();
+                        self.status = format!(
+                            "sort: {col}{}",
+                            if self.sort_reverse { " (desc)" } else { "" }
+                        );
+                    }
+                    None => self.sort_by_column("NAME"),
                 }
-            }
-            KeyCode::Char('R') => {
-                self.sort_reverse = !self.sort_reverse;
             }
             _ => return None,
         }
@@ -756,6 +801,173 @@ mod tests {
         app.on_key(key(KeyCode::Char('G')));
         assert_eq!(app.selected, 2);
     }
+    fn app_for(resource: &str) -> App {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == resource)
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(vec![
+            json!({"metadata": {"name": "b", "namespace": "default"}}),
+            json!({"metadata": {"name": "a", "namespace": "prod"}}),
+        ]);
+        app
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn issue_153_mutation_keys_confirm_first() {
+        // r on a restartable workload confirms Restart; ctrl-r refreshes.
+        let mut app = app_for("deployments");
+        assert_eq!(app.on_key(ctrl('r')), Action::Load);
+        assert_eq!(app.on_key(key(KeyCode::Char('r'))), Action::None);
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmAction {
+                mutation: Mutation::Restart,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::Mutate(Mutation::Restart)
+        );
+        // Node c/u/r confirm cordon/uncordon/drain.
+        for (k, mutation) in [
+            ('c', Mutation::Cordon(true)),
+            ('u', Mutation::Cordon(false)),
+            ('r', Mutation::Drain),
+        ] {
+            let mut app = app_for("nodes");
+            assert_eq!(app.on_key(key(KeyCode::Char(k))), Action::None, "{k}");
+            assert!(
+                matches!(&app.mode, Mode::ConfirmAction { mutation: m, .. } if *m == mutation),
+                "{k}: {:?}",
+                app.mode
+            );
+        }
+        // CronJob t/s/u confirm; Job t confirms rerun.
+        for (resource, k, mutation) in [
+            ("cronjobs", 't', Mutation::TriggerCronJob),
+            ("cronjobs", 's', Mutation::ToggleSuspendCronJob),
+            ("cronjobs", 'u', Mutation::ToggleSuspendCronJob),
+            ("jobs", 't', Mutation::RerunJob),
+        ] {
+            let mut app = app_for(resource);
+            assert_eq!(
+                app.on_key(key(KeyCode::Char(k))),
+                Action::None,
+                "{resource} {k}"
+            );
+            assert!(
+                matches!(&app.mode, Mode::ConfirmAction { mutation: m, .. } if *m == mutation),
+                "{resource} {k}: {:?}",
+                app.mode
+            );
+        }
+    }
+
+    #[test]
+    fn issue_153_sort_keys_and_annotate_moved() {
+        let mut app = app_for("pods");
+        for (k, col) in [
+            ('A', "AGE"),
+            ('N', "NAME"),
+            ('S', "STATUS"),
+            ('P', "NAMESPACE"),
+        ] {
+            app.on_key(key(KeyCode::Char(k)));
+            let idx = app.columns().iter().position(|c| c == col).unwrap();
+            assert_eq!(app.sort_col, Some(idx), "{k} -> {col}");
+            assert!(!app.sort_reverse, "{k}");
+            // Repeat press toggles direction.
+            app.on_key(key(KeyCode::Char(k)));
+            assert_eq!(app.sort_col, Some(idx), "{k} repeat");
+            assert!(app.sort_reverse, "{k} repeat toggles");
+            app.sort_reverse = false;
+        }
+        // Shift-O toggles the selected (current sort) column.
+        app.on_key(key(KeyCode::Char('O')));
+        assert!(app.sort_reverse);
+        // Shift-A sorts; annotate moved to Shift-M.
+        assert!(matches!(app.mode, Mode::Table));
+        app.on_key(key(KeyCode::Char('M')));
+        assert!(matches!(
+            app.mode,
+            Mode::Prompt {
+                kind: PromptKind::Annotate,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn issue_153_delete_dialog_and_kill_semantics() {
+        // Ctrl-d dialog: p cycles propagation, f toggles force.
+        let mut app = app_for("pods");
+        app.on_key(ctrl('d'));
+        assert!(matches!(app.mode, Mode::ConfirmDelete { .. }));
+        app.on_key(key(KeyCode::Char('p')));
+        app.on_key(key(KeyCode::Char('f')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::DeleteSelected {
+                propagation: Propagation::Foreground,
+                force: true
+            }
+        );
+        // Marked Ctrl-d is bulk delete (graceful by default), not kill.
+        let mut app = app_for("pods");
+        app.on_key(key(KeyCode::Char(' ')));
+        app.on_key(key(KeyCode::Char(' ')));
+        app.on_key(ctrl('d'));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Action::BulkDelete {
+                propagation: Propagation::Background,
+                force: false
+            }
+        );
+        // Marked Shift-K confirms then bulk-kills (grace 0).
+        let mut app = app_for("pods");
+        app.on_key(key(KeyCode::Char(' ')));
+        app.on_key(key(KeyCode::Char('K')));
+        assert_eq!(app.on_key(key(KeyCode::Char('y'))), Action::BulkKill);
+        // Ctrl-k on pods force-kills immediately, single or marked.
+        let mut app = app_for("pods");
+        assert_eq!(app.on_key(ctrl('k')), Action::Mutate(Mutation::Kill));
+        let mut app = app_for("pods");
+        app.on_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.on_key(ctrl('k')), Action::BulkKill);
+        // Ctrl-k elsewhere does not delete.
+        let mut app = app_for("deployments");
+        assert_eq!(app.on_key(ctrl('k')), Action::None);
+        assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn issue_153_namespace_keys() {
+        let mut app = app_for("pods");
+        // n copies the selected namespace (upstream); ctrl-n picks.
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('n'))),
+            Action::Copy("default".into())
+        );
+        assert_eq!(app.on_key(ctrl('n')), Action::PickNamespace);
+        // 0 is RBAC-gated at dispatch: scope must not change yet.
+        app.scope = Scope::Namespace("default".into());
+        assert_eq!(app.on_key(key(KeyCode::Char('0'))), Action::AllNamespaces);
+        assert_eq!(app.scope, Scope::Namespace("default".into()));
+    }
+
     #[test]
     fn issue_152_favorite_all_is_skipped() {
         let def = registry()
