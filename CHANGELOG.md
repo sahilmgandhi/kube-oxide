@@ -7,6 +7,117 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [1.4.0] - 2026-12-26
+
+Minor release: large parity/feature batch since 1.3.1
+(issues #135-157 plus the security and simplification passes),
+no intended breaking API change. Behavior changes that align
+with upstream are called out under "Changed" — read those
+before upgrading scripts or muscle memory.
+
+### Added
+
+- `HELM_DRIVER=sql`: Postgres release storage compatible with
+  upstream Helm's SQL driver (`releases_v1`/`custom_labels_v1`,
+  `HELM_DRIVER_SQL_CONNECTION_STRING`, `PG*` fallbacks, pq
+  sslmodes). Default build only; the FIPS build fails closed
+  on it (Postgres SCRAM/MD5 auth is not FIPS-validated) (#148).
+  `configmap` and `memory` drivers also work.
+- `helm push` to OCI registries, stored-credential and
+  credential-helper support, Docker Hub name normalization,
+  SemVer `--version` constraints for repo/OCI/dependency
+  charts, `--devel`, `--verify`/`--keyring` on chart downloads,
+  `repositories.yaml` TLS fields, live `.Capabilities` on
+  install/upgrade, subchart CRDs, and `kubeVersion` enforcement
+  (#149).
+- Helm template/Sprig: YAML/JSON values decode as `float64`
+  like Go, `encryptAES`/`decryptAES`, `html`/`js`/`call`,
+  `toYamlPretty`, duration helpers, RSA `genPrivateKey`,
+  `else with`, block-define overrides, multi-alias subcharts,
+  import-values, subchart `values.schema.json` validation with
+  `--skip-schema-validation`, and fuller `--set`/`--set-string`
+  strvals parsing (#150, #151).
+- kubectl-oxide: three-way strategic merge apply with prune
+  allowlists, server-side apply field-manager handling, diff
+  via server dry-run, exec credential refresh on
+  `expirationTimestamp`, events watch in `-o json|yaml`,
+  `auth whoami` UID and structured output, and streaming
+  `get -o json` that no longer clones the whole list
+  (#136, #137, #142, #146).
+- k9s-oxide: plugin scopes/aliases, `background: true`,
+  `inputs:`, `pipes:`, `override: true`, `plugins/*.yaml`
+  loading, command tokens (`:po /filter`, `:po app=web`,
+  `:po @ctx`, `:ns <ns>`, `:dir <path>`), regex `/` filter over
+  rendered cells, selector-based Enter drill-downs, per-context
+  skin, and `namespace.active: all` (#152, #155, #156).
+- Benchmarks re-measured on an Apple M4 Max against current
+  upstream (k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3,
+  Krew v0.5.0); README, site, and per-tool docs updated,
+  including the tradeoffs (#160).
+
+### Changed
+
+- TUI safety keys now match upstream k9s: mutation keys ask
+  first (`r` restart/drain, node `c`/`u`, CronJob `t`/`s`/`u`),
+  Ctrl-d delete dialog offers propagation/force, marked
+  Shift-K kills, Ctrl-k force-kills pods only, sort keys are
+  Shift-N/A/P/S/R/O, annotate moved to Shift-M, `n` copies the
+  namespace (picker is Ctrl-n), and `0` (all namespaces) is
+  RBAC-gated (#153).
+- Node shell is opt-in: `featureGates.nodeShell` defaults to
+  `false` (`K9S_FEATURE_GATE_NODE_SHELL` overrides), the shell
+  pod comes from `k9s.shellPod`, and host `/` mounts read-only
+  (#153). `--readonly` blocks only `dangerous: true` plugins
+  (#155).
+- Logs keys match upstream: `s` autoscroll, `f` fullscreen,
+  Ctrl-s save, `c` copy, Shift-C clear, `0`-`6` time windows,
+  `p` previous-container picker (#156). TUI edit retries in
+  the editor on parse/API errors and preserves your edits on
+  abort instead of discarding them (#154).
+- `K9S_CONFIG_DIR`, when set, is now the only config/data
+  directory consulted (#152). Per-context aliases, plugins,
+  views, hotkeys, and keybindings merge over global ones
+  instead of replacing them.
+- Helm release handling: three-way merge patch instead of
+  full PUT, ownership validation with `--take-ownership`,
+  InstallOrder/UninstallOrder sorting, `--wait` readiness for
+  all workload kinds, pending/failed revision records, plain
+  upgrade value preservation vs `--reuse-values` semantics,
+  and hook delete-policy defaults (#147, #148).
+- kubectl semantics aligned with upstream: `delete --now`
+  means grace period 1 (only `--force` means 0), `set image`
+  errors on a missing container, `--server` keeps kubeconfig
+  CA/auth, `--as-uid`/`--as-group` require `--as`, kustomize
+  ref-rewriting only touches real reference fields, and `cp`
+  to a nonexistent remote parent now fails instead of
+  creating it (#136, #137, #143, #144, #145).
+- Krew store layout is now `store/<plugin>/<version>/` with a
+  relative bin symlink, matching upstream; archive format is
+  sniffed by magic bytes; Windows installs get `.exe` (#157).
+- Git clone/pull for Krew indexes and Helm plugins no longer
+  follows redirects, so renamed-repo URLs must be updated to
+  the new location.
+
+### Fixed
+
+- Security pass: Helm repo credential leak via query-string
+  origin spoof, explicit `--insecure-skip-tls-verify=false`
+  being ignored, fail-closed boolean flag parsing
+  (`--plain-http=FALSE` no longer enables plaintext),
+  unicode-escaped and prefixed/compact embedded-Secret
+  redaction bypasses, `derivePassword`/subchart budget
+  accounting, exec-plugin relative command resolution,
+  readonly hot-reload redaction, plugin shell quoting for
+  csh/interpreters, `kubectl edit` read-back cap, and `cp`
+  hardlink truncation (#135).
+- The #87 size debt is paid down: files over 1,500 lines and
+  functions over 120 lines both went to zero, with no intended
+  behavior change.
+- Release packaging: SBOM files are included in SHA256SUMS
+  and the macOS FIPS dylib is included in the tarball (#141).
+  Docker/Homebrew still wait on an official Rust 1.101 image
+  (#141).
+
 ## [1.3.1] - 2026-12-25
 
 ### Added
