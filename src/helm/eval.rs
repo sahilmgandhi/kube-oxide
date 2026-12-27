@@ -226,7 +226,7 @@ impl Renderer {
         if head == "genPrivateKey" && value_to_string(last) == "rsa" {
             // RSA-4096 key generation takes seconds; with the
             // pre-charge this allows at most ~10 per chart.
-            budget_charge(4_500_000)?;
+            budget_charge(4_000_000)?;
         }
         if head == "htpasswd" {
             let algorithm = eff_args.get(2).map(value_to_string).unwrap_or_default();
@@ -287,7 +287,12 @@ impl Renderer {
                 | "mustToPrettyJson"
                 | "toRawJson"
                 | "mustToRawJson"
+                | "toPrettyRawJson"
+                | "mustToPrettyRawJson"
+                | "toYamlPretty"
+                | "mustToYamlPretty"
                 | "toToml"
+                | "mustToToml"
         ) {
             check_value_size(last)?;
         }
@@ -391,6 +396,28 @@ impl Renderer {
                 bail!("error: template string too large");
             }
             return Ok(Some(Value::String(rendered)));
+        }
+        // Go `call`: the first argument is the function. Values
+        // here cannot hold Go funcs, so a string naming a
+        // template function is called with the remaining
+        // arguments (piped value last) (#151).
+        if head == "call" {
+            budget_charge(1_000)?;
+            if parts.len() < 2 {
+                bail!("error: missing argument for call");
+            }
+            let func = self.eval_atom(parts[1], ctx, root)?;
+            let Some(name) = func.as_str() else {
+                bail!("error: call of non-function value");
+            };
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                bail!("error: call of non-function value");
+            }
+            let expr = std::iter::once(name)
+                .chain(parts[2..].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Ok(Some(self.eval_call(&expr, ctx, root, piped.clone())?));
         }
         // Go text/template `and`/`or` short-circuit: later args
         // are not evaluated once the result is decided. Charts
@@ -571,11 +598,8 @@ impl Renderer {
                 Ok(Value::String(printf(format, &eff_args[1..])))
             }
             "toYaml" | "mustToYaml" => Ok(Value::String(to_yaml_helm(&last))),
-            "toJson" | "mustToJson" => Ok(Value::String(if sentinel_bytes(&last).is_some() {
-                Value::String(value_to_string(&last)).to_string()
-            } else {
-                last.to_string()
-            })),
+            "toYamlPretty" | "mustToYamlPretty" => Ok(Value::String(to_yaml_pretty(&last))),
+            "toJson" | "mustToJson" => Ok(Value::String(helm_json_string(&last, false, false))),
             "nindent" | "indent" => {
                 let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
                 let source = value_to_string(&last);
@@ -871,7 +895,10 @@ impl Renderer {
             "semverCompare" => {
                 let constraint = value_to_string(&arg(0));
                 let version = value_to_string(&last);
-                Ok(Value::Bool(semver_satisfies(&constraint, &version)))
+                Ok(Value::Bool(semver_satisfies_checked(
+                    &constraint,
+                    &version,
+                )?))
             }
             "tpl" => {
                 let template = value_to_string(&arg(0));
@@ -962,18 +989,26 @@ impl Renderer {
                     None => Ok(json!({})),
                 }
             }
-            "toPrettyJson" => Ok(Value::String(
-                serde_json::to_string_pretty(&last).unwrap_or_default(),
-            )),
-            "toRawJson" => Ok(Value::String(last.to_string())),
+            "toPrettyJson" => Ok(Value::String(helm_json_string(&last, true, false))),
+            "toPrettyRawJson" | "mustToPrettyRawJson" => {
+                Ok(Value::String(helm_json_string(&last, true, true)))
+            }
+            "toRawJson" => Ok(Value::String(helm_json_string(&last, false, true))),
             "toToml" => Ok(Value::String(to_toml(&last))),
+            "mustToToml" => {
+                if last.is_object() {
+                    Ok(Value::String(to_toml(&last)))
+                } else {
+                    bail!("error: mustToToml: value must be a dict")
+                }
+            }
             "fromYaml" | "mustFromYaml" => {
                 // Helm's fromYaml tolerates errors by returning
                 // {"Error": msg}; a non-map document is an error
                 // too (it unmarshals into map[string]interface{}).
-                match crate::yaml::from_str_multiple::<Value>(&value_to_string(&last))
-                    .map(|docs| docs.into_iter().next().unwrap_or(Value::Null))
-                {
+                match crate::yaml::from_str_multiple::<Value>(&value_to_string(&last)).map(|docs| {
+                    normalize_numbers_to_f64(docs.into_iter().next().unwrap_or(Value::Null))
+                }) {
                     Ok(Value::Object(map)) => Ok(Value::Object(map)),
                     Ok(Value::Null) => Ok(json!({})),
                     Ok(other) => {

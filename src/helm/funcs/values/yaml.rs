@@ -6,8 +6,18 @@ use super::*;
 /// producing `""x""` (#113). Sequences under a mapping key are
 /// indentless, like yaml.v2. No trailing newline (Helm trims it).
 pub(crate) fn to_yaml_helm(value: &Value) -> String {
+    to_yaml_helm_pretty(value, false)
+}
+
+/// Helm `toYamlPretty` (#151): like toYaml, but block sequence
+/// items are indented under their key (`  - x`, yaml.v3 style).
+pub(crate) fn to_yaml_pretty(value: &Value) -> String {
+    to_yaml_helm_pretty(value, true)
+}
+
+fn to_yaml_helm_pretty(value: &Value, pretty: bool) -> String {
     let mut out = String::new();
-    yaml_emit(value, 0, &mut out);
+    yaml_emit(value, 0, pretty, &mut out);
     out.trim_end_matches('\n').to_string()
 }
 
@@ -129,14 +139,14 @@ fn block_scalar(s: &str, indent: usize) -> Option<String> {
     }
     Some(out)
 }
-fn yaml_emit(value: &Value, indent: usize, out: &mut String) {
+fn yaml_emit(value: &Value, indent: usize, pretty: bool, out: &mut String) {
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (key, item) in map {
                 out.push_str(&" ".repeat(indent));
                 out.push_str(&yaml_string(key));
                 out.push(':');
-                yaml_emit_value(item, indent, out);
+                yaml_emit_value(item, indent, pretty, out);
             }
         }
         Value::Array(items) if !items.is_empty() => {
@@ -145,7 +155,7 @@ fn yaml_emit(value: &Value, indent: usize, out: &mut String) {
                     Value::Object(map) if !map.is_empty() => {
                         // "- key: value", later keys at indent+2.
                         let mut inner = String::new();
-                        yaml_emit(item, indent + 2, &mut inner);
+                        yaml_emit(item, indent + 2, pretty, &mut inner);
                         out.push_str(&" ".repeat(indent));
                         out.push_str("- ");
                         out.push_str(inner[indent + 2..].trim_start_matches(' '));
@@ -154,7 +164,7 @@ fn yaml_emit(value: &Value, indent: usize, out: &mut String) {
                     }
                     Value::Array(inner_items) if !inner_items.is_empty() => {
                         let mut inner = String::new();
-                        yaml_emit(item, indent + 2, &mut inner);
+                        yaml_emit(item, indent + 2, pretty, &mut inner);
                         out.push_str(&" ".repeat(indent));
                         out.push_str("- ");
                         out.push_str(&inner[indent + 2..]);
@@ -162,7 +172,7 @@ fn yaml_emit(value: &Value, indent: usize, out: &mut String) {
                     Value::String(text) if text.contains('\n') => {
                         out.push_str(&" ".repeat(indent));
                         out.push('-');
-                        yaml_emit_value(item, indent, out);
+                        yaml_emit_value(item, indent, pretty, out);
                     }
                     other => {
                         out.push_str(&" ".repeat(indent));
@@ -189,16 +199,17 @@ fn yaml_emit(value: &Value, indent: usize, out: &mut String) {
     }
 }
 /// Value after `key:` at column `indent` (or after `-`).
-fn yaml_emit_value(item: &Value, indent: usize, out: &mut String) {
+fn yaml_emit_value(item: &Value, indent: usize, pretty: bool, out: &mut String) {
     match item {
         Value::Object(map) if !map.is_empty() => {
             out.push('\n');
-            yaml_emit(item, indent + 2, out);
+            yaml_emit(item, indent + 2, pretty, out);
         }
         Value::Array(items) if !items.is_empty() => {
-            // yaml.v2 sequences are indentless under a key.
+            // yaml.v2 sequences are indentless under a key;
+            // toYamlPretty indents them (#151).
             out.push('\n');
-            yaml_emit(item, indent, out);
+            yaml_emit(item, if pretty { indent + 2 } else { indent }, pretty, out);
         }
         Value::String(s) if s.contains('\n') => match block_scalar(s, indent + 2) {
             Some(block) => {

@@ -61,10 +61,16 @@ bcrypt = { version = "0.17", optional = true }
 # Direct aws-lc-rs for FIPS-routed SHA-256/512 (#100); only in
 # fips builds, same crate rustls already pulls in there.
 aws-lc-rs = { version = "1", optional = true, features = ["fips"] }
+# Sprig encryptAES/decryptAES (AES-256-CBC) and genPrivateKey
+# "rsa" in default builds (#151); FIPS builds use aws-lc-rs
+# cipher / rcgen RSA instead and never link these.
+aes = { version = "0.8", optional = true }
+cbc = { version = "0.1", optional = true }
+rsa = { version = "0.9", optional = true, features = ["pem", "getrandom"] }
 
 [features]
 default = ["ring"]
-ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "dep:aes", "dep:cbc", "dep:rsa", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:

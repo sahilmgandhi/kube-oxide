@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Go path.Clean.
 pub(crate) fn clean_path(path: &str) -> String {
     let absolute = path.starts_with('/');
@@ -335,12 +337,11 @@ pub(crate) fn format_go_duration_ns(ns: i128) -> String {
     let (h, m, sec) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     let mut out = sign.to_string();
     if h > 0 {
-        out.push_str(&format!("{h}h"));
-    }
-    if m > 0 {
+        out.push_str(&format!("{h}h{m}m"));
+    } else if m > 0 {
         out.push_str(&format!("{m}m"));
     }
-    if sec > 0 || frac_ns > 0 || out.is_empty() || out == "-" {
+    if sec > 0 || frac_ns > 0 || h > 0 || m > 0 {
         if frac_ns > 0 {
             let frac = format!("{:09}", frac_ns);
             out.push_str(&format!("{sec}.{}s", frac.trim_end_matches('0')));
@@ -532,4 +533,18 @@ fn go_date_tokens_b(month: &str, weekday: &str, parts: &DateParts) -> Vec<(&'sta
         ("4", mi.to_string()),
         ("5", ss.to_string()),
     ]
+}
+
+/// Helm duration-helper input (#151): a Go duration string, a
+/// numeric string, or a number, the latter two in seconds.
+pub(crate) fn duration_value_ns(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(n) => n.as_f64().map(|secs| (secs * 1e9) as i128),
+        Value::String(text) => {
+            let text = text.trim();
+            parse_go_duration_ns(text)
+                .or_else(|| text.parse::<f64>().ok().map(|secs| (secs * 1e9) as i128))
+        }
+        _ => None,
+    }
 }

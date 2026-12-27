@@ -3,7 +3,7 @@ use super::*;
 mod toml;
 pub(crate) use toml::parse_toml;
 mod yaml;
-pub(crate) use yaml::to_yaml_helm;
+pub(crate) use yaml::{to_yaml_helm, to_yaml_pretty};
 
 /// Sprig/cast-style int64 conversion: floats truncate, numeric
 /// strings parse, bools are 1/0, anything else is 0.
@@ -33,6 +33,9 @@ pub(crate) fn to_f64_cast(value: &Value) -> f64 {
 /// Go template equality: numeric types compare by value across
 /// int/float (`eq 1 1.0` is true); other types structurally.
 pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
+    if sentinel_bytes(a).is_some() || sentinel_bytes(b).is_some() {
+        return value_bytes(a) == value_bytes(b);
+    }
     if a.is_number() && b.is_number() {
         if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
             return x == y;
@@ -42,7 +45,83 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         }
         return a.as_f64() == b.as_f64();
     }
-    a == b
+    // Cross-numeric equality applies at any depth (#151):
+    // deepEqual (list 1) (list 1.0), has/uniq over YAML floats.
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| values_equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Numbers decoded from YAML/JSON into Go `interface{}` are
+/// float64 (sigs.k8s.io/yaml goes through JSON; encoding/json
+/// likewise), so `.Values.port` is float64 even when integral
+/// (#151). Normalize every YAML/JSON-loaded tree; template
+/// literals and Sprig int results stay integers.
+pub(crate) fn normalize_numbers_to_f64(value: Value) -> Value {
+    match value {
+        Value::Number(n) if !n.is_f64() => match n.as_f64() {
+            Some(f) => json!(f),
+            None => Value::Number(n),
+        },
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_numbers_to_f64).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, normalize_numbers_to_f64(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// JSON encoding for toJson/toPrettyJson/toRawJson (#151):
+/// unwrap the bytes sentinel at any depth (Go marshals the
+/// string, replacing invalid UTF-8), and HTML-escape <>&
+/// like encoding/json unless `raw`.
+pub(crate) fn helm_json_string(value: &Value, pretty: bool, raw: bool) -> String {
+    fn unwrap(value: &Value) -> Value {
+        if sentinel_bytes(value).is_some() {
+            return Value::String(value_to_string(value));
+        }
+        match value {
+            Value::Array(items) => Value::Array(items.iter().map(unwrap).collect()),
+            Value::Object(map) => {
+                Value::Object(map.iter().map(|(k, v)| (k.clone(), unwrap(v))).collect())
+            }
+            // Go encoding/json prints float64(1) as 1, not 1.0.
+            Value::Number(n) if n.is_f64() => match n.as_f64() {
+                Some(f) if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 => {
+                    json!(f as i64)
+                }
+                _ => value.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+    let value = unwrap(value);
+    let text = if pretty {
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    } else {
+        value.to_string()
+    };
+    if raw {
+        text
+    } else {
+        // encoding/json escapes <, >, & inside strings; they
+        // cannot appear outside strings in JSON output.
+        text.replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    }
 }
 
 /// Go template `eq`/`ne`: only basic kinds compare (numbers

@@ -41,6 +41,8 @@ pub(crate) fn gen_signed(
 pub(crate) fn gen_private_key(_kind: &str) -> Result<String> {
     bail!("error: certificate generation requires the ring or fips feature")
 }
+mod aes_cbc;
+pub(crate) use aes_cbc::*;
 mod der_hash;
 pub(crate) use der_hash::*;
 mod semver;

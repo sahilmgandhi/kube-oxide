@@ -148,7 +148,7 @@ impl Renderer {
         let result: Result<Value> = match head {
             "has" | "mustHas" => Ok(Value::Bool(
                 last.as_array()
-                    .map(|a| a.contains(&arg(0)))
+                    .map(|a| a.iter().any(|v| values_equal(v, &arg(0))))
                     .unwrap_or(false),
             )),
             "first" | "mustFirst" => Ok(last
@@ -575,7 +575,7 @@ impl Renderer {
             "uniq" | "mustUniq" => {
                 let mut out: Vec<Value> = Vec::new();
                 for item in last.as_array().cloned().unwrap_or_default() {
-                    if !out.contains(&item) {
+                    if !out.iter().any(|v| values_equal(v, &item)) {
                         out.push(item);
                     }
                 }

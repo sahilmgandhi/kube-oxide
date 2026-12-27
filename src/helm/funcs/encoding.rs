@@ -130,3 +130,25 @@ pub(crate) fn random_string(charset: &[u8], n: usize) -> Result<String> {
     }
     Ok(out)
 }
+
+/// Go text/template `js` builtin escaper (#151).
+pub(crate) fn js_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '<' => out.push_str("\\u003C"),
+            '>' => out.push_str("\\u003E"),
+            '&' => out.push_str("\\u0026"),
+            '=' => out.push_str("\\u003D"),
+            '-' => out.push_str("\\u002D"),
+            ';' => out.push_str("\\u003B"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(c),
+        }
+    }
+    out
+}

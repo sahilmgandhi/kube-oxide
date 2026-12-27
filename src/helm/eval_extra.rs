@@ -82,13 +82,11 @@ impl Renderer {
                     .map(|a| a.iter().rev().cloned().collect())
                     .unwrap_or_default(),
             )),
-            "mustToPrettyJson" => Ok(Value::String(
-                serde_json::to_string_pretty(&last).unwrap_or_default(),
-            )),
-            "mustToRawJson" => Ok(Value::String(last.to_string())),
+            "mustToPrettyJson" => Ok(Value::String(helm_json_string(&last, true, false))),
+            "mustToRawJson" => Ok(Value::String(helm_json_string(&last, false, true))),
             "fromJson" | "mustFromJson" => {
                 match serde_json::from_str::<Value>(&value_to_string(&last)) {
-                    Ok(Value::Object(map)) => Ok(Value::Object(map)),
+                    Ok(Value::Object(map)) => Ok(normalize_numbers_to_f64(Value::Object(map))),
                     Ok(other) => {
                         let msg = format!(
                             "json: cannot unmarshal {} into Go value of type map[string]interface {{}}",
@@ -124,7 +122,7 @@ impl Renderer {
         let result: Result<Value> = match head {
             "fromYamlArray" | "mustFromYamlArray" => {
                 match crate::yaml::from_str::<Value>(&value_to_string(&last)) {
-                    Ok(Value::Array(items)) => Ok(Value::Array(items)),
+                    Ok(Value::Array(items)) => Ok(normalize_numbers_to_f64(Value::Array(items))),
                     Ok(Value::Null) => Ok(json!([])),
                     Ok(other) => {
                         let msg = format!(
@@ -288,7 +286,7 @@ impl Renderer {
                     .map(|a| a.iter().any(truthy))
                     .unwrap_or_else(|| truthy(&last)),
             )),
-            "deepEqual" => Ok(Value::Bool(arg(0) == last)),
+            "deepEqual" => Ok(Value::Bool(values_equal(&arg(0), &last))),
             "squote" => Ok(Value::String(format!(
                 "'{}'",
                 eff_args
@@ -506,7 +504,7 @@ impl Renderer {
 
     fn sprig_from_json_array(head: &str, last: &Value) -> Result<Value> {
         match serde_json::from_str::<Value>(&value_to_string(last)) {
-            Ok(Value::Array(items)) => Ok(Value::Array(items)),
+            Ok(Value::Array(items)) => Ok(normalize_numbers_to_f64(Value::Array(items))),
             Ok(other) => {
                 let msg = format!(
                     "json: cannot unmarshal {} into Go value of type []interface {{}}",
@@ -792,7 +790,7 @@ impl Renderer {
             args,
             eff_args,
             last,
-            piped: _,
+            piped,
             ctx: _,
             root: _,
         } = *call;
@@ -855,6 +853,59 @@ impl Renderer {
                 // A Go duration string to whole seconds.
                 let ns = parse_go_duration_ns(&value_to_string(&last)).unwrap_or(0);
                 Ok(json!((ns / 1_000_000_000) as i64))
+            }
+            // Helm duration helpers (#151).
+            "mustToDuration" | "toDuration" => match duration_value_ns(&last) {
+                Some(ns) => Ok(Value::String(format_go_duration_ns(ns))),
+                None if head.starts_with("must") => {
+                    bail!(
+                        "error: mustToDuration: invalid duration {:?}",
+                        value_to_string(&last)
+                    )
+                }
+                None => Ok(Value::String("0s".into())),
+            },
+            "durationDays" | "durationHours" | "durationMinutes" | "durationSeconds"
+            | "durationWeeks" => {
+                let ns = duration_value_ns(&last).unwrap_or(0) as f64;
+                let unit = match head {
+                    "durationWeeks" => 7.0 * 86_400e9,
+                    "durationDays" => 86_400e9,
+                    "durationHours" => 3_600e9,
+                    "durationMinutes" => 60e9,
+                    _ => 1e9,
+                };
+                Ok(json!(ns / unit))
+            }
+            "durationMilliseconds" | "durationMicroseconds" | "durationNanoseconds" => {
+                let ns = duration_value_ns(&last).unwrap_or(0);
+                let divisor = match head {
+                    "durationMilliseconds" => 1_000_000,
+                    "durationMicroseconds" => 1_000,
+                    _ => 1,
+                };
+                Ok(json!((ns / divisor) as i64))
+            }
+            "durationRoundTo" | "durationTruncateTo" => {
+                // durationRoundTo duration multiple; the piped
+                // value is the multiple (last argument).
+                let (dur, multiple) = if piped.is_some() {
+                    (arg(0), last.clone())
+                } else {
+                    (arg(0), arg(1))
+                };
+                let ns = duration_value_ns(&dur).unwrap_or(0);
+                let m = duration_value_ns(&multiple).unwrap_or(0);
+                let out = if m <= 0 {
+                    ns
+                } else if head == "durationTruncateTo" {
+                    ns - ns % m
+                } else {
+                    // Go Duration.Round: half away from zero.
+                    let sign = if ns < 0 { -1 } else { 1 };
+                    sign * ((ns.abs() + m / 2) / m) * m
+                };
+                Ok(Value::String(format_go_duration_ns(out)))
             }
             _ => return Ok(None),
         };
@@ -932,6 +983,24 @@ impl Renderer {
                 date_unix(&parse_date_value(&value_to_string(&last))).to_string(),
             )),
             "genPrivateKey" => Ok(Value::String(gen_private_key(&value_to_string(&last))?)),
+            "encryptAES" => Ok(Value::String(encrypt_aes(
+                &value_to_string(&arg(0)),
+                &value_to_string(&last),
+            )?)),
+            "decryptAES" => Ok(Value::String(decrypt_aes(
+                &value_to_string(&arg(0)),
+                &value_to_string(&last),
+            )?)),
+            // Go text/template builtins (#151).
+            "html" => Ok(Value::String(
+                value_to_string(&last)
+                    .replace('&', "&amp;")
+                    .replace('\'', "&#39;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&#34;"),
+            )),
+            "js" => Ok(Value::String(js_escape(&value_to_string(&last)))),
             "genCA" => gen_self_signed(
                 &value_to_string(&arg(0)),
                 &Value::Null,

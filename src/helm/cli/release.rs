@@ -592,7 +592,9 @@ pub(crate) fn parse_values_overlay(file: &str, text: &str) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("Error: parsing {file}: invalid YAML"))?;
     match overlay {
         Value::Null => Ok(json!({})),
-        Value::Object(_) => Ok(overlay),
+        // User values files decode like chart values.yaml:
+        // numbers are float64 (#151).
+        Value::Object(_) => Ok(crate::helm::normalize_numbers_to_f64(overlay)),
         _ => bail!("Error: parsing {file}: values must be a map"),
     }
 }
@@ -729,7 +731,11 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
         for (key, value) in validated_set_pairs("--set-json", pair)? {
             let parsed: Value = serde_json::from_str(&value)
                 .map_err(|_| anyhow::anyhow!("Error: --set-json: invalid JSON value"))?;
-            crate::helm::set_value_parsed(&mut values, &key, parsed);
+            crate::helm::set_value_parsed(
+                &mut values,
+                &key,
+                crate::helm::normalize_numbers_to_f64(parsed),
+            );
         }
     }
     for pair in &chart.set_file {
@@ -857,7 +863,7 @@ mod tests {
         assert!(parse_values_overlay("values.yaml", "- justalist\n").is_err());
         assert_eq!(
             parse_values_overlay("values.yaml", "a: 1\n").unwrap(),
-            json!({"a": 1})
+            json!({"a": 1.0})
         );
         assert_eq!(parse_values_overlay("values.yaml", "").unwrap(), json!({}));
     }

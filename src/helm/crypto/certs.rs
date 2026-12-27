@@ -165,6 +165,21 @@ pub(crate) fn gen_signed(
 }
 
 pub(crate) fn gen_private_key(kind: &str) -> Result<String> {
+    // Sprig genPrivateKey "rsa": 4096-bit, PKCS#1 PEM. Ring
+    // cannot generate RSA keys, so default builds use the
+    // RustCrypto rsa crate (#151); FIPS builds use aws-lc-rs
+    // via rcgen below.
+    #[cfg(not(feature = "fips"))]
+    if kind == "rsa" {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+        let mut rng = rsa::rand_core::OsRng;
+        let key = rsa::RsaPrivateKey::new(&mut rng, 4096)
+            .map_err(|e| anyhow::anyhow!("error: generating RSA key: {e}"))?;
+        return key
+            .to_pkcs1_pem(LineEnding::LF)
+            .map(|pem| pem.to_string())
+            .map_err(|e| anyhow::anyhow!("error: encoding RSA key: {e}"));
+    }
     let key = match kind {
         "ecdsa" => generate_cert_key()?,
         "ed25519" => rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
@@ -176,11 +191,7 @@ pub(crate) fn gen_private_key(kind: &str) -> Result<String> {
                     .map_err(|e| anyhow::anyhow!("error: generating RSA key: {e}"))?
             }
             #[cfg(not(feature = "fips"))]
-            bail!(
-                "error: genPrivateKey \"rsa\" is not supported in this build \
-                 (ring cannot generate RSA keys); use \"ecdsa\"/\"ed25519\" \
-                 or a FIPS (aws-lc-rs) build"
-            )
+            unreachable!("rsa handled above")
         }
         "dsa" => bail!("error: genPrivateKey \"dsa\" is not supported"),
         _ => bail!("error: genPrivateKey: unknown key type"),
