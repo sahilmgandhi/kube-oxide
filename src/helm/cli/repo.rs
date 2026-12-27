@@ -182,12 +182,28 @@ async fn helm_repo_a(
                     return Ok(());
                 }
             }
-            let (username, password, plain_http) = match opts.typed.helm() {
-                crate::kubectl::typed::HelmCommand::Repo(
-                    crate::kubectl::typed::HelmRepoCommand::Add(a),
-                ) => (a.username.clone(), a.password.clone(), a.plain_http),
-                _ => (None, None, false),
-            };
+            let (username, password, plain_http, ca_file, cert_file, key_file, insecure, pass_all) =
+                match opts.typed.helm() {
+                    crate::kubectl::typed::HelmCommand::Repo(
+                        crate::kubectl::typed::HelmRepoCommand::Add(a),
+                    ) => (
+                        a.username.clone(),
+                        a.password.clone(),
+                        a.plain_http,
+                        a.ca_file.clone(),
+                        a.cert_file.clone(),
+                        a.key_file.clone(),
+                        a.insecure_skip_tls_verify,
+                        a.pass_credentials_all,
+                    ),
+                    _ => (None, None, false, None, None, None, false, false),
+                };
+            let tls = tls_options_from(
+                insecure,
+                ca_file.as_deref(),
+                cert_file.as_deref(),
+                key_file.as_deref(),
+            )?;
             if plain_http && !repo_url_allows_http(&url) {
                 bail!("Error: --plain-http requires an http:// repository URL");
             }
@@ -196,9 +212,11 @@ async fn helm_repo_a(
                 (Some(u), None) => Some((u.clone(), String::new())),
                 _ => None,
             };
-            let index = fetch_text_auth(
+            let index = fetch_text_auth_tls(
                 &format!("{}/index.yaml", url.trim_end_matches('/')),
                 auth.as_ref(),
+                Some(&tls),
+                pass_all,
             )
             .await?;
             let _: Value = crate::yaml::from_str(&index).map_err(|_| {
@@ -221,6 +239,11 @@ async fn helm_repo_a(
             let mut entry = crate::types::HelmRepository {
                 name: Some(name.clone()),
                 url: Some(url.clone()),
+                ca_file: ca_file.clone(),
+                cert_file: cert_file.clone(),
+                key_file: key_file.clone(),
+                insecure_skip_tls_verify: insecure,
+                pass_credentials_all: pass_all,
                 username: username.clone(),
                 password: password.clone(),
                 ..Default::default()
@@ -328,9 +351,20 @@ async fn helm_repo_update(
                 (Some(u), None) => Some((u.clone(), String::new())),
                 _ => None,
             };
-            match fetch_text_auth(
+            let tls = match repo_entry_tls(repo) {
+                Ok(tls) => tls,
+                Err(e) => {
+                    println!(
+                        "...Unable to get an update from the \"{name}\" chart repository:\n\t{e}"
+                    );
+                    continue;
+                }
+            };
+            match fetch_text_auth_tls(
                 &format!("{}/index.yaml", url.trim_end_matches('/')),
                 auth.as_ref(),
+                Some(&tls),
+                repo.pass_credentials_all,
             )
             .await
             {
@@ -690,7 +724,52 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
 /// `--username/--password` or repositories.yaml creds).
 /// `get_follow` strips Authorization on cross-origin redirects,
 /// so credentials never follow to another host.
+/// Build TLS options from repositories.yaml / flag file paths
+/// (#149). Files are read+validated before any network I/O.
+pub(crate) fn tls_options_from(
+    insecure: bool,
+    ca_file: Option<&str>,
+    cert_file: Option<&str>,
+    key_file: Option<&str>,
+) -> Result<crate::http_client::TlsOptions> {
+    let tls = crate::http_client::TlsOptions {
+        insecure,
+        ca_pem: ca_file.map(|f| read_tls_file("--ca-file", f)).transpose()?,
+        cert_pem: cert_file
+            .map(|f| read_tls_file("--cert-file", f))
+            .transpose()?,
+        key_pem: key_file
+            .map(|f| read_tls_file("--key-file", f))
+            .transpose()?,
+    };
+    crate::http_client::validate_tls_options(&tls)?;
+    Ok(tls)
+}
+
+/// TLS options stored on a repositories.yaml entry (#149).
+pub(crate) fn repo_entry_tls(
+    entry: &crate::types::HelmRepository,
+) -> Result<crate::http_client::TlsOptions> {
+    tls_options_from(
+        entry.insecure_skip_tls_verify,
+        entry.ca_file.as_deref(),
+        entry.cert_file.as_deref(),
+        entry.key_file.as_deref(),
+    )
+}
+
 pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) -> Result<String> {
+    fetch_text_auth_tls(url, auth, None, false).await
+}
+
+/// `fetch_text_auth` with repository TLS options and
+/// `pass_credentials_all` (#149).
+pub(crate) async fn fetch_text_auth_tls(
+    url: &str,
+    auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
+) -> Result<String> {
     // An https repo must not redirect-downgrade to http (#65); an
     // explicitly http repo stays http-capable.
     let authorization = auth.map(|(username, password)| {
@@ -703,7 +782,7 @@ pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) 
         .as_deref()
         .map(|value| vec![("Authorization", value)])
         .unwrap_or_default();
-    let response = crate::http_client::get_follow(
+    let response = crate::http_client::get_follow_with_tls(
         url,
         &headers,
         &crate::http_client::Options {
@@ -712,6 +791,8 @@ pub(crate) async fn fetch_text_auth(url: &str, auth: Option<&(String, String)>) 
             allow_http: repo_url_allows_http(url),
             block_private_dns: helm_block_private_dns_for(url),
         },
+        tls,
+        pass_credentials_all,
     )
     .await
     .map_err(|e| {
@@ -817,27 +898,38 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                 if !matches {
                     continue;
                 }
-                for entry in versions {
-                    let version = entry.version.clone().unwrap_or_default();
-                    // Prereleases hidden unless --devel/--version.
-                    if !devel && version_filter.is_none() && version.contains('-') {
-                        continue;
-                    }
-                    if let Some(want) = &version_filter
-                        && &version != want
-                    {
-                        continue;
-                    }
-                    rows.push(vec![
-                        format!("{repo}/{chart}"),
-                        version,
-                        entry.app_version.clone().unwrap_or_default(),
-                        entry.description.clone().unwrap_or_default(),
-                    ]);
-                    if !all_versions && version_filter.is_none() {
-                        break;
-                    }
+                // Highest first, not index order (#149); a
+                // --version constraint matches by SemVer range,
+                // not string equality.
+                let mut matched: Vec<Vec<String>> = versions
+                    .iter()
+                    .filter_map(|entry| {
+                        let version = entry.version.clone().unwrap_or_default();
+                        if !devel && version_filter.is_none() && version.contains('-') {
+                            return None;
+                        }
+                        if let Some(want) = &version_filter
+                            && !crate::helm::semver_satisfies(want, &version)
+                        {
+                            return None;
+                        }
+                        Some(vec![
+                            format!("{repo}/{chart}"),
+                            version,
+                            entry.app_version.clone().unwrap_or_default(),
+                            entry.description.clone().unwrap_or_default(),
+                        ])
+                    })
+                    .collect();
+                matched.sort_by(|a, b| {
+                    version_sort_key(&b[1])
+                        .cmp(&version_sort_key(&a[1]))
+                        .then(b[1].cmp(&a[1]))
+                });
+                if !all_versions && version_filter.is_none() {
+                    matched.truncate(1);
                 }
+                rows.extend(matched);
             }
         }
     }

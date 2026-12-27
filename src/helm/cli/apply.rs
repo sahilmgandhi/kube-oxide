@@ -8,6 +8,8 @@ pub(crate) async fn helm_load_chart_ref(
     opts: &GlobalOpts,
 ) -> Result<crate::helm::Chart> {
     if chart_ref.starts_with("oci://") {
+        let (insecure, ca, cert, key) = opts.typed.helm().chart_tls();
+        let tls = tls_options_from(insecure, ca.as_deref(), cert.as_deref(), key.as_deref())?;
         return crate::helm::load_oci_chart(
             chart_ref,
             &crate::helm::OciOpts {
@@ -15,6 +17,8 @@ pub(crate) async fn helm_load_chart_ref(
                 plain_http: opts.typed.helm().oci_plain_http(),
                 username: opts.typed.helm().oci_username(),
                 password: opts.typed.helm().oci_password(),
+                devel: opts.typed.helm().oci_devel(),
+                tls,
             },
         )
         .await;
@@ -34,7 +38,14 @@ pub(crate) async fn helm_load_chart_ref(
 /// plus the credentials `helm repo add --username/--password`
 /// saved (#117). Username without a password sends an empty
 /// password, matching `repo add`/`repo update`.
-fn stored_repo_entry(repos_text: &str, repo: &str) -> (String, Option<(String, String)>) {
+fn stored_repo_entry(
+    repos_text: &str,
+    repo: &str,
+) -> (
+    String,
+    Option<(String, String)>,
+    Option<crate::types::HelmRepository>,
+) {
     let repos: crate::types::HelmRepositoriesFile =
         crate::yaml::from_str(repos_text).unwrap_or_default();
     let Some(entry) = repos
@@ -42,13 +53,17 @@ fn stored_repo_entry(repos_text: &str, repo: &str) -> (String, Option<(String, S
         .iter()
         .find(|r| r.name.as_deref() == Some(repo))
     else {
-        return (String::new(), None);
+        return (String::new(), None, None);
     };
     let auth = entry
         .username
         .as_ref()
         .map(|username| (username.clone(), entry.password.clone().unwrap_or_default()));
-    (entry.url.clone().unwrap_or_default(), auth)
+    (
+        entry.url.clone().unwrap_or_default(),
+        auth,
+        Some(entry.clone()),
+    )
 }
 
 /// Credentials for a repo chart download (#117): explicit
@@ -63,11 +78,13 @@ fn repo_chart_auth(
     full_url: &str,
     flag_auth: Option<(String, String)>,
     stored_auth: Option<(String, String)>,
+    pass_credentials_all: bool,
 ) -> Option<(String, String)> {
+    let allowed = pass_credentials_all || repo_url.is_empty() || same_origin(repo_url, full_url);
     match flag_auth {
-        Some(auth) if repo_url.is_empty() || same_origin(repo_url, full_url) => Some(auth),
+        Some(auth) if allowed => Some(auth),
         Some(_) => None,
-        None => stored_auth.filter(|_| same_origin(repo_url, full_url)),
+        None => stored_auth.filter(|_| allowed && !repo_url.is_empty()),
     }
 }
 
@@ -89,32 +106,28 @@ async fn helm_load_repo_chart(
             .map_err(|_| anyhow::anyhow!("Error: repo \"{repo}\" index is invalid YAML"))?;
         let want_version = opts.typed.helm().oci_version();
         let devel = opts.typed.helm().oci_devel();
-        let entry = index
+        let versions = index
             .entries
             .get(chart_name)
-            .and_then(|versions| {
-                // select_version (#149): exact match, SemVer constraints,
-                // prerelease filtering unless --devel.
-                let candidates: Vec<&crate::types::ChartIndexEntry> = versions
-                    .iter()
-                    .filter(|v| {
-                        if let Some(want) = &want_version {
-                            if want.is_empty() {
-                                true
-                            } else {
-                                crate::helm::semver_satisfies(
-                                    want,
-                                    v.version.as_deref().unwrap_or(""),
-                                )
-                            }
-                        } else {
-                            true
-                        }
-                    })
-                    .filter(|v| devel || !v.version.as_deref().unwrap_or("").contains('-'))
-                    .collect();
-                candidates.first().copied()
-            })
+            .ok_or_else(|| anyhow::anyhow!("Error: chart \"{chart_ref}\" not found"))?;
+        // Highest version satisfying --version (exact or SemVer
+        // constraint), prereleases only with --devel or an
+        // explicit prerelease constraint (#149).
+        let picked = select_version_devel(
+            versions.iter().filter_map(|v| v.version.as_deref()),
+            want_version.as_deref().unwrap_or("*"),
+            None,
+            devel,
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Error: no version of {chart_ref} satisfies {}",
+                want_version.as_deref().unwrap_or("*")
+            )
+        })?;
+        let entry = versions
+            .iter()
+            .find(|v| v.version.as_deref() == Some(picked.as_str()))
             .ok_or_else(|| anyhow::anyhow!("Error: chart \"{chart_ref}\" not found"))?;
         let url = entry
             .urls
@@ -127,7 +140,7 @@ async fn helm_load_repo_chart(
         // whether the index URL is relative or absolute.
         let repos_text =
             read_text_capped(&helm_repositories_file(), 16 * 1024 * 1024).unwrap_or_default();
-        let (repo_url, stored_auth) = stored_repo_entry(&repos_text, repo);
+        let (repo_url, stored_auth, stored_entry) = stored_repo_entry(&repos_text, repo);
         let full_url = if url
             .get(..7)
             .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
@@ -149,7 +162,26 @@ async fn helm_load_repo_chart(
                 opts.typed.helm().oci_password().unwrap_or_default(),
             )
         });
-        let auth = repo_chart_auth(&repo_url, &full_url, flag_auth, stored_auth);
+        let pass_all = opts.typed.helm().pass_credentials_all()
+            || stored_entry
+                .as_ref()
+                .is_some_and(|entry| entry.pass_credentials_all);
+        let auth = repo_chart_auth(&repo_url, &full_url, flag_auth, stored_auth, pass_all);
+        // Flag TLS files win over repositories.yaml (#149).
+        let (flag_insecure, flag_ca, flag_cert, flag_key) = opts.typed.helm().chart_tls();
+        let stored = stored_entry.as_ref();
+        let tls = tls_options_from(
+            flag_insecure || stored.is_some_and(|e| e.insecure_skip_tls_verify),
+            flag_ca
+                .as_deref()
+                .or(stored.and_then(|e| e.ca_file.as_deref())),
+            flag_cert
+                .as_deref()
+                .or(stored.and_then(|e| e.cert_file.as_deref())),
+            flag_key
+                .as_deref()
+                .or(stored.and_then(|e| e.key_file.as_deref())),
+        )?;
         let allow_http = helm_http_url_allowed(&full_url);
         if !full_url
             .get(..8)
@@ -175,8 +207,44 @@ async fn helm_load_repo_chart(
                 )
             })?
             .to_string();
-        return helm_load_repo_download(chart_ref, &full_url, allow_http, &digest, auth.as_ref())
-            .await;
+        let bytes = helm_load_repo_download(
+            chart_ref,
+            &full_url,
+            allow_http,
+            &digest,
+            auth.as_ref(),
+            Some(&tls),
+            pass_all,
+        )
+        .await?;
+        let (verify, keyring) = opts.typed.helm().chart_verify();
+        if verify {
+            // Provenance beside the archive (#149), same
+            // auth/TLS/credential rules as the chart itself.
+            let prov_url = format!("{full_url}.prov");
+            let prov_bytes = fetch_bytes_auth_tls(&prov_url, auth.as_ref(), Some(&tls), pass_all)
+                .await
+                .map_err(|e| anyhow::anyhow!("Error: --verify: fetching provenance failed: {e}"))?;
+            let prov_text = String::from_utf8(prov_bytes)
+                .map_err(|_| anyhow::anyhow!("Error: --verify: provenance is not UTF-8"))?;
+            let file_name = format!("{chart_name}-{picked}.tgz");
+            let (signer, _, _) = verify_prov_bytes(
+                &bytes,
+                &file_name,
+                &prov_text,
+                None,
+                keyring.as_deref().map(std::path::Path::new),
+            )?;
+            println!(
+                "Verified {chart_name}-{picked}{}",
+                if signer.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (signed by {signer})")
+                }
+            );
+        }
+        return Ok(Some(crate::helm::load_chart_bytes_async(bytes).await?));
     }
     Ok(None)
 }
@@ -187,7 +255,9 @@ async fn helm_load_repo_download(
     allow_http: bool,
     digest: &str,
     auth: Option<&(String, String)>,
-) -> Result<Option<crate::helm::Chart>> {
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
+) -> Result<Vec<u8>> {
     // In-process download (#83); digest verified below
     // before unpacking from the in-memory buffer. Stored repo
     // credentials (#117) go out as Basic auth; get_follow
@@ -202,7 +272,7 @@ async fn helm_load_repo_download(
         .as_deref()
         .map(|value| vec![("Authorization", value)])
         .unwrap_or_default();
-    let response = crate::http_client::get_follow(
+    let response = crate::http_client::get_follow_with_tls(
         full_url,
         &headers,
         &crate::http_client::Options {
@@ -216,6 +286,8 @@ async fn helm_load_repo_download(
             // is plain-http loopback (local dev repo).
             block_private_dns: helm_block_private_dns_for(full_url),
         },
+        tls,
+        pass_credentials_all,
     )
     .await
     .map_err(|e| {
@@ -235,8 +307,7 @@ async fn helm_load_repo_download(
     if actual != digest.to_lowercase() {
         bail!("Error: chart digest verification failed for {chart_ref}");
     }
-    // Unpack from the verified buffer, not the path (#76).
-    Ok(Some(crate::helm::load_chart_bytes_async(bytes).await?))
+    Ok(bytes)
 }
 
 pub(crate) fn context_namespace(opts: &GlobalOpts) -> Option<String> {
@@ -649,7 +720,7 @@ mod tests {
         // repositories.yaml; pull/template/install chart
         // downloads must send them (same origin only).
         let text = "apiVersion: v1\nrepositories:\n- name: priv\n  url: https://charts.example.com/stable\n  username: alice\n  password: secret\n- name: useronly\n  url: https://charts.example.com/other\n  username: bob\n";
-        let (url, auth) = stored_repo_entry(text, "priv");
+        let (url, auth, _) = stored_repo_entry(text, "priv");
         assert_eq!(url, "https://charts.example.com/stable");
         assert_eq!(auth, Some(("alice".into(), "secret".into())));
         // Same origin (relative URL resolved against repo, or
@@ -659,7 +730,8 @@ mod tests {
                 &url,
                 "https://charts.example.com/stable/app-1.tgz",
                 None,
-                auth.clone()
+                auth.clone(),
+                false
             ),
             auth
         );
@@ -670,7 +742,8 @@ mod tests {
                 &url,
                 "https://cdn.example.net/app-1.tgz",
                 None,
-                auth.clone()
+                auth.clone(),
+                false
             ),
             None
         );
@@ -681,15 +754,16 @@ mod tests {
                 &url,
                 "https://charts.example.com/app.tgz",
                 flag.clone(),
-                auth
+                auth,
+                false
             ),
             flag
         );
         // Username-only entry sends an empty password, like
         // repo add/update; unknown repo has no entry.
-        let (_, auth) = stored_repo_entry(text, "useronly");
+        let (_, auth, _) = stored_repo_entry(text, "useronly");
         assert_eq!(auth, Some(("bob".into(), String::new())));
-        assert_eq!(stored_repo_entry(text, "missing"), (String::new(), None));
+        assert_eq!(stored_repo_entry(text, "missing").0, String::new());
     }
 
     #[tokio::test]
@@ -718,6 +792,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let server_seen = seen.clone();
+        let served = tar_bytes.clone();
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -737,10 +812,10 @@ mod tests {
                 if auth == expected {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        tar_bytes.len()
+                        served.len()
                     );
                     let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&tar_bytes).await;
+                    let _ = sock.write_all(&served).await;
                 } else {
                     let _ = sock
                         .write_all(
@@ -751,20 +826,74 @@ mod tests {
             }
         });
         let url = format!("http://{addr}/app-1.0.0.tgz");
-        let err = helm_load_repo_download("priv/app", &url, true, &digest, None)
+        let err = helm_load_repo_download("priv/app", &url, true, &digest, None, None, false)
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("401"), "{err}");
         let auth = ("alice".to_string(), "secret".to_string());
-        let chart = helm_load_repo_download("priv/app", &url, true, &digest, Some(&auth))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(chart.name, "app");
+        let bytes =
+            helm_load_repo_download("priv/app", &url, true, &digest, Some(&auth), None, false)
+                .await
+                .unwrap();
+        assert_eq!(bytes, tar_bytes);
         server.await.unwrap();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0], "");
         assert_eq!(seen[1], format!("Basic {}", base64_encode(b"alice:secret")));
+    }
+    #[test]
+    fn issue_149_repo_version_devel_and_pass_credentials() {
+        // --version exact/constraint picks that version, not the
+        // first index entry; prereleases need --devel.
+        let versions = ["2.0.0-rc.1", "2.0.0", "1.5.0", "1.0.0"];
+        assert_eq!(
+            select_version_devel(versions, "1.0.0", None, false).as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            select_version_devel(versions, "^1.0.0", None, false).as_deref(),
+            Some("1.5.0")
+        );
+        assert_eq!(
+            select_version_devel(versions, "*", None, false).as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            select_version_devel(["2.0.0-rc.1", "1.0.0"], "*", None, false).as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            select_version_devel(["2.0.0-rc.1", "1.0.0"], "*", None, true).as_deref(),
+            Some("2.0.0-rc.1")
+        );
+        assert_eq!(
+            select_version_devel(versions, "2.0.0-rc.1", None, false).as_deref(),
+            Some("2.0.0-rc.1")
+        );
+        // pass_credentials_all forwards stored creds cross-origin.
+        let auth = Some(("alice".into(), "secret".into()));
+        assert_eq!(
+            repo_chart_auth(
+                "https://charts.example.com",
+                "https://cdn.example.net/app.tgz",
+                None,
+                auth.clone(),
+                true
+            ),
+            auth
+        );
+        // repositories.yaml TLS fields parse and persist.
+        let text = "apiVersion: v1\nrepositories:\n- name: corp\n  url: https://charts.corp.example\n  caFile: /etc/corp-ca.pem\n  certFile: /etc/cert.pem\n  keyFile: /etc/key.pem\n  insecure_skip_tls_verify: true\n  pass_credentials_all: true\n";
+        let (_, _, entry) = stored_repo_entry(text, "corp");
+        let entry = entry.unwrap();
+        assert_eq!(entry.ca_file.as_deref(), Some("/etc/corp-ca.pem"));
+        assert_eq!(entry.cert_file.as_deref(), Some("/etc/cert.pem"));
+        assert_eq!(entry.key_file.as_deref(), Some("/etc/key.pem"));
+        assert!(entry.insecure_skip_tls_verify);
+        assert!(entry.pass_credentials_all);
+        let round = crate::yaml::to_string(&entry).unwrap();
+        assert!(round.contains("caFile: /etc/corp-ca.pem"), "{round}");
+        assert!(round.contains("pass_credentials_all: true"), "{round}");
     }
 }

@@ -65,6 +65,17 @@ pub(crate) fn select_version<'a>(
     constraint: &str,
     exact: Option<&str>,
 ) -> Option<String> {
+    select_version_devel(versions, constraint, exact, false)
+}
+
+/// `select_version` with `--devel` (#149): prereleases are
+/// eligible even when the constraint does not mention one.
+pub(crate) fn select_version_devel<'a>(
+    versions: impl IntoIterator<Item = &'a str>,
+    constraint: &str,
+    exact: Option<&str>,
+    devel: bool,
+) -> Option<String> {
     let mut candidates: Vec<&str> = versions
         .into_iter()
         .filter(|version| {
@@ -72,11 +83,11 @@ pub(crate) fn select_version<'a>(
                 return version.trim_start_matches('v') == exact.trim_start_matches('v');
             }
             if constraint.is_empty() || constraint == "*" {
-                // Latest stable; prereleases need an explicit ask.
-                return !version.contains('-');
+                // Latest stable; prereleases need --devel.
+                return devel || !version.contains('-');
             }
             let (_, _, _, prerelease, _) = crate::helm::parse_semver_parts(version);
-            if !prerelease.is_empty() && !constraint.contains('-') {
+            if !devel && !prerelease.is_empty() && !constraint.contains('-') {
                 return false;
             }
             crate::helm::semver_satisfies(constraint, version)
@@ -251,9 +262,13 @@ pub(crate) fn same_origin(a: &str, b: &str) -> bool {
     origin(a).is_some() && origin(a) == origin(b)
 }
 
-pub(crate) async fn fetch_bytes_auth(
+/// Chart/provenance download with repository TLS options and
+/// `pass_credentials_all` (#149).
+pub(crate) async fn fetch_bytes_auth_tls(
     url: &str,
     auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
 ) -> Result<Vec<u8>> {
     let allow_http = helm_http_url_allowed(url);
     if repo_url_allows_http(url) && !allow_http {
@@ -274,7 +289,7 @@ pub(crate) async fn fetch_bytes_auth(
         .as_deref()
         .map(|value| vec![("Authorization", value)])
         .unwrap_or_default();
-    let response = crate::http_client::get_follow(
+    let response = crate::http_client::get_follow_with_tls(
         url,
         &headers,
         &crate::http_client::Options {
@@ -283,6 +298,8 @@ pub(crate) async fn fetch_bytes_auth(
             allow_http,
             block_private_dns: helm_block_private_dns_for(url),
         },
+        tls,
+        pass_credentials_all,
     )
     .await
     .map_err(|e| {
@@ -309,6 +326,9 @@ pub(crate) struct RepoSource {
     pub(crate) auth: Option<(String, String)>,
     /// Repo name for the index cache (`@name` form only).
     pub(crate) name: Option<String>,
+    /// repositories.yaml TLS options (#149).
+    pub(crate) tls: crate::http_client::TlsOptions,
+    pub(crate) pass_credentials_all: bool,
 }
 
 /// Resolve a dependency repository: `@name` / `alias:name`
@@ -344,6 +364,8 @@ pub(crate) fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
             url,
             auth: stored,
             name: Some(name.to_string()),
+            tls: repo_entry_tls(repo)?,
+            pass_credentials_all: repo.pass_credentials_all,
         });
     }
     if repository.starts_with("https://") || repository.starts_with("http://") {
@@ -351,6 +373,8 @@ pub(crate) fn resolve_repo_url(repository: &str) -> Result<RepoSource> {
             url: repository.trim_end_matches('/').to_string(),
             auth: None,
             name: None,
+            tls: Default::default(),
+            pass_credentials_all: false,
         });
     }
     bail!(
@@ -420,13 +444,30 @@ pub(crate) async fn download_repo_dependency(
              refusing to save an unverified chart"
         ),
     };
-    // Repo credentials only go to the repo origin itself.
-    let chart_auth = auth.filter(|_| same_origin(repo_url, &full_url));
-    let bytes = fetch_bytes_auth(&full_url, chart_auth).await?;
+    // Repo credentials only go to the repo origin itself,
+    // unless pass_credentials_all is configured (#149).
+    let chart_auth = auth.filter(|_| repo.pass_credentials_all || same_origin(repo_url, &full_url));
+    let bytes = fetch_bytes_auth_tls(
+        &full_url,
+        chart_auth,
+        Some(&repo.tls),
+        repo.pass_credentials_all,
+    )
+    .await?;
     if sha256_hex(&bytes) != digest {
         bail!("Error: chart digest verification failed for {name}-{version}");
     }
-    download_repo_verify(dep_opts, name, &version, &bytes, &full_url, chart_auth).await?;
+    download_repo_verify(
+        dep_opts,
+        name,
+        &version,
+        &bytes,
+        &full_url,
+        chart_auth,
+        Some(&repo.tls),
+        repo.pass_credentials_all,
+    )
+    .await?;
     Ok((version, bytes))
 }
 
@@ -452,9 +493,11 @@ async fn download_repo_index(
     let index_text = match cached {
         Some(index_text) => index_text,
         None => {
-            let index_text = fetch_text_auth(
+            let index_text = fetch_text_auth_tls(
                 &format!("{}/index.yaml", repo_url.trim_end_matches('/')),
                 auth,
+                Some(&repo.tls),
+                repo.pass_credentials_all,
             )
             .await?;
             if !dep_opts.skip_refresh
@@ -501,6 +544,7 @@ async fn download_repo_index(
     Ok((version, url.clone(), entry.digest.clone()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_repo_verify(
     dep_opts: &DepOpts,
     name: &str,
@@ -508,13 +552,19 @@ async fn download_repo_verify(
     bytes: &[u8],
     full_url: &str,
     chart_auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
 ) -> Result<()> {
     if dep_opts.verify {
         // Provenance sits beside the archive: <chart>.tgz.prov.
         let prov_url = format!("{full_url}.prov");
-        let prov_bytes = fetch_bytes_auth(&prov_url, chart_auth).await.map_err(|e| {
-            anyhow::anyhow!("Error: --verify: fetching provenance for {name}-{version} failed: {e}")
-        })?;
+        let prov_bytes = fetch_bytes_auth_tls(&prov_url, chart_auth, tls, pass_credentials_all)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Error: --verify: fetching provenance for {name}-{version} failed: {e}"
+                )
+            })?;
         if prov_bytes.len() > 16 * 1024 * 1024 {
             bail!("Error: --verify: provenance file for {name}-{version} too large");
         }

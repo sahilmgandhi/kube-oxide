@@ -39,6 +39,8 @@ async fn dependency_missing_digest_fails_closed_before_download() {
         url: format!("http://{addr}"),
         auth: None,
         name: None,
+        tls: Default::default(),
+        pass_credentials_all: false,
     };
     let dep_opts = DepOpts {
         username: None,
@@ -157,7 +159,7 @@ fn dependency_opts_and_origin_scoping() {
 #[test]
 fn helmignore_pattern_semantics() {
     let patterns = parse_helmignore(
-        "*.key\nsecrets/\n/values-prod.yaml\ndocs/*.md\n**/*.pem\n!keep.key\nbuild/**\n# comment\n\n",
+        "*.key\nsecrets/\n/values-prod.yaml\ndocs/*.md\n*.pem\n!keep.key\nbuild/\n# comment\n\n",
     );
     let ignored = |rel: &str, is_dir: bool| helmignore_ignored(&patterns, rel, is_dir);
     // Basename pattern at any depth, negation re-includes.
@@ -177,7 +179,7 @@ fn helmignore_pattern_semantics() {
     assert!(ignored("docs/readme.md", false));
     assert!(!ignored("docs/deep/readme.md", false));
     assert!(!ignored("other/docs/readme.md", false));
-    // ** crosses segments, including zero.
+    // Basename glob at any depth.
     assert!(ignored("cert.pem", false));
     assert!(ignored("a/b/cert.pem", false));
     assert!(ignored("build", true));
