@@ -49,6 +49,8 @@ pub struct HelmChartArgs {
     pub insecure_skip_tls_verify: bool,
     #[arg(long = "pass-credentials-all")]
     pub pass_credentials_all: bool,
+    #[arg(long = "skip-schema-validation")]
+    pub skip_schema_validation: bool,
 }
 impl HelmChartArgs {
     pub fn from_opts(o: &GlobalOpts) -> Self {
@@ -74,6 +76,7 @@ impl HelmChartArgs {
             key_file: v(o, &["--key-file"]),
             insecure_skip_tls_verify: b(o, &["--insecure-skip-tls-verify"]),
             pass_credentials_all: b(o, &["--pass-credentials-all"]),
+            skip_schema_validation: b(o, &["--skip-schema-validation"]),
         }
     }
 }
@@ -815,6 +818,9 @@ impl HelmCommand {
                 })
                 .unwrap_or((false, None, None, None)),
         }
+    }
+    pub fn skip_schema_validation(&self) -> bool {
+        self.chart().is_some_and(|c| c.skip_schema_validation)
     }
     pub fn pass_credentials_all(&self) -> bool {
         match self {

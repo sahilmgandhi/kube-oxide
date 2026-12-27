@@ -205,6 +205,7 @@ fn typed_helm_and_krew() {
             "-s",
             "templates/a.yaml",
             "--skip-tests",
+            "--skip-schema-validation",
         ],
     );
     let TypedCommand::Helm(HelmCommand::Template(t)) = &o.typed else {
@@ -215,6 +216,7 @@ fn typed_helm_and_krew() {
     assert_eq!(t.chart.set, ["a=1"]);
     assert_eq!(t.show_only, ["templates/a.yaml"]);
     assert!(t.skip_tests);
+    assert!(t.chart.skip_schema_validation);
 
     let o = parse(
         "helm",

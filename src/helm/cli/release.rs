@@ -404,13 +404,15 @@ pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
+                // Preserve the escape for the leaf parser
+                // (strvals runesUntil unescapes \, \= \{ \}
+                // \\); here it only suppresses splitting and
+                // brace counting (#150). Unescaping here would
+                // let an escaped comma inside {a\,b} split the
+                // list on the second pass.
+                cur.push(c);
                 if let Some(next) = chars.next() {
-                    if next == ',' && !in_double {
-                        cur.push(',');
-                    } else {
-                        cur.push(c);
-                        cur.push(next);
-                    }
+                    cur.push(next);
                 }
             }
             '"' => {
@@ -439,46 +441,111 @@ pub(crate) fn split_set_pairs(pair: &str) -> Vec<String> {
             _ => cur.push(c),
         }
     }
-    if !cur.is_empty() {
+    if !pair.is_empty() {
         out.push(cur);
     }
     out
 }
 
-pub(crate) fn parse_set_value(raw: &str) -> Value {
-    parse_set_value_depth(raw, 0)
+/// strvals `runesUntil` unescaping (#150): a backslash makes
+/// the next character literal.
+fn unescape_strvals(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(next) => out.push(next),
+                None => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
-fn parse_set_value_depth(raw: &str, depth: usize) -> Value {
+/// Is `raw` one whole `{...}` list literal (not `{a}{b}`)?
+fn is_list_literal(raw: &str) -> bool {
+    if !raw.starts_with('{') || !raw.ends_with('}') || raw.len() < 2 {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == raw.len() - 1;
+                }
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn parse_set_value(raw: &str) -> Value {
+    parse_set_value_depth(raw, 0, false)
+}
+
+/// `--set-string`: `{...}` lists still parse, leaves stay
+/// strings (upstream strvals with string=true, #150).
+pub(crate) fn parse_set_string_value(raw: &str) -> Value {
+    parse_set_value_depth(raw, 0, true)
+}
+
+fn parse_set_value_depth(raw: &str, depth: usize, string_only: bool) -> Value {
     // `--set a={{{{{...}}}}}` recurses once per brace level;
     // cap the nesting instead of overflowing the stack.
     if depth > 128 {
-        return Value::String(raw.into());
+        return Value::String(unescape_strvals(raw));
     }
-    if raw.starts_with('{') && raw.ends_with('}') && raw.len() >= 2 {
+    if is_list_literal(raw) {
+        let inner = &raw[1..raw.len() - 1];
+        if inner.is_empty() {
+            return Value::Array(Vec::new());
+        }
         return Value::Array(
-            split_set_pairs(&raw[1..raw.len() - 1])
+            split_set_pairs(inner)
                 .iter()
-                .map(|item| parse_set_value_depth(item, depth + 1))
+                .map(|item| parse_set_value_depth(item, depth + 1, string_only))
                 .collect(),
         );
     }
-    typed_val(raw)
+    if string_only {
+        Value::String(unescape_strvals(raw))
+    } else {
+        typed_val(&unescape_strvals(raw))
+    }
 }
 
 fn typed_val(raw: &str) -> Value {
     // strvals typedVal semantics (#150): only true/false/null and
-    // base-10 int64 without leading 0 are typed; everything else
-    // stays a string. Empty string stays "" (not Null/deletion).
+    // base-10 int64 without a leading 0 are typed; everything
+    // else stays a string. Empty string stays "" (not
+    // Null/deletion), 1.0/yes/"a: b" stay strings.
     match raw {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
         "null" => Value::Null,
         "" => Value::String(String::new()),
         _ => {
-            if !raw.is_empty()
-                && raw.chars().all(|c| c.is_ascii_digit())
-                && (raw == "0" || !raw.starts_with('0'))
+            let digits = raw
+                .strip_prefix('-')
+                .or_else(|| raw.strip_prefix('+'))
+                .unwrap_or(raw);
+            if !digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && (digits == "0" || !digits.starts_with('0'))
                 && let Ok(i) = raw.parse::<i64>()
             {
                 return serde_json::json!(i);
@@ -561,11 +628,30 @@ fn validated_set_pairs(flag: &str, pair: &str) -> Result<Vec<(String, String)>> 
     };
     items
         .into_iter()
-        .map(|item| match item.split_once('=') {
-            Some((key, value)) if !key.trim().is_empty() => {
-                Ok((key.to_string(), value.to_string()))
+        .map(|item| {
+            // First unescaped '=' is the delimiter: `a\=b=1`
+            // has key `a\=b` (#150). Key escapes stay intact
+            // for set_value_parsed (\\. is a literal dot).
+            let mut chars = item.char_indices();
+            let mut delimiter = None;
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '=' => {
+                        delimiter = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
             }
-            _ => bail!("Error: {flag}: expected key=value, got {item:?}"),
+            match delimiter {
+                Some(i) if !item[..i].trim().is_empty() => {
+                    Ok((item[..i].to_string(), item[i + 1..].to_string()))
+                }
+                _ => bail!("Error: {flag}: expected key=value, got {item:?}"),
+            }
         })
         .collect()
 }
@@ -629,14 +715,14 @@ pub(crate) fn helm_user_values(opts: &GlobalOpts) -> Result<Value> {
             crate::helm::set_value_parsed(&mut values, &key, parse_set_value(&value));
         }
     }
-    for (flag, pairs) in [
-        ("--set-string", &chart.set_string),
-        ("--set-literal", &chart.set_literal),
-    ] {
-        for pair in pairs {
-            for (key, value) in validated_set_pairs(flag, pair)? {
-                crate::helm::set_value_parsed(&mut values, &key, Value::String(value));
-            }
+    for pair in &chart.set_string {
+        for (key, value) in validated_set_pairs("--set-string", pair)? {
+            crate::helm::set_value_parsed(&mut values, &key, parse_set_string_value(&value));
+        }
+    }
+    for pair in &chart.set_literal {
+        for (key, value) in validated_set_pairs("--set-literal", pair)? {
+            crate::helm::set_value_parsed(&mut values, &key, Value::String(value));
         }
     }
     for pair in &chart.set_json {
@@ -739,20 +825,19 @@ pub(crate) fn helm_values_with_reuse(
         ),
         None => helm_upgrade_values(&chart.values, None, HelmValuesMode::Fresh, &user_values),
     };
-    if let Some(schema) = &chart.values_schema {
-        // JSON Schema is arbitrary user data: Value by design.
-        let definitions = schema
-            .get("$defs")
-            .or_else(|| schema.get("definitions"))
-            .and_then(|v| v.as_object())
-            .cloned()
-            .unwrap_or_default();
-        let errors = validate_schema(&values, schema, &definitions, "values");
-        if !errors.is_empty() {
+    // values.schema.json for the chart and every subchart
+    // (#150), unless --skip-schema-validation.
+    let skip = opts.typed.helm().skip_schema_validation();
+    if !skip {
+        let failures = crate::helm::validate_chart_schemas(chart, &values)?;
+        if !failures.is_empty() {
+            let report = failures
+                .iter()
+                .map(|(name, errors)| format!("{name}:\n{}", errors.join("\n")))
+                .collect::<Vec<_>>()
+                .join("\n");
             bail!(
-                "Error: values don't meet the specifications of the schema(s) in the following chart(s):\n{}:\n{}",
-                chart.name,
-                errors.join("\n")
+                "Error: values don't meet the specifications of the schema(s) in the following chart(s):\n{report}"
             );
         }
     }
@@ -807,6 +892,35 @@ mod tests {
         let mut values = json!({});
         crate::helm::set_value_parsed(&mut values, r"a\.b", json!(1));
         assert_eq!(values, json!({"a.b": 1}));
+    }
+
+    #[test]
+    fn strvals_typed_val_and_escapes_150() {
+        // Exact #150 repro values.
+        assert_eq!(parse_set_value(""), json!(""));
+        assert_eq!(parse_set_value("1.0"), json!("1.0"));
+        assert_eq!(parse_set_value("yes"), json!("yes"));
+        assert_eq!(parse_set_value("a: b"), json!("a: b"));
+        assert_eq!(parse_set_value("01"), json!("01"));
+        assert_eq!(parse_set_value("-5"), json!(-5));
+        assert_eq!(parse_set_value("true"), json!(true));
+        assert_eq!(parse_set_value("null"), Value::Null);
+        assert_eq!(parse_set_value("{1,2}"), json!([1, 2]));
+        assert_eq!(parse_set_string_value("{1,2}"), json!(["1", "2"]));
+        assert_eq!(parse_set_string_value("80"), json!("80"));
+        // Escapes: \, \= \{ \} \\ all unescape at the leaf,
+        // and an escaped comma inside a list does not split it.
+        let pairs = validated_set_pairs("--set", r"a=x\,y,b=p\=q,c=\{z\},d=e\\f").unwrap();
+        assert_eq!(pairs.len(), 4);
+        assert_eq!(parse_set_value(&pairs[0].1), json!("x,y"));
+        assert_eq!(parse_set_value(&pairs[1].1), json!("p=q"));
+        assert_eq!(parse_set_value(&pairs[2].1), json!("{z}"));
+        assert_eq!(parse_set_value(&pairs[3].1), json!(r"e\f"));
+        assert_eq!(parse_set_value(r"{x\,y,z}"), json!(["x,y", "z"]));
+        // Escaped = in a key is not the delimiter; \. stays a
+        // literal-dot key for set_value_parsed.
+        let pairs = validated_set_pairs("--set", r"a\=b=1").unwrap();
+        assert_eq!(pairs[0].1, "1");
     }
 
     #[test]

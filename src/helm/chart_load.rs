@@ -85,11 +85,33 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     } else {
         read_chart_text(&path.join("README.md")).unwrap_or_default()
     };
-    let values_schema = if ignore.is_ignored("values.schema.json", false) {
+    // A present-but-malformed values.schema.json must fail
+    // loudly, not silently disable validation (#150).
+    let schema_path = path.join("values.schema.json");
+    let values_schema = if ignore.is_ignored("values.schema.json", false)
+        || std::fs::symlink_metadata(&schema_path).is_err()
+    {
         None
     } else {
-        read_chart_text(&path.join("values.schema.json"))
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let text = read_chart_text(&schema_path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "error: loading chart {}: values.schema.json unreadable, a symlink, or too large",
+                path.display()
+            )
+        })?;
+        let schema: Value = serde_json::from_str(&text).map_err(|_| {
+            anyhow::anyhow!(
+                "error: loading chart {}: invalid values.schema.json",
+                path.display()
+            )
+        })?;
+        if !schema.is_object() && !schema.is_boolean() {
+            bail!(
+                "error: loading chart {}: values.schema.json must be a JSON Schema object",
+                path.display()
+            );
+        }
+        Some(schema)
     };
     Ok(Chart {
         chart_yaml: text,
