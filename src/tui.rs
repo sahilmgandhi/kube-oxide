@@ -211,7 +211,7 @@ fn watch_backoff(failures: u32) -> Duration {
     }
 }
 
-async fn run_tui(cli: Cli) -> Result<()> {
+async fn run_tui(mut cli: Cli) -> Result<()> {
     run_tui_log_file(&cli).await;
     let cfg = load_config_async(&cli).await;
     let refresh_secs = cli.refresh.unwrap_or(cfg.refresh_rate_secs);
@@ -223,6 +223,30 @@ async fn run_tui(cli: Cli) -> Result<()> {
         anyhow::bail!("error: invalid --refresh value \"{refresh_secs}\"");
     }
     let refresh_secs = refresh_secs.max(0.5);
+    // `-c` / `view.active` use the same multi-token syntax as
+    // `:cmd` (#156): `po kube-system`, `po @prod`, `ctx prod`.
+    let initial = cli
+        .command
+        .clone()
+        .unwrap_or_else(|| cfg.default_view.clone());
+    let initial_cmd = initial.split_whitespace().next().unwrap_or("").to_string();
+    {
+        let tokens: Vec<&str> = initial.split_whitespace().collect();
+        let ctx = if matches!(
+            resolve(&initial_cmd, &cfg.aliases),
+            Some(Resolved::Special(SpecialView::Contexts))
+        ) {
+            tokens.get(1).map(|t| (*t).to_string())
+        } else {
+            tokens
+                .iter()
+                .find_map(|t| t.strip_prefix('@').filter(|c| !c.is_empty()))
+                .map(str::to_string)
+        };
+        if let Some(ctx) = ctx {
+            cli.context = Some(ctx);
+        }
+    }
 
     let (client, context_name, cluster_url, default_ns, identity) = if cli.demo {
         (
@@ -248,18 +272,14 @@ async fn run_tui(cli: Cli) -> Result<()> {
         (Some(client), info.0, info.1, info.2, info.3)
     };
 
-    let initial = cli
-        .command
-        .clone()
-        .unwrap_or_else(|| cfg.default_view.clone());
     if matches!(
-        resolve(&initial, &cfg.aliases),
+        resolve(&initial_cmd, &cfg.aliases),
         Some(Resolved::Special(SpecialView::Quit))
     ) {
         return Ok(());
     }
-    let initial_unknown = resolve(&initial, &cfg.aliases).is_none();
-    let (def, initial_special) = match resolve(&initial, &cfg.aliases) {
+    let initial_unknown = resolve(&initial_cmd, &cfg.aliases).is_none();
+    let (def, initial_special) = match resolve(&initial_cmd, &cfg.aliases) {
         Some(Resolved::Resource(def)) => (def, None),
         Some(Resolved::Special(special)) => (
             match resolve("pods", &[]) {
@@ -296,8 +316,22 @@ async fn run_tui(cli: Cli) -> Result<()> {
         cluster_url,
         identity,
         initial_unknown,
-        initial: &initial,
+        initial: &initial_cmd,
     });
+    if initial.split_whitespace().count() > 1 {
+        // Context already applied pre-connect; this sets
+        // namespace/filter/selectors/dir_path. History from the
+        // synthetic goto is not meaningful at startup.
+        let _ = app.goto_command(&initial);
+        if matches!(
+            resolve(&initial_cmd, &cfg.aliases),
+            Some(Resolved::Special(SpecialView::Contexts))
+        ) {
+            app.special = None;
+        }
+        app.history.clear();
+        app.forward_history.clear();
+    }
 
     let (plugin_tx, plugin_rx) = tokio::sync::mpsc::channel(64);
     let mut runtime = Runtime {
@@ -581,6 +615,7 @@ async fn event_loop(
     let mut toast_until: Option<Instant> = None;
     let mut last_config_mtime = config_mtime(&runtime.cli).await;
     let mut last_refresh = Instant::now();
+    let mut last_metrics = Instant::now();
     let mut last_click: Option<(Instant, usize, String)> = None;
     let mut last_title = String::new();
     loop {
@@ -669,6 +704,19 @@ async fn event_loop(
             runtime.watch_retry_at = None;
             load(app, runtime).await;
             last_refresh = Instant::now();
+        }
+        // Metrics keep refreshing while a watch is open (#156):
+        // watch events carry no CPU/MEM, so gauges froze.
+        if runtime.watch_rx.is_some()
+            && matches!(app.mode, Mode::Table)
+            && app.special.is_none()
+            && matches!(app.def.gvr.resource.as_str(), "pods" | "nodes")
+            && last_metrics.elapsed() >= Duration::from_secs_f64(refresh_secs)
+        {
+            if let Some(client) = runtime.client.clone() {
+                refresh_metrics(app, &client).await;
+            }
+            last_metrics = Instant::now();
         }
         // Polling fallback when no watch is running (but not while a
         // backed-off watch retry is pending).

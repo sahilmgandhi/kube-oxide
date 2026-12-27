@@ -15,24 +15,59 @@ pub(crate) async fn load_special(app: &mut App, runtime: &mut Runtime) {
             load_special_rbac(app, runtime, ns.as_deref()).await
         }
         Some(SpecialView::Dirs) => {
-            let mut rows = Vec::new();
-            for (label, dirs) in [
-                ("config", crate::config::config_dirs()),
-                ("data", crate::config::data_dirs()),
-            ] {
-                for dir in dirs {
-                    rows.push(vec![
-                        label.to_string(),
-                        dir.display().to_string(),
-                        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-                            "exists".into()
-                        } else {
-                            "missing".into()
-                        },
-                    ]);
+            if let Some(path) = app.dir_path.clone() {
+                // `:dir <path>` browses manifests there (#156).
+                let mut rows = Vec::new();
+                let mut stack = vec![std::path::PathBuf::from(&path)];
+                while let Some(dir) = stack.pop() {
+                    if rows.len() >= 10_000 {
+                        break;
+                    }
+                    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+                        while let Ok(Some(entry)) = entries.next_entry().await {
+                            let entry_path = entry.path();
+                            let is_dir =
+                                entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+                            if is_dir {
+                                stack.push(entry_path);
+                            } else if entry_path
+                                .extension()
+                                .is_some_and(|e| e == "yaml" || e == "yml" || e == "json")
+                            {
+                                rows.push(vec![
+                                    entry.file_name().to_string_lossy().into_owned(),
+                                    entry_path.display().to_string(),
+                                    "manifest".into(),
+                                ]);
+                            }
+                        }
+                    }
                 }
+                rows.sort();
+                if rows.is_empty() {
+                    app.status = format!("no manifests (.yaml/.yml/.json) under {path}");
+                }
+                app.synthetic = Some((vec!["NAME".into(), "PATH".into(), "TYPE".into()], rows));
+            } else {
+                let mut rows = Vec::new();
+                for (label, dirs) in [
+                    ("config", crate::config::config_dirs()),
+                    ("data", crate::config::data_dirs()),
+                ] {
+                    for dir in dirs {
+                        rows.push(vec![
+                            label.to_string(),
+                            dir.display().to_string(),
+                            if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
+                                "exists".into()
+                            } else {
+                                "missing".into()
+                            },
+                        ]);
+                    }
+                }
+                app.synthetic = Some((vec!["TYPE".into(), "PATH".into(), "STATUS".into()], rows));
             }
-            app.synthetic = Some((vec!["TYPE".into(), "PATH".into(), "STATUS".into()], rows));
         }
         Some(SpecialView::ScreenDumps) => {
             let dir = screen_dump_dir(&runtime.cli, runtime.screen_dump_dir.as_deref());

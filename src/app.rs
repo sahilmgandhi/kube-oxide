@@ -10,8 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
 use crate::resource::{
-    Gvr, Resolved, ResourceDef, SpecialView, columns_for, command_words, matches_filter, now_unix,
-    obj_name, obj_namespace, resolve, row_for,
+    Gvr, Resolved, ResourceDef, SpecialView, columns_for, command_words, now_unix, obj_name,
+    obj_namespace, resolve, row_for,
 };
 
 mod actions;
@@ -58,6 +58,7 @@ pub enum PickerPurpose {
     Shell,
     Attach,
     Logs,
+    PreviousLogs,
     Namespace,
 }
 
@@ -91,6 +92,10 @@ pub enum Mode {
         h_offset: usize,
         search: String,
         searching: bool,
+        /// Previous-container logs (`p`); reloads must keep it (#156).
+        previous: bool,
+        /// Full-screen logs (`f`, upstream Toggle FullScreen, #156).
+        fullscreen: bool,
     },
     Picker {
         title: String,
@@ -285,6 +290,7 @@ pub enum Action {
         all_containers: bool,
         timestamps: bool,
         since_seconds: Option<u64>,
+        previous: bool,
     },
     SaveLogs,
     PickNamespace,
@@ -365,6 +371,17 @@ pub struct App {
     pub toast: Option<String>,
     pub sel_start: Option<usize>,
     pub sel_end: Option<usize>,
+    /// Server-side label selector from `:po -l app=web` / Enter
+    /// drill-downs (#156); cleared on plain navigation.
+    pub label_selector: Option<String>,
+    /// Server-side field selector (node -> pods, #156).
+    pub field_selector: Option<String>,
+    /// Manifest directory for `:dir <path>` (#156).
+    pub dir_path: Option<String>,
+    /// Wide custom-view columns (`|W`) shown (Shift-W, #156).
+    pub wide_columns: bool,
+    /// Owner UID filter (CronJob -> owned Jobs, #156).
+    pub owner_uid: Option<String>,
 }
 
 /// Workload kind name -> resource name; unknown kinds pass through

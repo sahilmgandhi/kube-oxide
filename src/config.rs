@@ -737,6 +737,14 @@ pub fn builtin_aliases() -> Vec<(String, String)> {
         ("ro", "roles"),
         ("rb", "rolebindings"),
         ("np", "networkpolicies"),
+        ("charts", "helm"),
+        ("chart", "helm"),
+        ("bench", "benchmarks"),
+        ("usr", "users"),
+        ("grp", "groups"),
+        ("hz", "pulses"),
+        ("q!", "quit"),
+        ("qa", "quit"),
     ]
     .iter()
     .map(|(a, t)| (a.to_string(), t.to_string()))
@@ -1238,6 +1246,9 @@ pub struct CustomView {
     /// Parallel to `columns`: JSONPath (`.metadata.name`) for
     /// `NAME:.metadata.name` style columns, else None.
     pub column_exprs: Vec<Option<String>>,
+    /// Parallel to `columns`: trailing modifiers (`|W`, `|H`,
+    /// `|R`, ...) without the `|`, else empty (#156).
+    pub column_mods: Vec<String>,
     pub sort_column: Option<String>,
     /// (key, target resource/command)
     pub jumps: Vec<(String, String)>,
@@ -1252,22 +1263,31 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
         .into_iter()
         .take(MAX_CONFIG_ENTRIES)
         .map(|(key, spec)| {
-            let (columns, column_exprs): (Vec<String>, Vec<Option<String>>) = spec
-                .columns
-                .iter()
-                .take(64)
-                .map(|s| {
-                    // k9s: `NAME:.metadata.name`, `AGE|R` (modifier).
-                    let (head, expr) = match s.split_once(':') {
-                        Some((h, e)) if e.trim_start().starts_with('.') => {
-                            (h, Some(e.trim().to_string()))
-                        }
-                        _ => (s.as_str(), None),
-                    };
-                    let head = head.split('|').next().unwrap_or(head).trim();
-                    (head.to_uppercase(), expr)
-                })
-                .unzip();
+            let mut columns = Vec::new();
+            let mut column_exprs = Vec::new();
+            let mut column_mods = Vec::new();
+            for s in spec.columns.iter().take(64) {
+                // k9s: `NAME:.metadata.name|WR`, `AGE|R`. Strip
+                // trailing `|[NTWSLRH]+` modifiers from the whole
+                // spec first, or they stick to the JSONPath (#156).
+                let (spec_text, mods) = match s.rsplit_once('|') {
+                    Some((head, tail))
+                        if !tail.is_empty() && tail.chars().all(|c| "NTWSLRH".contains(c)) =>
+                    {
+                        (head, tail.to_string())
+                    }
+                    _ => (s.as_str(), String::new()),
+                };
+                let (head, expr) = match spec_text.split_once(':') {
+                    Some((h, e)) if e.trim_start().starts_with('.') => {
+                        (h, Some(e.trim().to_string()))
+                    }
+                    _ => (spec_text, None),
+                };
+                columns.push(head.trim().to_uppercase());
+                column_exprs.push(expr);
+                column_mods.push(mods);
+            }
             let jumps = spec
                 .jumps
                 .unwrap_or_default()
@@ -1282,6 +1302,7 @@ pub fn parse_views(text: &str) -> Vec<CustomView> {
                 key,
                 columns,
                 column_exprs,
+                column_mods,
                 sort_column: spec.sort_column,
                 jumps,
             }
@@ -1558,6 +1579,13 @@ k9s:
             parse_views("views:\n  v1/pods:\n    columns: [NAME:.metadata.name, STATUS, AGE|R]\n");
         assert_eq!(views[0].columns, vec!["NAME", "STATUS", "AGE"]);
         assert_eq!(views[0].column_exprs[0].as_deref(), Some(".metadata.name"));
+        let views = parse_views(
+            "views:\n  v1/pods@prod.*:\n    columns: [NAME, 'NODE:.spec.nodeName|W', 'IP|H', 'AGE|R']\n",
+        );
+        assert_eq!(views[0].columns, vec!["NAME", "NODE", "IP", "AGE"]);
+        assert_eq!(views[0].column_exprs[1].as_deref(), Some(".spec.nodeName"));
+        assert_eq!(views[0].column_mods[1], "W");
+        assert_eq!(views[0].column_mods[2], "H");
         assert_eq!(
             parse_keybindings("quit: Q\n"),
             vec![("Shift-Q".to_string(), "Ctrl-C".to_string())]

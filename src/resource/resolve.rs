@@ -113,6 +113,13 @@ pub(crate) fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
         "xrays",
         "sanitizers",
         "fastforwards",
+        "charts",
+        "bench",
+        "usr",
+        "grp",
+        "hz",
+        "q!",
+        "qa",
     ] {
         words.push(name.to_string());
     }

@@ -57,6 +57,11 @@ impl App {
             toast: None,
             sel_start: None,
             sel_end: None,
+            label_selector: None,
+            field_selector: None,
+            dir_path: None,
+            wide_columns: false,
+            owner_uid: None,
         }
     }
 
@@ -109,9 +114,22 @@ impl App {
                 self.def.gvr.group, self.def.gvr.version, self.def.gvr.resource
             )
         };
-        self.views
-            .iter()
-            .find(|v| v.key == gvr_key || v.key == self.def.gvr.resource)
+        // Namespace-scoped keys `v1/pods@prod.*` (#156): the
+        // part after `@` is a regex over the current namespace
+        // ("all" when cluster-wide). Scoped keys win over plain.
+        let ns = self.scope.label();
+        let scoped = self.views.iter().find(|v| {
+            v.key.rsplit_once('@').is_some_and(|(base, pattern)| {
+                (base == gvr_key || base == self.def.gvr.resource)
+                    && crate::util::cached_regex(&format!("^(?:{pattern})$"))
+                        .is_ok_and(|re| re.is_match(&ns))
+            })
+        });
+        scoped.or_else(|| {
+            self.views
+                .iter()
+                .find(|v| v.key == gvr_key || v.key == self.def.gvr.resource)
+        })
     }
 
     pub fn columns(&self) -> Vec<String> {
@@ -130,7 +148,12 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(i, c)| {
-                    all.contains(c) || view.column_exprs.get(*i).is_some_and(|e| e.is_some())
+                    let mods = view.column_mods.get(*i).map_or("", String::as_str);
+                    // `|H` hides; `|W` shows only in wide mode (#156).
+                    !mods.contains('H')
+                        && (self.wide_columns || !mods.contains('W'))
+                        && (all.contains(c)
+                            || view.column_exprs.get(*i).is_some_and(|e| e.is_some()))
                 })
                 .map(|(_, c)| c.clone())
                 .collect();
@@ -162,16 +185,32 @@ impl App {
 
     /// Indices into `rows` after filter + sort, in display order.
     pub fn visible_indices(&self) -> Vec<usize> {
+        let now = now_unix();
+        let all_ns = self.all_namespaces();
         let mut idx: Vec<usize> = self
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, obj)| matches_filter(obj, &self.filter))
+            .filter(|(_, obj)| {
+                if let Some(uid) = &self.owner_uid
+                    && !obj
+                        .pointer("/metadata/ownerReferences")
+                        .and_then(Value::as_array)
+                        .is_some_and(|refs| {
+                            refs.iter()
+                                .any(|r| r.get("uid").and_then(Value::as_str) == Some(uid))
+                        })
+                {
+                    return false;
+                }
+                // Match against rendered cells too (#156):
+                // STATUS/NODE/IP/... not just name/ns/labels.
+                let cells = row_for(&self.def, obj, all_ns, now);
+                crate::resource::matches_filter_with_cells(obj, &self.filter, &cells)
+            })
             .map(|(i, _)| i)
             .collect();
         if let Some((col, sort_reverse)) = self.effective_sort() {
-            let now = now_unix();
-            let all_ns = self.all_namespaces();
             // `col` indexes the displayed (possibly custom-view)
             // columns; map it to the full row / JSONPath expr
             // instead of sorting by whatever full column shares
@@ -238,11 +277,7 @@ impl App {
         if let Some((_, rows)) = &self.synthetic {
             return rows
                 .iter()
-                .filter(|r| {
-                    self.filter.is_empty()
-                        || r.iter()
-                            .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
-                })
+                .filter(|r| synthetic_matches(r, &self.filter))
                 .count();
         }
         self.visible_indices().len()
@@ -280,11 +315,7 @@ impl App {
         let (_, rows) = self.synthetic.as_ref()?;
         let filtered: Vec<&Vec<String>> = rows
             .iter()
-            .filter(|r| {
-                self.filter.is_empty()
-                    || r.iter()
-                        .any(|c| c.to_lowercase().contains(&self.filter.to_lowercase()))
-            })
+            .filter(|r| synthetic_matches(r, &self.filter))
             .collect();
         filtered.get(self.selected).map(|r| (*r).clone())
     }
@@ -378,6 +409,9 @@ impl App {
                 self.rows.clear();
                 self.selected = 0;
                 self.filter.clear();
+                self.label_selector = None;
+                self.field_selector = None;
+                self.owner_uid = None;
                 self.sort_col = None;
                 Action::Load
             }
@@ -395,6 +429,9 @@ impl App {
                 self.rows.clear();
                 self.selected = 0;
                 self.filter.clear();
+                self.label_selector = None;
+                self.field_selector = None;
+                self.owner_uid = None;
                 self.sort_col = None;
                 Action::Load
             }
@@ -498,17 +535,38 @@ impl App {
     }
 
     pub(crate) fn goto_command(&mut self, input: &str) -> Action {
-        let mut parts = input.split_whitespace();
-        let Some(cmd) = parts.next() else {
+        // Upstream multi-token syntax (#156): `:po kube-system
+        // /web`, `:po -l app=web`, `:po -f web`, `:po @prod`,
+        // `:ctx prod`, `:ns kube-system`, `:dir /path`.
+        let tokens: Vec<&str> = input.split_whitespace().collect();
+        let Some((&cmd, rest)) = tokens.split_first() else {
             return Action::None;
         };
-        let arg = parts.next();
         let resolved = resolve(cmd, &self.user_aliases);
-        // `:xray <resource> [namespace]` (#140): the second token
-        // is the target resource, not a namespace. Bare `:xray`
-        // keeps working on the currently selected row.
+        // `:ctx <name>` switches context; bare `:ctx` lists them.
+        if matches!(resolved, Some(Resolved::Special(SpecialView::Contexts)))
+            && let Some(name) = rest.first()
+        {
+            return Action::SwitchContext((*name).to_string());
+        }
+        // `:ns <name>` warps to pods in that namespace; bare
+        // `:ns` lists namespaces.
+        if (cmd.eq_ignore_ascii_case("ns") || cmd.eq_ignore_ascii_case("namespace"))
+            && let Some(ns) = rest.first()
+        {
+            self.scope = Scope::from_namespace(*ns);
+            if let Some(pods) = resolve("pods", &self.user_aliases) {
+                return self.goto(pods);
+            }
+        }
+        // `:dir <path>` browses manifests there (#156).
+        if matches!(resolved, Some(Resolved::Special(SpecialView::Dirs))) {
+            self.dir_path = rest.first().map(|p| (*p).to_string());
+            return self.goto_special(SpecialView::Dirs);
+        }
+        // `:xray <resource> [namespace]` (#140).
         if matches!(resolved, Some(Resolved::Special(SpecialView::Xrays))) {
-            if let Some(resource) = arg {
+            if let Some(resource) = rest.first() {
                 match resolve(resource, &self.user_aliases) {
                     Some(Resolved::Resource(def)) => self.def = def,
                     Some(Resolved::Dynamic(gvr)) => {
@@ -528,36 +586,96 @@ impl App {
                         };
                     }
                 }
-                // Resource-type xray, not the previous selection.
                 self.synthetic_context = None;
                 self.rows.clear();
-                if let Some(ns) = parts.next() {
-                    self.scope = if ns == "all" {
-                        Scope::All
-                    } else {
-                        Scope::Namespace(ns.to_string())
-                    };
+                if let Some(ns) = rest.get(1) {
+                    self.scope = Scope::from_namespace(*ns);
                 }
             }
             return self.goto(Resolved::Special(SpecialView::Xrays));
         }
-        // `:po kube-system` scopes to a namespace; `:ns default` too.
-        if let Some(ns) = arg {
-            if ns == "all" {
-                self.scope = Scope::All;
-            } else {
-                self.scope = Scope::Namespace(ns.to_string());
+        // Generic resource/special tokens.
+        let mut namespace: Option<String> = None;
+        let mut filter: Option<String> = None;
+        let mut label_selector: Option<String> = None;
+        let mut context: Option<String> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            let tok = rest[i];
+            i += 1;
+            if let Some(ctx) = tok.strip_prefix('@') {
+                if !ctx.is_empty() {
+                    context = Some(ctx.to_string());
+                }
+            } else if tok == "-l" {
+                if let Some(sel) = rest.get(i) {
+                    label_selector = Some((*sel).to_string());
+                    i += 1;
+                }
+            } else if let Some(sel) = tok.strip_prefix("-l=") {
+                label_selector = Some(sel.to_string());
+            } else if tok == "-f" {
+                if let Some(pat) = rest.get(i) {
+                    filter = Some(format!("-f {pat}"));
+                    i += 1;
+                }
+            } else if let Some(pat) = tok.strip_prefix("-f=") {
+                filter = Some(format!("-f {pat}"));
+            } else if let Some(pat) = tok.strip_prefix('/') {
+                // `/filter`; a bare `/` takes the next token.
+                if pat.is_empty() {
+                    if let Some(next) = rest.get(i) {
+                        filter = Some((*next).to_string());
+                        i += 1;
+                    }
+                } else {
+                    filter = Some(pat.to_string());
+                }
+            } else if is_label_selector_token(tok) {
+                label_selector = Some(tok.to_string());
+            } else if namespace.is_none() {
+                namespace = Some(tok.to_string());
             }
         }
-        match resolved {
+        if let Some(ns) = namespace {
+            self.scope = Scope::from_namespace(ns);
+        }
+        let action = match resolved {
             Some(resolved) => self.goto(resolved),
-            None => {
-                // Unknown word: treat as a resource name for discovery in
-                // main (CRDs). Encode as dynamic v1 guess; main refines.
-                self.goto(Resolved::Dynamic(Gvr::new("", "v1", cmd)))
-            }
+            None => self.goto(Resolved::Dynamic(Gvr::new("", "v1", cmd))),
+        };
+        if let Some(filter) = filter {
+            self.filter = filter;
         }
+        if label_selector.is_some() {
+            self.label_selector = label_selector;
+        }
+        // `@ctx`: resource/filter/selector above are already
+        // applied to app state; switching loads that view there.
+        if let Some(ctx) = context {
+            return Action::SwitchContext(ctx);
+        }
+        action
     }
+}
+
+/// Synthetic-row filter: same regex/fuzzy semantics as resource
+/// rows (#156); label-selector forms stay substring here.
+fn synthetic_matches(row: &[String], filter: &str) -> bool {
+    if filter.trim().is_empty() {
+        return true;
+    }
+    if filter.contains('=') && !filter.starts_with("-f") {
+        let needle = filter.to_lowercase();
+        return row.iter().any(|c| c.to_lowercase().contains(&needle));
+    }
+    crate::resource::matches_filter_with_cells(&serde_json::json!({}), filter, row)
+}
+
+/// `app=web`, `app!=web`, `app in (web)` command tokens are
+/// label selectors, not namespaces (#156).
+fn is_label_selector_token(tok: &str) -> bool {
+    tok.contains('=') && !tok.starts_with('-')
 }
 
 #[cfg(test)]
@@ -609,5 +727,72 @@ mod tests {
         // Bare :xray keeps scope and selection target.
         app.goto_command("xray");
         assert_eq!(app.special, Some(SpecialView::Xrays));
+    }
+
+    #[test]
+    fn issue_156_command_tokens() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("default".into()));
+        app.goto_command("po /nginx");
+        assert_eq!(app.scope.as_option(), Some("default"));
+        assert_eq!(app.filter, "nginx");
+        app.goto_command("po app=web");
+        assert_eq!(app.label_selector.as_deref(), Some("app=web"));
+        assert_eq!(app.scope.as_option(), Some("default"));
+        app.goto_command("po -f web");
+        assert_eq!(app.filter, "-f web");
+        app.goto_command("po -l tier=front kube-system");
+        assert_eq!(app.label_selector.as_deref(), Some("tier=front"));
+        assert_eq!(app.scope.as_option(), Some("kube-system"));
+        assert_eq!(
+            app.goto_command("ctx prod"),
+            Action::SwitchContext("prod".into())
+        );
+        app.goto_command("ns kube-system");
+        assert_eq!(app.def.gvr.resource, "pods");
+        assert_eq!(app.scope.as_option(), Some("kube-system"));
+        app.goto_command("dir /tmp/manifests");
+        assert_eq!(app.special, Some(SpecialView::Dirs));
+        assert_eq!(app.dir_path.as_deref(), Some("/tmp/manifests"));
+        // @ctx switches context, keeping the requested resource.
+        assert_eq!(
+            app.goto_command("po @prod"),
+            Action::SwitchContext("prod".into())
+        );
+        assert_eq!(app.def.gvr.resource, "pods");
+        for (cmd, special) in [
+            ("charts", SpecialView::Helm),
+            ("chart", SpecialView::Helm),
+            ("bench", SpecialView::Benchmarks),
+            ("usr", SpecialView::Users),
+            ("grp", SpecialView::Groups),
+            ("hz", SpecialView::Pulses),
+        ] {
+            app.goto_command(cmd);
+            assert_eq!(app.special, Some(special), "{cmd}");
+        }
+        assert_eq!(app.goto_command("q!"), Action::Quit);
+        assert_eq!(app.goto_command("qa"), Action::Quit);
+    }
+    #[test]
+    fn issue_156_views_modifiers_and_scoped_keys() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::Namespace("prod-1".into()));
+        app.views = crate::config::parse_views(
+            "views:\n  v1/pods@prod.*:\n    columns: [NAME, 'NODE:.spec.nodeName|W', 'IP|H', STATUS]\n",
+        );
+        // Scoped key matches; |H hidden, |W hidden until wide.
+        assert_eq!(app.columns(), vec!["NAME", "STATUS"]);
+        app.wide_columns = true;
+        assert_eq!(app.columns(), vec!["NAME", "NODE", "STATUS"]);
+        // Other namespace: scoped view does not apply.
+        app.scope = Scope::Namespace("dev".into());
+        assert!(app.columns().contains(&"READY".to_string()));
     }
 }
