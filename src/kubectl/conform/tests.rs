@@ -249,3 +249,81 @@ fn kubecm_input_is_capped() {
     assert!(read_kubecm_input(path.to_str().unwrap()).is_ok());
     assert!(read_kubecm_input("/nonexistent/kubeconfig").is_err());
 }
+
+#[test]
+fn schema_defs_ref_null_and_keywords_150() {
+    // #150 exact repro: $defs + $ref must actually validate.
+    let schema = serde_json::json!({
+        "$defs": {"port": {"type": "integer"}},
+        "type": "object",
+        "properties": {"p": {"$ref": "#/$defs/port"}}
+    });
+    assert!(
+        !validate_schema_root(&serde_json::json!({"p": "notanint"}), &schema, "values").is_empty()
+    );
+    assert!(validate_schema_root(&serde_json::json!({"p": 80}), &schema, "values").is_empty());
+    // null against a non-nullable type fails, incl. array items.
+    let items = serde_json::json!({"type": "array", "items": {"type": "string"}});
+    assert!(!validate_schema_root(&serde_json::json!([null]), &items, "values").is_empty());
+    let nullable = serde_json::json!({"type": ["string", "null"]});
+    assert!(validate_schema_root(&Value::Null, &nullable, "values").is_empty());
+    // Keywords listed in #150.
+    let cases: Vec<(Value, Value)> = vec![
+        (
+            serde_json::json!({"not": {"type": "string"}}),
+            serde_json::json!("x"),
+        ),
+        (
+            serde_json::json!({"if": {"properties": {"a": {"const": 1}}, "required": ["a"]},
+                            "then": {"required": ["b"]}}),
+            serde_json::json!({"a": 1}),
+        ),
+        (
+            serde_json::json!({"const": "fixed"}),
+            serde_json::json!("other"),
+        ),
+        (
+            serde_json::json!({"type": "number", "exclusiveMinimum": 5}),
+            serde_json::json!(5),
+        ),
+        (
+            serde_json::json!({"type": "number", "exclusiveMaximum": 5}),
+            serde_json::json!(5),
+        ),
+        (
+            serde_json::json!({"type": "number", "multipleOf": 3}),
+            serde_json::json!(7),
+        ),
+        (
+            serde_json::json!({"type": "object", "patternProperties": {"^x-": {"type": "integer"}},
+                            "additionalProperties": false}),
+            serde_json::json!({"x-a": "s"}),
+        ),
+        (
+            serde_json::json!({"type": "object", "dependentRequired": {"a": ["b"]}}),
+            serde_json::json!({"a": 1}),
+        ),
+        (
+            serde_json::json!({"type": "array", "uniqueItems": true}),
+            serde_json::json!([1, 1]),
+        ),
+        (
+            serde_json::json!({"type": "object", "minProperties": 2}),
+            serde_json::json!({"a": 1}),
+        ),
+        (
+            serde_json::json!({"type": "object", "maxProperties": 1}),
+            serde_json::json!({"a": 1, "b": 2}),
+        ),
+    ];
+    for (schema, value) in &cases {
+        assert!(
+            !validate_schema_root(value, schema, "values").is_empty(),
+            "{schema} should reject {value}"
+        );
+    }
+    // patternProperties match is not an additional property.
+    let pat = serde_json::json!({"type": "object",
+        "patternProperties": {"^x-": {"type": "integer"}}, "additionalProperties": false});
+    assert!(validate_schema_root(&serde_json::json!({"x-a": 1}), &pat, "values").is_empty());
+}
