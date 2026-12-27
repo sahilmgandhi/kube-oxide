@@ -90,7 +90,7 @@ pub(crate) fn select_version_devel<'a>(
             if !devel && !prerelease.is_empty() && !constraint.contains('-') {
                 return false;
             }
-            crate::helm::semver_satisfies(constraint, version)
+            crate::helm::semver_satisfies_devel(constraint, version, devel)
         })
         .collect();
     candidates.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)).then(a.cmp(b)));

@@ -332,7 +332,7 @@ pub(crate) fn oci_select_tag(tags: &[String], constraint: &str, devel: bool) -> 
             let version = tag.trim_start_matches('v');
             let (_, _, _, prerelease, _) = crate::helm::parse_semver_parts(version);
             (devel || prerelease.is_empty() || constraint.contains('-'))
-                && crate::helm::semver_satisfies(constraint, version)
+                && crate::helm::semver_satisfies_devel(constraint, version, devel)
         })
         .collect();
     candidates.sort_by(|a, b| {

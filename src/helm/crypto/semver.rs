@@ -1,3 +1,5 @@
+use super::*;
+
 /// Strict SemVer 2.0.0 validity (optional leading `v`, as
 /// Masterminds accepts): numeric core without leading zeroes,
 /// dot-separated prerelease/build identifiers.
@@ -124,11 +126,41 @@ pub(crate) fn semver_satisfies(constraint: &str, version: &str) -> bool {
         .any(|alternative| semver_alternative(alternative.trim(), actual, &prerelease))
 }
 
+/// Masterminds/semver prerelease rule (#151): a prerelease
+/// version only matches when some comparator in the AND-group
+/// carries a prerelease for the same major.minor.patch, or a
+/// `-0` prerelease (the allow-all-prereleases idiom).
+fn prerelease_allowed(constraint: &str, actual: (u64, u64, u64)) -> bool {
+    let targets: Vec<&str> = if let Some((low, high)) = constraint.split_once(" - ") {
+        vec![low.trim(), high.trim()]
+    } else {
+        constraint
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|t| {
+                !t.is_empty() && !matches!(*t, ">=" | "<=" | "!=" | ">" | "<" | "=" | "^" | "~")
+            })
+            .collect()
+    };
+    targets.iter().any(|target| {
+        let target = [">=", "<=", "!=", ">", "<", "=", "^", "~"]
+            .into_iter()
+            .find_map(|op| target.strip_prefix(op))
+            .unwrap_or(target)
+            .trim();
+        let (maj, min, pat, pre, _) = parse_semver_parts(target);
+        !pre.is_empty() && (pre == "0" || (maj, min, pat) == actual)
+    })
+}
+
 pub(crate) fn semver_alternative(
     constraint: &str,
     actual: (u64, u64, u64),
     actual_pre: &str,
 ) -> bool {
+    if !actual_pre.is_empty() && !prerelease_allowed(constraint, actual) {
+        return false;
+    }
     if constraint.is_empty() || constraint == "*" {
         return true;
     }
@@ -211,7 +243,9 @@ pub(crate) fn semver_term(term: &str, actual: (u64, u64, u64), actual_pre: &str)
     let want = (wmaj, wmin, wpat);
     // Range implied by a partial/wildcard target: [floor, ceiling).
     let ceiling = match specified {
-        0 => return true, // "*" / "x"
+        // "*" / "x" only; a non-numeric target is not a wildcard
+        // (#151: "bogus" used to match everything).
+        0 => return matches!(cleaned, "*" | "x" | "X"),
         1 => (want.0.saturating_add(1), 0, 0),
         2 => (want.0, want.1.saturating_add(1), 0),
         _ => (want.0, want.1, want.2.saturating_add(1)),
@@ -270,4 +304,118 @@ pub(crate) fn semver_term(term: &str, actual: (u64, u64, u64), actual_pre: &str)
             }
         }
     }
+}
+
+/// Constraint check with `--devel`: prereleases are eligible
+/// even when the constraint carries no prerelease comparator
+/// (version selection, #149/#151).
+pub(crate) fn semver_satisfies_devel(constraint: &str, version: &str, devel: bool) -> bool {
+    if semver_satisfies(constraint, version) {
+        return true;
+    }
+    if !devel {
+        return false;
+    }
+    let (major, minor, patch, prerelease, _) = parse_semver_parts(version);
+    !prerelease.is_empty() && semver_satisfies(constraint, &format!("{major}.{minor}.{patch}"))
+}
+
+/// `semverCompare` semantics (#151): invalid constraint or
+/// version is a template error, not a silent `true`.
+pub(crate) fn semver_satisfies_checked(constraint: &str, version: &str) -> Result<bool> {
+    fn valid_target(target: &str, allow_wildcard: bool) -> bool {
+        let target = target.trim().trim_prefix('v');
+        if target.is_empty() {
+            return false;
+        }
+        let (core_pre, build) = match target.split_once('+') {
+            Some((head, build)) => (head, Some(build)),
+            None => (target, None),
+        };
+        if let Some(build) = build
+            && (build.is_empty()
+                || build.split('.').any(|id| {
+                    id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }))
+        {
+            return false;
+        }
+        let (core, pre) = match core_pre.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (core_pre, None),
+        };
+        if let Some(pre) = pre
+            && (pre.is_empty()
+                || pre.split('.').any(|id| {
+                    id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }))
+        {
+            return false;
+        }
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return false;
+        }
+        let mut seen_wildcard = false;
+        for part in parts {
+            if matches!(part, "*" | "x" | "X") {
+                if !allow_wildcard {
+                    return false;
+                }
+                seen_wildcard = true;
+            } else if seen_wildcard || part.is_empty() || !part.chars().all(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    if !valid_target(version, false) {
+        bail!("error: semverCompare: invalid semantic version {version:?}");
+    }
+    let constraint = constraint.trim();
+    if constraint.is_empty() {
+        bail!("error: semverCompare: invalid semantic version constraint {constraint:?}");
+    }
+    for alternative in constraint.split("||") {
+        let alternative = alternative.trim();
+        if alternative.is_empty() {
+            bail!("error: semverCompare: invalid semantic version constraint {constraint:?}");
+        }
+        if let Some((low, high)) = alternative.split_once(" - ") {
+            if !valid_target(low, true) || !valid_target(high, true) {
+                bail!("error: semverCompare: invalid semantic version constraint {constraint:?}");
+            }
+            continue;
+        }
+        // Terms are comma/space separated; an operator may be
+        // separated from its version by a space.
+        let mut expect_target = false;
+        for token in alternative
+            .split([',', ' ', '\t'])
+            .filter(|t| !t.is_empty())
+        {
+            if matches!(token, ">=" | "<=" | "!=" | ">" | "<" | "=" | "^" | "~") {
+                if expect_target {
+                    bail!(
+                        "error: semverCompare: invalid semantic version constraint {constraint:?}"
+                    );
+                }
+                expect_target = true;
+                continue;
+            }
+            let target = [">=", "<=", "!=", ">", "<", "=", "^", "~"]
+                .into_iter()
+                .find_map(|op| token.strip_prefix(op))
+                .unwrap_or(token);
+            if !valid_target(target, true) {
+                bail!("error: semverCompare: invalid semantic version constraint {constraint:?}");
+            }
+            expect_target = false;
+        }
+        if expect_target {
+            bail!("error: semverCompare: invalid semantic version constraint {constraint:?}");
+        }
+    }
+    Ok(semver_satisfies(constraint, version))
 }
