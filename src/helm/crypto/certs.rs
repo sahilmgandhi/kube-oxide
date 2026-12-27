@@ -172,8 +172,7 @@ pub(crate) fn gen_private_key(kind: &str) -> Result<String> {
     #[cfg(not(feature = "fips"))]
     if kind == "rsa" {
         use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
-        let mut rng = rsa::rand_core::OsRng;
-        let key = rsa::RsaPrivateKey::new(&mut rng, 4096)
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 4096)
             .map_err(|e| anyhow::anyhow!("error: generating RSA key: {e}"))?;
         return key
             .to_pkcs1_pem(LineEnding::LF)

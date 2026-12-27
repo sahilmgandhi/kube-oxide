@@ -66,7 +66,9 @@ aws-lc-rs = { version = "1", optional = true, features = ["fips"] }
 # cipher / rcgen RSA instead and never link these.
 aes = { version = "0.8", optional = true }
 cbc = { version = "0.1", optional = true }
-rsa = { version = "0.9", optional = true, features = ["pem", "getrandom"] }
+rsa = { version = "0.10", optional = true, features = ["encoding", "getrandom"] }
+# OS RNG for rsa 0.10 key generation (rand_core::OsRng removed).
+getrandom = { version = "0.4", optional = true, features = ["sys_rng"] }
 # Helm SQL storage driver (HELM_DRIVER=sql, #148): Postgres
 # wire protocol + rustls TLS. Optional/ring-only: the SCRAM/MD5
 # auth in postgres-protocol links sha2/md-5, which the FIPS
@@ -78,7 +80,7 @@ rustls-webpki = { version = "0.103", optional = true }
 
 [features]
 default = ["ring"]
-ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "dep:aes", "dep:cbc", "dep:rsa", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls-webpki", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
+ring = ["dep:sha2", "dep:bcrypt", "dep:rcgen", "dep:aes", "dep:cbc", "dep:rsa", "dep:getrandom", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls-webpki", "kube/ring", "rcgen/ring", "rustls/ring", "tokio-rustls/ring"]
 # FIPS 140-3 validated crypto via aws-lc-rs. Mutually exclusive
 # with `ring` (compile_error! in src/lib.rs if both/neither).
 # Build with:

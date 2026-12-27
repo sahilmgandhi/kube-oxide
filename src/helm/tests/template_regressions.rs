@@ -210,7 +210,12 @@ ed25519:{{ genPrivateKey "ed25519" | trunc 31 }}"#,
     // genPrivateKey "rsa" works in default builds too (#151:
     // RustCrypto rsa; FIPS builds use aws-lc-rs via rcgen).
     let rsa = render(r#"{{ genPrivateKey "rsa" }}"#).unwrap();
-    assert!(rsa.contains("PRIVATE KEY-----"), "{rsa}");
+    // Default build: PKCS#1 from the rsa crate. FIPS build:
+    // PKCS#8 from rcgen/aws-lc-rs.
+    #[cfg(not(feature = "fips"))]
+    assert!(rsa.contains("-----BEGIN RSA PRIVATE KEY-----"), "{rsa}");
+    #[cfg(feature = "fips")]
+    assert!(rsa.contains("-----BEGIN PRIVATE KEY-----"), "{rsa}");
     assert!(render(r#"{{ genPrivateKey "dsa" }}"#).is_err());
     assert!(render(r#"{{ genCA "ca" 0 }}"#).is_err());
     // buildCustomCert round-trips base64 PEM like sprig.
