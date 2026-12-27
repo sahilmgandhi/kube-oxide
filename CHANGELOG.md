@@ -113,6 +113,9 @@ before upgrading scripts or muscle memory.
 - The #87 size debt is paid down: files over 1,500 lines and
   functions over 120 lines both went to zero, with no intended
   behavior change.
+- `rsa` updated 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
+  (Marvin Attack timing sidechannel) in `genPrivateKey "rsa"`;
+  `cargo audit` is clean again.
 - Release packaging: SBOM files are included in SHA256SUMS
   and the macOS FIPS dylib is included in the tarball (#141).
   Docker/Homebrew still wait on an official Rust 1.101 image
