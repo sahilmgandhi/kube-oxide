@@ -124,6 +124,11 @@ impl KubeClient {
         let kubeconfig_path = crate::util::kubeconfig_paths(cli.kubeconfig.as_deref())
             .join(if cfg!(windows) { ";" } else { ":" });
 
+        let discovery_cache_context = match &cli.user {
+            Some(user) => format!("{context_name}\u{1f}user={user}\u{1f}cluster={cluster_name}"),
+            None if cli.cluster.is_some() => format!("{context_name}\u{1f}cluster={cluster_name}"),
+            None => context_name.clone(),
+        };
         Ok(Self {
             state: std::sync::Arc::new(tokio::sync::Mutex::new(ClientState::new(client, refresh))),
             context_name,
@@ -134,6 +139,7 @@ impl KubeClient {
             kubeconfig_path,
             default_namespace,
             cache_dir: cli.cache_dir.clone(),
+            discovery_cache_context,
         })
     }
 
@@ -239,6 +245,7 @@ impl KubeClient {
             kubeconfig_path: String::new(),
             default_namespace: namespace.to_string(),
             cache_dir: cli.cache_dir.clone(),
+            discovery_cache_context: "test".into(),
         })
     }
 
@@ -355,6 +362,9 @@ fn request_timeout_duration(cli: &Cli) -> Result<Option<std::time::Duration>> {
             let secs = parse_duration_secs(timeout).ok_or_else(|| {
                 anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\"")
             })?;
+            if secs == 0.0 {
+                return Ok(None); // kubectl: 0 = no timeout
+            }
             Ok(Some(std::time::Duration::try_from_secs_f64(secs).map_err(
                 |_| anyhow::anyhow!("error: invalid --request-timeout value \"{timeout}\""),
             )?))
@@ -461,6 +471,15 @@ fn apply_cli_overrides(config: &mut Config, cli: &Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_timeout_zero_is_no_timeout() {
+        let cli = Cli {
+            request_timeout: Some("0".into()),
+            ..Default::default()
+        };
+        assert_eq!(request_timeout_duration(&cli).unwrap(), None);
+    }
 
     #[test]
     fn cli_overrides_apply_126() {

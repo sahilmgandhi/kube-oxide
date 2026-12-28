@@ -347,19 +347,25 @@ impl App {
     }
 
     pub(crate) fn push_history(&mut self) {
-        self.history
-            .push((self.def.clone(), self.scope.clone(), self.special));
+        self.history.push((
+            self.def.clone(),
+            self.scope.clone(),
+            self.special,
+            self.label_selector.clone(),
+            self.field_selector.clone(),
+            self.owner_uid.clone(),
+        ));
         if self.history.len() > 50 {
             self.history.remove(0);
         }
         self.forward_history.clear();
     }
 
-    pub(crate) fn apply_history_entry(
-        &mut self,
-        entry: (ResourceDef, Scope, Option<SpecialView>),
-    ) -> Action {
-        let (def, scope, special) = entry;
+    pub(crate) fn apply_history_entry(&mut self, entry: HistoryEntry) -> Action {
+        let (def, scope, special, label_selector, field_selector, owner_uid) = entry;
+        self.label_selector = label_selector;
+        self.field_selector = field_selector;
+        self.owner_uid = owner_uid;
         self.def = def;
         self.scope = scope;
         self.special = special;
@@ -377,8 +383,14 @@ impl App {
 
     pub(crate) fn go_back(&mut self) -> Action {
         if let Some(entry) = self.history.pop() {
-            self.forward_history
-                .push((self.def.clone(), self.scope.clone(), self.special));
+            self.forward_history.push((
+                self.def.clone(),
+                self.scope.clone(),
+                self.special,
+                self.label_selector.clone(),
+                self.field_selector.clone(),
+                self.owner_uid.clone(),
+            ));
             return self.apply_history_entry(entry);
         }
         Action::None
@@ -386,8 +398,14 @@ impl App {
 
     pub(crate) fn go_forward(&mut self) -> Action {
         if let Some(entry) = self.forward_history.pop() {
-            self.history
-                .push((self.def.clone(), self.scope.clone(), self.special));
+            self.history.push((
+                self.def.clone(),
+                self.scope.clone(),
+                self.special,
+                self.label_selector.clone(),
+                self.field_selector.clone(),
+                self.owner_uid.clone(),
+            ));
             return self.apply_history_entry(entry);
         }
         Action::None

@@ -356,6 +356,7 @@ pub struct KubeClient {
     pub default_namespace: String,
     /// `--cache-dir` override for the discovery cache (#126).
     cache_dir: Option<String>,
+    discovery_cache_context: String,
 }
 
 impl KubeClient {

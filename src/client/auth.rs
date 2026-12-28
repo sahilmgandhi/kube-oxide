@@ -125,7 +125,10 @@ pub(crate) fn run_exec_plugin(
                 Err(e) => return Err(anyhow!("unable to run auth exec {command}: {e}")),
             }
         }
-        if let (Some(bytes), Some(status)) = (stdout.take(), status) {
+        #[allow(clippy::unnecessary_unwrap)]
+        if stdout.is_some() && status.is_some() {
+            let bytes = stdout.take().unwrap();
+            let status = status.unwrap();
             if !status.success() {
                 return Err(anyhow!(
                     "auth exec command '{command}' failed with status {status}"
@@ -183,12 +186,31 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<Option<i64>>
             "server": crate::util::strip_url_userinfo(server),
             "insecure-skip-tls-verify": config.accept_invalid_certs,
         });
-        if let Some(certs) = &config.root_cert {
-            let joined: Vec<u8> = certs.concat();
-            if !joined.is_empty() {
-                cluster["certificate-authority-data"] =
-                    Value::String(crate::util::base64_encode(&joined));
-            }
+        // certificate-authority-data is base64(PEM); root_cert
+        // entries are DER, so re-wrap each as PEM first. A
+        // --certificate-authority file wins over kubeconfig data.
+        let ca_pem: Vec<u8> = if let Some(path) = &config.root_cert_file {
+            std::fs::read(path).unwrap_or_default()
+        } else if let Some(certs) = &config.root_cert {
+            certs
+                .iter()
+                .flat_map(|der| {
+                    let b64 = crate::util::base64_encode(der);
+                    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+                    for chunk in b64.as_bytes().chunks(64) {
+                        pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+                        pem.push('\n');
+                    }
+                    pem.push_str("-----END CERTIFICATE-----\n");
+                    pem.into_bytes()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !ca_pem.is_empty() {
+            cluster["certificate-authority-data"] =
+                Value::String(crate::util::base64_encode(&ca_pem));
         }
         if let Some(proxy) = &config.proxy_url {
             cluster["proxy-url"] =
@@ -478,4 +500,17 @@ pub(crate) fn advance_continue(
         ));
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod exec_plugin_tests {
+    use super::*;
+    #[test]
+    fn stdout_eof_before_exit_is_not_dropped() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf credential; exec 1>&-; sleep 0.3"])
+            .stdout(std::process::Stdio::piped());
+        let out = run_exec_plugin(&mut cmd, "sh", Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(out, b"credential");
+    }
 }

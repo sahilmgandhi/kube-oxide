@@ -767,7 +767,11 @@ impl App {
                 match self.sort_col {
                     Some(_) => {
                         self.sort_reverse = !self.sort_reverse;
-                        let col = self.columns()[self.sort_col.unwrap()].clone();
+                        let col = self
+                            .columns()
+                            .get(self.sort_col.unwrap())
+                            .cloned()
+                            .unwrap_or_default();
                         self.status = format!(
                             "sort: {col}{}",
                             if self.sort_reverse { " (desc)" } else { "" }

@@ -199,14 +199,7 @@ impl Agent {
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("spawning {} {selector}: {e}", exe.display()))?;
-        if let Some(input) = stdin {
-            use tokio::io::AsyncWriteExt;
-            let mut pipe = child.stdin.take().unwrap();
-            // A CLI that rejects input early closes the pipe;
-            // the exit code/stderr below carry the real error.
-            let _ = pipe.write_all(input.as_bytes()).await;
-            let _ = pipe.shutdown().await;
-        }
+        let stdin_pipe = child.stdin.take();
         let mut out_pipe = child.stdout.take().unwrap();
         let mut err_pipe = child.stderr.take().unwrap();
         async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: &mut R) -> Vec<u8> {
@@ -216,8 +209,21 @@ impl Agent {
         }
         let (status, out, err) =
             tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-                let (out, err) =
-                    tokio::join!(read_capped(&mut out_pipe), read_capped(&mut err_pipe));
+                // Write stdin concurrently with draining stdout/
+                // stderr, inside the timeout: writing first
+                // deadlocks on >64KiB echoing output.
+                let write_stdin = async {
+                    if let (Some(input), Some(mut pipe)) = (stdin, stdin_pipe) {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = pipe.write_all(input.as_bytes()).await;
+                        let _ = pipe.shutdown().await;
+                    }
+                };
+                let ((), out, err) = tokio::join!(
+                    write_stdin,
+                    read_capped(&mut out_pipe),
+                    read_capped(&mut err_pipe)
+                );
                 let status = child.wait().await;
                 (status, out, err)
             })

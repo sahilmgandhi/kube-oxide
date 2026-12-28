@@ -314,6 +314,16 @@ pub enum Action {
     },
 }
 
+/// Navigation history: view + selectors that scoped it.
+pub type HistoryEntry = (
+    ResourceDef,
+    Scope,
+    Option<SpecialView>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 pub struct App {
     pub def: ResourceDef,
     pub special: Option<SpecialView>,
@@ -346,8 +356,8 @@ pub struct App {
     pub kubeconfig_path: String,
     pub server_version: String,
     pub user_aliases: Vec<(String, String)>,
-    pub history: Vec<(ResourceDef, Scope, Option<SpecialView>)>,
-    pub forward_history: Vec<(ResourceDef, Scope, Option<SpecialView>)>,
+    pub history: Vec<HistoryEntry>,
+    pub forward_history: Vec<HistoryEntry>,
     pub command_history: Vec<String>,
     pub command_history_idx: Option<usize>,
     pub favorite_namespaces: Vec<String>,

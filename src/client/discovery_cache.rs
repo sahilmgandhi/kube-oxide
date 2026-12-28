@@ -2,6 +2,20 @@ use super::*;
 
 /// Fresh cached discovery without connecting / exec auth (#75).
 pub(crate) fn cached_discovery(cli: &Cli) -> Option<Vec<DiscoveredResource>> {
+    // Identity overrides change which cluster/RBAC view
+    // discovery reflects; the warm cache is keyed to the
+    // kubeconfig context only, so never serve it here.
+    if cli.server.is_some()
+        || cli.token.is_some()
+        || cli.token_file.is_some()
+        || cli.impersonate.is_some()
+        || !cli.impersonate_group.is_empty()
+        || cli.impersonate_uid.is_some()
+        || cli.client_certificate.is_some()
+        || cli.client_key.is_some()
+    {
+        return None;
+    }
     if std::env::var("KUBE_OXIDE_DISCOVERY_CACHE")
         .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
         .unwrap_or(false)

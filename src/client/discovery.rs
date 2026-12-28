@@ -130,7 +130,7 @@ pub(crate) fn table_cell_string(cell: &Value) -> String {
 pub(crate) fn parse_table_page(text: &str) -> Result<(TableResult, Option<String>)> {
     let doc: TableDoc =
         serde_json::from_str(text).map_err(|e| anyhow!("parsing table response: {e}"))?;
-    if doc.kind == "Table" && !doc.columns.is_empty() {
+    if doc.kind == "Table" {
         let cont = doc.metadata.cont.filter(|s| !s.is_empty());
         let table = TableData {
             columns: doc
