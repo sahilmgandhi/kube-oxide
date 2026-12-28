@@ -89,7 +89,8 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         validate_wait_for(c)?;
     }
     let client = connect(opts).await?;
-    let (ty, mut names) = parse_type_names(&args.args);
+    let (ty, names0) = parse_type_names(&args.args);
+    let mut names: Vec<(String, Option<String>)> = names0.into_iter().map(|n| (n, None)).collect();
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let selector_given = opts.selector.is_some() || opts.field_selector.is_some();
@@ -107,7 +108,12 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
             let objects = client.list(&def.gvr, ns.as_deref()).await?;
             names = filter_objects(opts, objects)
                 .iter()
-                .map(|o| obj_name(o).to_string())
+                .map(|o| {
+                    (
+                        obj_name(o).to_string(),
+                        def.namespaced.then(|| obj_namespace(o).to_string()),
+                    )
+                })
                 .collect();
         }
         if names.is_empty() {
@@ -124,8 +130,11 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
             continue;
         }
         let mut all_met = true;
-        for name in &names {
-            let obj = match client.get(&def.gvr, ns.as_deref(), name).await {
+        for (name, target_ns) in &names {
+            let obj = match client
+                .get(&def.gvr, target_ns.as_deref().or(ns.as_deref()), name)
+                .await
+            {
                 Ok(obj) => obj,
                 Err(e)
                     if (condition == "delete" || condition == "create")
@@ -164,7 +173,7 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
             }
         }
         if all_met {
-            for name in &names {
+            for (name, _) in &names {
                 println!(
                     "{}/{} condition met",
                     crate::ui::clean_text(&def.kind.to_lowercase()),
@@ -177,7 +186,11 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
             bail!(
                 "error: timed out waiting for the condition on {}/{}",
                 def.kind.to_lowercase(),
-                names.join(", ")
+                names
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

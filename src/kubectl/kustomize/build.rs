@@ -389,6 +389,8 @@ fn kustomize_transform_images(doc: &mut Value, images: Option<&Vec<Value>>) {
                                     img.get("newName").and_then(|v| v.as_str()).unwrap_or(base);
                                 let new_tag = img.get("newTag").and_then(|v| v.as_str());
                                 let digest = img.get("digest").and_then(|v| v.as_str());
+                                // Only newName: keep existing tag/digest.
+                                let suffix = image.strip_prefix(base).unwrap_or("");
                                 map.insert(
                                     "image".into(),
                                     Value::String(match (digest, new_tag) {
@@ -399,7 +401,7 @@ fn kustomize_transform_images(doc: &mut Value, images: Option<&Vec<Value>>) {
                                             format!("{new_name}@{digest}")
                                         }
                                         (None, Some(tag)) => format!("{new_name}:{tag}"),
-                                        (None, None) => new_name.into(),
+                                        (None, None) => format!("{new_name}{suffix}"),
                                     }),
                                 );
                             }
@@ -820,7 +822,10 @@ fn kustomize_generator_data(
             if let Some(file) = file.as_str() {
                 let (key, path) = match file.split_once('=') {
                     Some((k, p)) => (k.to_string(), p.to_string()),
-                    None => (file.to_string(), file.to_string()),
+                    None => (
+                        file.rsplit('/').next().unwrap_or(file).to_string(),
+                        file.to_string(),
+                    ),
                 };
                 check_contained(&dir.join(&path))?;
                 let content = read_kustomize_text(&dir.join(&path))?;
@@ -835,8 +840,14 @@ fn kustomize_generator_data(
                 && let Ok(content) = read_kustomize_text(&dir.join(env_file))
             {
                 for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let line = line.strip_prefix("export ").unwrap_or(line);
                     if let Some((k, v)) = line.split_once('=') {
-                        data.insert(k.trim().into(), Value::String(v.trim().into()));
+                        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                        data.insert(k.trim().into(), Value::String(v.into()));
                     }
                 }
             }

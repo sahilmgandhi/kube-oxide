@@ -439,7 +439,16 @@ pub(crate) fn validate_globals(command: &str, opts: &GlobalOpts) -> Result<()> {
     if opts.watch_set
         && !matches!(
             command,
-            "get" | "helm" | "krew" | "stern" | "tree" | "capacity" | "popeye" | "ctx" | "ns"
+            "get"
+                | "events"
+                | "helm"
+                | "krew"
+                | "stern"
+                | "tree"
+                | "capacity"
+                | "popeye"
+                | "ctx"
+                | "ns"
         )
         && !(command == "rollout" && opts.rest.first().map(|s| s.as_str()) == Some("status"))
     {

@@ -536,7 +536,7 @@ pub(crate) async fn edit_selected(
             }
             EditStep::Retry { msg, commented } => {
                 app.error = Some(msg);
-                if crate::fsutil::write_private_file(&path, commented.as_bytes()).is_err() {
+                if crate::fsutil::atomic_write_private(&path, commented.as_bytes()).is_err() {
                     keep_copy(app, &mut dir_guard, "could not rewrite edit file");
                     return Ok(());
                 }
@@ -584,7 +584,7 @@ pub(crate) async fn edit_selected(
                 let msg = format!("edit {name}: {e}");
                 app.error = Some(msg.clone());
                 let commented = prepend_edit_error(&edited, &msg);
-                if crate::fsutil::write_private_file(&path, commented.as_bytes()).is_err() {
+                if crate::fsutil::atomic_write_private(&path, commented.as_bytes()).is_err() {
                     keep_copy(app, &mut dir_guard, "could not rewrite edit file");
                     return Ok(());
                 }

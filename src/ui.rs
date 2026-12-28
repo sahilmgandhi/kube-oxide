@@ -254,7 +254,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     if let Some(toast) = &app.toast {
         let area = frame.area();
-        let width = (toast.len() as u16 + 4).min(area.width);
+        let width = u16::try_from(toast.len().saturating_add(4))
+            .unwrap_or(u16::MAX)
+            .min(area.width);
         let rect = Rect {
             x: area.x + area.width.saturating_sub(width),
             y: area.y,
@@ -900,7 +902,9 @@ fn draw_confirm(frame: &mut Frame, app: &App) {
 }
 
 fn draw_picker(frame: &mut Frame, title: &str, items: &[String], selected: usize) {
-    let height = (items.len() as u16 + 2).min(14);
+    let height = u16::try_from(items.len().saturating_add(2))
+        .unwrap_or(u16::MAX)
+        .min(14);
     let area = centered_rect(40, height, frame.area());
     let lines: Vec<Line> = items
         .iter()

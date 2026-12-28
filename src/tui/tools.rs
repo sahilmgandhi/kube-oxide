@@ -124,7 +124,7 @@ pub(crate) async fn reload_logs(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(1024);
     runtime.log_rx = Some(rx);
-    let mut tasks = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     for container in &containers {
         match client
             .pod_logs_stream(
@@ -145,7 +145,7 @@ pub(crate) async fn reload_logs(
                 } else {
                     String::new()
                 };
-                tasks.push(tokio::spawn(async move {
+                set.spawn(async move {
                     use futures::StreamExt;
                     let mut lines = stream;
                     while let Some(Ok(line)) = lines.next().await {
@@ -153,15 +153,17 @@ pub(crate) async fn reload_logs(
                             break;
                         }
                     }
-                }));
+                });
             }
             Err(e) => app.error = Some(format!("logs {container}: {e}")),
         }
     }
     runtime.log_task = Some(tokio::spawn(async move {
-        for task in tasks {
-            let _ = task.await;
-        }
+        // JoinSet: aborting this parent drops the set, which
+        // aborts the per-container stream tasks instead of
+        // detaching them.
+        let mut set = set;
+        while set.join_next().await.is_some() {}
     }));
     let (wrap, fullscreen) = match &app.mode {
         Mode::Logs {

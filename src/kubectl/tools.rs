@@ -1309,33 +1309,48 @@ async fn popeye_unused(
 
     let mut used_cm: std::collections::HashSet<(String, String)> = Default::default();
     let mut used_secret: std::collections::HashSet<(String, String)> = Default::default();
-    for pod in pods {
-        let pod_ns = obj_namespace(pod).to_string();
-        let text = pod.to_string();
-        // Reference scan over the pod spec JSON: configMap/secret refs
-        // appear as "configMap":{"name":...}, "secretName":..., etc.
-        for (needle, is_secret) in [
-            ("\"configMap\":{\"name\":\"", false),
-            ("\"configMapRef\":{\"name\":\"", false),
-            ("\"configMapKeyRef\":{\"name\":\"", false),
-            ("\"secret\":{\"secretName\":\"", true),
-            ("\"secretRef\":{\"name\":\"", true),
-            ("\"secretKeyRef\":{\"name\":\"", true),
-            ("\"secretName\":\"", true),
-        ] {
-            let mut rest = text.as_str();
-            while let Some(i) = rest.find(needle) {
-                rest = &rest[i + needle.len()..];
-                if let Some(end) = rest.find('"') {
-                    let key = (pod_ns.clone(), rest[..end].to_string());
-                    if is_secret {
-                        used_secret.insert(key);
-                    } else {
-                        used_cm.insert(key);
+    fn scan_refs(
+        v: &Value,
+        ns: &str,
+        cm: &mut std::collections::HashSet<(String, String)>,
+        sec: &mut std::collections::HashSet<(String, String)>,
+    ) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    let target = match k.as_str() {
+                        "configMap" | "configMapRef" | "configMapKeyRef" => Some(&mut *cm),
+                        "secretRef" | "secretKeyRef" => Some(&mut *sec),
+                        _ => None,
+                    };
+                    if let Some(set) = target
+                        && let Some(name) = val.get("name").and_then(|n| n.as_str())
+                    {
+                        set.insert((ns.to_string(), name.to_string()));
                     }
+                    if k == "secretName"
+                        && let Some(name) = val.as_str()
+                    {
+                        sec.insert((ns.to_string(), name.to_string()));
+                    }
+                    if k == "secret"
+                        && let Some(name) = val.get("secretName").and_then(|n| n.as_str())
+                    {
+                        sec.insert((ns.to_string(), name.to_string()));
+                    }
+                    scan_refs(val, ns, cm, sec);
                 }
             }
+            Value::Array(items) => {
+                for item in items {
+                    scan_refs(item, ns, cm, sec);
+                }
+            }
+            _ => {}
         }
+    }
+    for pod in pods {
+        scan_refs(pod, obj_namespace(pod), &mut used_cm, &mut used_secret);
     }
     for (resource, used, kind) in [
         ("configmaps", &used_cm, "ConfigMap"),

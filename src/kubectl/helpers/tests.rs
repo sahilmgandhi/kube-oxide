@@ -127,7 +127,11 @@ fn selectors() {
         "example.com/app=web",
         &serde_json::json!({"example.com/app":"web"})
     ));
-    assert!(!field_matches("metadata.name!=", &obj));
+    assert!(field_matches("metadata.name!=", &obj));
+    // Missing field: !=value matches, != (non-empty) does not.
+    assert!(field_matches("spec.nodeName!=node-1", &obj));
+    assert!(!field_matches("spec.nodeName!=", &obj));
+    assert!(field_matches("spec.nodeName=", &obj));
     assert!(!field_matches("metadata.name=x=y", &obj));
 }
 

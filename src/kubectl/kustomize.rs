@@ -230,6 +230,14 @@ pub fn strategic_merge(base: &mut Value, patch: &Value) {
                     base_map.remove(key);
                     continue;
                 }
+                if patch_val.get("$patch").and_then(|v| v.as_str()) == Some("replace") {
+                    let mut replaced = patch_val.clone();
+                    if let Some(m) = replaced.as_object_mut() {
+                        m.remove("$patch");
+                    }
+                    base_map.insert(key.clone(), replaced);
+                    continue;
+                }
                 match base_map.get_mut(key) {
                     Some(existing) => strategic_merge(existing, patch_val),
                     None => {
@@ -250,6 +258,20 @@ pub fn strategic_merge(base: &mut Value, patch: &Value) {
                         .unwrap_or("");
                     if patch_item.get("$patch").and_then(|v| v.as_str()) == Some("delete") {
                         base_arr.retain(|v| v.get("name").and_then(|n| n.as_str()) != Some(name));
+                        continue;
+                    }
+                    if patch_item.get("$patch").and_then(|v| v.as_str()) == Some("replace") {
+                        let mut replaced = patch_item.clone();
+                        if let Some(m) = replaced.as_object_mut() {
+                            m.remove("$patch");
+                        }
+                        match base_arr
+                            .iter_mut()
+                            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name))
+                        {
+                            Some(existing) => *existing = replaced,
+                            None => base_arr.push(replaced),
+                        }
                         continue;
                     }
                     match base_arr
@@ -930,5 +952,18 @@ mod tests {
         assert!(parse_port("0", "--port").is_err());
         assert!(parse_port("70000", "--port").is_err());
         assert!(parse_port("http", "--port").is_err());
+    }
+    #[test]
+    fn strategic_merge_patch_replace() {
+        let mut base =
+            serde_json::json!({"a": {"x": 1, "y": 2}, "l": [{"name": "c", "v": 1, "w": 2}]});
+        strategic_merge(
+            &mut base,
+            &serde_json::json!({"a": {"$patch": "replace", "x": 9}, "l": [{"name": "c", "$patch": "replace", "v": 9}]}),
+        );
+        assert_eq!(
+            base,
+            serde_json::json!({"a": {"x": 9}, "l": [{"name": "c", "v": 9}]})
+        );
     }
 }

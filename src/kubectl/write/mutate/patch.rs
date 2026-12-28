@@ -103,15 +103,20 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
         }
         None => bail!("error: --replicas is required"),
     };
-    let mut names = names;
+    let mut names: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
     if names.is_empty() && opts.selector.is_some() {
         let objects = client.list(&def.gvr, ns.as_deref()).await?;
         names = filter_objects(opts, objects)
             .iter()
-            .map(|o| obj_name(o).to_string())
+            .map(|o| {
+                (
+                    obj_name(o).to_string(),
+                    def.namespaced.then(|| obj_namespace(o).to_string()),
+                )
+            })
             .collect();
     }
-    if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+    if names.is_empty() || names.iter().any(|(n, _)| n.is_empty()) {
         bail!("error: You must specify a resource name to scale.");
     }
     let current_replicas: Option<i64> = match &args.current_replicas {
@@ -121,12 +126,13 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
         ),
         None => None,
     };
-    for name in names {
+    for (name, target_ns) in names {
+        let ns = target_ns.as_deref().or(ns.as_deref());
         // #143: use the /scale subresource (GET then PUT with the
         // scale object's resourceVersion), not a merge-patch on
         // spec.replicas: /scale-only RBAC and CRDs whose scale
         // field lives elsewhere both need this.
-        let scale_path = format!("{}/scale", def.gvr.object_path(ns.as_deref(), &name));
+        let scale_path = format!("{}/scale", def.gvr.object_path(ns, &name));
         if super::super::is_client_dry(opts) {
             // Still validate --current-replicas/--resource-version
             // against the live scale object when readable.
@@ -192,7 +198,7 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     let client = connect(opts).await?;
     let (ty, rest) = parse_type_names(positional);
     // rest = names..., then k=v / k- pairs (contain = or end with -)
-    let (mut names, pairs): (Vec<String>, Vec<String>) = rest
+    let (names, pairs): (Vec<String>, Vec<String>) = rest
         .into_iter()
         .partition(|a| !a.contains('=') && !a.ends_with('-'));
     // -l/--all selects by label instead of naming (#122); the
@@ -209,17 +215,23 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     }
     let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
+    let mut names: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
     if names.is_empty() && select_by_label {
         let objects = client.list(&def.gvr, ns.as_deref()).await?;
         names = filter_objects(opts, objects)
             .iter()
-            .map(|o| obj_name(o).to_string())
+            .map(|o| {
+                (
+                    obj_name(o).to_string(),
+                    def.namespaced.then(|| obj_namespace(o).to_string()),
+                )
+            })
             .collect();
         if names.is_empty() {
             bail!("error: no resources found");
         }
     }
-    if names.iter().any(|n| n.is_empty()) {
+    if names.iter().any(|(n, _)| n.is_empty()) {
         bail!("error: You must specify a resource name.");
     }
     let field = if annotate { "annotations" } else { "labels" };
@@ -231,10 +243,11 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
             patch_map.insert(k.into(), Value::Null);
         }
     }
-    for name in names {
+    for (name, target_ns) in names {
+        let ns = target_ns.as_deref().or(ns.as_deref());
         let mut base = None;
         if !overwrite {
-            let current = client.get(&def.gvr, ns.as_deref(), &name).await?;
+            let current = client.get(&def.gvr, ns, &name).await?;
             let existing = current.pointer(&format!("/metadata/{field}"));
             for (k, v) in &patch_map {
                 if v.is_null() {
@@ -252,7 +265,7 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
             opts,
             &client,
             &def,
-            ns.as_deref(),
+            ns,
             &name,
             json!({"metadata": {field: patch_map.clone()}}),
             base,
