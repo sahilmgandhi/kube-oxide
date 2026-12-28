@@ -236,8 +236,13 @@ pub fn render_chart_opts_library(
     // One budget for the whole chart (all files + subcharts),
     // not a fresh allowance per template file.
     let _budget = chart_budget_guard();
+    // Load the subchart tree once; render recursion and the
+    // template collector reuse it instead of re-loading (and
+    // re-extracting .tgz subcharts) at every level.
+    let subs = prepare_subcharts(chart, values)?;
     render_chart_inner(
         chart,
+        &subs,
         &chart.name.clone(),
         &chart.name.clone(),
         release_name,
@@ -549,6 +554,7 @@ fn chart_ctx(
 #[allow(clippy::too_many_arguments)]
 fn render_chart_inner(
     chart: &Chart,
+    subs: &[PreparedSubchart],
     name: &str,
     prefix: &str,
     release_name: &str,
@@ -563,12 +569,11 @@ fn render_chart_inner(
     if depth > 10 {
         bail!("error: subchart nesting too deep (cycle?)");
     }
-    let subs = prepare_subcharts(chart, values)?;
-    let effective_values = apply_import_values(&coalesce_subchart_values(values, &subs), &subs);
+    let effective_values = apply_import_values(&coalesce_subchart_values(values, subs), subs);
     // `.Subcharts.<key>` built-in (#114): each subchart's own
     // Values/Chart/Files/Template, keyed by alias-or-name.
     let mut subcharts_map = serde_json::Map::new();
-    for sub in &subs {
+    for sub in subs {
         let sub_prefix = format!("{prefix}/charts/{}", sub.key);
         subcharts_map.insert(
             sub.key.clone(),
@@ -596,16 +601,34 @@ fn render_chart_inner(
         revision,
         is_upgrade,
     );
-    let renderer = Renderer::new_with_values_shared(chart, &effective_values, shared);
+    fn collect_prepared<'a>(
+        chart: &'a Chart,
+        subs: &'a [PreparedSubchart],
+        out: &mut Vec<&'a Chart>,
+    ) {
+        out.push(chart);
+        for sub in subs {
+            collect_prepared(&sub.chart, &sub.children, out);
+        }
+    }
+    let mut prepared_charts = Vec::new();
+    collect_prepared(chart, subs, &mut prepared_charts);
+    let renderer = Renderer::new_with_values_shared_prepared(
+        chart,
+        &effective_values,
+        shared,
+        Some(&prepared_charts),
+    );
     // One global template namespace for the whole chart tree:
     // subcharts render with parent/sibling defines available.
     let shared_for_subs = renderer.shared_templates();
     let mut out = Vec::new();
     let mut out_bytes = 0usize;
-    for sub in &subs {
+    for sub in subs {
         let sub_prefix = format!("{prefix}/charts/{}", sub.key);
         let rendered = render_chart_inner(
             &sub.chart,
+            &sub.children,
             &sub.key,
             &sub_prefix,
             release_name,

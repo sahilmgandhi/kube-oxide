@@ -67,8 +67,8 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         &mut crd_files,
         &mut total_bytes,
     );
-    for (_, content) in crd_files {
-        crds.push(content);
+    for (_, content) in &crd_files {
+        crds.push(content.clone());
     }
     if total_bytes > MAX_CHART_TOTAL_BYTES {
         // Templates/CRDs over the cap must fail loudly, not
@@ -78,8 +78,15 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
             path.display()
         );
     }
+    // .Files reuses the crds/ contents already read above
+    // instead of re-reading them from disk in
+    // collect_chart_files (umbrella charts: ~10 MB of CRDs read
+    // twice, then duplicated into the template root). The byte
+    // budget still charges them a second time, as before.
     let mut files = Vec::new();
-    collect_chart_files(path, &ignore, &mut files, &mut total_bytes);
+    for (rel, content) in crd_files {
+        push_capped(&mut files, &mut total_bytes, rel, content);
+    }
     let readme = if ignore.is_ignored("README.md", false) {
         String::new()
     } else {
@@ -88,6 +95,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
     // A present-but-malformed values.schema.json must fail
     // loudly, not silently disable validation (#150).
     let schema_path = path.join("values.schema.json");
+    let mut schema_text: Option<String> = None;
     let values_schema = if ignore.is_ignored("values.schema.json", false)
         || std::fs::symlink_metadata(&schema_path).is_err()
     {
@@ -99,6 +107,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
                 path.display()
             )
         })?;
+        schema_text = Some(text.clone());
         let schema: Value = serde_json::from_str(&text).map_err(|_| {
             anyhow::anyhow!(
                 "error: loading chart {}: invalid values.schema.json",
@@ -113,6 +122,33 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         }
         Some(schema)
     };
+    // Top-level special files are already in memory; seed
+    // .Files from them rather than re-reading (collect_chart_files
+    // skips these names and crds/).
+    for (name, content) in [
+        ("Chart.yaml", Some(text.clone())),
+        (
+            "values.yaml",
+            (!ignore.is_ignored("values.yaml", false)
+                && std::fs::symlink_metadata(path.join("values.yaml")).is_ok())
+            .then(|| values_yaml.clone()),
+        ),
+        ("values.schema.json", schema_text),
+        (
+            "README.md",
+            (!ignore.is_ignored("README.md", false)
+                && std::fs::symlink_metadata(path.join("README.md"))
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()))
+            .then(|| readme.clone()),
+        ),
+    ] {
+        if let Some(content) = content
+            && !ignore.is_ignored(name, false)
+        {
+            push_capped(&mut files, &mut total_bytes, name.to_string(), content);
+        }
+    }
+    collect_chart_files(path, &ignore, &mut files, &mut total_bytes);
     Ok(Chart {
         chart_yaml: text,
         readme,
@@ -206,8 +242,10 @@ pub(crate) fn subchart_paths(charts_dir: &Path, ignore: &HelmIgnore) -> Vec<Path
     paths
 }
 
-/// .Files contents: everything except templates/ and charts/
-/// (those are loaded separately; re-reading them doubled chart IO).
+/// .Files contents: everything except templates/, charts/,
+/// crds/ and the top-level special files (those are loaded
+/// separately and seeded by load_chart; re-reading them doubled
+/// chart IO).
 pub(crate) fn collect_chart_files(
     root: &Path,
     ignore: &HelmIgnore,
@@ -219,7 +257,16 @@ pub(crate) fn collect_chart_files(
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name == "templates" || name == "charts" || name == ".git" {
+        if name == "templates"
+            || name == "charts"
+            || name == "crds"
+            || name == ".git"
+            || name == "Chart.yaml"
+            || name == "values.yaml"
+            || name == "values.schema.json"
+            || name == "README.md"
+        {
+            // Loaded separately / seeded into .Files by load_chart.
             continue;
         }
         let path = entry.path();
