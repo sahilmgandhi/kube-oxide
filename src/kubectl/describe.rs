@@ -12,10 +12,8 @@ pub(crate) use workloads::*;
 
 /// Strategic-merge list merge key for a field, from the built-in
 /// OpenAPI `patchMergeKey`s kubectl reads from the schema (#142).
-/// `None` = replace-list. The generic `name` fallback covers
-/// containers/env/volumes/imagePullSecrets/sysctls and CRD named
-/// lists (materialized locally for JSON merge patch, since SMP is
-/// unsupported for CRDs).
+/// `None` = replace-list. Only known merge lists key by name;
+/// unknown named lists replace wholesale (atomic server-side).
 fn merge_key(field: Option<&str>, arrays: &[&[Value]]) -> Option<&'static str> {
     let candidate: &'static str = match field {
         Some("volumeMounts") => "mountPath",
@@ -51,7 +49,22 @@ fn merge_key(field: Option<&str>, arrays: &[&[Value]]) -> Option<&'static str> {
                 return None;
             }
         }
-        _ => "name",
+        // Only known SMP merge lists key by name. Atomic named
+        // lists (subjects, webhooks, versions, ...) must replace
+        // wholesale: a sparse name-keyed patch wipes siblings
+        // server-side.
+        Some(
+            "containers"
+            | "initContainers"
+            | "ephemeralContainers"
+            | "env"
+            | "volumes"
+            | "imagePullSecrets"
+            | "sysctls"
+            | "resourceClaims"
+            | "claims",
+        ) => "name",
+        _ => return None,
     };
     // Every item in the first two arrays (original/modified, or
     // base/patch) must carry a unique merge-key value; live-only
@@ -460,6 +473,18 @@ mod tests {
             merged["spec"]["containers"][0]["name"],
             serde_json::json!("injected")
         );
+    }
+
+    #[test]
+    fn three_way_atomic_named_lists_replace_wholesale() {
+        // subjects/webhooks/versions are atomic lists: a sparse
+        // name-keyed patch would wipe siblings server-side.
+        for field in ["subjects", "webhooks", "versions"] {
+            let orig = serde_json::json!({field: [{"name":"a","x":1},{"name":"b","x":2}]});
+            let modi = serde_json::json!({field: [{"name":"a","x":9},{"name":"b","x":2}]});
+            let patch = three_way_patch(&orig, &modi, &orig);
+            assert_eq!(patch[field], modi[field], "{field}: {patch}");
+        }
     }
 
     #[test]

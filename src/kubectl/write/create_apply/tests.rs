@@ -599,3 +599,12 @@ async fn diff_server_dry_run_merged_142() {
         "{seen:?}"
     );
 }
+
+#[test]
+fn ssa_prune_eligible_via_managed_fields() {
+    let obj = serde_json::json!({"metadata": {"managedFields": [
+        {"manager": "kubectl", "operation": "Apply"}]}});
+    assert!(prune_eligible(&obj, true, "kubectl"));
+    assert!(!prune_eligible(&obj, false, "kubectl"));
+    assert!(!prune_eligible(&obj, true, "other"));
+}

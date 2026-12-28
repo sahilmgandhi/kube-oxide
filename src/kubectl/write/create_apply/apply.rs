@@ -602,6 +602,26 @@ pub(crate) fn has_last_applied(obj: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Prune eligibility: CSA objects carry last-applied; SSA
+/// objects do not, so `--server-side --prune` must recognize
+/// the apply field manager in managedFields instead of
+/// silently pruning nothing.
+pub(crate) fn prune_eligible(obj: &Value, server_side: bool, field_manager: &str) -> bool {
+    if has_last_applied(obj) {
+        return true;
+    }
+    server_side
+        && obj
+            .pointer("/metadata/managedFields")
+            .and_then(|v| v.as_array())
+            .is_some_and(|fields| {
+                fields.iter().any(|f| {
+                    f.get("manager").and_then(|v| v.as_str()) == Some(field_manager)
+                        && f.get("operation").and_then(|v| v.as_str()) == Some("Apply")
+                })
+            })
+}
+
 pub(crate) async fn prune_applied(
     client: &KubeClient,
     opts: &GlobalOpts,
@@ -734,7 +754,13 @@ pub(crate) async fn prune_applied(
                     obj_namespace(&obj),
                     obj_name(&obj)
                 );
-                if keep.contains(&key) || !has_last_applied(&obj) {
+                if keep.contains(&key)
+                    || !prune_eligible(
+                        &obj,
+                        args.server_side,
+                        &apply_field_manager(args.field_manager.as_deref()),
+                    )
+                {
                     continue;
                 }
                 let delete_ns = if def.namespaced {

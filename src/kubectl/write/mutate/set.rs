@@ -85,14 +85,10 @@ async fn set_one(ctx: &SetCtx<'_>) -> Result<()> {
     let (pairs, service_account) = (ctx.pairs, ctx.service_account);
     let mut obj = client.get(&def.gvr, ns.as_deref(), name).await?;
     // Pod spec location: spec.template.spec for workloads, spec for pods.
-    let pod_spec_ptr = if def.gvr.resource == "pods" {
-        "/spec"
-    } else {
-        "/spec/template/spec"
-    };
+    let pod_spec_ptr = pod_spec_pointer(&def.gvr.resource);
     set_validate_containers(args, &obj, pod_spec_ptr, name)?;
     let custom_patch = match sub {
-        "selector" => Some(set_selector_patch(def, pairs)?),
+        "selector" => Some(set_selector_patch(def, pairs, &obj)?),
         "subject" => Some(set_subject_patch(opts, args, ns, &obj)?),
         "serviceaccount" => Some(set_serviceaccount_patch(def, service_account)),
         "image" => {
@@ -115,6 +111,11 @@ async fn set_one(ctx: &SetCtx<'_>) -> Result<()> {
         custom
     } else if def.gvr.resource == "pods" {
         json!({"spec": obj.get("spec").cloned().unwrap_or(json!({}))})
+    } else if def.gvr.resource == "cronjobs" {
+        json!({"spec": {"jobTemplate": {"spec": {"template": {"spec": obj
+            .pointer(pod_spec_ptr)
+            .cloned()
+            .unwrap_or(json!({}))}}}}})
     } else {
         json!({"spec": {"template": {"spec": obj
             .pointer("/spec/template/spec")
@@ -160,7 +161,19 @@ fn set_validate_containers(
     Ok(())
 }
 
-pub(crate) fn set_selector_patch(def: &ResourceDef, pairs: &[String]) -> Result<Value> {
+pub(crate) fn pod_spec_pointer(resource: &str) -> &'static str {
+    match resource {
+        "pods" => "/spec",
+        "cronjobs" => "/spec/jobTemplate/spec/template/spec",
+        _ => "/spec/template/spec",
+    }
+}
+
+pub(crate) fn set_selector_patch(
+    def: &ResourceDef,
+    pairs: &[String],
+    obj: &Value,
+) -> Result<Value> {
     // #143: upstream set selector is Service-only, flat spec.selector.
     if def.kind != "Service" {
         bail!(
@@ -179,6 +192,15 @@ pub(crate) fn set_selector_patch(def: &ResourceDef, pairs: &[String]) -> Result<
     }
     if match_labels.is_empty() {
         bail!("error: set selector requires a label selector");
+    }
+    // Merge patch: null out selector keys being removed, or
+    // the old selector leaks alongside the new one.
+    if let Some(old) = obj.pointer("/spec/selector").and_then(|v| v.as_object()) {
+        for key in old.keys() {
+            if !match_labels.contains_key(key) {
+                match_labels.insert(key.clone(), Value::Null);
+            }
+        }
     }
     Ok(json!({"spec": {"selector": match_labels}}))
 }
@@ -240,6 +262,10 @@ fn set_serviceaccount_patch(def: &ResourceDef, service_account: &Option<String>)
     let sa = service_account.clone().unwrap_or_default();
     if def.gvr.resource == "pods" {
         json!({"spec": {"serviceAccountName": sa}})
+    } else if def.gvr.resource == "cronjobs" {
+        json!({"spec": {"jobTemplate": {"spec": {"template": {"spec": {
+            "serviceAccountName": sa
+        }}}}}})
     } else {
         json!({"spec": {"template": {"spec": {
             "serviceAccountName": sa

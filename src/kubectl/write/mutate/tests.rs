@@ -126,8 +126,13 @@ fn set_subject_appends_and_selector_flat_143() {
         aliases: &[],
     };
     assert_eq!(
-        set_selector_patch(&svc, &["app=v2".into()]).unwrap(),
-        json!({"spec": {"selector": {"app": "v2"}}})
+        set_selector_patch(
+            &svc,
+            &["app=v2".into()],
+            &json!({"spec": {"selector": {"app": "v1", "tier": "fe"}}})
+        )
+        .unwrap(),
+        json!({"spec": {"selector": {"app": "v2", "tier": null}}})
     );
     let deploy = ResourceDef {
         gvr: Gvr::new("apps", "v1", "deployments"),
@@ -135,7 +140,7 @@ fn set_subject_appends_and_selector_flat_143() {
         namespaced: true,
         aliases: &[],
     };
-    assert!(set_selector_patch(&deploy, &["app=v2".into()]).is_err());
+    assert!(set_selector_patch(&deploy, &["app=v2".into()], &json!({})).is_err());
 }
 
 #[test]
@@ -234,4 +239,12 @@ fn wait_condition_case_observed_gen_and_jsonpath_split_146() {
     );
     assert!(validate_wait_for("banana").is_err());
     assert!(validate_wait_for("condition=Ready").is_ok());
+}
+
+#[test]
+fn set_cronjob_pod_spec_pointer() {
+    assert_eq!(
+        pod_spec_pointer("cronjobs"),
+        "/spec/jobTemplate/spec/template/spec"
+    );
 }

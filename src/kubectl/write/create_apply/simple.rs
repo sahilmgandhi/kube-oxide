@@ -116,7 +116,7 @@ fn simple_ingress(args: &super::typed::CreateArgs, name: &str) -> Result<(&'stat
     Ok(("ingresses", obj))
 }
 
-fn simple_role(
+pub(crate) fn simple_role(
     kind: &str,
     args: &super::typed::CreateArgs,
     name: &str,
@@ -126,33 +126,53 @@ fn simple_role(
     if verbs.is_empty() || resources.is_empty() {
         bail!("error: --verb and --resource are required");
     }
-    // resource may be group/resource (apps/deployments)
-    // or bare (pods = core).
-    let mut api_groups: Vec<String> = Vec::new();
-    let mut resource_names_only: Vec<String> = Vec::new();
+    // Upstream --resource form: resource[.group][/subresource]
+    // (pods, pods/log, deployments.apps, deployments.apps/scale).
+    // One PolicyRule per API group: merging groups into one rule
+    // grants the Cartesian product of groups x resources.
+    let mut rules: Vec<Value> = Vec::new();
     for r in &resources {
-        match r.split_once('/') {
-            Some((group, res)) => {
-                if !api_groups.iter().any(|g| g == group) {
-                    api_groups.push(group.to_string());
-                }
-                resource_names_only.push(res.to_string());
+        let (base, subresource) = match r.split_once('/') {
+            Some((base, sub)) => (base, Some(sub)),
+            None => (r.as_str(), None),
+        };
+        let (resource, group) = match base.split_once('.') {
+            Some((resource, group)) => (resource.to_string(), group.to_string()),
+            None => (base.to_string(), String::new()),
+        };
+        let resource = match subresource {
+            Some(sub) => format!("{resource}/{sub}"),
+            None => resource,
+        };
+        if let Some(rule) = rules
+            .iter_mut()
+            .find(|rule| rule["apiGroups"][0].as_str() == Some(group.as_str()))
+        {
+            if !rule["resources"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(resource.as_str())))
+            {
+                rule["resources"]
+                    .as_array_mut()
+                    .expect("resources array")
+                    .push(json!(resource));
             }
-            None => {
-                if !api_groups.iter().any(|g| g.is_empty()) {
-                    api_groups.push(String::new());
-                }
-                resource_names_only.push(r.clone());
-            }
+        } else {
+            rules.push(json!({
+                "apiGroups": [group], "resources": [resource], "verbs": verbs
+            }));
         }
     }
-    let mut rule = json!({
-        "apiGroups": api_groups, "resources": resource_names_only, "verbs": verbs
-    });
+    let mut rule = rules.remove(0);
     let names = split_csv_values(&args.resource_name);
     if !names.is_empty() {
         rule["resourceNames"] = json!(names);
+        for extra in &mut rules {
+            extra["resourceNames"] = json!(names);
+        }
     }
+    let mut all_rules = vec![rule];
+    all_rules.extend(rules);
     let (api, kind_name, resource) = if kind == "role" {
         ("rbac.authorization.k8s.io/v1", "Role", "roles")
     } else {
@@ -165,7 +185,7 @@ fn simple_role(
     Ok((
         resource,
         json!({"apiVersion": api, "kind": kind_name,
-               "metadata": {"name": name}, "rules": [rule]}),
+               "metadata": {"name": name}, "rules": all_rules}),
     ))
 }
 
