@@ -49,22 +49,46 @@ pub(crate) fn matches_filter_with_cells(obj: &Value, filter: &str, cells: &[Stri
         || f.contains(" notin(")
         || (f.contains('=') && !f.contains(':') && !f.contains(' '));
     if selector_form {
-        let labels = crate::kubectl::labels_value(&crate::types::KubeObject::parse(obj).metadata);
+        // Direct labels map (non-string -> Null, as labels_value).
+        let labels = obj
+            .get("metadata")
+            .and_then(|m| m.get("labels"))
+            .and_then(Value::as_object)
+            .map(|map| {
+                Value::Object(
+                    map.iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                v.as_str()
+                                    .map(|v| Value::String(v.to_string()))
+                                    .unwrap_or(Value::Null),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_else(|| Value::Object(Default::default()));
         return crate::kubectl::selector_matches(f, &labels);
     }
-    let mut haystacks = vec![obj_name(obj).to_string(), obj_namespace(obj).to_string()];
-    haystacks.extend(cells.iter().cloned());
+    // Borrowed haystacks: cloning every cell + label per row
+    // per keystroke was the filter cost at 10k rows.
+    let mut haystacks: Vec<&str> = vec![obj_name(obj), obj_namespace(obj)];
+    haystacks.extend(cells.iter().map(String::as_str));
     if cells.is_empty()
         && let Some(phase) = obj.pointer("/status/phase").and_then(Value::as_str)
     {
-        haystacks.push(phase.to_string());
+        haystacks.push(phase);
     }
-    for (k, v) in crate::types::KubeObject::parse(obj)
-        .metadata
-        .label_entries()
+    if let Some(labels) = obj
+        .get("metadata")
+        .and_then(|m| m.get("labels"))
+        .and_then(Value::as_object)
     {
-        haystacks.push(k.to_string());
-        haystacks.push(v.unwrap_or("").to_string());
+        for (k, v) in labels {
+            haystacks.push(k);
+            haystacks.push(v.as_str().unwrap_or(""));
+        }
     }
     // Name-only filter: "name:web" (k9s #4199).
     if let Some(pattern) = f.strip_prefix("name:") {

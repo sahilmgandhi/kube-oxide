@@ -133,18 +133,23 @@ pub(crate) fn command_words(user_aliases: &[(String, String)]) -> Vec<String> {
 
 // ---------- object field helpers ----------
 
-pub(crate) fn obj_name(obj: &Value) -> &str {
-    crate::types::KubeObject::parse(obj)
-        .metadata
-        .name
+/// Direct metadata lookup: `KubeObject::parse` deserializes
+/// labels/annotations/ownerReferences maps and walks spec/
+/// status/data just to read one string — on every row, sort
+/// comparison and watch event (audit 1.2).
+pub(crate) fn obj_meta_str<'a>(obj: &'a Value, field: &str) -> &'a str {
+    obj.get("metadata")
+        .and_then(|m| m.get(field))
+        .and_then(Value::as_str)
         .unwrap_or("")
 }
 
+pub(crate) fn obj_name(obj: &Value) -> &str {
+    obj_meta_str(obj, "name")
+}
+
 pub(crate) fn obj_namespace(obj: &Value) -> &str {
-    crate::types::KubeObject::parse(obj)
-        .metadata
-        .namespace
-        .unwrap_or("")
+    obj_meta_str(obj, "namespace")
 }
 
 /// Event field accessors handling both core `v1/Event`
@@ -167,9 +172,10 @@ pub(crate) fn event_last_seen(e: &Value) -> Option<&str> {
 }
 
 pub(crate) fn obj_age(obj: &Value, now_unix: i64) -> String {
-    match crate::types::KubeObject::parse(obj)
-        .metadata
-        .creation_timestamp
+    match obj
+        .get("metadata")
+        .and_then(|m| m.get("creationTimestamp"))
+        .and_then(Value::as_str)
     {
         Some(ts) => match parse_rfc3339_unix(ts) {
             Some(created) => format_age(now_unix - created),

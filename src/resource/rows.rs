@@ -136,7 +136,7 @@ fn row_for_a(def: &ResourceDef, obj: &Value, _now: i64, age: &str, row: &mut Vec
                 .map(|c| c.restart_count.unwrap_or(0))
                 .fold(0u64, u64::saturating_add);
             row.push(format!("{ready}/{total}"));
-            row.push(pod_status(obj));
+            row.push(pod_status_pod(&pod));
             row.push(restarts.to_string());
             row.push("n/a".into()); // CPU, filled from metrics in ui
             row.push("n/a".into()); // MEM
@@ -209,12 +209,13 @@ fn row_for_b(def: &ResourceDef, obj: &Value, now: i64, age: &str, row: &mut Vec<
             row.push(age.to_string());
         }
         "nodes" => {
-            row.push(node_status(obj));
-            row.push(node_roles(obj));
+            let node = t::Node::parse(obj);
+            row.push(node_status_node(&node));
+            row.push(node_roles_node(&node));
             row.push("n/a".into()); // CPU
             row.push("n/a".into()); // MEM
             row.push(age.to_string());
-            row.push(os(t::Node::parse(obj)
+            row.push(os(node
                 .status
                 .node_info
                 .as_ref()
@@ -411,7 +412,10 @@ impl IfEmpty for String {
 /// Pod STATUS the way kubectl/k9s derive it: waiting/terminated reason wins
 /// over phase.
 pub(crate) fn pod_status(obj: &Value) -> String {
-    let pod = crate::types::Pod::parse(obj);
+    pod_status_pod(&crate::types::Pod::parse(obj))
+}
+
+fn pod_status_pod(pod: &crate::types::Pod<'_>) -> String {
     if pod.metadata.deletion_timestamp.is_some() {
         return "Terminating".into();
     }
@@ -439,7 +443,10 @@ pub(crate) fn pod_status(obj: &Value) -> String {
 }
 
 pub(crate) fn node_status(obj: &Value) -> String {
-    let node = crate::types::Node::parse(obj);
+    node_status_node(&crate::types::Node::parse(obj))
+}
+
+fn node_status_node(node: &crate::types::Node<'_>) -> String {
     let mut status = "Unknown".to_string();
     for c in node.status.conditions.iter().flatten() {
         if c.type_ == Some("Ready") {
@@ -456,8 +463,7 @@ pub(crate) fn node_status(obj: &Value) -> String {
     status
 }
 
-pub(crate) fn node_roles(obj: &Value) -> String {
-    let node = crate::types::Node::parse(obj);
+fn node_roles_node(node: &crate::types::Node<'_>) -> String {
     let mut roles = Vec::new();
     for (key, _) in node.metadata.label_entries() {
         if let Some(role) = key.strip_prefix("node-role.kubernetes.io/")

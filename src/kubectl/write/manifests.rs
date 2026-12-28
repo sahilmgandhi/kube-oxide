@@ -466,15 +466,23 @@ pub(crate) async fn def_for_object(client: &KubeClient, obj: &Value) -> Result<R
             return Ok(def);
         }
     }
-    let discovered = client.discover().await.unwrap_or_default();
-    for (gvr, namespaced, k) in discovered {
-        if k == kind && gvr.group == group && gvr.version == version {
-            return Ok(ResourceDef {
-                kind: k,
-                namespaced,
-                aliases: &[],
-                gvr,
-            });
+    // Cached discovery first; a miss may be a just-installed
+    // CRD, so retry once fresh before erroring.
+    for fresh in [false, true] {
+        let discovered = if fresh {
+            client.discover_fresh().await.unwrap_or_default()
+        } else {
+            client.discover().await.unwrap_or_default()
+        };
+        for (gvr, namespaced, k) in discovered {
+            if k == kind && gvr.group == group && gvr.version == version {
+                return Ok(ResourceDef {
+                    kind: k,
+                    namespaced,
+                    aliases: &[],
+                    gvr,
+                });
+            }
         }
     }
     bail!("error: no matches for kind \"{kind}\" in version \"{api_version}\"")
