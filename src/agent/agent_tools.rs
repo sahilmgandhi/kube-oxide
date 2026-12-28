@@ -123,6 +123,20 @@ impl Agent {
         let rows: Vec<Value> = items
             .iter()
             .map(|obj| {
+                // Event rows carry the free-text message, which
+                // can embed a Secret manifest; redact before
+                // extracting cells, like Agent::events.
+                let cleaned;
+                let obj = if def.gvr.resource == "events" && !self.show_secrets {
+                    cleaned = {
+                        let mut c = obj.clone();
+                        clean_with_known(&mut c, false, Some("Event"));
+                        c
+                    };
+                    &cleaned
+                } else {
+                    obj
+                };
                 let cells = row_for(&def, obj, all_ns, now);
                 let mut map = serde_json::Map::new();
                 for (col, cell) in columns.iter().zip(cells.iter()) {

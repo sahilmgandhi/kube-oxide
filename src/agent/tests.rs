@@ -1435,3 +1435,22 @@ async fn expanded_offline_tools_delegate_to_cli() {
     let out = agent.call_tool("krew_list", &json!({})).await.unwrap();
     assert_eq!(out["exit_code"], 0, "{out}");
 }
+
+#[test]
+fn audit_redaction_bypasses() {
+    // Dynamic GVR kind is the plural resource name.
+    let mut obj =
+        json!({"metadata":{"name":"s"},"type":"example.com/custom","data":{"token":"c2VjcmV0"}});
+    clean_with_known(&mut obj, false, Some("secrets"));
+    assert!(!obj.to_string().contains("c2VjcmV0"), "{obj}");
+    // >64 filler braces before the manifest, and a >256-byte
+    // prefix before kind/data on one line.
+    let filler = "{".repeat(80);
+    assert!(embeds_secret_manifest(&format!(
+        "{filler} {{\"kind\":\"Secret\",\"data\":{{\"pw\":\"hunter2\"}}}}"
+    )));
+    let prefix = "x".repeat(300);
+    assert!(embeds_secret_manifest(&format!(
+        "{prefix} kind: Secret data: pw=hunter2"
+    )));
+}

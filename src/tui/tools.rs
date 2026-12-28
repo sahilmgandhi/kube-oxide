@@ -638,6 +638,17 @@ pub(crate) async fn rbac_policy(app: &mut App, runtime: &mut Runtime) {
             if obj_name(&candidate) == role
                 && (resource == "clusterroles" || obj_namespace(&candidate) == ns)
             {
+                let mut candidate = candidate;
+                if app.readonly {
+                    crate::agent::redact_secrets_known(
+                        &mut candidate,
+                        Some(if resource == "roles" {
+                            "Role"
+                        } else {
+                            "ClusterRole"
+                        }),
+                    );
+                }
                 body = crate::yaml::to_string(&candidate).unwrap_or_default();
                 break;
             }

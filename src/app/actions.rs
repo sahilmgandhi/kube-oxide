@@ -439,7 +439,10 @@ impl App {
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let kind = self.special.is_none().then_some(self.def.kind.as_str());
+            // Root object in xray/references/containers views is
+            // still def's kind; clearing it leaked custom-typed
+            // Secrets (kind omitted on list items) in readonly.
+            let kind = Some(self.def.kind.as_str());
             let shown = display_obj_kind(&obj, self.readonly, false, kind);
             let yaml = crate::yaml::to_string(&shown).unwrap_or_else(|_| format!("{shown:#}"));
             self.mode = Mode::Text {
@@ -471,7 +474,10 @@ impl App {
                 obj_namespace(&obj),
                 obj_name(&obj)
             );
-            let kind = self.special.is_none().then_some(self.def.kind.as_str());
+            // Root object in xray/references/containers views is
+            // still def's kind; clearing it leaked custom-typed
+            // Secrets (kind omitted on list items) in readonly.
+            let kind = Some(self.def.kind.as_str());
             let shown = display_obj_kind(&obj, self.readonly, true, kind);
             self.mode = Mode::Text {
                 title,

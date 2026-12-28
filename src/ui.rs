@@ -534,6 +534,19 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
         .iter()
         .map(|&i| {
             let obj = &app.rows[i];
+            // Readonly events table: message is free text that
+            // can embed a Secret manifest.
+            let cleaned;
+            let obj = if app.readonly && app.def.gvr.resource == "events" {
+                cleaned = {
+                    let mut c = obj.clone();
+                    crate::agent::redact_secrets_known(&mut c, Some("Event"));
+                    c
+                };
+                &cleaned
+            } else {
+                obj
+            };
             let mut cells = row_for(&app.def, obj, app.all_namespaces(), now);
             if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
                 let key = if app.def.gvr.resource == "pods" {

@@ -191,12 +191,17 @@ pub(crate) async fn describe_with_events(app: &mut App, runtime: &mut Runtime) {
     } else {
         Some(ns.as_str())
     };
-    if let Ok(events) = client
+    if let Ok(mut events) = client
         .list_field_selector(&events_gvr, ns_opt, &selector)
         .await
         && !events.is_empty()
         && let Mode::Text { lines, .. } = &mut app.mode
     {
+        if app.readonly {
+            for event in &mut events {
+                crate::agent::redact_secrets_known(event, Some("Event"));
+            }
+        }
         lines.extend(crate::describe::event_lines(&events));
     }
 }

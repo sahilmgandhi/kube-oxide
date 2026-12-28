@@ -260,9 +260,14 @@ impl Agent {
         if self.show_secrets || text.is_empty() {
             return text;
         }
-        let mut wrapped = json!(text);
-        clean_with_known(&mut wrapped, false, None);
-        wrapped.as_str().unwrap_or_default().to_string()
+        // clean_inner on a bare string is a no-op; delegated
+        // CLI stderr / non-JSON stdout can embed a whole
+        // Secret manifest (helm template fallback, kubectl
+        // errors), so check the text itself.
+        if embeds_secret_manifest(&text) {
+            return "<redacted embedded Secret>".to_string();
+        }
+        text
     }
 
     /// Non-zero exit is a tool error unless the caller says the

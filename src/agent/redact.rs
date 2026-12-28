@@ -20,11 +20,15 @@ pub(crate) fn clean_with(obj: &mut Value, show_secrets: bool, force_secret: bool
 /// an immutable ConfigMap looks exactly like a kind-less Secret
 /// to the shape heuristic, #104).
 pub(crate) fn clean_with_known(obj: &mut Value, show_secrets: bool, known_kind: Option<&str>) {
+    // Dynamic GVRs carry the plural resource name as kind
+    // ("/v1/secrets"); that must not read as known-non-secret.
+    let known_secret = known_kind
+        .is_some_and(|k| k.eq_ignore_ascii_case("secret") || k.eq_ignore_ascii_case("secrets"));
     clean_inner(
         obj,
         show_secrets,
-        known_kind.is_some_and(|k| k.eq_ignore_ascii_case("secret")),
-        known_kind.is_some_and(|k| !k.eq_ignore_ascii_case("secret")),
+        known_secret,
+        known_kind.is_some() && !known_secret,
         true,
     );
 }
@@ -40,11 +44,13 @@ pub(crate) fn redact_secrets(obj: &mut Value) {
 /// `redact_secrets` with the kind known from the current view
 /// (list items omit `kind`, #104).
 pub(crate) fn redact_secrets_known(obj: &mut Value, known_kind: Option<&str>) {
+    let known_secret = known_kind
+        .is_some_and(|k| k.eq_ignore_ascii_case("secret") || k.eq_ignore_ascii_case("secrets"));
     clean_inner(
         obj,
         false,
-        known_kind.is_some_and(|k| k.eq_ignore_ascii_case("secret")),
-        known_kind.is_some_and(|k| !k.eq_ignore_ascii_case("secret")),
+        known_secret,
+        known_kind.is_some() && !known_secret,
         false,
     );
 }
@@ -209,6 +215,35 @@ pub(crate) fn embeds_secret_manifest(text: &str) -> bool {
         if kind_secret && has_data {
             return true;
         }
+    }
+    // Fail closed on shapes the bounded scans above cannot
+    // reach: >64 filler braces before a JSON manifest, or a
+    // long prefix before kind/data on one line. Plausible
+    // kind+secret+data anywhere in the text is enough; the
+    // cost is over-redacting a text field that merely
+    // discusses Secrets.
+    let kind_secret = {
+        let lower = text.to_ascii_lowercase();
+        lower.match_indices("kind").any(|(idx, _)| {
+            let end = (idx + 24).min(lower.len());
+            let mut end = end;
+            while !lower.is_char_boundary(end) {
+                end -= 1;
+            }
+            lower[idx..end].contains("secret")
+        })
+    };
+    // "data:" as a key, not inside "metadata:".
+    let has_data_key = {
+        let lower = text.to_ascii_lowercase();
+        lower.match_indices("data").any(|(idx, _)| {
+            let prev_ok = idx == 0 || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            let rest = lower[idx + 4..].trim_start_matches(['"', '\'', ' ', '\t']);
+            prev_ok && rest.starts_with(':')
+        }) || contains_ascii_ci(text, "stringdata")
+    };
+    if kind_secret && has_data_key {
+        return true;
     }
     // Single-line flow mapping spanning the whole string.
     if let Some(value) = yaml_entry_value(trimmed, "kind")
