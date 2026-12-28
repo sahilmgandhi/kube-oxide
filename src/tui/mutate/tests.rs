@@ -272,3 +272,44 @@ fn shell_substitution_executes_literally() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn audit_shell_invocation_variants() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for (cmd, argv, idx) in [
+        ("sh", vec!["-c", "--", "echo $IMAGE"], 2),
+        ("sh", vec!["-c", "-e", "echo $IMAGE"], 2),
+        ("sh", vec!["+e", "-c", "echo $IMAGE"], 2),
+        ("env", vec!["python3", "-c", "print('$IMAGE')"], 2),
+        ("sudo", vec!["ssh", "host", "echo $IMAGE"], 2),
+        (
+            "kubectl",
+            vec!["exec", "pod", "--", "node", "-e", "x('$IMAGE')"],
+            5,
+        ),
+        ("su", vec!["-cecho $IMAGE"], 0),
+    ] {
+        assert_eq!(
+            plugin_shell_script_index(cmd, &args(&argv)),
+            Some(idx),
+            "{cmd} {argv:?}"
+        );
+    }
+}
+#[cfg(unix)]
+#[test]
+fn audit_param_expansion_does_not_execute() {
+    let vars = [("$IMAGE", "$(echo PWNED)")];
+    for template in [
+        "unset FOO; echo \"${FOO:-$IMAGE}\"",
+        "unset FOO; echo ${FOO:-$IMAGE}",
+    ] {
+        let script = substitute_plugin_vars_shell(template, &vars, true);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, "$(echo PWNED)\n", "{template} -> {script}");
+    }
+}

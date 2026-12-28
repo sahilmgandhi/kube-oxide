@@ -33,15 +33,39 @@ fn shell_c_script(args: &[String]) -> Option<Option<usize>> {
             i += 2;
             continue;
         }
-        if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") {
-            if let Some(pos) = arg.find('c')
+        if arg.len() > 1 && (arg.starts_with('-') || arg.starts_with('+')) && !arg.starts_with("--")
+        {
+            if arg.starts_with('-')
+                && let Some(pos) = arg.find('c')
                 && arg[1..pos].chars().all(|c| c.is_ascii_alphabetic())
             {
-                return Some(if pos + 1 < arg.len() {
-                    Some(i)
-                } else {
-                    args.get(i + 1).map(|_| i + 1)
-                });
+                if pos + 1 < arg.len() {
+                    return Some(Some(i));
+                }
+                // Options may follow -c (`sh -c -- script`,
+                // `sh -c -e script`, `sh +e -c script`): the
+                // script is the first non-option after them.
+                let mut j = i + 1;
+                while j < args.len() {
+                    let a = &args[j];
+                    if a == "--" {
+                        j += 1;
+                        break;
+                    }
+                    if matches!(a.as_str(), "-o" | "+o" | "-O" | "+O") {
+                        j += 2;
+                        continue;
+                    }
+                    if a.len() > 1
+                        && (a.starts_with('-') || a.starts_with('+'))
+                        && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                return Some(args.get(j).map(|_| j));
             }
             i += 1;
             continue;
@@ -78,20 +102,10 @@ fn plugin_shell_invocation(command: &str, args: &[String]) -> Option<Vec<usize>>
     // code there exactly as in `sh -c`, so quote it the same
     // way. (Shell single-quote encoding inside a program
     // string is inert-or-syntax-error, never execution.)
+    if let Some(script) = interpreter_script(command, args, 0)
+        && !script.is_empty()
     {
-        let base = command.rsplit('/').next().unwrap_or(command);
-        let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        if matches!(base, "python" | "perl" | "ruby" | "node" | "php" | "lua") {
-            for (i, arg) in args.iter().enumerate() {
-                if matches!(arg.as_str(), "-c" | "-e" | "--eval") {
-                    return Some(args.get(i + 1).map(|_| i + 1).into_iter().collect());
-                }
-                if !arg.starts_with('-') {
-                    break;
-                }
-            }
-            return None;
-        }
+        return Some(script);
     }
     if is_shell_name(command) {
         return shell_c_script(args).map(|script| script.into_iter().collect());
@@ -102,11 +116,15 @@ fn plugin_shell_invocation(command: &str, args: &[String]) -> Option<Vec<usize>>
             if arg.starts_with("--command=") {
                 return Some(vec![i]);
             }
+            if arg.starts_with("-c") && arg.len() > 2 {
+                // Attached script: `su -c<script>`.
+                return Some(vec![i]);
+            }
             if arg == "--command"
                 || (arg.len() > 1
                     && arg.starts_with('-')
                     && !arg.starts_with("--")
-                    && arg[1..].contains('c'))
+                    && arg[1..].ends_with('c'))
             {
                 return Some(args.get(i + 1).map(|_| i + 1).into_iter().collect());
             }
@@ -177,14 +195,56 @@ fn plugin_shell_invocation(command: &str, args: &[String]) -> Option<Vec<usize>>
             None
         };
     }
+    // Wrapped shapes: `env python3 -c ...`, `sudo ssh host
+    // ...`, `kubectl exec pod -- node -e ...`, `sudo su -c
+    // ...`. Scan args for the inner command token.
     for (i, arg) in args.iter().enumerate() {
         if is_shell_name(arg)
             && let Some(script) = shell_c_script(&args[i + 1..])
         {
             return Some(script.map(|j| i + 1 + j).into_iter().collect());
         }
+        if let Some(script) = interpreter_script(arg, &args[i + 1..], i + 1)
+            && !script.is_empty()
+        {
+            return Some(script);
+        }
+        let base = arg.rsplit('/').next().unwrap_or(arg);
+        if matches!(base, "ssh" | "mosh" | "su" | "runuser" | "sg" | "flock")
+            && let Some(script) = plugin_shell_invocation(arg, &args[i + 1..])
+        {
+            return Some(script.into_iter().map(|j| i + 1 + j).collect());
+        }
     }
     None
+}
+
+/// Interpreter program string (`python3 -c`, `node -e`, ...)
+/// at `command`, script indices offset by `offset` in the
+/// caller's args. `None` when not an interpreter invocation.
+fn interpreter_script(command: &str, args: &[String], offset: usize) -> Option<Vec<usize>> {
+    let base = command.rsplit('/').next().unwrap_or(command);
+    let base = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if !matches!(base, "python" | "perl" | "ruby" | "node" | "php" | "lua") {
+        return None;
+    }
+    for (i, arg) in args.iter().enumerate() {
+        if matches!(arg.as_str(), "-c" | "-e" | "--eval") {
+            return Some(
+                args.get(i + 1)
+                    .map(|_| offset + i + 1)
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        if (arg.starts_with("-c") || arg.starts_with("-e")) && arg.len() > 2 {
+            return Some(vec![offset + i]);
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+    }
+    Some(Vec::new())
 }
 
 #[cfg(test)]
@@ -370,8 +430,15 @@ fn shell_encode_value(value: &str, stack: &[ShellFrame], escaped: bool) -> Strin
         .rev()
         .take_while(|f| !matches!(f, ShellFrame::CommandSub { .. } | ShellFrame::Backquote))
         .any(|f| matches!(f, ShellFrame::Arithmetic { .. }));
-    let needs_printf =
-        arithmetic_active || value.contains('\0') || stack.contains(&ShellFrame::Backquote);
+    // Inside ${...} single quotes are literal even within
+    // double quotes ("${FOO:-'$(cmd)'}" executes), so
+    // printf-encode there too.
+    let needs_printf = arithmetic_active
+        || value.contains('\0')
+        || stack.contains(&ShellFrame::Backquote)
+        || stack
+            .iter()
+            .any(|f| matches!(f, ShellFrame::ParamExp { .. }));
     let core = if needs_printf {
         shell_printf_encode(value)
     } else {
