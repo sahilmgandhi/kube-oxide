@@ -36,6 +36,26 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "sortAlpha"
+                | "without"
+                | "mustWithout"
+                | "rest"
+                | "mustRest"
+                | "initial"
+                | "mustInitial"
+                | "reverse"
+                | "mustReverse"
+                | "mustToPrettyJson"
+                | "mustToRawJson"
+                | "fromJson"
+                | "mustFromJson"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "sortAlpha" => {
@@ -118,6 +138,20 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "fromYamlArray"
+                | "mustFromYamlArray"
+                | "typeIs"
+                | "typeIsLike"
+                | "typeOf"
+                | "prepend"
+                | "mustPrepend"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "fromYamlArray" | "mustFromYamlArray" => {
@@ -184,6 +218,14 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "slice" | "mustSlice" | "chunk" | "mustChunk" | "toStrings" | "all"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "slice" | "mustSlice" => {
@@ -279,6 +321,23 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "any"
+                | "deepEqual"
+                | "squote"
+                | "plural"
+                | "wrap"
+                | "wrapWith"
+                | "shuffle"
+                | "mod"
+                | "floor"
+                | "ceil"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "any" => Ok(Value::Bool(
@@ -374,6 +433,26 @@ impl Renderer {
             ..
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "round"
+                | "atoi"
+                | "toDecimal"
+                | "fromJsonArray"
+                | "mustFromJsonArray"
+                | "b32enc"
+                | "b32dec"
+                | "md5sum"
+                | "sha512sum"
+                | "adler32sum"
+                | "randAscii"
+                | "randBytes"
+                | "semver"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "round" => Ok(Self::sprig_round(args, &last, piped)),
@@ -531,6 +610,14 @@ impl Renderer {
             ..
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "base" | "osBase" | "dir" | "osDir" | "ext" | "osExt" | "clean" | "osClean"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "base" | "osBase" => Ok(Value::String({
@@ -614,6 +701,11 @@ impl Renderer {
             root: _,
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(head, "isAbs" | "osIsAbs" | "urlParse") {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "isAbs" | "osIsAbs" => Ok(Value::Bool(value_to_string(&last).starts_with('/'))),
@@ -703,6 +795,21 @@ impl Renderer {
             root: _,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "urlJoin"
+                | "bcrypt"
+                | "htpasswd"
+                | "getHostByName"
+                | "date"
+                | "dateInZone"
+                | "date_in_zone"
+                | "htmlDate"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "urlJoin" => {
@@ -795,6 +902,31 @@ impl Renderer {
             root: _,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "htmlDateInZone"
+                | "dateModify"
+                | "mustDateModify"
+                | "toDate"
+                | "mustToDate"
+                | "duration"
+                | "durationSec"
+                | "mustToDuration"
+                | "toDuration"
+                | "durationDays"
+                | "durationHours"
+                | "durationMinutes"
+                | "durationSeconds"
+                | "durationMilliseconds"
+                | "durationMicroseconds"
+                | "durationNanoseconds"
+                | "durationRoundTo"
+                | "durationTruncateTo"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "htmlDateInZone" => {
@@ -927,6 +1059,23 @@ impl Renderer {
             root: _,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "durationRound"
+                | "ago"
+                | "unixEpoch"
+                | "genPrivateKey"
+                | "encryptAES"
+                | "decryptAES"
+                | "html"
+                | "js"
+                | "genCA"
+                | "genCAWithKey"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "durationRound" => {
@@ -1037,6 +1186,20 @@ impl Renderer {
             root: _,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "genSelfSignedCert"
+                | "genSelfSignedCertWithKey"
+                | "genSignedCert"
+                | "genSignedCertWithKey"
+                | "buildCustomCert"
+                | "derivePassword"
+                | "until"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "genSelfSignedCert" => gen_self_signed(
@@ -1129,6 +1292,14 @@ impl Renderer {
             root: _,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "untilStep" | "seq" | "randInt" | "trimAll" | "trimall" | "len"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "untilStep" => {
@@ -1233,6 +1404,14 @@ impl Renderer {
             root,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "eq" | "ne" | "not" | "and" | "or" | "include" | "template"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "eq" => {
@@ -1326,6 +1505,21 @@ impl Renderer {
             root,
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            ".Capabilities.APIVersions.Has"
+                | "$.Capabilities.APIVersions.Has"
+                | ".Files.Get"
+                | ".Files.GetBytes"
+                | ".Files.Glob"
+                | ".Files.Lines"
+                | ".Files.AsSecrets"
+                | ".Files.AsConfig"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             ".Capabilities.APIVersions.Has" | "$.Capabilities.APIVersions.Has" => {

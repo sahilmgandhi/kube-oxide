@@ -24,40 +24,44 @@ impl Renderer {
             .iter()
             .map(|a| self.eval_atom(a, ctx, root))
             .collect::<Result<_>>()?;
-        let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
-        // pipeline value is the last argument: `2 | set $d "b"`,
-        // `$src | mergeOverwrite $dest`. Only materialize the cloned
-        // arg list for heads that read it (args can hold big dicts).
+        // Pipeline value is the last argument: `2 | set $d "b"`,
+        // `$src | mergeOverwrite $dest`. eff_args reuses the args
+        // allocation (args is its prefix) instead of deep-cloning
+        // it: args can hold whole .Values subtrees, and cloning
+        // them per call was the template hot path (#160 audit).
         let needs_eff = Self::eval_call_needs_eff(head);
-        let mut eff_args: Vec<Value> = if needs_eff { args.clone() } else { Vec::new() };
+        let args_len = args.len();
+        let mut eff_args = args;
         if needs_eff && let Some(piped_value) = &piped {
             eff_args.push(piped_value.clone());
         }
-        let last = piped
-            .clone()
-            .unwrap_or_else(|| arg(args.len().saturating_sub(1)));
-        self.eval_call_charge(head, &args, &eff_args, &last)?;
+        let eff_slice: &[Value] = if needs_eff { &eff_args } else { &[] };
+        let null = Value::Null;
+        let last: &Value = piped
+            .as_ref()
+            .or_else(|| {
+                eff_args
+                    .get(args_len.saturating_sub(1))
+                    .filter(|_| args_len > 0)
+            })
+            .unwrap_or(&null);
+        self.eval_call_charge(head, &eff_args[..args_len], eff_slice, last)?;
         let call = CallArgs {
             head,
             parts: &parts,
-            args: &args,
-            eff_args: &eff_args,
-            last: &last,
+            args: &eff_args[..args_len],
+            eff_args: eff_slice,
+            last,
             piped: &piped,
             ctx,
             root,
         };
         // Method calls with arguments: `$v.Compare $other`,
         // `$files.Get "x"`, `(semver "1.0.0").SetPrerelease "a"`.
-        let method_args: Vec<Value> = match &piped {
-            Some(p) => {
-                let mut a = args.clone();
-                a.push(p.clone());
-                a
-            }
-            None => args.clone(),
-        };
-        if let Some(value) = self.eval_method_call(head, &method_args, ctx, root)? {
+        // Only the first argument is read; pass slices, not clones.
+        if let Some(value) =
+            self.eval_method_call(head, &eff_args[..args_len], piped.as_ref(), ctx, root)?
+        {
             return Ok(value);
         }
         let mut result = None;
@@ -95,7 +99,7 @@ impl Renderer {
                 _ => bail!("error: function \"{head}\" not defined"),
             },
         };
-        self.eval_call_postprocess(head, &parts, &eff_args, &result)?;
+        self.eval_call_postprocess(head, &parts, eff_slice, &result)?;
         result
     }
 
@@ -495,6 +499,28 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "quote"
+                | "upper"
+                | "lower"
+                | "trim"
+                | "title"
+                | "trunc"
+                | "trimSuffix"
+                | "trimPrefix"
+                | "replace"
+                | "contains"
+                | "hasPrefix"
+                | "hasSuffix"
+                | "hello"
+                | "default"
+                | "required"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "quote" => Ok(Value::String(
@@ -591,6 +617,23 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "printf"
+                | "toYaml"
+                | "mustToYaml"
+                | "toYamlPretty"
+                | "mustToYamlPretty"
+                | "toJson"
+                | "mustToJson"
+                | "nindent"
+                | "indent"
+                | "b64enc"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "printf" => {
@@ -642,6 +685,11 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(head, "index" | "dict" | "list" | "tuple") {
+            return Ok(None);
+        }
         let _last = last.clone();
         let result: Result<Value> = match head {
             "index" => {
@@ -699,12 +747,14 @@ impl Renderer {
                 Ok(cur)
             }
             "dict" => {
-                let all: Vec<Value> = args.iter().cloned().chain(piped.iter().cloned()).collect();
-                if !all.len().is_multiple_of(2) {
+                // Iterate by reference: cloning args first deep-
+                // cloned every value twice (dict "context" $).
+                let total = args.len() + usize::from(piped.is_some());
+                if !total.is_multiple_of(2) {
                     bail!("error: dict requires an even number of arguments");
                 }
                 let mut map = serde_json::Map::new();
-                let mut iter = all.iter();
+                let mut iter = args.iter().chain(piped.iter());
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
                     map.insert(value_to_string(k), v.clone());
                 }
@@ -729,6 +779,28 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "gt" | "lt"
+                | "ge"
+                | "le"
+                | "fail"
+                | "sha256sum"
+                | "merge"
+                | "mustMerge"
+                | "mustMergeOverwrite"
+                | "mergeOverwrite"
+                | "deepCopy"
+                | "mustDeepCopy"
+                | "kindIs"
+                | "kindOf"
+                | "hasKey"
+                | "keys"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "gt" | "lt" | "ge" | "le" => {
@@ -860,6 +932,22 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "values"
+                | "get"
+                | "set"
+                | "unset"
+                | "semverCompare"
+                | "tpl"
+                | "randAlphaNum"
+                | "randAlpha"
+                | "randNumeric"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "values" => Ok(Value::Array(
@@ -953,6 +1041,28 @@ impl Renderer {
             ..
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "uuidv4"
+                | "now"
+                | "lookup"
+                | "toPrettyJson"
+                | "toPrettyRawJson"
+                | "mustToPrettyRawJson"
+                | "toRawJson"
+                | "toToml"
+                | "mustToToml"
+                | "fromYaml"
+                | "mustFromYaml"
+                | "fromToml"
+                | "mustFromToml"
+                | "print"
+                | "println"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "uuidv4" => {
@@ -1061,6 +1171,11 @@ impl Renderer {
             ..
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(head, "cat") {
+            return Ok(None);
+        }
         let _last = last.clone();
         let result: Result<Value> = match head {
             "cat" => Ok(Value::String(
@@ -1085,6 +1200,7 @@ impl Renderer {
         &self,
         head: &str,
         args: &[Value],
+        piped: Option<&Value>,
         ctx: &Value,
         root: &Value,
     ) -> Result<Option<Value>> {
@@ -1110,7 +1226,7 @@ impl Renderer {
         let Some(receiver) = self.eval_method_receiver(receiver_expr, ctx, root)? else {
             return Ok(None);
         };
-        let arg0 = args.first().cloned().unwrap_or(Value::Null);
+        let arg0 = args.first().or(piped).cloned().unwrap_or(Value::Null);
         let result = match method {
             "Compare" => match Self::eval_semver_compare(&receiver, &arg0)? {
                 Some(value) => value,
