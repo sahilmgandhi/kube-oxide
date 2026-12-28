@@ -209,9 +209,12 @@ async fn stern_follow(
             && !excludes.iter().any(|re| re.is_match(line))
     };
 
+    // One connect (kubeconfig + exec plugin once), cloned
+    // per stream — was a full reconnect per container.
+    let base_client = connect(opts).await?;
     let mut handles = Vec::new();
     for (i, (pod_ns, name, container)) in matched.into_iter().enumerate() {
-        let client = connect(opts).await?;
+        let client = base_client.clone();
         let color = colors[i % colors.len()];
         let includes = includes.clone();
         let excludes = excludes.clone();
@@ -348,6 +351,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
     let mut all: Vec<Value> = Vec::new();
     let discovered = client.discover().await.unwrap_or_default();
     let mut seen_gvr = std::collections::HashSet::new();
+    let mut jobs: Vec<(Gvr, Option<String>, String)> = Vec::new();
     for (gvr, namespaced, kind) in discovered {
         if ns.is_some() && !namespaced {
             continue;
@@ -358,8 +362,17 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         if !seen_gvr.insert(format!("{}/{}/{}", gvr.group, gvr.version, gvr.resource)) {
             continue;
         }
-        let list_ns = if namespaced { ns.as_deref() } else { None };
-        if let Ok(objects) = client.list(&gvr, list_ns).await {
+        let list_ns = if namespaced { ns.clone() } else { None };
+        jobs.push((gvr, list_ns, kind));
+    }
+    // Lists concurrently, folded in discovery order.
+    let lists = futures::future::join_all(
+        jobs.iter()
+            .map(|(gvr, list_ns, _)| client.list(gvr, list_ns.as_deref())),
+    )
+    .await;
+    for ((_, _, kind), objects) in jobs.iter().zip(lists) {
+        if let Ok(objects) = objects {
             for mut obj in objects {
                 if let Some(map) = obj.as_object_mut() {
                     // Tree only needs names/owners; never hold secret data.
@@ -371,16 +384,35 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             }
         }
     }
+    // Owner index once: uid -> child indices (was O(M x N)
+    // KubeObject::parse scans per tree node).
+    let mut children_of: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (i, child) in all.iter().enumerate() {
+        if let Some(owners) = child
+            .pointer("/metadata/ownerReferences")
+            .and_then(Value::as_array)
+        {
+            for owner in owners {
+                if let Some(uid) = owner.get("uid").and_then(Value::as_str) {
+                    children_of.entry(uid.to_string()).or_default().push(i);
+                }
+            }
+        }
+    }
     fn print_tree(
         obj: &Value,
         all: &[Value],
+        children_of: &std::collections::HashMap<String, Vec<usize>>,
         line_prefix: &str,
         child_prefix: &str,
         depth: usize,
         visited: &mut std::collections::HashSet<String>,
     ) {
-        let kube_obj = t::KubeObject::parse(obj);
-        let kind = kube_obj.internal_kind.or(kube_obj.kind).unwrap_or("");
+        let kind = obj
+            .get("_kind")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("kind").and_then(Value::as_str))
+            .unwrap_or("");
         if color_enabled() {
             println!(
                 "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
@@ -397,20 +429,14 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         if depth > 8 {
             return;
         }
-        let uid = kube_obj.metadata.uid.unwrap_or("");
+        let uid = crate::resource::obj_meta_str(obj, "uid");
         if uid.is_empty() || !visited.insert(uid.to_string()) {
             return;
         }
-        let children: Vec<&Value> = all
-            .iter()
-            .filter(|child| {
-                t::KubeObject::parse(child)
-                    .metadata
-                    .owner_references
-                    .map(|owners| owners.iter().any(|o| o.uid == Some(uid)))
-                    .unwrap_or(false)
-            })
-            .collect();
+        let children: Vec<&Value> = children_of
+            .get(uid)
+            .map(|idx| idx.iter().map(|&i| &all[i]).collect())
+            .unwrap_or_default();
         for (i, child) in children.iter().enumerate() {
             let last = i + 1 == children.len();
             let branch = if last { "└── " } else { "├── " };
@@ -418,6 +444,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             print_tree(
                 child,
                 all,
+                children_of,
                 &format!("{child_prefix}{branch}"),
                 &next_prefix,
                 depth + 1,
@@ -432,6 +459,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
     print_tree(
         &root,
         &all,
+        &children_of,
         "",
         "",
         0,
@@ -464,8 +492,11 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     } else {
         Default::default()
     };
+    // Parse each pod once, grouped by node (was O(nodes x pods)).
+    let by_node = capacity_pod_totals_by_node(&pods);
     for node in &nodes {
-        let node_row = capacity_node_row(node, &pods, &util, args.util);
+        let totals = by_node.get(obj_name(node)).copied().unwrap_or_default();
+        let node_row = capacity_node_row(node, totals, &util, args.util);
         t_pods += node_row.pods;
         t_cpu_req += node_row.cpu_req;
         t_cpu_lim += node_row.cpu_lim;
@@ -508,7 +539,7 @@ struct CapacityNodeRow {
 
 fn capacity_node_row(
     node: &Value,
-    pods: &[Value],
+    totals: (usize, f64, f64, f64, f64),
     util: &std::collections::HashMap<String, (String, String)>,
     util_enabled: bool,
 ) -> CapacityNodeRow {
@@ -530,7 +561,7 @@ fn capacity_node_row(
     };
     let cpu_cap = crate::util::parse_cpu_millis(&quantity(node_quantity("cpu")));
     let mem_cap = crate::util::parse_memory_bytes(&quantity(node_quantity("memory")));
-    let (pod_count, cpu_req, cpu_lim, mem_req, mem_lim) = capacity_pod_totals(pods, name);
+    let (pod_count, cpu_req, cpu_lim, mem_req, mem_lim) = totals;
     let pct = |used: f64, cap: f64| {
         if cap > 0.0 {
             format!("{:.0}%", used / cap * 100.0)
@@ -709,24 +740,28 @@ fn capacity_output(
     Ok(())
 }
 
-fn capacity_pod_totals(pods: &[Value], name: &str) -> (usize, f64, f64, f64, f64) {
+fn capacity_pod_totals_by_node(
+    pods: &[Value],
+) -> std::collections::HashMap<String, (usize, f64, f64, f64, f64)> {
     let quantity = |v: Option<&t::QuantityValue>| match v {
         Some(t::QuantityValue::Text(text)) => text.clone(),
         Some(t::QuantityValue::Other(Value::Number(n))) => n.to_string(),
         _ => "0".to_string(),
     };
-    let (mut cpu_req, mut cpu_lim, mut mem_req, mut mem_lim) = (0.0, 0.0, 0.0, 0.0);
-    let mut pod_count = 0;
+    let mut by_node: std::collections::HashMap<String, (usize, f64, f64, f64, f64)> =
+        Default::default();
     for pod in pods {
         let pod_typed = t::Pod::parse(pod);
-        if pod_typed.spec.node_name != Some(name) {
+        let Some(name) = pod_typed.spec.node_name else {
             continue;
-        }
+        };
         // Terminal pods hold no node capacity.
         if matches!(pod_typed.status.phase, Some("Succeeded" | "Failed")) {
             continue;
         }
-        pod_count += 1;
+        let (pod_count, cpu_req, cpu_lim, mem_req, mem_lim) =
+            by_node.entry(name.to_string()).or_default();
+        *pod_count += 1;
         // Effective: max(app+sidecars, largest one-shot init +
         // sidecars) + overhead. Native sidecars (initContainers
         // with restartPolicy: Always) run alongside app containers.
@@ -760,14 +795,14 @@ fn capacity_pod_totals(pods: &[Value], name: &str) -> (usize, f64, f64, f64, f64
             (app + sidecar).max(init + sidecar)
         };
         let overhead = |key: &str| pod_typed.spec.overhead.as_ref().and_then(|m| m.get(key));
-        cpu_req += sum(false, "cpu", crate::util::parse_cpu_millis)
+        *cpu_req += sum(false, "cpu", crate::util::parse_cpu_millis)
             + crate::util::parse_cpu_millis(&quantity(overhead("cpu")));
-        cpu_lim += sum(true, "cpu", crate::util::parse_cpu_millis);
-        mem_req += sum(false, "memory", crate::util::parse_memory_bytes)
+        *cpu_lim += sum(true, "cpu", crate::util::parse_cpu_millis);
+        *mem_req += sum(false, "memory", crate::util::parse_memory_bytes)
             + crate::util::parse_memory_bytes(&quantity(overhead("memory")));
-        mem_lim += sum(true, "memory", crate::util::parse_memory_bytes);
+        *mem_lim += sum(true, "memory", crate::util::parse_memory_bytes);
     }
-    (pod_count, cpu_req, cpu_lim, mem_req, mem_lim)
+    by_node
 }
 
 pub(crate) async fn cmd_ctx_ns(opts: &GlobalOpts, namespace_mode: bool) -> Result<()> {
@@ -1389,23 +1424,15 @@ async fn popeye_services(
         };
 
     // Dangling Services: selector set but no endpoints.
-    if let Ok(services) = client.list(&Gvr::new("", "v1", "services"), ns).await {
-        for svc in &services {
-            let svc_typed = t::Service::parse(svc);
-            if svc_typed.spec.selector.is_none() || svc_typed.spec.cluster_ip == Some("None") {
-                continue;
-            }
-            let endpoints = client
-                .get(
-                    &Gvr::new("", "v1", "endpoints"),
-                    Some(obj_namespace(svc)),
-                    obj_name(svc),
-                )
-                .await
-                .ok();
-            let has_addrs = endpoints
-                .as_ref()
-                .and_then(|ep| t::Endpoints::parse(ep).subsets)
+    // One endpoints list, not a GET per Service (audit 1.3).
+    let endpoints_by_key: std::collections::HashMap<(String, String), bool> = client
+        .list(&Gvr::new("", "v1", "endpoints"), ns)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|ep| {
+            let has = t::Endpoints::parse(ep)
+                .subsets
                 .map(|subsets| {
                     subsets.iter().any(|subset| {
                         subset
@@ -1415,6 +1442,22 @@ async fn popeye_services(
                             .unwrap_or(false)
                     })
                 })
+                .unwrap_or(false);
+            (
+                (obj_namespace(ep).to_string(), obj_name(ep).to_string()),
+                has,
+            )
+        })
+        .collect();
+    if let Ok(services) = client.list(&Gvr::new("", "v1", "services"), ns).await {
+        for svc in &services {
+            let svc_typed = t::Service::parse(svc);
+            if svc_typed.spec.selector.is_none() || svc_typed.spec.cluster_ip == Some("None") {
+                continue;
+            }
+            let has_addrs = endpoints_by_key
+                .get(&(obj_namespace(svc).to_string(), obj_name(svc).to_string()))
+                .copied()
                 .unwrap_or(false);
             if !has_addrs {
                 push(

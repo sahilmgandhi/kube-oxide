@@ -692,30 +692,37 @@ async fn helm_install_wait(
     let deadline = std::time::Instant::now()
         .checked_add(std::time::Duration::from_secs(timeout))
         .unwrap_or_else(std::time::Instant::now);
+    // Parse manifests + resolve defs once; each poll re-GETs
+    // only still-pending objects (was: full YAML re-parse,
+    // per-object discovery and GET of every object every 2s).
+    let mut pending: Vec<(crate::resource::Gvr, Option<String>, String)> = Vec::new();
+    for object in helm_apply_manifests(manifests)? {
+        if !hook_events(&object).is_empty() {
+            continue;
+        }
+        // --wait-for-jobs alone waits only for Jobs;
+        // --wait/--atomic check every kind (#147).
+        if !wait && object_kind(&object) != "Job" {
+            continue;
+        }
+        let def = def_for_object(client, &object).await?;
+        let obj_ns = object_namespace(&object, def.namespaced, namespace);
+        pending.push((def.gvr, obj_ns, obj_name(&object).to_string()));
+    }
     loop {
-        let mut ready = true;
-        for object in helm_apply_manifests(manifests)? {
-            if !hook_events(&object).is_empty() {
-                continue;
-            }
-            // --wait-for-jobs alone waits only for Jobs;
-            // --wait/--atomic check every kind (#147).
-            if !wait && object_kind(&object) != "Job" {
-                continue;
-            }
-            let name = obj_name(&object);
-            let def = def_for_object(client, &object).await?;
-            let obj_ns = object_namespace(&object, def.namespaced, namespace);
-            let live = client.get(&def.gvr, obj_ns.as_deref(), name).await?;
+        let mut still: Vec<(crate::resource::Gvr, Option<String>, String)> = Vec::new();
+        for (gvr, obj_ns, name) in pending {
+            let live = client.get(&gvr, obj_ns.as_deref(), &name).await?;
             match resource_readiness(&live, wait_for_jobs) {
                 Readiness::Ready => {}
-                Readiness::NotReady => ready = false,
+                Readiness::NotReady => still.push((gvr, obj_ns, name)),
                 Readiness::Failed(message) => bail!("Error: {message}"),
             }
         }
-        if ready {
+        if still.is_empty() {
             break;
         }
+        pending = still;
         if std::time::Instant::now() > deadline {
             bail!("Error: timed out waiting for the condition");
         }

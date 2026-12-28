@@ -33,13 +33,12 @@ impl KubeClient {
     /// resolve/tree/TUI callers can actually list. Non-listable
     /// create-only resources are in `discover_resources`.
     pub async fn discover(&self) -> Result<Vec<(Gvr, bool, String)>> {
-        Ok(self
-            .discover_resources()
-            .await?
-            .into_iter()
-            .filter(|r| r.verbs.iter().any(|v| v == "list"))
-            .map(|r| (r.gvr, r.namespaced, r.kind))
-            .collect())
+        Ok(listable(self.discover_resources().await?))
+    }
+
+    /// `discover` bypassing the in-memory cache (kind-miss retry).
+    pub async fn discover_fresh(&self) -> Result<Vec<(Gvr, bool, String)>> {
+        Ok(listable(self.discover_resources_fresh().await?))
     }
 
     /// Every served resource at each group's preferred version,
@@ -50,6 +49,27 @@ impl KubeClient {
     /// it; otherwise the legacy per-group walk. No disk cache —
     /// see `discover_resources_cached`.
     pub async fn discover_resources(&self) -> Result<Vec<DiscoveredResource>> {
+        if let Ok(guard) = self.discovery_mem.lock()
+            && let Some((at, resources)) = &*guard
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return Ok(resources.clone());
+        }
+        self.discover_resources_fresh().await
+    }
+
+    /// Uncached discovery; also refreshes the in-memory cache.
+    pub async fn discover_resources_fresh(&self) -> Result<Vec<DiscoveredResource>> {
+        let resources = self.discover_resources_uncached().await?;
+        if !resources.is_empty()
+            && let Ok(mut guard) = self.discovery_mem.lock()
+        {
+            *guard = Some((std::time::Instant::now(), resources.clone()));
+        }
+        Ok(resources)
+    }
+
+    async fn discover_resources_uncached(&self) -> Result<Vec<DiscoveredResource>> {
         if let Ok(doc) = self
             .request_json_accept(Method::GET, "/apis", None, AGGREGATED_DISCOVERY_ACCEPT)
             .await
@@ -93,7 +113,7 @@ impl KubeClient {
             .map(|v| matches!(v.as_str(), "off" | "0" | "false" | "no"))
             .unwrap_or(false);
         if !use_cache || disabled {
-            return self.discover_resources().await;
+            return self.discover_resources_fresh().await;
         }
         let Some(path) = discovery_cache_path(
             &self.cluster_url,
@@ -108,7 +128,7 @@ impl KubeClient {
         {
             return Ok(resources.clone());
         }
-        match self.discover_resources().await {
+        match self.discover_resources_fresh().await {
             Ok(resources) => {
                 let _ = write_discovery_cache(
                     &path,
@@ -140,54 +160,75 @@ impl KubeClient {
         if let Ok(doc) = self.request_json(Method::GET, "/api/v1", None).await {
             collect_discovery(&doc, "", "v1", &mut out);
         }
-        // Named groups: preferred version of each.
+        // Named groups: all versions, preferred first (#75).
+        // Requests run concurrently; results are folded in
+        // group/version order so dedupe semantics are unchanged
+        // (was strictly sequential per group x version).
         let doc = self.request_json(Method::GET, "/apis", None).await?;
-        {
-            for group in ApiGroupList::parse(&doc).groups {
-                let name = group.name.unwrap_or("");
-                if name.is_empty() {
-                    continue;
-                }
-                // #75: all versions, preferred first, dedupe by resource
-                let mut versions: Vec<String> = Vec::new();
-                if let Some(pref) = group
-                    .preferred_version
-                    .as_ref()
-                    .and_then(|pref| pref.version)
+        let mut jobs: Vec<(String, String, String)> = Vec::new();
+        for group in ApiGroupList::parse(&doc).groups {
+            let name = group.name.unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let mut versions: Vec<String> = Vec::new();
+            if let Some(pref) = group
+                .preferred_version
+                .as_ref()
+                .and_then(|pref| pref.version)
+            {
+                versions.push(pref.to_string());
+            }
+            for v in &group.versions {
+                if let Some(ver) = v.version
+                    && !versions.iter().any(|x| x == ver)
                 {
-                    versions.push(pref.to_string());
+                    versions.push(ver.to_string());
                 }
-                for v in &group.versions {
-                    if let Some(ver) = v.version
-                        && !versions.iter().any(|x| x == ver)
-                    {
-                        versions.push(ver.to_string());
-                    }
-                }
-                let mut seen_res: std::collections::HashSet<String> = out
-                    .iter()
-                    .filter(|r| r.gvr.group == name)
+            }
+            for version in versions {
+                let path = format!(
+                    "/apis/{}/{}",
+                    encode_segment(name),
+                    encode_segment(&version)
+                );
+                jobs.push((name.to_string(), version, path));
+            }
+        }
+        let docs = futures::future::join_all(
+            jobs.iter()
+                .map(|(_, _, path)| self.request_json(Method::GET, path, None)),
+        )
+        .await;
+        let mut seen_by_group: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = Default::default();
+        for ((name, version, _), doc) in jobs.iter().zip(docs) {
+            let Ok(doc) = doc else { continue };
+            let seen_res = seen_by_group.entry(name.clone()).or_insert_with(|| {
+                out.iter()
+                    .filter(|r| &r.gvr.group == name)
                     .map(|r| r.gvr.resource.clone())
-                    .collect();
-                for version in versions {
-                    let path = format!(
-                        "/apis/{}/{}",
-                        encode_segment(name),
-                        encode_segment(&version)
-                    );
-                    if let Ok(doc) = self.request_json(Method::GET, &path, None).await {
-                        let mut tmp = Vec::new();
-                        collect_discovery(&doc, name, &version, &mut tmp);
-                        for r in tmp {
-                            if seen_res.insert(r.gvr.resource.clone()) {
-                                out.push(r);
-                            }
-                        }
-                    }
+                    .collect()
+            });
+            let mut tmp = Vec::new();
+            collect_discovery(&doc, name, version, &mut tmp);
+            for r in tmp {
+                if seen_res.insert(r.gvr.resource.clone()) {
+                    out.push(r);
                 }
             }
         }
         dedupe_discovered(&mut out);
         Ok(out)
     }
+}
+
+fn listable(resources: Vec<DiscoveredResource>) -> Vec<(Gvr, bool, String)> {
+    resources
+        .into_iter()
+        .filter(|r| r.verbs.iter().any(|v| v == "list"))
+        .map(|r| (r.gvr, r.namespaced, r.kind))
+        .collect()
 }

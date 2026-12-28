@@ -1,5 +1,15 @@
 use super::*;
 
+/// System roots loaded once per process: the mTLS path used
+/// to re-read the OS keychain/store on every request.
+fn native_certs() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    static CERTS: std::sync::OnceLock<Vec<rustls::pki_types::CertificateDer<'static>>> =
+        std::sync::OnceLock::new();
+    CERTS
+        .get_or_init(|| rustls_native_certs::load_native_certs().certs)
+        .clone()
+}
+
 pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
     static CONFIG: std::sync::OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
         std::sync::OnceLock::new();
@@ -7,8 +17,7 @@ pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
         .get_or_init(|| {
             crate::crypto::install_crypto_provider().map_err(|e| e.to_string())?;
             let mut roots = rustls::RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            for cert in native.certs {
+            for cert in native_certs() {
                 let _ = roots.add(cert);
             }
             if roots.is_empty() {
@@ -173,7 +182,7 @@ pub(crate) fn tls_config_for(tls: Option<&TlsOptions>) -> Result<Arc<rustls::Cli
     } else {
         // mTLS without a custom CA: system roots, as default.
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
+        for cert in native_certs() {
             let _ = roots.add(cert);
         }
         if roots.is_empty() {
