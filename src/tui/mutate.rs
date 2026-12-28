@@ -524,3 +524,30 @@ pub(crate) async fn list_or_demo(
         None => Vec::new(),
     }
 }
+
+/// list_or_demo with a server-side label selector (audit 2:
+/// TUI :helm listed every Secret in the namespace).
+pub(crate) async fn list_or_demo_selector(
+    runtime: &Runtime,
+    group: &str,
+    version: &str,
+    resource: &str,
+    ns: Option<&str>,
+    selector: &str,
+) -> Vec<serde_json::Value> {
+    let gvr = crate::resource::Gvr::new(group, version, resource);
+    if runtime.demo {
+        let mut items = demo::demo_objects(&gvr);
+        if let Some(ns) = ns {
+            items.retain(|o| obj_namespace(o) == ns);
+        }
+        return items;
+    }
+    match &runtime.client {
+        Some(client) => client
+            .list_label_selector(&gvr, ns, selector)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
+}

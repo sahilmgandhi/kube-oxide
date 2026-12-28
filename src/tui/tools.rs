@@ -544,7 +544,15 @@ pub(crate) async fn helm_release_for_row(
     let row = app.selected_synthetic()?;
     let (ns, name) = (row.first()?.clone(), row.get(1)?.clone());
     let revision: Option<u64> = row.get(3).and_then(|r| r.parse().ok());
-    let secrets = list_or_demo(runtime, "", "v1", "secrets", Some(&ns)).await;
+    let secrets = list_or_demo_selector(
+        runtime,
+        "",
+        "v1",
+        "secrets",
+        Some(&ns),
+        &format!("owner=helm,name={name}"),
+    )
+    .await;
     for secret in &secrets {
         let secret_typed = crate::types::Secret::parse(secret);
         if secret_typed.type_ != Some("helm.sh/release.v1") {

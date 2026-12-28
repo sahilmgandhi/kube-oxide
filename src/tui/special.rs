@@ -169,7 +169,7 @@ pub(crate) fn collect_refs(value: &serde_json::Value, rows: &mut Vec<Vec<String>
 }
 
 pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
-    let secrets = list_or_demo(runtime, "", "v1", "secrets", ns).await;
+    let secrets = list_or_demo_selector(runtime, "", "v1", "secrets", ns, "owner=helm").await;
     let mut rows = Vec::new();
     for secret in &secrets {
         let secret_typed = t::Secret::parse(secret);

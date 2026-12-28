@@ -381,6 +381,7 @@ pub struct ListMeta {
     pub cont: Option<String>,
     #[serde(deserialize_with = "de_opt_string")]
     pub resource_version: Option<String>,
+    pub remaining_item_count: Option<i64>,
 }
 
 /// One watch event envelope; `object` is the watched manifest

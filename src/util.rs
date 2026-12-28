@@ -58,9 +58,22 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if padding > 2 || trimmed[..trimmed.len() - padding].contains('=') {
         return None;
     }
-    let mut vals = Vec::new();
+    const LUT: [i16; 256] = {
+        let mut t = [-1i16; 256];
+        let mut i = 0;
+        while i < 64 {
+            t[B64[i] as usize] = i as i16;
+            i += 1;
+        }
+        t
+    };
+    let mut vals = Vec::with_capacity(trimmed.len() * 3 / 4);
     for c in trimmed[..trimmed.len() - padding].bytes() {
-        vals.push(B64.iter().position(|&t| t == c)? as u32);
+        let v = LUT[c as usize];
+        if v < 0 {
+            return None;
+        }
+        vals.push(v as u32);
     }
     if vals.len() % 4 == 1 {
         return None;

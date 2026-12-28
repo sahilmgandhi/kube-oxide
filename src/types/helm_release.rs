@@ -517,8 +517,8 @@ pub struct HelmIndex {
     pub generated: Option<String>,
     #[serde(deserialize_with = "de_index_entries")]
     pub entries: BTreeMap<String, Vec<ChartIndexEntry>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+    // No flatten extra: retaining every unused field of a
+    // 30-40 MB index.yaml doubled memory (audit 1.4).
 }
 
 pub(crate) fn de_index_entries<'de, D>(
@@ -527,13 +527,8 @@ pub(crate) fn de_index_entries<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    Ok(match Value::deserialize(d)? {
-        Value::Object(map) => map
-            .into_iter()
-            .map(|(k, v)| (k, spec_list(v).unwrap_or_default()))
-            .collect(),
-        _ => BTreeMap::new(),
-    })
+    // Direct typed deserialize, no intermediate Value DOM.
+    Ok(BTreeMap::<String, Vec<ChartIndexEntry>>::deserialize(d).unwrap_or_default())
 }
 
 /// One version entry in a repo index: chart metadata plus the
@@ -579,8 +574,6 @@ pub struct ChartIndexEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub created: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 // ---------- Krew plugin manifests / receipts (owned) ----------
