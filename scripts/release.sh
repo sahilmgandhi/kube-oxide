@@ -35,13 +35,12 @@ print(match.group(1).strip())
 PYEOF
 }
 
-PUBLISH=0; ALLOW_UNSIGNED=0; FIPS=0
+PUBLISH=0; FIPS=0
 for arg in "$@"; do
   case "$arg" in
     --publish) PUBLISH=1 ;;
-    --allow-unsigned) ALLOW_UNSIGNED=1 ;;
     --fips) FIPS=1 ;;
-    --help|-h) echo "usage: release.sh [--publish] [--allow-unsigned] [--fips]"; exit 0 ;;
+    --help|-h) echo "usage: release.sh [--publish] [--fips]"; exit 0 ;;
     *) echo "ERROR: unknown flag: $arg" >&2; exit 2 ;;
   esac
 done
@@ -132,40 +131,6 @@ for target in "${TARGETS[@]}"; do
       if ! compgen -G "$stage/libaws_lc_fips*.dylib" >/dev/null; then
         echo "ERROR: FIPS dylib not found under $TDIR/$target/release/build/aws-lc-fips-sys" >&2
         exit 1
-      fi
-    fi
-    # Signed macOS: set APPLE_SIGNING_IDENTITY (Developer ID Application: ...)
-    # and optionally APPLE_ID + APPLE_TEAM_ID + APPLE_APP_PASSWORD (or
-    # NOTARY_PROFILE keychain profile) for notarization.
-    if [[ "$target" == *apple-darwin* && -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-      # Fail closed on publish (#101): unsigned macOS artifacts
-      # trip Gatekeeper; --allow-unsigned is the explicit opt-out.
-      if [ "$PUBLISH" = 1 ] && [ "$ALLOW_UNSIGNED" != 1 ]; then
-        echo "ERROR: $target would publish UNSIGNED; set APPLE_SIGNING_IDENTITY or pass --allow-unsigned" >&2
-        exit 1
-      fi
-      echo "WARNING: $target binary is UNSIGNED (set APPLE_SIGNING_IDENTITY)" >&2
-    fi
-    if [[ "$target" == *apple-darwin* && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-      codesign --force --options runtime --timestamp \
-        --sign "$APPLE_SIGNING_IDENTITY" "$stage/kube-oxide"
-      codesign --verify --strict "$stage/kube-oxide"
-      if [[ -n "${NOTARY_PROFILE:-}" || -n "${APPLE_ID:-}" ]]; then
-        zipdir="$(mktmp)"; track_tmp "$zipdir"; zip="$zipdir/kube-oxide.zip"
-        ditto -c -k "$stage" "$zip"
-        if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-          notary_out="$(xcrun notarytool submit "$zip" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)"
-        else
-          notary_out="$(xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" \
-            --team-id "${APPLE_TEAM_ID:?APPLE_TEAM_ID required}" \
-            --password "${APPLE_APP_PASSWORD:?APPLE_APP_PASSWORD required}" --wait --output-format json)"
-        fi
-        echo "$notary_out"
-        if ! python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("status")=="Accepted" else 1)' <<<"$notary_out"; then
-          echo "ERROR: notarization not Accepted for $target" >&2
-          exit 1
-        fi
-        echo "notarized $target (bare binaries cannot be stapled; Gatekeeper checks online)"
       fi
     fi
     # One multicall binary (#86); the eight tool names are symlinks.
