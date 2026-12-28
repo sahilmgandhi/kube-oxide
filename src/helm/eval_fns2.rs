@@ -36,6 +36,37 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "add"
+                | "add1"
+                | "sub"
+                | "mul"
+                | "div"
+                | "addf"
+                | "add1f"
+                | "subf"
+                | "mulf"
+                | "divf"
+                | "max"
+                | "biggest"
+                | "min"
+                | "maxf"
+                | "minf"
+                | "int"
+                | "int64"
+                | "float64"
+                | "toString"
+                | "ternary"
+                | "empty"
+                | "coalesce"
+                | "join"
+                | "splitList"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "add" | "add1" | "sub" | "mul" | "div" => {
@@ -144,6 +175,27 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "has"
+                | "mustHas"
+                | "first"
+                | "mustFirst"
+                | "last"
+                | "mustLast"
+                | "append"
+                | "mustAppend"
+                | "push"
+                | "mustPush"
+                | "regexMatch"
+                | "mustRegexMatch"
+                | "regexReplaceAll"
+                | "regexQuoteMeta"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "has" | "mustHas" => Ok(Value::Bool(
@@ -162,15 +214,18 @@ impl Renderer {
             "append" | "mustAppend" | "push" | "mustPush" => {
                 // Both `append $list $item` (sprig order, item may
                 // be piped) and `$list | append $item`.
-                let (list, item) = if piped.is_some() && last.is_array() && !arg(0).is_array() {
-                    (last.clone(), arg(0))
-                } else if piped.is_some() {
-                    (arg(0), last.clone())
-                } else {
-                    (arg(0), arg(1))
-                };
+                let null = Value::Null;
+                let a0 = args.first().unwrap_or(&null);
+                let (list, item): (&Value, &Value) =
+                    if piped.is_some() && last.is_array() && !a0.is_array() {
+                        (&last, a0)
+                    } else if piped.is_some() {
+                        (a0, &last)
+                    } else {
+                        (a0, args.get(1).unwrap_or(&null))
+                    };
                 let mut out = list.as_array().cloned().unwrap_or_default();
-                out.push(item);
+                out.push(item.clone());
                 Ok(Value::Array(out))
             }
             "regexMatch" | "mustRegexMatch" => {
@@ -237,6 +292,14 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "omit" | "pick" | "pluck" | "dig" | "b64dec" | "sha1sum"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "omit" | "pick" => {
@@ -326,6 +389,14 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "urlquery" | "nospace" | "initials" | "abbrev" | "abbrevboth" | "split" | "splitn"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "urlquery" => Ok(Value::String(
@@ -428,6 +499,22 @@ impl Renderer {
             ..
         } = *call;
         let _arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "regexSplit"
+                | "mustRegexSplit"
+                | "regexFind"
+                | "mustRegexFind"
+                | "regexFindAll"
+                | "mustRegexFindAll"
+                | "snakecase"
+                | "camelcase"
+                | "kebabcase"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "regexSplit" | "mustRegexSplit" => {
@@ -520,6 +607,22 @@ impl Renderer {
             ..
         } = *call;
         let arg = |i: usize| -> Value { args.get(i).cloned().unwrap_or(Value::Null) };
+        // Dispatch guard: do not clone `last` (can be a whole
+        // .Values subtree) for heads this group does not handle.
+        if !matches!(
+            head,
+            "swapcase"
+                | "untitle"
+                | "repeat"
+                | "substr"
+                | "concat"
+                | "uniq"
+                | "mustUniq"
+                | "compact"
+                | "mustCompact"
+        ) {
+            return Ok(None);
+        }
         let last = last.clone();
         let result: Result<Value> = match head {
             "swapcase" => Ok(Value::String(

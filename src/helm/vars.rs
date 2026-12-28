@@ -230,6 +230,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static WRITE_LOG: std::cell::RefCell<Vec<(String, Value)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Bumped on every root (`$...`) write. Include/tpl compare
+    /// generations instead of deep-comparing the whole root
+    /// context (10+ MB on umbrella charts) to detect mutation.
+    pub(crate) static ROOT_WRITE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Live include/tpl/top frames. Write-log entries are only
+    /// replayed into a caller frame, so top-level writes (depth
+    /// 1) skip the log clone entirely.
+    pub(crate) static FRAME_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static DECLARED: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Variable names saved by each enclosing include/tpl frame, so
@@ -439,6 +447,91 @@ pub(crate) fn register_alias(a: &str, b: &str) {
     });
 }
 
+/// Register many alias pairs in one pass over the groups
+/// (append containment: base[i] ~ list[i] for every i).
+/// Union-find over pair endpoints plus existing groups that
+/// share an endpoint; equivalent to repeated register_alias.
+pub(crate) fn register_alias_pairs(pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    ALIASES.with(|groups| {
+        let mut groups = groups.borrow_mut();
+        // Union-find keyed by path string.
+        let mut parent: std::collections::HashMap<String, String> = Default::default();
+        fn find(parent: &mut std::collections::HashMap<String, String>, x: &str) -> String {
+            let mut root = x.to_string();
+            while let Some(p) = parent.get(&root) {
+                if p == &root {
+                    break;
+                }
+                root = p.clone();
+            }
+            let mut cur = x.to_string();
+            while let Some(p) = parent.get(&cur).cloned() {
+                if p == root {
+                    break;
+                }
+                parent.insert(cur, root.clone());
+                cur = p;
+            }
+            root
+        }
+        let union = |parent: &mut std::collections::HashMap<String, String>, a: &str, b: &str| {
+            // Both endpoints must be keys: merged groups are
+            // built from parent.keys(), and a root that was only
+            // ever a union target would otherwise vanish.
+            parent.entry(a.to_string()).or_insert_with(|| a.to_string());
+            parent.entry(b.to_string()).or_insert_with(|| b.to_string());
+            let (ra, rb) = (find(parent, a), find(parent, b));
+            if ra != rb {
+                parent.insert(ra, rb);
+            }
+        };
+        for (a, b) in pairs {
+            if a != b {
+                union(&mut parent, a, b);
+            }
+        }
+        if parent.is_empty() {
+            return;
+        }
+        // Absorb existing groups touching any endpoint.
+        let endpoints: std::collections::HashSet<&str> =
+            parent.keys().map(String::as_str).collect();
+        let mut absorbed: Vec<std::collections::BTreeSet<String>> = Vec::new();
+        groups.retain(|g| {
+            if g.iter().any(|m| endpoints.contains(m.as_str())) {
+                absorbed.push(g.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for g in &absorbed {
+            let mut iter = g.iter();
+            if let Some(first) = iter.next() {
+                for other in iter {
+                    union(&mut parent, first, other);
+                }
+            }
+        }
+        let mut merged: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+            Default::default();
+        for path in parent.keys().cloned().collect::<Vec<_>>() {
+            let root = find(&mut parent, &path);
+            merged.entry(root).or_default().insert(path);
+        }
+        for g in absorbed {
+            for member in g {
+                let root = find(&mut parent, &member);
+                merged.entry(root).or_default().insert(member);
+            }
+        }
+        groups.extend(merged.into_values().filter(|g| g.len() > 1));
+    });
+}
+
 pub(crate) fn remove_alias_paths(pred: impl Fn(&str) -> bool) {
     ALIASES.with(|groups| {
         let mut groups = groups.borrow_mut();
@@ -466,31 +559,35 @@ pub(crate) fn equivalent_paths(path: &str) -> Vec<String> {
     let mut out = vec![path.to_string()];
     let mut seen = std::collections::BTreeSet::from([path.to_string()]);
     let mut queue = vec![path.to_string()];
-    while let Some(cur) = queue.pop() {
-        let groups = ALIASES.with(|g| g.borrow().clone());
-        for group in &groups {
-            for member in group {
-                let suffix = if cur == *member {
-                    Some("")
-                } else {
-                    cur.strip_prefix(member.as_str())
-                        .filter(|rest| rest.starts_with('.') || rest.starts_with('['))
-                };
-                if let Some(suffix) = suffix {
-                    for other in group {
-                        let equiv = format!("{other}{suffix}");
-                        if seen.insert(equiv.clone()) {
-                            out.push(equiv.clone());
-                            queue.push(equiv);
+    // Borrow the alias groups once for the whole BFS; cloning
+    // them per queue pop made this O(groups x queue).
+    ALIASES.with(|g| {
+        let groups = g.borrow();
+        while let Some(cur) = queue.pop() {
+            for group in groups.iter() {
+                for member in group {
+                    let suffix = if cur == *member {
+                        Some("")
+                    } else {
+                        cur.strip_prefix(member.as_str())
+                            .filter(|rest| rest.starts_with('.') || rest.starts_with('['))
+                    };
+                    if let Some(suffix) = suffix {
+                        for other in group {
+                            let equiv = format!("{other}{suffix}");
+                            if seen.insert(equiv.clone()) {
+                                out.push(equiv.clone());
+                                queue.push(equiv);
+                            }
                         }
                     }
                 }
             }
+            if out.len() > 256 {
+                break;
+            }
         }
-        if out.len() > 256 {
-            break;
-        }
-    }
+    });
     out
 }
 
@@ -780,18 +877,29 @@ pub(crate) fn write_path(path: &str, value: Value) {
         return;
     };
     match root {
-        None => ROOT_OVERRIDE.with(|r| {
-            let mut slot = r.borrow_mut();
-            let rc = slot.get_or_insert_with(|| Rc::new(json!({})));
-            write_into(Rc::make_mut(rc), &segs, value.clone());
-        }),
+        None => {
+            ROOT_WRITE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+            ROOT_OVERRIDE.with(|r| {
+                let mut slot = r.borrow_mut();
+                let rc = slot.get_or_insert_with(|| Rc::new(json!({})));
+                write_into(Rc::make_mut(rc), &segs, value.clone());
+            });
+        }
         Some(var) => {
-            let mut cur = get_var(&var).unwrap_or(Value::Null);
-            write_into(&mut cur, &segs, value.clone());
-            set_var(&var, cur);
+            if segs.is_empty() {
+                // Whole-variable replace: no need to clone the
+                // old value out just to overwrite it (set loops).
+                set_var(&var, value.clone());
+            } else {
+                let mut cur = get_var(&var).unwrap_or(Value::Null);
+                write_into(&mut cur, &segs, value.clone());
+                set_var(&var, cur);
+            }
         }
     }
-    WRITE_LOG.with(|log| log.borrow_mut().push((path.to_string(), value)));
+    if FRAME_DEPTH.with(|d| d.get()) > 1 {
+        WRITE_LOG.with(|log| log.borrow_mut().push((path.to_string(), value)));
+    }
 }
 
 /// Write a mutated dict to its destination and every alias of it.
@@ -839,17 +947,19 @@ pub(crate) fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
     if alias.as_deref() != Some(var) {
         break_var_aliases(var);
     }
-    if declare {
-        declare_var(var, value.clone());
-    } else {
-        set_var(var, value.clone());
-    }
     if let Some(alias) = alias
         && alias != var
     {
         register_alias(var, &alias);
     }
     register_containment(var, expr, &value);
+    // Move, do not clone: assigning a big dict/list result
+    // (set/append loops) deep-cloned it once more here.
+    if declare {
+        declare_var(var, value);
+    } else {
+        set_var(var, value);
+    }
 }
 
 pub(crate) fn register_containment(base: &str, expr: &str, value: &Value) {
@@ -869,8 +979,7 @@ pub(crate) fn register_containment(base: &str, expr: &str, value: &Value) {
                 if let Some(alias) = resolve_alias_expr(v) {
                     register_alias(&child, &alias);
                 }
-                let child_value = value.get(&key).cloned().unwrap_or(Value::Null);
-                register_containment(&child, v, &child_value);
+                register_containment(&child, v, value.get(&key).unwrap_or(&Value::Null));
             }
         }
         Some("list" | "tuple") => {
@@ -879,8 +988,7 @@ pub(crate) fn register_containment(base: &str, expr: &str, value: &Value) {
                 if let Some(alias) = resolve_alias_expr(v) {
                     register_alias(&child, &alias);
                 }
-                let child_value = value.get(i).cloned().unwrap_or(Value::Null);
-                register_containment(&child, v, &child_value);
+                register_containment(&child, v, value.get(i).unwrap_or(&Value::Null));
             }
         }
         Some("append" | "mustAppend" | "push" | "mustPush") if parts.len() >= 3 => {
@@ -888,10 +996,18 @@ pub(crate) fn register_containment(base: &str, expr: &str, value: &Value) {
             if len == 0 {
                 return;
             }
-            if let Some(list) = resolve_alias_expr(parts[1]) {
-                for i in 0..len - 1 {
-                    register_alias(&format!("{base}[{i}]"), &format!("{list}[{i}]"));
-                }
+            // Only container elements can be mutated through an
+            // alias; scalar elements need no alias registration.
+            let has_containers = value
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.is_object() || v.is_array()));
+            if has_containers && let Some(list) = resolve_alias_expr(parts[1]) {
+                // Batch: one register_alias per element rescans
+                // every alias group, O(N^2) in append loops.
+                let pairs: Vec<(String, String)> = (0..len - 1)
+                    .map(|i| (format!("{base}[{i}]"), format!("{list}[{i}]")))
+                    .collect();
+                register_alias_pairs(&pairs);
             }
             if let Some(alias) = resolve_alias_expr(parts[2]) {
                 register_alias(&format!("{base}[{}]", len - 1), &alias);
@@ -933,6 +1049,7 @@ pub(crate) fn cleanup_synthetic(name: &Option<String>) {
 /// storage (via dot/aliases) are logged and replayed into the
 /// caller's scope afterwards; define-local declarations are not.
 pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
+    FRAME_DEPTH.with(|d| d.set(d.get() + 1));
     DECLARED.with(|frames| frames.borrow_mut().push(Default::default()));
     // Included templates declare in their own scope stack; the
     // caller's block scopes must not record their declarations.
@@ -948,6 +1065,7 @@ pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
 }
 
 pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
+    FRAME_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     SAVED_SCOPES.with(|saved| {
         if let Some(scopes) = saved.borrow_mut().pop() {
             SCOPES.with(|current| *current.borrow_mut() = scopes);
@@ -1071,6 +1189,24 @@ pub(crate) fn files_as_yaml(files: &serde_json::Map<String, Value>, secrets: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_alias_pairs_merges_groups() {
+        ALIASES.with(|a| a.borrow_mut().clear());
+        register_alias("$a", "$b");
+        register_alias_pairs(&[
+            ("$b".into(), "$c".into()),
+            ("$d".into(), "$e".into()),
+            ("$e".into(), "$f".into()),
+        ]);
+        let mut abc = equivalent_paths("$a");
+        abc.sort();
+        assert_eq!(abc, ["$a", "$b", "$c"]);
+        let mut def = equivalent_paths("$d");
+        def.sort();
+        assert_eq!(def, ["$d", "$e", "$f"]);
+        ALIASES.with(|a| a.borrow_mut().clear());
+    }
 
     #[test]
     fn var_roundtrip_and_expr_helpers() {

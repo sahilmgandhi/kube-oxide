@@ -99,8 +99,36 @@ impl Renderer {
         values: &Value,
         shared: Option<SharedTemplates>,
     ) -> Self {
+        Self::new_with_values_shared_prepared(chart, values, shared, None)
+    }
+
+    /// Like `new_with_values_shared`, but the caller already
+    /// loaded the subchart tree (prepare_subcharts): collect
+    /// templates from those charts instead of re-loading every
+    /// subchart from disk (and re-extracting .tgz subcharts) at
+    /// every nesting level.
+    pub fn new_with_values_shared_prepared(
+        chart: &Chart,
+        values: &Value,
+        shared: Option<SharedTemplates>,
+        prepared: Option<&[&Chart]>,
+    ) -> Self {
         let mut files = BTreeMap::new();
-        Self::collect_files(chart, values, &mut files, 0);
+        match prepared {
+            Some(charts) => {
+                for prepared_chart in charts {
+                    for (path, content) in &prepared_chart.templates {
+                        if files.len() > 20_000 {
+                            break;
+                        }
+                        files.insert(format!("{}/{path}", prepared_chart.name), content.clone());
+                        files.entry(path.clone()).or_insert_with(|| content.clone());
+                    }
+                }
+            }
+            None => Self::collect_files(chart, values, &mut files, 0),
+        }
+        let (shared_defines, shared_files) = shared.unwrap_or_default();
         // Parse each unique template body once: collect_files keys
         // every file twice (bare + chart-prefixed) for include lookup.
         // Keyed by full content: a bare 64-bit hash key would let
@@ -110,6 +138,16 @@ impl Renderer {
             std::collections::HashMap::new();
         let mut parsed_files: BTreeMap<String, Rc<Vec<Node>>> = BTreeMap::new();
         for (path, content) in &files {
+            // Chart-prefixed paths already parsed by the parent
+            // renderer: reuse instead of re-tokenizing the whole
+            // tree per subchart. Bare paths are not reused: the
+            // parent's bare path is a different chart's file.
+            if !path.starts_with("templates/")
+                && let Some(nodes) = shared_files.get(path)
+            {
+                parsed_files.insert(path.clone(), Rc::clone(nodes));
+                continue;
+            }
             let nodes = by_content.entry(content.clone()).or_insert_with(|| {
                 let tokens = tokenize(content);
                 let mut pos = 0;
@@ -132,13 +170,11 @@ impl Renderer {
             let nodes = &parsed_files[path];
             collect_defines(nodes, &mut defines);
         }
-        if let Some((shared_defines, shared_files)) = shared {
-            for (name, body) in shared_defines {
-                defines.insert(name, body);
-            }
-            for (path, nodes) in shared_files {
-                parsed_files.entry(path).or_insert(nodes);
-            }
+        for (name, body) in shared_defines {
+            defines.insert(name, body);
+        }
+        for (path, nodes) in shared_files {
+            parsed_files.entry(path).or_insert(nodes);
         }
         Self {
             defines: std::cell::RefCell::new(defines),
@@ -299,6 +335,7 @@ impl Renderer {
             SAVED_FRAMES.with(|f| f.borrow_mut().clear());
             SCOPES.with(|scopes| scopes.borrow_mut().clear());
             SAVED_SCOPES.with(|saved| saved.borrow_mut().clear());
+            FRAME_DEPTH.with(|d| d.set(0));
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
@@ -341,6 +378,7 @@ impl Renderer {
                 Some("$".to_string())
             })
         });
+        let root_gen = ROOT_WRITE_GEN.with(|g| g.get());
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
@@ -365,6 +403,7 @@ impl Renderer {
             SAVED_SCOPES.with(|saved| {
                 saved.borrow_mut().pop();
             });
+            FRAME_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             None
         } else {
             let mutated = ROOT_OVERRIDE.with(|r| r.borrow().clone());
@@ -375,6 +414,7 @@ impl Renderer {
         ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
         if let (Some(mutated), Some(path)) = (mutated, &ctx_abs)
             && path != "$"
+            && ROOT_WRITE_GEN.with(|g| g.get()) != root_gen
             && mutated.as_ref() != ctx
         {
             write_path(path, (*mutated).clone());
@@ -930,7 +970,14 @@ impl Renderer {
         // mutations must keep landing in the shared root.
         let _ = root;
         let saved_root = ROOT_OVERRIDE.with(|r| r.borrow().clone());
-        let rebind = saved_root.as_deref() != Some(inner_ctx);
+        // Pointer identity first: include "." / "$" passes the
+        // root itself, and deep-comparing it per include was
+        // O(root) on umbrella charts. Equality fallback keeps
+        // distinct-but-equal contexts on the old path.
+        let rebind = !saved_root
+            .as_deref()
+            .is_some_and(|r| std::ptr::eq(r, inner_ctx))
+            && saved_root.as_deref() != Some(inner_ctx);
         let saved_template = if rebind {
             ROOT_OVERRIDE.with(|r| {
                 *r.borrow_mut() = Some(Rc::new(inner_ctx.clone()));
@@ -957,6 +1004,7 @@ impl Renderer {
                 abs.clone()
             })
         });
+        let root_gen = ROOT_WRITE_GEN.with(|g| g.get());
         let result = self.render_nodes(&body, inner_ctx, inner_ctx, &mut out);
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
@@ -980,6 +1028,7 @@ impl Renderer {
         // even if the callee declared a same-named local.
         if let (Some(mutated), Some(path)) = (mutated, &abs)
             && synthetic.is_none()
+            && ROOT_WRITE_GEN.with(|g| g.get()) != root_gen
             && mutated.as_ref() != inner_ctx
         {
             write_path(path, (*mutated).clone());
