@@ -530,6 +530,24 @@ mod tests {
     }
 
     #[test]
+    fn watch_batch_delete_readd_and_error() {
+        let mut app = app_with_pods();
+        let ev = |ty: &str, name: &str, uid: &str| {
+            json!({"type": ty, "object": {
+                "metadata": {"name": name, "namespace": "default", "uid": uid}}})
+        };
+        // Delete then re-add same uid in one burst: one row.
+        assert!(app.apply_watch_events(&[
+            ev("DELETED", "a-pod", ""),
+            ev("ADDED", "a-pod", ""),
+            ev("MODIFIED", "b-pod", ""),
+            ev("DELETED", "b-pod", ""),
+        ]));
+        assert_eq!(app.rows.len(), 1);
+        assert!(!app.apply_watch_events(&[json!({"type": "ERROR"})]));
+    }
+
+    #[test]
     fn watch_410_gone_signals_relist_and_churn_is_bounded() {
         let mut app = app_with_pods();
         // resourceVersion expiry: ERROR with Status code 410 must

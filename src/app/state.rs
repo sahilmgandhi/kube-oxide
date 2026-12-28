@@ -187,6 +187,10 @@ impl App {
     pub fn visible_indices(&self) -> Vec<usize> {
         let now = now_unix();
         let all_ns = self.all_namespaces();
+        // Empty filter matches everything: rendering every row
+        // just to discard the cells was the per-frame cost at
+        // 10k rows (audit 1.2).
+        let filtering = !self.filter.trim().is_empty();
         let mut idx: Vec<usize> = self
             .rows
             .iter()
@@ -203,8 +207,15 @@ impl App {
                 {
                     return false;
                 }
-                // Match against rendered cells too (#156):
-                // STATUS/NODE/IP/... not just name/ns/labels.
+                if !filtering {
+                    return true;
+                }
+                // Cheap haystacks first (name/ns/labels/phase);
+                // only render cells for rows that don't already
+                // match (#156 cell matching preserved).
+                if crate::resource::matches_filter_with_cells(obj, &self.filter, &[]) {
+                    return true;
+                }
                 let cells = row_for(&self.def, obj, all_ns, now);
                 crate::resource::matches_filter_with_cells(obj, &self.filter, &cells)
             })
@@ -257,18 +268,24 @@ impl App {
                     .and_then(|i| row.get(i).cloned())
                     .unwrap_or_default()
             };
-            idx.sort_by(|&a, &b| {
-                let va = cell(&self.rows[a]);
-                let vb = cell(&self.rows[b]);
-                let ord = natural_cmp(&va, &vb);
+            // Decorate-sort-undecorate: cell() once per row,
+            // not twice per comparison (was 2 x O(N log N)
+            // row renders / Secret clones).
+            let mut keyed: Vec<(String, usize)> =
+                idx.into_iter().map(|i| (cell(&self.rows[i]), i)).collect();
+            keyed.sort_by(|a, b| {
+                let ord = natural_cmp(&a.0, &b.0);
                 if sort_reverse { ord.reverse() } else { ord }
             });
+            idx = keyed.into_iter().map(|(_, i)| i).collect();
         } else {
-            idx.sort_by(|&a, &b| {
-                obj_namespace(&self.rows[a])
-                    .cmp(obj_namespace(&self.rows[b]))
-                    .then_with(|| obj_name(&self.rows[a]).cmp(obj_name(&self.rows[b])))
-            });
+            // Borrowed keys, computed once per row.
+            let mut keyed: Vec<(&str, &str, usize)> = idx
+                .into_iter()
+                .map(|i| (obj_namespace(&self.rows[i]), obj_name(&self.rows[i]), i))
+                .collect();
+            keyed.sort();
+            idx = keyed.into_iter().map(|(_, _, i)| i).collect();
         }
         idx
     }
@@ -279,6 +296,10 @@ impl App {
                 .iter()
                 .filter(|r| synthetic_matches(r, &self.filter))
                 .count();
+        }
+        // Count needs no sort, and no filter/owner means all rows.
+        if self.filter.trim().is_empty() && self.owner_uid.is_none() {
+            return self.rows.len();
         }
         self.visible_indices().len()
     }
@@ -701,6 +722,48 @@ mod tests {
     use super::*;
     use crate::resource::registry;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "synthetic perf bench; run with --ignored --nocapture"]
+    fn bench_visible_indices_10k() {
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        let rows: Vec<Value> = (0..10_000).map(|i| json!({
+            "metadata": {"name": format!("pod-{i:05}"), "namespace": format!("ns-{}", i % 50),
+                "uid": format!("uid-{i}"), "creationTimestamp": "2026-01-01T00:00:00Z",
+                "labels": {"app": "web", "tier": "frontend"},
+                "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "x".repeat(500)},
+                "managedFields": [{"manager": "kubectl", "fieldsV1": {"f:spec": {}}}]},
+            "spec": {"nodeName": format!("node-{}", i % 100), "containers": [{"name": "c", "image": "nginx:1"}]},
+            "status": {"phase": "Running", "podIP": "10.0.0.1",
+                "containerStatuses": [{"name": "c", "ready": true, "restartCount": 0}]}
+        })).collect();
+        app.set_rows(rows);
+        for (label, filter, sort) in [
+            ("empty-filter", "", None),
+            ("filter", "Running", None),
+            ("sorted-status", "", Some(3usize)),
+        ] {
+            app.filter = filter.into();
+            app.sort_col = sort;
+            let t = std::time::Instant::now();
+            let mut n = 0;
+            for _ in 0..5 {
+                n += app.visible_indices().len();
+            }
+            eprintln!("{label}: {:?}/call n={n}", t.elapsed() / 5);
+        }
+        // Watch burst: 1000 MODIFIED events.
+        let events: Vec<Value> = (0..100).map(|i| json!({"type": "MODIFIED", "object": {
+            "metadata": {"name": format!("pod-{i:05}"), "namespace": "ns-0", "uid": format!("uid-{i}")},
+            "status": {"phase": "Running"}}})).collect();
+        let t = std::time::Instant::now();
+        app.apply_watch_events(&events);
+        eprintln!("watch 100 events: {:?}", t.elapsed());
+    }
 
     #[test]
     fn selection_clamps_and_scope_label() {

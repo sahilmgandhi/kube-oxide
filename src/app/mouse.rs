@@ -149,33 +149,71 @@ impl App {
 
     /// Apply one watch event to the current rows. Returns false when the
     /// watch is broken (ERROR / gone) and the caller should relist.
+    #[cfg(test)]
     pub fn apply_watch_event(&mut self, event: &Value) -> bool {
-        let event = crate::types::WatchEvent::parse(event);
-        match event.type_.unwrap_or("") {
-            "BOOKMARK" => true,
-            "ERROR" => false,
-            "ADDED" | "MODIFIED" => {
-                if let Some(obj) = &event.object {
-                    let key = object_key(obj);
-                    if let Some(existing) = self.rows.iter_mut().find(|o| object_key(o) == key) {
-                        *existing = obj.clone();
-                    } else {
-                        self.rows.push(obj.clone());
+        self.apply_watch_events(std::slice::from_ref(event))
+    }
+
+    /// Apply a drained batch of watch events: one key index and
+    /// one selection clamp for the whole burst. Per-event, this
+    /// was a linear scan plus `clamp_selection` ->
+    /// `visible_indices` (full filter+sort) per event, so a
+    /// rollout burst cost O(W x N log N) (audit 1.2).
+    /// Returns false when any event says the watch is broken.
+    pub fn apply_watch_events(&mut self, events: &[Value]) -> bool {
+        let mut ok = true;
+        let mut index: std::collections::HashMap<String, usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (object_key(o), i))
+            .collect();
+        let mut deleted: std::collections::HashSet<usize> = Default::default();
+        let mut changed = false;
+        for raw in events {
+            let event = crate::types::WatchEvent::parse(raw);
+            match event.type_.unwrap_or("") {
+                "BOOKMARK" => {}
+                "ERROR" => ok = false,
+                "ADDED" | "MODIFIED" => {
+                    if let Some(obj) = &event.object {
+                        let key = object_key(obj);
+                        match index.get(&key) {
+                            Some(&i) if !deleted.contains(&i) => {
+                                self.rows[i] = obj.clone();
+                            }
+                            _ => {
+                                index.insert(key, self.rows.len());
+                                self.rows.push(obj.clone());
+                            }
+                        }
+                        changed = true;
                     }
-                    self.clamp_selection();
                 }
-                true
-            }
-            "DELETED" => {
-                if let Some(obj) = &event.object {
-                    let key = object_key(obj);
-                    self.rows.retain(|o| object_key(o) != key);
-                    self.clamp_selection();
+                "DELETED" => {
+                    if let Some(obj) = &event.object {
+                        let key = object_key(obj);
+                        if let Some(&i) = index.get(&key) {
+                            deleted.insert(i);
+                            changed = true;
+                        }
+                    }
                 }
-                true
+                _ => {}
             }
-            _ => true,
         }
+        if !deleted.is_empty() {
+            let mut i = 0;
+            self.rows.retain(|_| {
+                let keep = !deleted.contains(&i);
+                i += 1;
+                keep
+            });
+        }
+        if changed {
+            self.clamp_selection();
+        }
+        ok
     }
 
     pub(crate) fn default_forward_port(&self) -> u16 {

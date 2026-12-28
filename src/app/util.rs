@@ -138,7 +138,8 @@ pub fn suffixed_name(name: &str, suffix: &str) -> String {
 }
 
 pub fn object_key(obj: &Value) -> String {
-    if let Some(uid) = t::KubeObject::parse(obj).metadata.uid {
+    let uid = crate::resource::obj_meta_str(obj, "uid");
+    if !uid.is_empty() {
         return uid.to_string();
     }
     format!("{}/{}", obj_namespace(obj), obj_name(obj))
