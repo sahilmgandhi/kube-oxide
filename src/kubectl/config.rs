@@ -122,11 +122,15 @@ fn config_load(
                         "user",
                         "server",
                         "certificate-authority",
+                        "certificate-authority-data",
                         "insecure-skip-tls-verify",
                         "token",
                         "username",
+                        "password",
                         "client-certificate",
+                        "client-certificate-data",
                         "client-key",
+                        "client-key-data",
                         "proxy-url",
                         "tls-server-name",
                     ];
@@ -437,6 +441,7 @@ fn config_cmd_unset(
             _ => &[
                 "token",
                 "username",
+                "password",
                 "client-certificate",
                 "client-certificate-data",
                 "client-key",
@@ -454,20 +459,37 @@ fn config_cmd_unset(
         if !config_entry_exists(merged, section, &name) {
             bail!("error: no {section} entry exists with the name \"{name}\"");
         }
-        if let Some(arr) = config.get_mut(section).and_then(|v| v.as_array_mut()) {
-            if let Some(property) = property {
-                for entry in arr.iter_mut() {
-                    if config_entry_name(entry).as_deref() == Some(name.as_str())
-                        && let Some(inner) = entry.get_mut(singular).and_then(|v| v.as_object_mut())
-                    {
-                        inner.remove(&property);
+        // Multi-file: unset in every file defining it, or a
+        // later file's value (e.g. client-key-data) resurfaces.
+        let unset_in = |cfg: &mut Value| {
+            if let Some(arr) = cfg.get_mut(section).and_then(|v| v.as_array_mut()) {
+                if let Some(property) = &property {
+                    for entry in arr.iter_mut() {
+                        if config_entry_name(entry).as_deref() == Some(name.as_str())
+                            && let Some(inner) =
+                                entry.get_mut(singular).and_then(|v| v.as_object_mut())
+                        {
+                            inner.remove(property);
+                        }
                     }
+                } else {
+                    arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
                 }
-            } else {
-                arr.retain(|c| config_entry_name(c).as_deref() != Some(name.as_str()));
             }
+        };
+        if paths.len() > 1 {
+            for file_path in paths {
+                let mut file_config = load_kubeconfig(file_path)?;
+                let before = file_config.clone();
+                unset_in(&mut file_config);
+                if file_config != before {
+                    save_kubeconfig(file_path, &file_config)?;
+                }
+            }
+        } else {
+            unset_in(config);
+            save_config(config)?;
         }
-        save_config(config)?;
     } else {
         bail!("error: unknown property \"{key}\"");
     }

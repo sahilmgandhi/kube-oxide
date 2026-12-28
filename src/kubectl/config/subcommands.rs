@@ -412,8 +412,14 @@ pub(crate) fn config_cmd_set_cluster(
                             anyhow::anyhow!("error: reading certificate-authority {ca}")
                         })?;
                 cluster["certificate-authority-data"] = Value::String(base64_encode(&bytes));
+                cluster
+                    .as_object_mut()
+                    .map(|m| m.remove("certificate-authority"));
             } else {
                 cluster["certificate-authority"] = Value::String(ca);
+                cluster
+                    .as_object_mut()
+                    .map(|m| m.remove("certificate-authority-data"));
             }
         }
         if let Some(name) = opts
@@ -496,8 +502,10 @@ pub(crate) fn config_cmd_set_credentials(
                     )
                     .ok_or_else(|| anyhow::anyhow!("error: reading {field} {path}"))?;
                     user[data_field] = Value::String(base64_encode(&bytes));
+                    user.as_object_mut().map(|m| m.remove(field));
                 } else {
                     user[field] = Value::String(path);
+                    user.as_object_mut().map(|m| m.remove(data_field));
                 }
             }
         }

@@ -62,6 +62,7 @@ pub fn load_chart_bytes(bytes: &[u8]) -> Result<Chart> {
         roots.sort();
         if let Some(root) = roots.first() {
             let mut chart = load_chart(root)?;
+            chart.archive_bytes = Some(std::sync::Arc::new(bytes.to_vec()));
             chart.temp_dir = Some(std::sync::Arc::new(tmp_guard));
             return Ok(chart);
         }

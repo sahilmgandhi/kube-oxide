@@ -129,6 +129,7 @@ pub fn load_chart(path: &Path) -> Result<Chart> {
         dir: path.to_path_buf(),
         temp_dir: None,
         ignore,
+        archive_bytes: None,
     })
 }
 

@@ -78,6 +78,10 @@ pub struct Chart {
     pub temp_dir: Option<std::sync::Arc<crate::fsutil::TempDir>>,
     /// `.helmignore` rules loaded with the chart.
     pub ignore: HelmIgnore,
+    /// Original .tgz bytes when loaded from an archive, so
+    /// `helm pull` writes them verbatim (digest/provenance
+    /// preserved) instead of re-archiving the unpacked tree.
+    pub archive_bytes: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Chart {
