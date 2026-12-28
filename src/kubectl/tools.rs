@@ -1391,7 +1391,16 @@ async fn popeye_unused(
         ("configmaps", &used_cm, "ConfigMap"),
         ("secrets", &used_secret, "Secret"),
     ] {
-        if let Ok(objects) = client.list(&Gvr::new("", "v1", resource), ns).await {
+        // ConfigMaps: metadata only (no data on wire).
+        // Secrets keep full list: type filter needs `type`.
+        let listed = if resource == "configmaps" {
+            client
+                .list_metadata(&Gvr::new("", "v1", resource), ns)
+                .await
+        } else {
+            client.list(&Gvr::new("", "v1", resource), ns).await
+        };
+        if let Ok(objects) = listed {
             for obj in &objects {
                 let key = (obj_namespace(obj).to_string(), obj_name(obj).to_string());
                 let ty = t::Secret::parse(obj).type_.unwrap_or("");

@@ -3,35 +3,26 @@ use super::*;
 /// Bundled schema for a core kind, or `None` for kinds offline
 /// conform does not describe (handled by the caller: skipped with
 /// -ignore-missing-schemas, invalid otherwise, as before).
-pub(crate) fn builtin_schema(kind: &str) -> Option<Value> {
-    if let Some(schema) = builtin_schema_a(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_b(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_c(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_d(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_e(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_f(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_g(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_h(kind) {
-        return Some(schema);
-    }
-    if let Some(schema) = builtin_schema_i(kind) {
-        return Some(schema);
-    }
-    None
+pub(crate) fn builtin_schema(kind: &str) -> Option<&'static Value> {
+    // Built once per kind, cached for process life (audit 1.4:
+    // was rebuilt 1-3x per manifest).
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<&'static Value>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(kind.to_string()).or_insert_with(|| {
+        let schema = builtin_schema_a(kind)
+            .or_else(|| builtin_schema_b(kind))
+            .or_else(|| builtin_schema_c(kind))
+            .or_else(|| builtin_schema_d(kind))
+            .or_else(|| builtin_schema_e(kind))
+            .or_else(|| builtin_schema_f(kind))
+            .or_else(|| builtin_schema_g(kind))
+            .or_else(|| builtin_schema_h(kind))
+            .or_else(|| builtin_schema_i(kind))?;
+        Some(&*Box::leak(Box::new(schema)))
+    })
 }
 
 fn builtin_schema_a(kind: &str) -> Option<Value> {
@@ -661,7 +652,7 @@ fn builtin_schema_i(kind: &str) -> Option<Value> {
 pub(crate) fn validate_builtin(manifest: &Value, kind: &str, strict: bool) -> Option<Vec<String>> {
     let schema = builtin_schema(kind)?;
     let definitions = serde_json::Map::new();
-    let mut errors = validate_schema_mode(manifest, &schema, &definitions, "", strict);
+    let mut errors = validate_schema_mode(manifest, schema, &definitions, "", strict);
     // The schema is keyed by kind; pin the apiVersion too so a
     // Pod in apps/v1 does not pass as a core Pod.
     let allowed: &[&str] = match kind {

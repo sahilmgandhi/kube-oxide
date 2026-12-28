@@ -364,11 +364,17 @@ impl Agent {
             let ns = ns.map(|s| s.to_string());
             async move {
                 match self.resolve_def(&resource) {
-                    Ok(def) => self
-                        .list_objects(&def, ns.as_deref())
-                        .await
-                        .map(|v| v.len())
-                        .unwrap_or(0),
+                    Ok(def) => {
+                        let scope = if def.namespaced { ns.as_deref() } else { None };
+                        match &self.client {
+                            Some(c) if !self.demo => c.count(&def.gvr, scope).await.unwrap_or(0),
+                            _ => self
+                                .list_objects(&def, ns.as_deref())
+                                .await
+                                .map(|v| v.len())
+                                .unwrap_or(0),
+                        }
+                    }
                     Err(_) => 0,
                 }
             }

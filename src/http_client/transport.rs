@@ -291,7 +291,7 @@ pub(crate) async fn get_inner_with_proxy(
             "user-agent",
             format!("kube-oxide/{}", env!("CARGO_PKG_VERSION")),
         )
-        .header("accept-encoding", "identity");
+        .header("accept-encoding", "gzip");
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
@@ -313,7 +313,7 @@ pub(crate) async fn get_inner_with_proxy(
     };
 
     let status = response.status().as_u16();
-    let headers = response
+    let headers: Vec<(String, String)> = response
         .headers()
         .iter()
         .map(|(k, v)| {
@@ -336,6 +336,26 @@ pub(crate) async fn get_inner_with_proxy(
             }
             body.extend_from_slice(&data);
         }
+    }
+    // Bounded gzip: max_bytes applies to decompressed size.
+    let gzipped = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-encoding")
+            && v.split(',').any(|e| e.trim().eq_ignore_ascii_case("gzip"))
+    });
+    if gzipped && !body.is_empty() {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .take(opts.max_bytes.saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| anyhow::anyhow!("Error: gunzip {redacted}: {e}"))?;
+        if out.len() as u64 > opts.max_bytes {
+            bail!(
+                "Error: response from {redacted} exceeds {} bytes",
+                opts.max_bytes
+            );
+        }
+        body = out;
     }
     Ok(Response {
         status,

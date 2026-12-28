@@ -25,7 +25,7 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
                 .unwrap_or(path.trim()),
             value,
         ) {
-            out.extend(jsonpath(body, &item));
+            out.extend(jsonpath(body, item));
         }
         return out;
     }
@@ -86,7 +86,7 @@ pub fn jsonpath_values(expr: &str, value: &Value) -> Vec<Value> {
                 .unwrap_or(path.trim()),
             value,
         ) {
-            out.extend(jsonpath_values(body, &item));
+            out.extend(jsonpath_values(body, item));
         }
         return out;
     }
@@ -101,9 +101,12 @@ pub fn jsonpath_values(expr: &str, value: &Value) -> Vec<Value> {
             .unwrap_or(path.trim()),
         value,
     )
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
-fn eval_path(path: &str, value: &Value) -> Vec<Value> {
+fn eval_path<'a>(path: &str, value: &'a Value) -> Vec<&'a Value> {
     // Split on unescaped dots outside brackets/quotes.
     // `..` is recursive descent, kept as its own segment.
     let mut segments: Vec<String> = Vec::new();
@@ -151,7 +154,7 @@ fn eval_path(path: &str, value: &Value) -> Vec<Value> {
     eval_path_segments(&segments, value)
 }
 
-fn eval_path_segments(segments: &[String], value: &Value) -> Vec<Value> {
+fn eval_path_segments<'a>(segments: &[String], value: &'a Value) -> Vec<&'a Value> {
     let bracket_close = |rest: &str| -> Option<usize> {
         let mut quote: Option<u8> = None;
         let mut depth = 0usize;
@@ -172,13 +175,13 @@ fn eval_path_segments(segments: &[String], value: &Value) -> Vec<Value> {
         }
         None
     };
-    let mut current: Vec<Value> = vec![value.clone()];
+    let mut current: Vec<&Value> = vec![value];
     for segment in segments.iter().filter(|s| !s.is_empty()) {
         if segment == ".." {
             // Recursive descent: every node in the subtree,
             // so the next segment matches at any depth.
-            fn walk(value: &Value, out: &mut Vec<Value>) {
-                out.push(value.clone());
+            fn walk<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+                out.push(value);
                 match value {
                     Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
                     Value::Object(map) => map.values().for_each(|v| walk(v, out)),
@@ -203,12 +206,12 @@ fn eval_path_segments(segments: &[String], value: &Value) -> Vec<Value> {
             for item in &current {
                 if field == "*" {
                     match item {
-                        Value::Array(arr) => next.extend(arr.iter().cloned()),
-                        Value::Object(map) => next.extend(map.values().cloned()),
+                        Value::Array(arr) => next.extend(arr.iter()),
+                        Value::Object(map) => next.extend(map.values()),
                         _ => {}
                     }
                 } else if let Some(v) = item.get(field) {
-                    next.push(v.clone());
+                    next.push(v);
                 }
             }
             current = next;
@@ -230,11 +233,11 @@ fn eval_path_segments(segments: &[String], value: &Value) -> Vec<Value> {
     current
 }
 
-fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
+fn apply_bracket<'a>(bracket: &str, item: &'a Value, next: &mut Vec<&'a Value>) {
     if bracket == "*" {
         match item {
-            Value::Array(arr) => next.extend(arr.iter().cloned()),
-            Value::Object(map) => next.extend(map.values().cloned()),
+            Value::Array(arr) => next.extend(arr.iter()),
+            Value::Object(map) => next.extend(map.values()),
             _ => {}
         }
         return;
@@ -302,7 +305,7 @@ fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
             let mut i = start;
             while (step > 0 && i < end) || (step < 0 && i > end) {
                 if i >= 0 && (i as usize) < arr.len() {
-                    next.push(arr[i as usize].clone());
+                    next.push(&arr[i as usize]);
                 }
                 i += step;
             }
@@ -313,7 +316,7 @@ fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
         if let Some(arr) = item.as_array() {
             let idx = if idx < 0 { arr.len() as i64 + idx } else { idx };
             if idx >= 0 && (idx as usize) < arr.len() {
-                next.push(arr[idx as usize].clone());
+                next.push(&arr[idx as usize]);
             }
         }
         return;
@@ -328,11 +331,11 @@ fn apply_bracket(bracket: &str, item: &Value, next: &mut Vec<Value>) {
         })
         .unwrap_or(bracket);
     if let Some(v) = item.get(key) {
-        next.push(v.clone());
+        next.push(v);
     }
 }
 
-fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> bool {
+fn apply_bracket_filter<'a>(bracket: &str, item: &'a Value, next: &mut Vec<&'a Value>) -> bool {
     if let Some(filter) = bracket.strip_circumfix("?(", ')') {
         let filter = filter.trim().trim_start_matches('@');
         // Operator outside quotes: ==, !=, <=, >=, <, >, =~.
@@ -378,18 +381,18 @@ fn apply_bracket_filter(bracket: &str, item: &Value, next: &mut Vec<Value>) -> b
                 .unwrap_or(w.trim())
                 .to_string()
         });
-        let entries: Vec<Value> = match item {
-            Value::Array(arr) => arr.clone(),
-            Value::Object(map) => map.values().cloned().collect(),
+        let entries: Vec<&Value> = match item {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(map) => map.values().collect(),
             _ => Vec::new(),
         };
         for entry in entries {
             let fpath = fpath.trim();
             let fpath = fpath.trim_prefix('.');
             let got = if fpath.is_empty() {
-                vec![entry.clone()]
+                vec![entry]
             } else {
-                eval_path(fpath, &entry)
+                eval_path(fpath, entry)
             };
             let compare = |g: &Value, w: &str| -> Option<std::cmp::Ordering> {
                 if let (Some(x), Ok(y)) = (g.as_f64(), w.parse::<f64>()) {

@@ -175,6 +175,40 @@ impl KubeClient {
         Ok((items, rv))
     }
 
+    /// Count via limit=1 + remainingItemCount (no full list).
+    pub async fn count(&self, gvr: &Gvr, namespace: Option<&str>) -> Result<usize> {
+        let path = format!("{}?limit=1", gvr.collection_path(namespace));
+        let doc = self.request_json(Method::GET, &path, None).await?;
+        let page = ListResponse::parse(&doc);
+        let n = page.items.as_ref().map_or(0, Vec::len);
+        Ok(n + page.metadata.remaining_item_count.unwrap_or(0).max(0) as usize)
+    }
+
+    /// PartialObjectMetadataList: names/namespaces only, no
+    /// spec/data over the wire. Falls back to full list if the
+    /// server ignores the Accept (items still parse the same).
+    pub async fn list_metadata(&self, gvr: &Gvr, namespace: Option<&str>) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cont: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let path = Self::list_path(gvr, namespace, None, None, cont.as_deref());
+            let text = self.request_text_accept(&path,
+                "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json").await?;
+            let doc: Value = serde_json::from_str(&text)?;
+            let page = ListResponse::parse(&doc);
+            let next = page.cont();
+            if let Some(pi) = page.items {
+                items.extend(pi);
+            }
+            cont = advance_continue(&mut seen, next)?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
     /// Watch a collection from a resourceVersion. Yields one
     /// JSON watch event per item
     /// (`{"type":"ADDED|MODIFIED|DELETED|ERROR",...}`), each
