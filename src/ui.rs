@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
-use crate::app::{App, Mode, Scope};
+use crate::app::{App, Mode, Scope, synthetic_matches};
 use crate::resource::{columns_for, now_unix, obj_name, row_for, row_health};
 
 thread_local! {
@@ -442,11 +442,10 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     let rows: Vec<Row> = if let Some((_, synthetic)) = &app.synthetic {
         synthetic
             .iter()
-            .filter(|r| {
-                app.filter.is_empty()
-                    || r.iter()
-                        .any(|c| c.to_lowercase().contains(&app.filter.to_lowercase()))
-            })
+            // Same filter semantics as selected_synthetic():
+            // literal substring here acted on a different row
+            // than displayed for regex/!inverse/-f filters.
+            .filter(|r| synthetic_matches(r, &app.filter))
             .map(|r| {
                 Row::new(
                     keep.iter()

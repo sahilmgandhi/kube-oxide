@@ -661,7 +661,7 @@ impl App {
 
 /// Synthetic-row filter: same regex/fuzzy semantics as resource
 /// rows (#156); label-selector forms stay substring here.
-fn synthetic_matches(row: &[String], filter: &str) -> bool {
+pub(crate) fn synthetic_matches(row: &[String], filter: &str) -> bool {
     if filter.trim().is_empty() {
         return true;
     }

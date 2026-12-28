@@ -20,6 +20,7 @@ mod mouse;
 mod prompt;
 mod state;
 mod util;
+pub(crate) use state::synthetic_matches;
 pub(crate) use util::*;
 
 #[derive(Clone, Debug, PartialEq)]

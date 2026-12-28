@@ -272,6 +272,10 @@ pub(crate) async fn refresh_metrics(app: &mut App, client: &KubeClient) {
 }
 
 async fn load_list(app: &mut App, runtime: &mut Runtime, client: &KubeClient, ns: Option<&str>) {
+    // Drop the old watch before relisting: buffered events
+    // older than the list RV would otherwise overwrite fresh
+    // rows / resurrect deleted objects after set_rows.
+    runtime.stop_watch();
     match client
         .list_with_rv_selectors(
             &app.def.gvr,
