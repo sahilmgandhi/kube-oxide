@@ -78,6 +78,57 @@ async fn demo_list_and_pulse() {
     assert!(pulse["pods"]["total"].as_u64().unwrap() >= 3);
 }
 
+#[test]
+fn mcp_tool_annotations_explicit_for_all_tools() {
+    // Every advertised tool carries all four MCP annotation
+    // hints as explicit booleans (no spec-default guessing by
+    // clients), matching handler behavior: `resources` is a
+    // static catalog (closed world); everything else talks to
+    // the cluster (open world).
+    let expected: &[(&str, bool, bool, bool, bool)] = &[
+        // name, readOnly, destructive, idempotent, openWorld
+        ("resources", true, false, true, false),
+        ("list", true, false, true, true),
+        ("get", true, false, true, true),
+        ("describe", true, false, true, true),
+        ("logs", true, false, true, true),
+        ("events", true, false, true, true),
+        ("pulse", true, false, true, true),
+        ("sanitize", true, false, true, true),
+        ("scale", false, false, true, true),
+        ("restart", false, false, false, true),
+        ("delete", false, true, false, true),
+    ];
+    let tools = mcp_tools(true);
+    assert_eq!(tools.len(), expected.len());
+    for (tool, &(name, read_only, destructive, idempotent, open_world)) in
+        tools.iter().zip(expected)
+    {
+        assert_eq!(tool["name"], name);
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "idempotentHint": idempotent,
+                "openWorldHint": open_world,
+            }),
+            "{name} annotations"
+        );
+    }
+    // Read-only servers advertise the same hints for the subset.
+    let read_tools = mcp_tools(false);
+    assert_eq!(read_tools.len(), 8);
+    for tool in &read_tools {
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"], true,
+            "{}",
+            tool["name"]
+        );
+        assert!(tool["annotations"]["openWorldHint"].is_boolean());
+    }
+}
+
 #[tokio::test]
 async fn write_gated_without_write() {
     let agent = Agent {

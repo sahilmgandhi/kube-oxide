@@ -4,7 +4,7 @@ use super::*;
 pub fn mcp_tools(write: bool) -> Vec<Value> {
     let ns = json!({"type": "string", "description": "namespace; omit for the startup -n/config namespace, else all namespaces"});
     let ns_one = json!({"type": "string", "description": "namespace of the object; omit for cluster-scoped or default namespace"});
-    let show_secrets = json!({"type": "boolean", "description": "reveal Secret values (only honored with --write); redacted by default"});
+    let show_secrets = json!({"type": "boolean", "description": "reveal Secret values (only honored with --write on a non-readonly server); redacted by default"});
     let mut tools = vec![
         json!({"name": "resources", "description": "Catalog of known Kubernetes resources, kinds, aliases. Call first to discover what can be listed.",
                "inputSchema": {"type": "object", "properties": {}}}),
@@ -32,11 +32,11 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
                "inputSchema": {"type": "object", "properties": {"namespace": ns}}}),
     ];
     if write {
-        tools.push(json!({"name": "scale", "description": "Scale a workload (merge patch spec.replicas).",
+        tools.push(json!({"name": "scale", "description": "Scale a deployment, statefulset, or replicaset (merge patch spec.replicas).",
                "inputSchema": {"type": "object", "required": ["resource", "namespace", "name", "replicas"], "properties": {
                    "resource": {"type": "string"}, "namespace": {"type": "string"},
                    "name": {"type": "string"}, "replicas": {"type": "integer", "minimum": 0, "maximum": 2147483647}}}}));
-        tools.push(json!({"name": "restart", "description": "Rollout-restart a workload via restartedAt annotation.",
+        tools.push(json!({"name": "restart", "description": "Rollout-restart a deployment, statefulset, or daemonset via restartedAt annotation.",
                "inputSchema": {"type": "object", "required": ["resource", "namespace", "name"], "properties": {
                    "resource": {"type": "string"}, "namespace": {"type": "string"}, "name": {"type": "string"}}}}));
         tools.push(
@@ -49,18 +49,33 @@ pub fn mcp_tools(write: bool) -> Vec<Value> {
     }
     // Advertise the strictness call_tool enforces, and the safety
     // hints clients use for approval prompts (delete must not
-    // look like a read).
+    // look like a read). All four hints are explicit booleans on
+    // every tool so clients never fall back to spec defaults.
+    // `resources` serves the static registry without touching
+    // the cluster (closed world); every other tool reads or
+    // mutates cluster state (open world). Scale sets an absolute
+    // replica count, so repeats converge (idempotent); restart
+    // stamps a fresh restartedAt each call and delete removes
+    // the object, so neither is idempotent. The catch-all keeps
+    // the spec's conservative defaults for any future tool that
+    // forgets to classify itself here.
     for tool in &mut tools {
         tool["inputSchema"]["additionalProperties"] = json!(false);
         tool["annotations"] = match tool["name"].as_str() {
+            Some("resources") => json!({"readOnlyHint": true, "destructiveHint": false,
+                                        "idempotentHint": true, "openWorldHint": false}),
+            Some("list" | "get" | "describe" | "logs" | "events" | "pulse" | "sanitize") => {
+                json!({"readOnlyHint": true, "destructiveHint": false,
+                       "idempotentHint": true, "openWorldHint": true})
+            }
             Some("scale") => json!({"readOnlyHint": false, "destructiveHint": false,
-                                    "idempotentHint": true}),
+                                    "idempotentHint": true, "openWorldHint": true}),
             Some("restart") => json!({"readOnlyHint": false, "destructiveHint": false,
-                                      "idempotentHint": false}),
+                                      "idempotentHint": false, "openWorldHint": true}),
             Some("delete") => json!({"readOnlyHint": false, "destructiveHint": true,
-                                     "idempotentHint": false}),
-            _ => json!({"readOnlyHint": true, "destructiveHint": false,
-                        "idempotentHint": true}),
+                                     "idempotentHint": false, "openWorldHint": true}),
+            _ => json!({"readOnlyHint": false, "destructiveHint": true,
+                        "idempotentHint": false, "openWorldHint": true}),
         };
     }
     tools
