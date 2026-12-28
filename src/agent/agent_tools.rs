@@ -441,7 +441,7 @@ impl Agent {
         if !self.readonly && self.write {
             Ok(())
         } else {
-            bail!("read-only: restart/scale/delete need --write (CLI) or `mcp --write`")
+            bail!("read-only: mutating tools need --write (CLI) or `mcp --write`")
         }
     }
 

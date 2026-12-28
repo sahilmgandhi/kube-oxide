@@ -21,6 +21,7 @@ mod agent_tools;
 mod mcp_tools;
 pub(crate) use mcp_tools::*;
 mod call_tool_impl;
+mod expand;
 mod mcp;
 pub(crate) use mcp::*;
 #[cfg(test)]
@@ -42,4 +43,13 @@ pub struct Agent {
     /// MCP list/events/pulse/sanitize use it when the call omits
     /// namespace (else all namespaces, as documented) (#124).
     pub default_namespace: Option<String>,
+    /// Startup connection flags, forwarded to delegated
+    /// kubectl/helm MCP tools (src/agent/expand.rs).
+    pub kubeconfig: Option<String>,
+    pub context: Option<String>,
+    pub cluster: Option<String>,
+    pub user: Option<String>,
+    /// Binary delegated tools spawn; None = current_exe.
+    /// Tests point this at the built kube-oxide binary.
+    pub self_exe: Option<std::path::PathBuf>,
 }

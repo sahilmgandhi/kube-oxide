@@ -59,6 +59,11 @@ fn demo_agent() -> Agent {
         aliases: Vec::new(),
         show_secrets: false,
         default_namespace: None,
+        kubeconfig: None,
+        context: None,
+        cluster: None,
+        user: None,
+        self_exe: None,
     }
 }
 
@@ -98,6 +103,38 @@ fn mcp_tool_annotations_explicit_for_all_tools() {
         ("scale", false, false, true, true),
         ("restart", false, false, false, true),
         ("delete", false, true, false, true),
+        ("api_resources", true, false, true, true),
+        ("top", true, false, true, true),
+        ("explain", true, false, true, true),
+        ("auth_can_i", true, false, true, true),
+        ("auth_whoami", true, false, true, true),
+        ("tree", true, false, true, true),
+        ("capacity", true, false, true, true),
+        ("rollout_status", true, false, true, true),
+        ("rollout_history", true, false, true, true),
+        ("conform", true, false, true, false),
+        ("helm_list", true, false, true, true),
+        ("helm_status", true, false, true, true),
+        ("helm_history", true, false, true, true),
+        ("helm_template", true, false, true, true),
+        ("helm_lint", true, false, true, true),
+        ("helm_search", true, false, true, true),
+        ("krew_search", true, false, true, true),
+        ("krew_info", true, false, true, true),
+        ("krew_list", true, false, true, false),
+        ("apply", false, false, true, true),
+        ("patch", false, false, false, true),
+        ("label", false, false, true, true),
+        ("annotate", false, false, true, true),
+        ("rollout", false, false, false, true),
+        ("cordon", false, false, true, true),
+        ("uncordon", false, false, true, true),
+        ("drain", false, true, false, true),
+        ("taint", false, false, true, true),
+        ("helm_install", false, false, false, true),
+        ("helm_upgrade", false, false, false, true),
+        ("helm_uninstall", false, true, false, true),
+        ("helm_rollback", false, false, false, true),
     ];
     let tools = mcp_tools(true);
     assert_eq!(tools.len(), expected.len());
@@ -118,7 +155,7 @@ fn mcp_tool_annotations_explicit_for_all_tools() {
     }
     // Read-only servers advertise the same hints for the subset.
     let read_tools = mcp_tools(false);
-    assert_eq!(read_tools.len(), 8);
+    assert_eq!(read_tools.len(), 27);
     for tool in &read_tools {
         assert_eq!(
             tool["annotations"]["readOnlyHint"], true,
@@ -139,6 +176,11 @@ async fn write_gated_without_write() {
         aliases: Vec::new(),
         show_secrets: false,
         default_namespace: None,
+        kubeconfig: None,
+        context: None,
+        cluster: None,
+        user: None,
+        self_exe: None,
     };
     assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
     assert!(mcp_tools(false).iter().all(|t| t["name"] != "delete"));
@@ -1150,6 +1192,11 @@ async fn mcp_tools_call_validation_and_write_gating() {
             aliases: Vec::new(),
             show_secrets: false,
             default_namespace: None,
+            kubeconfig: None,
+            context: None,
+            cluster: None,
+            user: None,
+            self_exe: None,
         },
     ] {
         let mut session = mcp_ready(&mut gated, "2025-06-18").await;
@@ -1279,4 +1326,82 @@ async fn tool_dispatch() {
     assert_eq!(out["resource"], "deployments");
     assert!(agent.call_tool("nope", &json!({})).await.is_err());
     assert!(agent.call_tool("list", &json!({})).await.is_err());
+}
+
+#[tokio::test]
+async fn expanded_tools_write_gating_and_validation() {
+    // Read-only agent: expanded mutations are refused before
+    // any subprocess runs; unknown/extra args are invalid.
+    let agent = demo_agent();
+    for (name, args) in [
+        (
+            "apply",
+            json!({"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: x}\n"}),
+        ),
+        (
+            "helm_install",
+            json!({"release": "r", "chart": "repo/chart"}),
+        ),
+        ("drain", json!({"node": "n1"})),
+        (
+            "label",
+            json!({"resource": "pods", "name": "p", "labels": {"a": "b"}}),
+        ),
+    ] {
+        let err = agent.call_tool(name, &args).await.unwrap_err();
+        assert!(format!("{err}").contains("read-only"), "{name}: {err}");
+    }
+    // Flag injection via positional is rejected.
+    let mut agent = demo_agent();
+    agent.write = true;
+    let err = agent
+        .call_tool("cordon", &json!({"node": "--force"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("invalid"), "{err}");
+    // Extra argument rejected by schema-driven validation.
+    assert!(
+        agent
+            .call_tool("krew_list", &json!({"bogus": 1}))
+            .await
+            .is_err()
+    );
+    // Enum validated.
+    assert!(
+        agent
+            .call_tool("top", &json!({"kind": "secrets"}))
+            .await
+            .is_err()
+    );
+    // Cluster tools refuse in demo even with --write.
+    let err = agent.call_tool("helm_list", &json!({})).await.unwrap_err();
+    assert!(format!("{err}").contains("--demo"), "{err}");
+}
+
+#[tokio::test]
+async fn expanded_offline_tools_delegate_to_cli() {
+    // conform + apply --dry-run=client + krew_list run the
+    // real CLI in a subprocess; needs the built binary.
+    let exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/kube-oxide");
+    if !exe.exists() {
+        return;
+    }
+    let mut agent = demo_agent();
+    agent.write = true;
+    agent.self_exe = Some(exe);
+    let manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  k: v\n";
+    let out = agent
+        .call_tool("conform", &json!({"manifest": manifest}))
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["output"][0]["status"], "valid", "{out}");
+    let out = agent
+        .call_tool("apply", &json!({"manifest": manifest, "dry_run": "client"}))
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert!(out["stdout"].as_str().unwrap().contains("dry run"), "{out}");
+    let out = agent.call_tool("krew_list", &json!({})).await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
 }

@@ -50,7 +50,7 @@ impl Agent {
         if let Some(value) = self.call_tool_a(name, args).await? {
             return Ok(value);
         }
-        if let Some(value) = self.call_tool_b(name, args).await? {
+        if let Some(value) = self.call_expanded(name, args).await? {
             return Ok(value);
         }
         Err(invalid_params(format!(
@@ -64,31 +64,21 @@ impl Agent {
         // silently ignoring them (e.g. show_secrets smuggled onto
         // describe/logs, or a typo'd namespace that would widen
         // the scope to all namespaces).
-        let allowed: &[&str] = match name {
-            "resources" => &[],
-            "list" => &["resource", "namespace", "filter", "raw", "show_secrets"],
-            "get" => &["resource", "namespace", "name", "show_secrets"],
-            "describe" => &["resource", "namespace", "name"],
-            "logs" => &[
-                "namespace",
-                "pod",
-                "container",
-                "tail",
-                "previous",
-                "since_seconds",
-            ],
-            "events" => &["namespace", "warnings_only"],
-            "pulse" | "sanitize" => &["namespace"],
-            "scale" => &["resource", "namespace", "name", "replicas"],
-            "restart" => &["resource", "namespace", "name"],
-            "delete" => &["resource", "namespace", "name"],
-            other => {
-                return Err(invalid_params(format!(
-                    "unknown tool {:?}",
-                    truncated(other)
-                )));
-            }
+        // Allowed arguments and their types come from the
+        // advertised schema itself, so the tool definitions
+        // are the single source of truth.
+        let tools = mcp_tools(true);
+        let Some(tool) = tools.iter().find(|t| t["name"] == name) else {
+            return Err(invalid_params(format!(
+                "unknown tool {:?}",
+                truncated(name)
+            )));
         };
+        let properties = tool["inputSchema"]["properties"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let allowed: Vec<&str> = properties.keys().map(String::as_str).collect();
         if let Some(map) = args.as_object() {
             for (key, value) in map {
                 if !allowed.contains(&key.as_str()) {
@@ -108,40 +98,28 @@ impl Agent {
         }
         // Wrong-typed optional arguments are invalid params, not
         // silently ignored (#52).
-        for key in [
-            "resource",
-            "name",
-            "namespace",
-            "filter",
-            "pod",
-            "container",
-        ] {
-            if let Some(v) = args.get(key)
-                && !v.is_string()
-            {
+        for (key, schema) in &properties {
+            let Some(v) = args.get(key) else { continue };
+            let ok = match schema["type"].as_str() {
+                Some("string") => v.is_string(),
+                Some("boolean") => v.is_boolean(),
+                Some("integer") => v.as_u64().is_some(),
+                Some("array") => v.is_array(),
+                Some("object") => v.is_object(),
+                // Untyped (patch document) checked by handler.
+                _ => true,
+            };
+            if !ok {
                 return Err(invalid_params(format!(
-                    "argument {key:?} must be a string, got {}",
+                    "argument {key:?} has wrong type, got {}",
                     value_kind(v)
                 )));
             }
-        }
-        for key in ["raw", "previous", "warnings_only", "show_secrets"] {
-            if let Some(v) = args.get(key)
-                && !v.is_boolean()
+            if let Some(variants) = schema["enum"].as_array()
+                && !variants.contains(v)
             {
                 return Err(invalid_params(format!(
-                    "argument {key:?} must be a boolean, got {}",
-                    value_kind(v)
-                )));
-            }
-        }
-        for key in ["tail", "since_seconds", "replicas"] {
-            if let Some(v) = args.get(key)
-                && v.as_u64().is_none()
-            {
-                return Err(invalid_params(format!(
-                    "argument {key:?} must be a non-negative integer, got {}",
-                    value_kind(v)
+                    "argument {key:?} must be one of {variants:?}"
                 )));
             }
         }
@@ -243,27 +221,6 @@ impl Agent {
             }
             _ => return Ok(None),
         };
-        Ok(Some(result?))
-    }
-
-    async fn call_tool_b(&self, name: &str, args: &Value) -> Result<Option<Value>> {
-        let typed = crate::types::AgentToolArgs::parse(args);
-        let s = |key: &str| match key {
-            "resource" => typed.resource,
-            "namespace" => typed.namespace,
-            "name" => typed.name,
-            "filter" => typed.filter,
-            "pod" => typed.pod,
-            "container" => typed.container,
-            _ => None,
-        };
-        let _req = |key: &str| -> Result<&str> {
-            s(key).ok_or_else(|| invalid_params(format!("missing required argument {key:?}")))
-        };
-        let result = Err(invalid_params(format!(
-            "unknown tool {:?}",
-            truncated(name)
-        )));
         Ok(Some(result?))
     }
 }
