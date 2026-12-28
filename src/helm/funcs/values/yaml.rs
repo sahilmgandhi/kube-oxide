@@ -55,7 +55,10 @@ fn yaml_string(s: &str) -> String {
             && (s.len() == 1 || s[1..].starts_with(' ')))
         || matches!(
             s.to_ascii_lowercase().as_str(),
-            "null"
+            "y" | "n"
+                | "---"
+                | "..."
+                | "null"
                 | "~"
                 | "true"
                 | "false"
@@ -74,12 +77,13 @@ fn yaml_string(s: &str) -> String {
         // Single-quoted style: only `'` needs escaping (by
         // doubling); double quotes stay literal for tpl.
         if s.chars().any(|c| c.is_control() && c != '\n') {
-            return format!("{:?}", s);
+            return serde_json::to_string(s).unwrap_or_default();
         }
         if s.contains('"') || s.contains("{{") {
             return format!("'{}'", s.replace('\'', "''"));
         }
-        return serde_json::to_string(s).unwrap_or_else(|_| format!("{:?}", s));
+        return serde_json::to_string(s)
+            .unwrap_or_else(|_| serde_json::to_string(s).unwrap_or_default());
     }
     s.to_string()
 }
@@ -90,6 +94,16 @@ fn numeric_like(s: &str) -> bool {
     }
     if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
         return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(oct) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+        return !oct.is_empty() && oct.chars().all(|c| ('0'..='7').contains(&c));
+    }
+    if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+        return !bin.is_empty() && bin.chars().all(|c| c == '0' || c == '1');
+    }
+    // Legacy octal 0755 (yaml.v2 reads as 493).
+    if body.len() > 1 && body.starts_with('0') && body.chars().all(|c| c.is_ascii_digit()) {
+        return true;
     }
     // Integers, floats, exponents, underscores, sexagesimal-ish
     // colon numbers: quote anything a YAML parser might read
@@ -112,6 +126,9 @@ fn block_scalar(s: &str, indent: usize) -> Option<String> {
     if !s.contains('\n')
         || s.chars().any(|c| c.is_control() && c != '\n')
         || s.lines().any(|l| l != l.trim_end())
+        || s.lines()
+            .find(|l| !l.is_empty())
+            .is_some_and(|l| l.starts_with(' '))
     {
         return None;
     }
@@ -140,6 +157,12 @@ fn block_scalar(s: &str, indent: usize) -> Option<String> {
     Some(out)
 }
 fn yaml_emit(value: &Value, indent: usize, pretty: bool, out: &mut String) {
+    if sentinel_bytes(value).is_some() {
+        out.push_str(&" ".repeat(indent));
+        out.push_str(&yaml_scalar(value));
+        out.push('\n');
+        return;
+    }
     match value {
         Value::Object(map) if !map.is_empty() => {
             for (key, item) in map {
@@ -187,7 +210,7 @@ fn yaml_emit(value: &Value, indent: usize, pretty: bool, out: &mut String) {
             out.push_str(&" ".repeat(indent));
             match block_scalar(s, indent + 2) {
                 Some(block) => out.push_str(&block),
-                None => out.push_str(&format!("{:?}", s)),
+                None => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
             }
             out.push('\n');
         }
@@ -200,6 +223,12 @@ fn yaml_emit(value: &Value, indent: usize, pretty: bool, out: &mut String) {
 }
 /// Value after `key:` at column `indent` (or after `-`).
 fn yaml_emit_value(item: &Value, indent: usize, pretty: bool, out: &mut String) {
+    if sentinel_bytes(item).is_some() {
+        out.push(' ');
+        out.push_str(&yaml_scalar(item));
+        out.push('\n');
+        return;
+    }
     match item {
         Value::Object(map) if !map.is_empty() => {
             out.push('\n');
@@ -219,7 +248,7 @@ fn yaml_emit_value(item: &Value, indent: usize, pretty: bool, out: &mut String) 
             }
             None => {
                 out.push(' ');
-                out.push_str(&format!("{:?}", s));
+                out.push_str(&serde_json::to_string(s).unwrap_or_default());
                 out.push('\n');
             }
         },

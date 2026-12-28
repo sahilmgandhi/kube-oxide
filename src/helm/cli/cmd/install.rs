@@ -617,22 +617,33 @@ async fn helm_install_post_render(
             bail!("Error: --post-renderer requires a command");
         }
         let renderer_args: Vec<String> = parts.map(|s| s.to_string()).collect();
-        let output = tokio::task::spawn_blocking(move || {
-            use std::io::Write;
-            let mut child = std::process::Command::new(&program)
-                .args(&renderer_args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(input.as_bytes())?;
-            }
-            child.wait_with_output()
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Error: post-renderer task: {e}"))?
-        .map_err(|e| anyhow::anyhow!("Error: running post-renderer: {e}"))?;
+        let output =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<std::process::Output> {
+                use std::io::Write;
+                let mut child = std::process::Command::new(&program)
+                    .args(&renderer_args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()?;
+                // Write stdin on a side thread while wait_with_output
+                // drains stdout: writing >64KiB first deadlocks when
+                // the renderer echoes as it reads.
+                let writer = child
+                    .stdin
+                    .take()
+                    .map(|mut stdin| std::thread::spawn(move || stdin.write_all(input.as_bytes())));
+                let output = child.wait_with_output()?;
+                if let Some(writer) = writer {
+                    writer
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("post-renderer writer panicked"))??;
+                }
+                Ok(output)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Error: post-renderer task: {e}"))?
+            .map_err(|e| anyhow::anyhow!("Error: running post-renderer: {e}"))?;
         if !output.status.success() {
             bail!("Error: post-renderer exited with status {}", output.status);
         }

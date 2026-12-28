@@ -815,7 +815,10 @@ impl Renderer {
                         let parts = parse_date_value(&date);
                         let total_ns =
                             date_unix(&parts) as i128 * 1_000_000_000 + parts.nanos as i128 + ns;
-                        let unix = total_ns.div_euclid(1_000_000_000) as i64;
+                        let unix = total_ns
+                            .div_euclid(1_000_000_000)
+                            .clamp(i64::MIN as i128, i64::MAX as i128)
+                            as i64;
                         let nanos = total_ns.rem_euclid(1_000_000_000) as u32;
                         Ok(Value::String(rfc3339_from_unix_sec(
                             unix,
@@ -1187,7 +1190,9 @@ impl Renderer {
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
                 let span = (max as i128 - min as i128) as u64;
-                Ok(json!(min + (u64::from_le_bytes(bytes) % span) as i64))
+                Ok(json!(
+                    (min as i128 + (u64::from_le_bytes(bytes) % span) as i128) as i64
+                ))
             }
             "trimAll" | "trimall" => Ok(Value::String(
                 value_to_string(&last)

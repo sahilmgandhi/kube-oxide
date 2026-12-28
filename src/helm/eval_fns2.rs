@@ -350,7 +350,7 @@ impl Renderer {
                     .collect(),
             )),
             "abbrev" => {
-                let max = arg(0).as_u64().unwrap_or(0) as usize;
+                let max = to_i64_cast(&arg(0)).max(0) as usize;
                 let s = value_to_string(&last);
                 Ok(Value::String(if s.len() > max && max > 3 {
                     format!("{}...", s.chars().take(max - 3).collect::<String>())

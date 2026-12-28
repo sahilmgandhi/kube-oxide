@@ -53,7 +53,6 @@ pub(crate) use funcs::*;
 pub(crate) use oci::*;
 pub(crate) use oci::{OciOpts, load_oci_chart};
 pub(crate) use parse::*;
-pub(crate) use render::*;
 pub(crate) use vars::*;
 
 #[derive(Debug, Clone, Default)]

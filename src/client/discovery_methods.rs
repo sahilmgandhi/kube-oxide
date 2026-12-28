@@ -97,7 +97,7 @@ impl KubeClient {
         }
         let Some(path) = discovery_cache_path(
             &self.cluster_url,
-            &self.context_name,
+            &self.discovery_cache_context,
             self.cache_dir.as_deref(),
         ) else {
             return self.discover_resources().await;
@@ -113,7 +113,7 @@ impl KubeClient {
                 let _ = write_discovery_cache(
                     &path,
                     &self.cluster_url,
-                    &self.context_name,
+                    &self.discovery_cache_context,
                     now_unix_secs(),
                     &resources,
                 );

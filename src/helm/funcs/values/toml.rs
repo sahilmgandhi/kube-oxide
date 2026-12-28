@@ -3,6 +3,7 @@ use super::*;
 struct TomlParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 impl TomlParser {
     fn peek(&self) -> Option<char> {
@@ -68,6 +69,9 @@ impl TomlParser {
                 }
             };
             parts.push(part);
+            if parts.len() > 128 {
+                return Err("TOML key too deep".into());
+            }
             self.skip_ws_comments(false);
             if self.peek() == Some('.') {
                 self.pos += 1;
@@ -133,6 +137,16 @@ impl TomlParser {
         Ok(Value::String(out))
     }
     fn value(&mut self) -> std::result::Result<Value, String> {
+        self.depth += 1;
+        if self.depth > 128 {
+            self.depth -= 1;
+            return Err("TOML nesting too deep".into());
+        }
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+    fn value_inner(&mut self) -> std::result::Result<Value, String> {
         self.skip_ws_comments(false);
         match self.peek() {
             Some('"') | Some('\'') => self.string(),
@@ -263,6 +277,7 @@ pub(crate) fn parse_toml(text: &str) -> std::result::Result<Value, String> {
     let mut parser = TomlParser {
         chars: text.chars().collect(),
         pos: 0,
+        depth: 0,
     };
     let mut root = serde_json::Map::new();
     let mut table_path: Vec<String> = Vec::new();

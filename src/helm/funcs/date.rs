@@ -204,7 +204,13 @@ pub(crate) fn days_from_civil(y: i64, mo: i64, d: i64) -> i64 {
 pub(crate) fn date_unix(parts: &DateParts) -> i64 {
     days_from_civil(parts.y, parts.mo, parts.d)
         .saturating_mul(86400)
-        .saturating_add(parts.hh * 3600 + parts.mi * 60 + parts.ss)
+        .saturating_add(
+            parts
+                .hh
+                .saturating_mul(3600)
+                .saturating_add(parts.mi.saturating_mul(60))
+                .saturating_add(parts.ss),
+        )
         .saturating_sub(parts.offset_sec)
 }
 

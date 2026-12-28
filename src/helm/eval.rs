@@ -49,7 +49,15 @@ impl Renderer {
         };
         // Method calls with arguments: `$v.Compare $other`,
         // `$files.Get "x"`, `(semver "1.0.0").SetPrerelease "a"`.
-        if let Some(value) = self.eval_method_call(head, &args, ctx, root)? {
+        let method_args: Vec<Value> = match &piped {
+            Some(p) => {
+                let mut a = args.clone();
+                a.push(p.clone());
+                a
+            }
+            None => args.clone(),
+        };
+        if let Some(value) = self.eval_method_call(head, &method_args, ctx, root)? {
             return Ok(value);
         }
         let mut result = None;
@@ -506,7 +514,7 @@ impl Renderer {
             "trim" => Ok(Value::String(value_to_string(&last).trim().to_string())),
             "title" => Ok(Value::String(title_case(&value_to_string(&last), true))),
             "trunc" => {
-                let n = arg(0).as_i64().unwrap_or(0).clamp(-10000, 10000);
+                let n = to_i64_cast(&arg(0)).clamp(-10000, 10000);
                 let s = value_to_string(&last);
                 let chars: Vec<char> = s.chars().collect();
                 let taken: String = if n >= 0 {
@@ -601,7 +609,7 @@ impl Renderer {
             "toYamlPretty" | "mustToYamlPretty" => Ok(Value::String(to_yaml_pretty(&last))),
             "toJson" | "mustToJson" => Ok(Value::String(helm_json_string(&last, false, false))),
             "nindent" | "indent" => {
-                let n = (arg(0).as_u64().unwrap_or(0) as usize).min(200);
+                let n = (to_i64_cast(&arg(0)).max(0) as usize).min(200);
                 let source = value_to_string(&last);
                 // Pad is added per line; indenting an indented
                 // string repeatedly amplifies past the per-call cap.

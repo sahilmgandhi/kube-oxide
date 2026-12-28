@@ -471,7 +471,12 @@ pub(crate) fn convert_date_zone(date: &str, zone: &str) -> String {
 /// carries.
 pub(crate) fn date_arg_string(value: &Value) -> String {
     match value {
-        Value::Number(n) if !n.is_f64() => rfc3339_from_unix(n.as_i64().unwrap_or(0), 0, 0),
+        Value::Number(n) => rfc3339_from_unix(
+            n.as_i64()
+                .unwrap_or_else(|| n.as_f64().map(|f| f as i64).unwrap_or(0)),
+            0,
+            0,
+        ),
         other => value_to_string(other),
     }
 }
