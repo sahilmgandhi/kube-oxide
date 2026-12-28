@@ -17,7 +17,20 @@ pub(crate) async fn helm_cmd_uninstall(
         }
         bail!("Error: uninstall: Release not loaded: {release_name}: release: not found");
     };
-    let objects = helm_apply_manifests(&[("manifest".into(), latest.manifest().to_string())]);
+    // Union latest + last deployed: a failed newer revision
+    // must not orphan objects only in the deployed manifest.
+    let mut objects = helm_apply_manifests(&[("manifest".into(), latest.manifest().to_string())])?;
+    if let Some(baseline) = helm_upgrade_baseline(&releases, &release_name)
+        && baseline.version() != latest.version()
+    {
+        for object in helm_apply_manifests(&[("manifest".into(), baseline.manifest().to_string())])?
+        {
+            let key = object_key(&object, &namespace);
+            if !objects.iter().any(|o| object_key(o, &namespace) == key) {
+                objects.push(object);
+            }
+        }
+    }
     if opts.dry_run.is_some() {
         println!("release \"{release_name}\" uninstalled (dry run)");
         return Ok(());
@@ -46,22 +59,22 @@ pub(crate) async fn helm_cmd_uninstall(
         }
     };
     let mut deleted: Vec<(crate::resource::Gvr, Option<String>, String)> = Vec::new();
-    let mut objects = objects;
     sort_uninstall_objects(&mut objects);
     for object in &objects {
         if resource_policy_keep(object) {
             continue;
         }
-        if let Ok(def) = def_for_object(&client, object).await {
+        {
+            let def = def_for_object(&client, object).await?;
             let name = obj_name(object);
             let obj_ns = object_namespace(object, def.namespaced, &release_namespace);
             // Skip objects another release/operator owns now,
             // and ones already gone (#147).
             match get_existing(&client, &def, obj_ns.as_deref(), name).await {
                 Ok(Some(live)) if verify_ownership(&live, &release_name, &release_namespace) => {
-                    let _ = client
+                    client
                         .delete_with_policy(&def.gvr, obj_ns.as_deref(), name, propagation)
-                        .await;
+                        .await?;
                     deleted.push((def.gvr.clone(), obj_ns, name.to_string()));
                 }
                 Ok(Some(_)) => {
@@ -107,13 +120,13 @@ pub(crate) async fn helm_cmd_uninstall(
         helm_store_release(&client, &kept).await?;
     } else {
         for release in releases.iter().filter(|r| r.name() == release_name) {
-            let _ = helm_delete_release(
+            helm_delete_release(
                 &client,
                 &release_namespace,
                 &release_name,
                 release.version.unwrap_or(1),
             )
-            .await;
+            .await?;
         }
     }
     if !opts.typed.helm().no_hooks() {
@@ -849,6 +862,15 @@ pub(crate) async fn helm_cmd_pull(
     } else {
         let filename = format!("{}-{}.tgz", chart.name, chart.version);
         let out = format!("{}/{filename}", dest.trim_end_matches('/'));
+        if let Some(bytes) = &chart.archive_bytes {
+            // Verbatim archive: re-archiving changes SHA-256
+            // and breaks `helm verify` provenance.
+            let mut file = crate::fsutil::create_file_no_follow(std::path::Path::new(&out))?;
+            use std::io::Write;
+            file.write_all(bytes)?;
+            println!("Downloaded chart to {out}");
+            return Ok(());
+        }
         let file = crate::fsutil::create_file_no_follow(std::path::Path::new(&out))?;
         let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut tar = tar::Builder::new(gz);

@@ -356,12 +356,14 @@ pub(crate) async fn helm_patch_existing(
 pub(crate) fn manifest_object_map(
     manifest: &str,
     namespace: &str,
-) -> std::collections::HashMap<String, Value> {
-    helm_apply_manifests(&[("manifest".into(), manifest.to_string())])
-        .into_iter()
-        .filter(|object| hook_events(object).is_empty())
-        .map(|object| (object_key(&object, namespace), object))
-        .collect()
+) -> Result<std::collections::HashMap<String, Value>> {
+    Ok(
+        helm_apply_manifests(&[("manifest".into(), manifest.to_string())])?
+            .into_iter()
+            .filter(|object| hook_events(object).is_empty())
+            .map(|object| (object_key(&object, namespace), object))
+            .collect(),
+    )
 }
 
 pub(crate) async fn helm_prune(
@@ -370,7 +372,7 @@ pub(crate) async fn helm_prune(
     new_manifests: &[(String, String)],
     namespace: &str,
     release_name: &str,
-) {
+) -> Result<()> {
     let key = |object: &Value| {
         let object = crate::types::KubeObject::parse(object);
         format!(
@@ -380,33 +382,33 @@ pub(crate) async fn helm_prune(
             object.metadata.name.unwrap_or("")
         )
     };
-    let new_keys: std::collections::HashSet<String> = helm_apply_manifests(new_manifests)
+    let new_keys: std::collections::HashSet<String> = helm_apply_manifests(new_manifests)?
         .iter()
         .map(&key)
         .collect();
-    let mut objects = helm_apply_manifests(&[("manifest".into(), old_manifest.to_string())]);
+    let mut objects = helm_apply_manifests(&[("manifest".into(), old_manifest.to_string())])?;
     sort_uninstall_objects(&mut objects);
     for object in objects {
         if new_keys.contains(&key(&object)) || resource_policy_keep(&object) {
             continue;
         }
-        if let Ok(def) = def_for_object(client, &object).await {
-            let typed = crate::types::KubeObject::parse(&object);
-            let name = typed.metadata.name.unwrap_or("");
-            let obj_ns = typed.metadata.namespace.or(if def.namespaced {
-                Some(namespace)
-            } else {
-                None
-            });
-            // Never prune an object another release/operator
-            // owns now (#147).
-            if let Ok(Some(live)) = get_existing(client, &def, obj_ns, name).await
-                && verify_ownership(&live, release_name, namespace)
-            {
-                let _ = client.delete(&def.gvr, obj_ns, name).await;
-            }
+        let def = def_for_object(client, &object).await?;
+        let typed = crate::types::KubeObject::parse(&object);
+        let name = typed.metadata.name.unwrap_or("");
+        let obj_ns = typed.metadata.namespace.or(if def.namespaced {
+            Some(namespace)
+        } else {
+            None
+        });
+        // Never prune an object another release/operator
+        // owns now (#147).
+        if let Some(live) = get_existing(client, &def, obj_ns, name).await?
+            && verify_ownership(&live, release_name, namespace)
+        {
+            client.delete(&def.gvr, obj_ns, name).await?;
         }
     }
+    Ok(())
 }
 
 /// Undo a failed `--atomic` install/upgrade. With no previous
@@ -423,9 +425,10 @@ pub(crate) async fn helm_atomic_rollback(
     release_name: &str,
     namespace: &str,
 ) -> Result<()> {
-    let current_objects = manifest_object_map(current_manifest, namespace);
+    let current_objects = manifest_object_map(current_manifest, namespace)?;
     let previous_objects = previous
-        .map(|prev| helm_apply_manifests(&[("manifest".into(), prev.manifest().to_string())]));
+        .map(|prev| helm_apply_manifests(&[("manifest".into(), prev.manifest().to_string())]))
+        .transpose()?;
     let mut first_error: Option<anyhow::Error> = None;
     if let Some(objects) = &previous_objects {
         for mut object in objects.iter().cloned() {
@@ -648,7 +651,7 @@ pub(crate) async fn helm_run_stored_hooks(
             objects.extend(helm_apply_manifests(&[(
                 "hook".into(),
                 manifest.to_string(),
-            )]));
+            )])?);
         }
     }
     sort_apply_objects(&mut objects);

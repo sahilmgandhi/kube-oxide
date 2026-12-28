@@ -492,14 +492,29 @@ fn helm_repo_remove(
 /// running pre/post-rollback hooks unless `no_hooks`. Shared by
 /// `helm-oxide rollback` and the k9s-oxide TUI (#83: no external
 /// `helm` binary).
+#[derive(Default)]
+pub(crate) struct RollbackOpts {
+    pub hook_timeout: u64,
+    pub no_hooks: bool,
+    pub dry_run: bool,
+    pub wait: bool,
+    pub force: bool,
+}
+
 pub(crate) async fn helm_rollback_release(
     client: &crate::client::KubeClient,
     namespace: &str,
     release_name: &str,
     target: u64,
-    hook_timeout: u64,
-    no_hooks: bool,
+    opts: RollbackOpts,
 ) -> Result<()> {
+    let RollbackOpts {
+        hook_timeout,
+        no_hooks,
+        dry_run,
+        wait,
+        force,
+    } = opts;
     let releases = helm_releases(client, Some(namespace)).await?;
     let Some(latest) = helm_latest(&releases, release_name) else {
         bail!("Error: release: not found");
@@ -531,6 +546,12 @@ pub(crate) async fn helm_rollback_release(
     else {
         bail!("Error: release: not found");
     };
+    if dry_run {
+        // Validate target manifest parses; mutate nothing.
+        helm_apply_manifests(&[("manifest".into(), rolled.manifest().to_string())])?;
+        println!("Rollback to {target} (dry run)");
+        return Ok(());
+    }
     // Record `pending-rollback` before hooks/apply (#148);
     // failure updates it to `failed`, success to `deployed`.
     rolled.version = Some(revision + 1);
@@ -544,8 +565,13 @@ pub(crate) async fn helm_rollback_release(
         release_name,
         &latest,
         &rolled,
-        hook_timeout,
-        no_hooks,
+        RollbackOpts {
+            hook_timeout,
+            no_hooks,
+            dry_run: false,
+            wait,
+            force,
+        },
     )
     .await;
     if let Err(error) = result {
@@ -576,16 +602,22 @@ async fn helm_rollback_apply(
     release_name: &str,
     latest: &crate::types::HelmRelease,
     rolled: &crate::types::HelmRelease,
-    hook_timeout: u64,
-    no_hooks: bool,
+    opts: RollbackOpts,
 ) -> Result<()> {
+    let RollbackOpts {
+        hook_timeout,
+        no_hooks,
+        wait,
+        force,
+        ..
+    } = opts;
     // pre/post-rollback hooks from the target revision (#82).
     if !no_hooks {
         helm_run_stored_hooks(client, rolled, "pre-rollback", namespace, hook_timeout).await?;
     }
     let manifest = rolled.manifest().to_string();
-    let current_objects = manifest_object_map(latest.manifest(), namespace);
-    let mut rollback_objects = helm_apply_manifests(&[("manifest".into(), manifest.clone())]);
+    let current_objects = manifest_object_map(latest.manifest(), namespace)?;
+    let mut rollback_objects = helm_apply_manifests(&[("manifest".into(), manifest.clone())])?;
     sort_apply_objects(&mut rollback_objects);
     for mut object in rollback_objects {
         let def = def_for_object(client, &object).await?;
@@ -594,6 +626,12 @@ async fn helm_rollback_apply(
         let name = obj_name(&object).to_string();
         let obj_ns = object_namespace(&object, def.namespaced, namespace);
         match get_existing(client, &def, obj_ns.as_deref(), &name).await? {
+            Some(_existing_obj) if force => {
+                client.delete(&def.gvr, obj_ns.as_deref(), &name).await?;
+                client
+                    .create(&def.gvr, obj_ns.as_deref(), object.clone())
+                    .await?;
+            }
             Some(existing_obj) => {
                 let original = current_objects.get(&object_key(&object, namespace));
                 helm_patch_existing(
@@ -614,6 +652,35 @@ async fn helm_rollback_apply(
             }
         }
     }
+    if wait {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(hook_timeout.max(1));
+        loop {
+            let mut ready = true;
+            for object in helm_apply_manifests(&[("manifest".into(), manifest.clone())])? {
+                if !hook_events(&object).is_empty() {
+                    continue;
+                }
+                let def = def_for_object(client, &object).await?;
+                let obj_ns = object_namespace(&object, def.namespaced, namespace);
+                let live = client
+                    .get(&def.gvr, obj_ns.as_deref(), obj_name(&object))
+                    .await?;
+                match resource_readiness(&live, false) {
+                    Readiness::Ready => {}
+                    Readiness::NotReady => ready = false,
+                    Readiness::Failed(message) => bail!("Error: {message}"),
+                }
+            }
+            if ready {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                bail!("Error: timed out waiting for the condition");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
     let current_manifest = latest.manifest().to_string();
     helm_prune(
         client,
@@ -622,7 +689,7 @@ async fn helm_rollback_apply(
         namespace,
         release_name,
     )
-    .await;
+    .await?;
     if !no_hooks {
         helm_run_stored_hooks(client, rolled, "post-rollback", namespace, hook_timeout).await?;
     }

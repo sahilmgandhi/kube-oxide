@@ -604,7 +604,18 @@ pub(crate) async fn helm_rollback(app: &mut App, runtime: &mut Runtime) {
     } else {
         0
     };
-    match crate::helm::cli::helm_rollback_release(&client, &ns, &name, target, 300, false).await {
+    match crate::helm::cli::helm_rollback_release(
+        &client,
+        &ns,
+        &name,
+        target,
+        crate::helm::cli::RollbackOpts {
+            hook_timeout: 300,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(()) => {
             app.set_toast(format!("helm rollback {ns}/{name} done"));
             load(app, runtime).await;

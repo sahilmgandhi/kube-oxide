@@ -18,7 +18,7 @@ pub(crate) async fn helm_cmd_install(
         config,
         operation,
     ) = helm_install_render(opts, sub, args, namespace).await?;
-    let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests);
+    let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests)?;
     if opts.dry_run.is_some() {
         println!("{manifest_text}");
         return Ok(());
@@ -296,7 +296,7 @@ async fn helm_install_render(
 fn helm_install_manifest_parts(
     chart_name: &str,
     manifests: &[(String, String)],
-) -> (Vec<crate::types::HelmHook>, String) {
+) -> Result<(Vec<crate::types::HelmHook>, String)> {
     let mut hook_entries: Vec<crate::types::HelmHook> = Vec::new();
     let mut manifest_parts: Vec<String> = Vec::new();
     for (path, rendered) in manifests {
@@ -314,7 +314,7 @@ fn helm_install_manifest_parts(
             {
                 continue;
             }
-            let objects = helm_apply_manifests(&[(path.clone(), doc.clone())]);
+            let objects = helm_apply_manifests(&[(path.clone(), doc.clone())])?;
             let hook_object = objects
                 .iter()
                 .find(|o| object_annotation(o, "helm.sh/hook").is_some());
@@ -338,7 +338,7 @@ fn helm_install_manifest_parts(
         }
     }
     let manifest_text = manifest_parts.join("\n");
-    (hook_entries, manifest_text)
+    Ok((hook_entries, manifest_text))
 }
 
 /// Namespace creation must precede the pending release record
@@ -375,7 +375,7 @@ async fn helm_install_crds(
         return Ok(());
     }
     for crd_text in &crate::helm::chart_crds(chart, values)? {
-        for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())]) {
+        for object in helm_apply_manifests(&[("crd".into(), crd_text.clone())])? {
             if let Ok(def) = def_for_object(client, &object).await {
                 let name = obj_name(&object).to_string();
                 let exists = client.get(&def.gvr, None, &name).await.is_ok();
@@ -420,6 +420,9 @@ async fn helm_install_apply(
         if opts.typed.helm().cleanup_on_fail() && !atomic {
             // Delete what this attempt created.
             for object in created.iter().rev() {
+                if resource_policy_keep(object) {
+                    continue;
+                }
                 if let Ok(def) = def_for_object(client, object).await {
                     let obj_ns = object_namespace(object, def.namespaced, namespace);
                     if let Ok(Some(live)) =
@@ -443,7 +446,7 @@ async fn helm_install_apply(
                 client,
                 &created,
                 previous,
-                &helm_install_manifest_parts("", manifests).1,
+                &helm_install_manifest_parts("", manifests)?.1,
                 release_name,
                 namespace,
             )
@@ -453,12 +456,6 @@ async fn helm_install_apply(
             }
         }
         return Err(error);
-    }
-    // Prune resources removed since the baseline revision.
-    // Superseding the baseline happens in the caller, after
-    // the new revision is recorded deployed (#148).
-    if let Some(prev) = baseline {
-        helm_prune(client, prev.manifest(), manifests, namespace, release_name).await;
     }
     Ok(())
 }
@@ -482,28 +479,34 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         (ctx.opts, ctx.client, ctx.namespace, ctx.release_name);
     let (manifests, baseline, sub, atomic) = (ctx.manifests, ctx.baseline, ctx.sub, ctx.atomic);
     let created = &mut *ctx.created;
-    let mut apply_objects = helm_apply_manifests(manifests);
+    let mut apply_objects = helm_apply_manifests(manifests)?;
+    let operation = if baseline.is_none() { "install" } else { sub };
     sort_apply_objects(&mut apply_objects);
+    apply_objects.sort_by_key(|o| hook_phase_for(o, Some(operation)));
     // Previous revision objects: 3-way patch originals, and
     // the set exempt from newly-added ownership checks (#147).
     let previous_objects = baseline
         .as_ref()
         .map(|prev| manifest_object_map(prev.manifest(), namespace))
+        .transpose()?
         .unwrap_or_default();
     // `hook-succeeded` cleanup is deferred to phase end
     // (pre-hooks -> resources -> post-hooks), reverse order,
     // so a later hook in the phase can still read objects an
     // earlier hook created (#148).
     let mut hook_cleanups: Vec<HookCleanup> = Vec::new();
+    let mut post_hooks: Vec<Value> = Vec::new();
     let mut current_phase = 0u8;
     for mut object in apply_objects {
-        // test/delete/rollback hooks do not run on install/upgrade;
-        // `upgrade --install` on a new release is an install (#73)
-        let operation = if baseline.is_none() { "install" } else { sub };
         if !hook_runs_for(&object, operation) {
             continue;
         }
-        let phase = hook_phase(&object);
+        let phase = hook_phase_for(&object, Some(operation));
+        if phase == 2 {
+            // Post hooks run after resources, --wait, and prune.
+            post_hooks.push(object);
+            continue;
+        }
         if phase != current_phase {
             helm_flush_hook_cleanups(client, &mut hook_cleanups).await;
             current_phase = phase;
@@ -550,7 +553,8 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
                     client
                         .create(&def.gvr, obj_ns.as_deref(), object.clone())
                         .await?;
-                    created.push(object.clone());
+                    // Pre-existing object: cleanup-on-fail must
+                    // not delete it (it was not created here).
                 } else {
                     helm_patch_existing(
                         client,
@@ -578,7 +582,19 @@ async fn helm_install_apply_and_wait(ctx: &mut HelmApplyCtx<'_>) -> Result<()> {
         }
     }
     helm_flush_hook_cleanups(client, &mut hook_cleanups).await;
-    helm_install_wait(opts, client, namespace, manifests, atomic).await
+    helm_install_wait(opts, client, namespace, manifests, atomic).await?;
+    if let Some(prev) = baseline {
+        helm_prune(client, prev.manifest(), manifests, namespace, release_name).await?;
+    }
+    for object in post_hooks {
+        if opts.typed.helm().no_hooks() {
+            continue;
+        }
+        let timeout = parse_timeout_secs(opts.typed.helm().timeout());
+        hook_cleanups.push(helm_run_one_hook(client, object, namespace, timeout).await?);
+    }
+    helm_flush_hook_cleanups(client, &mut hook_cleanups).await;
+    Ok(())
 }
 
 async fn helm_install_post_render(
@@ -667,7 +683,7 @@ async fn helm_install_wait(
         .unwrap_or_else(std::time::Instant::now);
     loop {
         let mut ready = true;
-        for object in helm_apply_manifests(manifests) {
+        for object in helm_apply_manifests(manifests)? {
             if !hook_events(&object).is_empty() {
                 continue;
             }

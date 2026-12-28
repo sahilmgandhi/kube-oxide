@@ -106,7 +106,7 @@ pub(crate) async fn helm_cmd_test(
         objects.extend(helm_apply_manifests(&[(
             "test".into(),
             manifest.to_string(),
-        )]));
+        )])?);
     }
     helm_test_filter_objects(opts, &mut objects)?;
     sort_apply_objects(&mut objects);

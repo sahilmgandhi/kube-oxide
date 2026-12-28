@@ -229,16 +229,32 @@ pub(crate) fn rollback_deletions(
 /// resources, post-hooks. Other hooks (test/delete/rollback) are
 /// filtered out by `hook_runs_for` before sorting matters.
 pub(crate) fn hook_phase(object: &Value) -> u8 {
+    hook_phase_for(object, None)
+}
+
+/// Phase for a specific operation: a multi-event hook
+/// (`post-install,pre-upgrade`) is post on install and pre
+/// on upgrade, not always pre.
+pub(crate) fn hook_phase_for(object: &Value, operation: Option<&str>) -> u8 {
     let hooks = hook_events(object);
-    if hooks
-        .iter()
-        .any(|h| h == "pre-install" || h == "pre-upgrade")
-    {
+    let (pre, post): (&[&str], &[&str]) = match operation {
+        Some("install") => (&["pre-install"], &["post-install"]),
+        Some("upgrade") => (&["pre-upgrade"], &["post-upgrade"]),
+        Some("rollback") => (&["pre-rollback"], &["post-rollback"]),
+        Some("uninstall") => (&["pre-delete"], &["post-delete"]),
+        _ => (
+            &["pre-install", "pre-upgrade", "pre-rollback", "pre-delete"],
+            &[
+                "post-install",
+                "post-upgrade",
+                "post-rollback",
+                "post-delete",
+            ],
+        ),
+    };
+    if hooks.iter().any(|h| pre.contains(&h.as_str())) {
         0
-    } else if hooks
-        .iter()
-        .any(|h| h == "post-install" || h == "post-upgrade")
-    {
+    } else if hooks.iter().any(|h| post.contains(&h.as_str())) {
         2
     } else {
         1
@@ -742,25 +758,34 @@ pub(crate) fn job_hook_outcome(live: &Value) -> Option<bool> {
     crate::types::Job::parse(live).status.outcome()
 }
 
-pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Vec<Value> {
+/// Parse rendered manifests strictly: a malformed document
+/// must fail the operation, never silently drop the object
+/// (upgrade would then prune the live resource and exit 0).
+/// NOTES.txt and empty/comment-only docs are skipped.
+pub(crate) fn helm_apply_manifests(manifests: &[(String, String)]) -> Result<Vec<Value>> {
     let mut objects = Vec::new();
-    for (_, rendered) in manifests {
+    for (path, rendered) in manifests {
+        if path.ends_with("NOTES.txt") {
+            continue;
+        }
         for doc in split_manifest_docs(rendered) {
             let doc = doc.trim();
-            if doc.is_empty() {
+            if doc.is_empty()
+                || doc
+                    .lines()
+                    .all(|line| line.trim().is_empty() || line.trim().starts_with('#'))
+            {
                 continue;
             }
-            // Manifest documents are arbitrary kinds (CRDs
-            // included): parsed as Value, identity read typed.
-            if let Ok(value) = crate::yaml::from_str::<Value>(doc)
-                && value.is_object()
-                && crate::types::KubeObject::parse(&value).kind.is_some()
-            {
-                objects.push(value);
+            let value: Value = crate::yaml::from_str(doc)
+                .map_err(|_| anyhow::anyhow!("Error: failed to parse rendered manifest {path}"))?;
+            if !value.is_object() || crate::types::KubeObject::parse(&value).kind.is_none() {
+                bail!("Error: rendered manifest {path} is not a Kubernetes object");
             }
+            objects.push(value);
         }
     }
-    objects
+    Ok(objects)
 }
 
 #[cfg(test)]
@@ -781,7 +806,8 @@ mod tests {
         let parsed: Vec<Value> = crate::yaml::from_str_multiple(&normalized).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1]["metadata"]["name"], "two");
-        let objects = helm_apply_manifests(&[("templates/cm.yaml".into(), rendered.into())]);
+        let objects =
+            helm_apply_manifests(&[("templates/cm.yaml".into(), rendered.into())]).unwrap();
         assert_eq!(objects.len(), 2);
         // `---# comment` form too.
         let docs = split_manifest_docs("kind: A\n---# note\nkind: B\n");
@@ -960,5 +986,18 @@ mod tests {
             source_comment("web", "templates/cm.yaml"),
             "# Source: web/templates/cm.yaml"
         );
+    }
+
+    #[test]
+    fn malformed_manifest_errors_not_dropped() {
+        let bad = vec![(
+            "templates/deploy.yaml".into(),
+            "kind: Deployment\nmetadata: [unclosed".into(),
+        )];
+        assert!(helm_apply_manifests(&bad).is_err());
+        let no_kind = vec![("templates/x.yaml".into(), "foo: bar".into())];
+        assert!(helm_apply_manifests(&no_kind).is_err());
+        let notes = vec![("templates/NOTES.txt".into(), "hello".into())];
+        assert_eq!(helm_apply_manifests(&notes).unwrap().len(), 0);
     }
 }

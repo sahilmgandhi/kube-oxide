@@ -308,32 +308,21 @@ async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &
         namespace,
         &release_name,
         target,
-        parse_timeout_secs(opts.typed.helm().timeout()),
-        opts.typed.helm().no_hooks(),
+        RollbackOpts {
+            hook_timeout: parse_timeout_secs(opts.typed.helm().timeout()),
+            no_hooks: opts.typed.helm().no_hooks(),
+            dry_run: opts.dry_run.is_some(),
+            wait: opts.typed.helm().wait(),
+            force: opts.typed.helm().force(),
+        },
     )
     .await;
-    if let Err(error) = rollback_result {
-        if opts.typed.helm().cleanup_on_fail() {
-            // Best-effort: delete pods created by the
-            // failed rollback attempt.
-            if let Ok(def) = resolve_def(&client, "pods").await
-                && let Ok(pods) = client
-                    .list_label_selector(
-                        &def.gvr,
-                        Some(namespace),
-                        &format!("app.kubernetes.io/instance={release_name}"),
-                    )
-                    .await
-            {
-                for pod in &pods {
-                    let _ = client
-                        .delete(&def.gvr, Some(namespace), obj_name(pod))
-                        .await;
-                }
-            }
-        }
-        return Err(error);
-    }
+    // --cleanup-on-fail: rollback creates no tracked objects
+    // to clean; deleting every pod matching the release label
+    // would kill live workloads on any error (even a missing
+    // revision), so it is a no-op here.
+    let _ = opts.typed.helm().cleanup_on_fail();
+    rollback_result?;
     if opts.typed.helm().recreate_pods() {
         let def = resolve_def(&client, "pods").await?;
         let pods = client
