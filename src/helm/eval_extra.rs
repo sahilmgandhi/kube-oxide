@@ -1180,11 +1180,12 @@ impl Renderer {
                 if max <= min {
                     bail!("error: randInt requires max greater than min");
                 }
-                let mut bytes = [0u8; 8];
-                if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-                    use std::io::Read;
-                    let _ = file.read_exact(&mut bytes);
-                }
+                // Fail loudly: silently falling back to zero
+                // bytes makes randInt predictable (and bypassed
+                // the FIPS DRBG).
+                let bytes: [u8; 8] = random_bytes(8)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
                 let span = (max as i128 - min as i128) as u64;
                 Ok(json!(min + (u64::from_le_bytes(bytes) % span) as i64))
             }

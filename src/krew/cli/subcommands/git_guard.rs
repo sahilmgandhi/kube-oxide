@@ -492,7 +492,10 @@ fn git_override_value(
                 | "proxysslcert" | "proxysslkey" | "proxysslcainfo" | "proxyauthmethod"
                 | "authmethod" | "cookiefile" | "cookiejar",
             ) => Some(String::new()),
-            ("http" | "https", "followredirects") => Some("initial".into()),
+            // "initial" would re-enable the https->http
+            // downgrade the static override disables; the
+            // dynamic override is appended after it and wins.
+            ("http" | "https", "followredirects") => Some("false".into()),
             ("http" | "https", "savecookies" | "sslcertpasswordprotected") => Some("false".into()),
             ("credential", "username") => Some(String::new()),
             ("remote", "mirror" | "prune") => Some("false".into()),

@@ -594,6 +594,24 @@ fn proxy_prefix_and_reject_paths() {
             .0,
         403
     );
+    for path in [
+        "//api/v1/secrets",
+        "/api/../api/v1/secrets",
+        "/api/v1/%73ecrets",
+        "/api%2fv1/secrets",
+    ] {
+        assert_eq!(
+            proxy_map_path(path, "/", &["secrets".into()])
+                .unwrap_err()
+                .0,
+            403,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        proxy_map_path("/k8s//api/v1/pods", "/k8s", &[]).unwrap(),
+        "/api/v1/pods"
+    );
 }
 
 #[test]

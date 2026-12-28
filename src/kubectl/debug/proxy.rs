@@ -361,6 +361,50 @@ async fn proxy_accept(
     Ok(())
 }
 
+/// Percent-decode and lexically resolve a proxy path.
+/// Encoded separators/control characters are refused rather
+/// than decoded into structure the matcher cannot see.
+fn proxy_normalize_path(path: &str) -> std::result::Result<String, (u16, &'static str)> {
+    let mut segments: Vec<String> = Vec::new();
+    for raw in path.split('/') {
+        let bytes = raw.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = raw.get(i + 1..i + 3).ok_or((400, "bad path"))?;
+                let byte = u8::from_str_radix(hex, 16).map_err(|_| (400, "bad path"))?;
+                if matches!(byte, b'/' | b'\\') || byte.is_ascii_control() {
+                    // %2f is a separator to the apiserver; treat
+                    // it as one here too by splitting the segment.
+                    if byte == b'/' {
+                        decoded.push(b'/');
+                        i += 3;
+                        continue;
+                    }
+                    return Err((400, "bad path"));
+                }
+                decoded.push(byte);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let segment = String::from_utf8(decoded).map_err(|_| (400, "bad path"))?;
+        for part in segment.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                _ => segments.push(part.to_string()),
+            }
+        }
+    }
+    Ok(format!("/{}", segments.join("/")))
+}
+
 /// Apply --api-prefix (strip it; paths outside it 404) and
 /// --reject-paths (regexes -> 403) to a proxy path (#122).
 pub(crate) fn proxy_map_path(
@@ -372,6 +416,11 @@ pub(crate) fn proxy_map_path(
         Some((p, q)) => (p, Some(q)),
         None => (path, None),
     };
+    // Normalize before prefix/reject matching: //, /../ and
+    // %73ecrets must not slip past --reject-paths or
+    // --api-prefix while the apiserver resolves them.
+    let normalized = proxy_normalize_path(path_only)?;
+    let path_only = normalized.as_str();
     let prefix = api_prefix.trim_end_matches('/');
     let mapped = if prefix.is_empty() {
         path_only.to_string()

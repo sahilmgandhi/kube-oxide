@@ -4,11 +4,28 @@ use super::*;
 /// passwords, so failing to read the OS RNG must error rather
 /// than silently return predictable zero bytes.
 pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>> {
-    use std::io::Read;
     let mut bytes = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    // FIPS builds must draw from the validated aws-lc DRBG,
+    // not /dev/urandom directly; ring builds use getrandom
+    // (also fixes Windows, which has no /dev/urandom).
+    #[cfg(feature = "fips")]
+    {
+        use aws_lc_rs::rand::SecureRandom;
+        aws_lc_rs::rand::SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    }
+    #[cfg(all(feature = "ring", not(feature = "fips")))]
+    {
+        getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    }
+    #[cfg(not(any(feature = "ring", feature = "fips")))]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|_| anyhow::anyhow!("error: reading random bytes"))?;
+    }
     Ok(bytes)
 }
 
