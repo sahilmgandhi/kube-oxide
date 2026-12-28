@@ -252,7 +252,7 @@ pub(crate) fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool)
                 Some((authority, path)) => (authority, path),
                 None => (rest, ""),
             };
-            if !path.is_empty() {
+            if !path.is_empty() && path != "v1/" && path != "v1" {
                 continue;
             }
             (2, authority)
@@ -271,7 +271,15 @@ pub(crate) fn oci_stored_auth_from(config: &Value, host: &str, plain_http: bool)
             }
             (1, authority)
         };
-        if oci_normalize_host(authority).as_deref() != Some(target_host.as_str()) {
+        let key_host = oci_normalize_host(authority);
+        let docker_alias = target_host == "registry-1.docker.io"
+            && matches!(
+                key_host.as_deref(),
+                Some(
+                    "docker.io" | "index.docker.io" | "registry.docker.io" | "registry-1.docker.io"
+                )
+            );
+        if !docker_alias && key_host.as_deref() != Some(target_host.as_str()) {
             continue;
         }
         if oci_authority_port(authority, default_port) != Some(target_port) {

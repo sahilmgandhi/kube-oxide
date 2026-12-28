@@ -135,6 +135,24 @@ pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
                 .collect::<Vec<_>>()
                 .join("/")
         );
+        // Unknown top-level field matches nothing (typo safety);
+        // known roots absent on this object still follow != rules.
+        let root = k.trim().split('.').next().unwrap_or("");
+        if obj.get(root).is_none()
+            && !matches!(
+                root,
+                "metadata"
+                    | "spec"
+                    | "status"
+                    | "type"
+                    | "kind"
+                    | "apiVersion"
+                    | "data"
+                    | "stringData"
+            )
+        {
+            return false;
+        }
         let actual = obj.pointer(&pointer);
         let actual_str = match actual {
             Some(Value::String(s)) => Some(s.clone()),
@@ -143,12 +161,17 @@ pub(crate) fn field_matches(selector: &str, obj: &Value) -> bool {
             Some(Value::Null) | None => None,
             Some(other) => Some(other.to_string()),
         };
-        if neg && v.is_empty() {
-            return false;
-        }
         match actual_str {
             Some(a) => (a == v) != neg,
-            None => !neg && v.is_empty(),
+            // Missing field: equals only empty; !=<value> and
+            // != (non-empty) both match, like apiserver.
+            None => {
+                if neg {
+                    !v.is_empty()
+                } else {
+                    v.is_empty()
+                }
+            }
         }
     })
 }

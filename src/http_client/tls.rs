@@ -63,7 +63,7 @@ pub(crate) fn pem_blocks(pem: &[u8], labels: &[&str], what: &str) -> Result<Vec<
                 .filter(|der| !der.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Error: {what} file has invalid base64"))?;
             out.push(der);
-            if out.len() > 64 {
+            if out.len() > 2048 {
                 bail!("Error: {what} file has too many PEM blocks");
             }
         }

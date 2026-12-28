@@ -173,10 +173,11 @@ pub(crate) fn restore_var(name: &str, value: Option<Value>) {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn declared_var(expr: &str) -> Option<String> {
     let (var, _) = expr.split_once(":=")?;
     let var = var.trim();
-    if valid_var_name(var) {
+    if crate::helm::render::valid_var_name(var) {
         Some(var.to_string())
     } else {
         None

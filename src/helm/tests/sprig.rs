@@ -730,3 +730,41 @@ fn issue_151_template_sprig_parity() {
         "true"
     );
 }
+
+#[test]
+fn audit_batch34_helm() {
+    // Quoted '=' in a pipeline is not an assignment.
+    assert_eq!(render(r#"{{ "a=b" | replace "=" "-" }}"#).unwrap(), "a-b");
+    assert_eq!(
+        render(r#"{{ $.Values.x | replace "=" "-" }}"#).unwrap_or_default(),
+        ""
+    );
+    // Piped method argument.
+    assert_eq!(
+        render(r#"{{ "v1" | .Capabilities.APIVersions.Has }}"#).unwrap(),
+        render(r#"{{ .Capabilities.APIVersions.Has "v1" }}"#).unwrap()
+    );
+    // Float-valued numeric args (YAML numbers decode as float64).
+    assert_eq!(render(r#"{{ trunc 3.0 "abcdef" }}"#).unwrap(), "abc");
+    assert_eq!(render(r#"{{ indent 2.0 "x" }}"#).unwrap(), "  x");
+    assert_eq!(render(r#"{{ abbrev 5.0 "abcdefgh" }}"#).unwrap(), "ab...");
+    // Self-shadowing declaration reads the outer variable.
+    assert_eq!(
+        render(r#"{{ $x := 1 }}{{ if $x := $x }}{{ $x }}{{ end }}"#).unwrap(),
+        "1"
+    );
+    assert_eq!(
+        render(r#"{{ $x := 2 }}{{ with $x := $x }}{{ . }}{{ end }}"#).unwrap(),
+        "2"
+    );
+    // toYaml quoting / escapes / nested sentinel.
+    let out = render(r#"{{ dict "a" "y" "b" "0o755" "c" "---" | toYaml }}"#).unwrap();
+    assert!(out.contains("a: \"y\""), "{out}");
+    assert!(out.contains("b: \"0o755\""), "{out}");
+    assert!(out.contains("c: \"---\""), "{out}");
+    let out = render("{{ dict \"a\" (b64dec \"/w==\") | toYaml }}").unwrap();
+    assert!(!out.contains("__kube_oxide"), "{out}");
+    // Deep TOML errors instead of stack overflow.
+    let deep = format!("a = {}", "[".repeat(500));
+    assert!(render(&format!(r#"{{{{ hasKey (fromToml "{deep}") "Error" }}}}"#)).unwrap() == "true");
+}

@@ -23,7 +23,7 @@ pub(crate) async fn krew_cmd_index(
     if let Some(r) = krew_index_c(&args, root, &action).await {
         return r;
     }
-    unreachable!("krew_index dispatch")
+    anyhow::bail!("error: unknown index command \"{action}\"")
 }
 
 async fn krew_index_a(
@@ -298,7 +298,7 @@ pub(crate) async fn krew_cmd_search(
         .iter()
         .filter(|name| {
             krew_receipt(root, name)
-                .map(|r| r.source_index().is_none())
+                .map(|r| matches!(r.source_index(), None | Some("default")))
                 .unwrap_or(true)
         })
         .cloned()

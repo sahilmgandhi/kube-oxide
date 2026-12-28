@@ -457,7 +457,7 @@ impl Renderer {
         }
         if let Some((var, expr)) = action.split_once(":=") {
             let var = var.trim();
-            if var.starts_with('$') {
+            if var.starts_with('$') && valid_var_name(var) {
                 if !valid_var_name(var) {
                     bail!("error: invalid variable name {var:?}");
                 }
@@ -467,7 +467,7 @@ impl Renderer {
             }
         }
         // reassignment: $d = expr (Go templates; not ==)
-        if let Some((var, expr)) = action.split_once('=') {
+        if let Some((var, expr)) = split_assignment(action) {
             let var = var.trim();
             if var.starts_with('$') && var.contains('.') && !expr.starts_with('=') {
                 bail!("error: cannot assign to field {var:?}");
@@ -505,10 +505,6 @@ impl Renderer {
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
-        let shadowed = declared_var(cond).map(|v| {
-            let old = take_var(&v);
-            (v, old)
-        });
         begin_scope();
         let value = self.eval_decl(cond, ctx, root);
         let result = match value {
@@ -517,10 +513,6 @@ impl Renderer {
             Err(e) => Err(e),
         };
         end_scope();
-        if let Some((var, old)) = shadowed {
-            break_var_aliases(&var);
-            restore_var(&var, old);
-        }
         result?;
         Ok(())
     }
@@ -741,12 +733,14 @@ impl Renderer {
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
-        let shadowed = declared_var(expr).map(|v| {
-            let old = take_var(&v);
-            (v, old)
-        });
         begin_scope();
-        let value = self.eval_decl(expr, ctx, root)?;
+        let value = match self.eval_decl(expr, ctx, root) {
+            Ok(v) => v,
+            Err(e) => {
+                end_scope();
+                return Err(e);
+            }
+        };
         let result = if truthy(&value) {
             let inner_expr = match expr.split_once(":=") {
                 Some((_, rest)) => rest.trim(),
@@ -764,10 +758,6 @@ impl Renderer {
             self.render_nodes(els, ctx, root, out)
         };
         end_scope();
-        if let Some((var, old)) = shadowed {
-            break_var_aliases(&var);
-            restore_var(&var, old);
-        }
         result?;
         Ok(())
     }
@@ -775,7 +765,7 @@ impl Renderer {
     pub(crate) fn eval_decl(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
         if let Some((var, rest)) = expr.split_once(":=") {
             let var = var.trim();
-            if var.starts_with('$') && !var.contains(char::is_whitespace) {
+            if valid_var_name(var) {
                 let value = self.eval(rest.trim(), ctx, root)?;
                 assign_var(var, rest.trim(), value.clone(), true);
                 return Ok(value);

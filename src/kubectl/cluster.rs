@@ -267,6 +267,7 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             .skip_wait_for_delete_timeout
             .as_deref()
             .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s > 0)
             .map(std::time::Duration::from_secs);
         match skip_after {
             Some(d) => {
@@ -291,7 +292,7 @@ async fn drain_preflight(
     node_def: &ResourceDef,
     node: &str,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, String, String)>> {
     // Pre-flight (#61): classify every pod on the node before
     // cordoning or evicting anything, so a blocked pod (e.g.
     // unmanaged) cannot leave the node cordoned and
@@ -306,7 +307,7 @@ async fn drain_preflight(
         ),
     )
     .await?;
-    let mut to_evict: Vec<(String, String)> = Vec::new();
+    let mut to_evict: Vec<(String, String, String, String)> = Vec::new();
     for pod in &pods {
         if let Some(sel) = &args.pod_selector {
             let labels = labels_value(&crate::types::KubeObject::parse(pod).metadata);
@@ -324,7 +325,18 @@ async fn drain_preflight(
         ) {
             DrainAction::Skip(_) => {}
             DrainAction::Blocked(why) => bail!("error: {why}: {ns}/{name}"),
-            DrainAction::Evict => to_evict.push((ns, name)),
+            DrainAction::Evict => to_evict.push((
+                ns,
+                name,
+                pod.pointer("/metadata/uid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                pod.pointer("/spec/nodeName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            )),
         }
     }
     // Client dry-run sends no cordon patch at all; server
@@ -357,11 +369,11 @@ async fn drain_evict(
     args: &super::typed::DrainArgs,
     client: &KubeClient,
     node: &str,
-    to_evict: &[(String, String)],
+    to_evict: &[(String, String, String, String)],
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<(String, String)>> {
-    let mut evicted: Vec<(String, String)> = Vec::new();
-    for (ns, name) in to_evict {
+) -> Result<Vec<(String, String, String, String)>> {
+    let mut evicted: Vec<(String, String, String, String)> = Vec::new();
+    for (ns, name, uid, node_name) in to_evict {
         if is_client_dry(opts) {
             println!(
                 "evicting pod {}/{} (dry run)",
@@ -400,7 +412,12 @@ async fn drain_evict(
             );
             continue;
         }
-        evicted.push((ns.to_string(), name.to_string()));
+        evicted.push((
+            ns.to_string(),
+            name.to_string(),
+            uid.to_string(),
+            node_name.to_string(),
+        ));
     }
     if is_client_dry(opts) || is_server_dry(opts) {
         return Ok(Vec::new());
@@ -414,7 +431,7 @@ async fn drain_evict(
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|g| *g >= 0);
     let disable_eviction = args.disable_eviction;
-    let results = futures::future::join_all(evicted.iter().map(|(ns, name)| async move {
+    let results = futures::future::join_all(evicted.iter().map(|(ns, name, _, _)| async move {
         loop {
             let attempt = if disable_eviction {
                 let mut body = json!({"kind": "DeleteOptions", "apiVersion": "v1"});
@@ -475,7 +492,7 @@ async fn drain_evict(
         }
     }))
     .await;
-    for ((ns, name), result) in evicted.iter().zip(results) {
+    for ((ns, name, _, _), result) in evicted.iter().zip(results) {
         result?;
         println!(
             "evicting pod {}/{}",
@@ -489,10 +506,10 @@ async fn drain_evict(
 async fn drain_wait(
     _opts: &GlobalOpts,
     client: &KubeClient,
-    evicted: &[(String, String)],
+    evicted: &[(String, String, String, String)],
     deadline: Option<std::time::Instant>,
 ) -> Result<()> {
-    for (ns, name) in evicted {
+    for (ns, name, uid, node_name) in evicted {
         loop {
             let got = await_before_deadline(
                 deadline,
@@ -503,6 +520,16 @@ async fn drain_wait(
             match got {
                 Err(e) if is_not_found(&e.to_string()) => break,
                 Err(e) => return Err(e),
+                Ok(pod)
+                    if (!uid.is_empty()
+                        && pod.pointer("/metadata/uid").and_then(|v| v.as_str())
+                            != Some(uid.as_str()))
+                        || (!node_name.is_empty()
+                            && pod.pointer("/spec/nodeName").and_then(|v| v.as_str())
+                                != Some(node_name.as_str())) =>
+                {
+                    break;
+                }
                 Ok(pod)
                     if {
                         let pod = crate::types::Pod::parse(&pod);

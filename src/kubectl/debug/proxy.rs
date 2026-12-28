@@ -486,8 +486,7 @@ fn proxy_spawn(
                 if chunked {
                     // Read until the terminating 0-chunk.
                     while raw.len() <= 11 * 1024 * 1024
-                        && !raw[header_end..].windows(5).any(|w| w == b"\r\n0\r\n")
-                        && !raw[header_end..].starts_with(b"0\r\n")
+                        && decode_chunked(&raw[header_end..]).is_err()
                     {
                         match socket.read(&mut chunk).await {
                             Ok(0) | Err(_) => break,
@@ -573,9 +572,17 @@ fn proxy_spawn(
         {
             return;
         }
+        let mut upstream_failed = false;
         if parsed.method != "HEAD" {
             use http_body_util::BodyExt;
-            while let Some(Ok(frame)) = body.frame().await {
+            while let Some(frame) = body.frame().await {
+                let frame = match frame {
+                    Ok(f) => f,
+                    Err(_) => {
+                        upstream_failed = true;
+                        break;
+                    }
+                };
                 {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
@@ -598,7 +605,9 @@ fn proxy_spawn(
                 }
             }
         }
-        let _ = tokio::time::timeout(PROXY_WRITE_TIMEOUT, socket.write_all(b"0\r\n\r\n")).await;
+        if !upstream_failed {
+            let _ = tokio::time::timeout(PROXY_WRITE_TIMEOUT, socket.write_all(b"0\r\n\r\n")).await;
+        } // else: close without terminator so client sees truncation
     });
 }
 
