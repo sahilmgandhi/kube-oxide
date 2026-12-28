@@ -528,16 +528,13 @@ pub(crate) async fn config_mtime(cli: &Cli) -> Option<std::time::SystemTime> {
     // Includes per-cluster/per-context overrides: a readOnly
     // flip there must hot-reload like a top-level one.
     let (cluster, context) = config_identity(cli);
-    let mut latest = None;
-    for path in crate::config::config_watch_files_for(cluster.as_deref(), context.as_deref()) {
-        if let Ok(meta) = tokio::fs::metadata(&path).await
-            && let Ok(modified) = meta.modified()
-            && latest.is_none_or(|l| modified > l)
-        {
-            latest = Some(modified);
-        }
-    }
-    latest
+    let paths = crate::config::config_watch_files_for(cluster.as_deref(), context.as_deref());
+    // Stats in parallel, not 54+ sequential awaits.
+    futures::future::join_all(paths.iter().map(tokio::fs::metadata))
+        .await
+        .into_iter()
+        .filter_map(|meta| meta.ok()?.modified().ok())
+        .max()
 }
 
 pub(crate) async fn helm_release_for_row(

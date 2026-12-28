@@ -419,7 +419,18 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         .map(|(i, _)| i)
         .collect();
     let columns: Vec<String> = keep.iter().map(|&i| all_columns[i].clone()).collect();
-    let count = app.visible_count();
+    // One visible_indices per frame: count and rows share it
+    // (was visible_count + draw_table_rows = 2 full sorts).
+    let visible = if app.synthetic.is_some() {
+        Vec::new()
+    } else {
+        app.visible_indices()
+    };
+    let count = if app.synthetic.is_some() {
+        app.visible_count()
+    } else {
+        visible.len()
+    };
     let title = clean_text(&format!(
         " {}({}){} ",
         app.title(),
@@ -459,7 +470,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             })
             .collect()
     } else {
-        draw_table_rows(app, &columns, &keep, now)
+        draw_table_rows(app, &visible, &keep, now)
     };
 
     let widths = table_widths(&columns);
@@ -483,15 +494,16 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn table_header(app: &App, columns: &[String], keep: &[usize]) -> Row<'static> {
+    let sort = app.effective_sort();
     Row::new(
         columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let label = if app.effective_sort().map(|(col, _)| col) == keep.get(i).copied() {
+                let label = if sort.map(|(col, _)| col) == keep.get(i).copied() {
                     format!(
                         "{c}{}",
-                        if app.effective_sort().is_some_and(|(_, rev)| rev) {
+                        if sort.is_some_and(|(_, rev)| rev) {
                             "↓"
                         } else {
                             "↑"
@@ -530,15 +542,52 @@ fn table_widths(columns: &[String]) -> Vec<Constraint> {
         .collect()
 }
 
-fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> Vec<Row<'static>> {
-    app.visible_indices()
+fn draw_table_rows(app: &App, visible: &[usize], keep: &[usize], now: i64) -> Vec<Row<'static>> {
+    // Everything column/view-shaped is computed once per
+    // frame, not per row/cell (audit 1.2).
+    let all_ns = app.all_namespaces();
+    let full = columns_for(&app.def, all_ns);
+    let wanted = app.columns();
+    let cpu_idx = full.iter().position(|c| *c == "CPU");
+    let mem_idx = full.iter().position(|c| *c == "MEM");
+    let status = wanted
+        .iter()
+        .position(|c| c == "STATUS")
+        .unwrap_or(usize::MAX);
+    let view = app.custom_view().cloned();
+    let has_expr = view
+        .as_ref()
+        .is_some_and(|v| v.column_exprs.iter().any(|e| e.is_some()));
+    let reorder = has_expr
+        || wanted.len() != full.len()
+        || wanted.iter().zip(full.iter()).any(|(w, f)| w != f);
+    // Per wanted column: JSONPath expr or full-row index.
+    let plan: Vec<Option<Result<usize, String>>> = if reorder {
+        wanted
+            .iter()
+            .map(|col| {
+                if let Some(view) = &view
+                    && let Some(i) = view.columns.iter().position(|c| c == col)
+                    && let Some(Some(expr)) = view.column_exprs.get(i)
+                {
+                    return Some(Err(expr.clone()));
+                }
+                full.iter().position(|c| c == col).map(Ok)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let metrics_kind = matches!(app.def.gvr.resource.as_str(), "pods" | "nodes");
+    let readonly_events = app.readonly && app.def.gvr.resource == "events";
+    visible
         .iter()
         .map(|&i| {
             let obj = &app.rows[i];
             // Readonly events table: message is free text that
             // can embed a Secret manifest.
             let cleaned;
-            let obj = if app.readonly && app.def.gvr.resource == "events" {
+            let obj = if readonly_events {
                 cleaned = {
                     let mut c = obj.clone();
                     crate::agent::redact_secrets_known(&mut c, Some("Event"));
@@ -548,8 +597,8 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
             } else {
                 obj
             };
-            let mut cells = row_for(&app.def, obj, app.all_namespaces(), now);
-            if matches!(app.def.gvr.resource.as_str(), "pods" | "nodes") {
+            let mut cells = row_for(&app.def, obj, all_ns, now);
+            if metrics_kind && !app.metrics.is_empty() {
                 let key = if app.def.gvr.resource == "pods" {
                     format!("{}/{}", crate::resource::obj_namespace(obj), obj_name(obj))
                 } else {
@@ -559,45 +608,23 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
                     // `cells` is the FULL row here; index it by
                     // full columns, not the custom view's (#123:
                     // CPU/MEM landed in READY/STATUS).
-                    let cols = columns_for(&app.def, app.all_namespaces());
-                    if let Some(idx) = cols.iter().position(|c| *c == "CPU")
-                        && let Some(cell) = cells.get_mut(idx)
-                    {
+                    if let Some(cell) = cpu_idx.and_then(|idx| cells.get_mut(idx)) {
                         *cell = cpu.clone();
                     }
-                    if let Some(idx) = cols.iter().position(|c| *c == "MEM")
-                        && let Some(cell) = cells.get_mut(idx)
-                    {
+                    if let Some(cell) = mem_idx.and_then(|idx| cells.get_mut(idx)) {
                         *cell = mem.clone();
                     }
                 }
             }
-            if app.marked.contains(&crate::app::object_key(obj))
+            if !app.marked.is_empty()
+                && app.marked.contains(&crate::app::object_key(obj))
                 && let Some(name_cell) = cells.iter_mut().find(|c| *c == obj_name(obj))
             {
                 *name_cell = format!("✓ {name_cell}");
             }
-            // Custom views: subset/reorder cells to chosen columns;
-            // JSONPath columns (`NAME:.metadata.name`) read the object.
-            let full = columns_for(&app.def, app.all_namespaces());
-            let wanted = app.columns();
-            // Reorder whenever the wanted order differs (a
-            // same-length reorder was skipped, #123) or a
-            // JSONPath override exists.
-            let has_expr = app
-                .custom_view()
-                .is_some_and(|v| v.column_exprs.iter().any(|e| e.is_some()));
-            if has_expr
-                || wanted.len() != full.len()
-                || wanted.iter().zip(full.iter()).any(|(w, f)| w != f)
-            {
-                let view = app.custom_view().cloned();
+            if reorder {
                 // Read-only: evaluate JSONPath columns against a
-                // redacted clone, never the raw object — a column
-                // like `.metadata.annotations` (or any path the
-                // token blacklist did not name) must not reveal
-                // Secret annotations / last-applied plaintext
-                // (#110).
+                // redacted clone, never the raw object (#110).
                 let redacted_obj = if app.readonly && has_expr {
                     let mut clone = obj.clone();
                     crate::agent::redact_secrets_known(&mut clone, Some(&app.def.kind));
@@ -605,22 +632,14 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
                 } else {
                     None
                 };
-                cells = wanted
+                cells = plan
                     .iter()
-                    .map(|col| {
-                        if let Some(view) = &view
-                            && let Some(i) = view.columns.iter().position(|c| c == col)
-                            && let Some(Some(expr)) = view.column_exprs.get(i)
-                        {
-                            return crate::app::jsonpath_cell(
-                                redacted_obj.as_ref().unwrap_or(obj),
-                                expr,
-                            );
+                    .map(|step| match step {
+                        Some(Err(expr)) => {
+                            crate::app::jsonpath_cell(redacted_obj.as_ref().unwrap_or(obj), expr)
                         }
-                        full.iter()
-                            .position(|c| c == col)
-                            .and_then(|idx| cells.get(idx).cloned())
-                            .unwrap_or_default()
+                        Some(Ok(idx)) => cells.get(*idx).cloned().unwrap_or_default(),
+                        None => String::new(),
                     })
                     .collect();
             }
@@ -631,32 +650,25 @@ fn draw_table_rows(app: &App, _columns: &[String], keep: &[usize], now: i64) -> 
                     .collect();
             }
             let health = row_health(&app.def, obj);
+            let name = obj_name(obj);
             Row::new(
                 cells
                     .into_iter()
                     .enumerate()
                     .map(|(col, text)| {
-                        let style =
-                            if health == 2 && (text == obj_name(obj) || col == status_col(app)) {
-                                Style::default().fg(Color::Red)
-                            } else if health == 1 && col == status_col(app) {
-                                Style::default().fg(Color::Yellow)
-                            } else {
-                                Style::default()
-                            };
+                        let style = if health == 2 && (text == name || col == status) {
+                            Style::default().fg(Color::Red)
+                        } else if health == 1 && col == status {
+                            Style::default().fg(Color::Yellow)
+                        } else {
+                            Style::default()
+                        };
                         Cell::from(clean_text(&text)).style(style)
                     })
                     .collect::<Vec<_>>(),
             )
         })
         .collect()
-}
-
-fn status_col(app: &App) -> usize {
-    app.columns()
-        .iter()
-        .position(|c| c == "STATUS")
-        .unwrap_or(usize::MAX)
 }
 
 fn draw_text(frame: &mut Frame, title: &str, lines: &[String], scroll: usize, area: Rect) {

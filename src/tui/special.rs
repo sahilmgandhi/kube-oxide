@@ -275,12 +275,20 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         )
         .await;
         let mut lines = Vec::new();
+        // Child lists fetched once per namespace, shared by
+        // every root (was 3-4 full LISTs per root x 100).
+        let mut cache: std::collections::HashMap<String, XrayLists> = Default::default();
         for root in roots.iter().take(100) {
             let ns = obj_namespace(root).to_string();
             let name = obj_name(root).to_string();
             lines.push(format!("{kind} {ns}/{name}"));
-            xray_children(runtime, &ns, &name, &kind, &mut lines).await;
-            xray_related(runtime, root, &ns, &kind, &mut lines).await;
+            if !cache.contains_key(&ns) {
+                let lists = xray_lists(runtime, &ns).await;
+                cache.insert(ns.clone(), lists);
+            }
+            let lists = &cache[&ns];
+            xray_children(lists, &ns, &name, &kind, &mut lines);
+            xray_related(lists, root, &ns, &kind, &mut lines);
         }
         if lines.is_empty() {
             lines.push(format!("no {} found in scope", gvr.resource));
@@ -302,8 +310,9 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
         .unwrap_or(&app.def.kind)
         .to_string();
     let mut lines = vec![format!("{kind} {ns}/{name}")];
-    xray_children(runtime, &ns, &name, &kind, &mut lines).await;
-    xray_related(runtime, &root, &ns, &kind, &mut lines).await;
+    let lists = xray_lists(runtime, &ns).await;
+    xray_children(&lists, &ns, &name, &kind, &mut lines);
+    xray_related(&lists, &root, &ns, &kind, &mut lines);
     if lines.len() == 1 {
         lines.push("  (no children found)".into());
     }
@@ -313,29 +322,30 @@ pub(crate) async fn load_xray(app: &mut App, runtime: &mut Runtime) {
     ));
 }
 
-async fn xray_children(
-    runtime: &mut Runtime,
-    ns: &str,
-    name: &str,
-    kind: &str,
-    lines: &mut Vec<String>,
-) {
+struct XrayLists {
+    replicasets: Vec<serde_json::Value>,
+    pods: Vec<serde_json::Value>,
+    jobs: Vec<serde_json::Value>,
+}
+
+async fn xray_lists(runtime: &Runtime, ns: &str) -> XrayLists {
+    let scope = if ns.is_empty() { None } else { Some(ns) };
+    XrayLists {
+        replicasets: list_or_demo(runtime, "apps", "v1", "replicasets", scope).await,
+        pods: list_or_demo(runtime, "", "v1", "pods", scope).await,
+        jobs: list_or_demo(runtime, "batch", "v1", "jobs", scope).await,
+    }
+}
+
+fn xray_children(lists: &XrayLists, ns: &str, name: &str, kind: &str, lines: &mut Vec<String>) {
     // Children: pods/replicasets owned by or labeled for the root.
-    for (group, version, resource, child_kind) in [
-        ("apps", "v1", "replicasets", "ReplicaSet"),
-        ("", "v1", "pods", "Pod"),
-        ("batch", "v1", "jobs", "Job"),
+    for (items, child_kind) in [
+        (&lists.replicasets, "ReplicaSet"),
+        (&lists.pods, "Pod"),
+        (&lists.jobs, "Job"),
     ] {
-        let items = list_or_demo(
-            runtime,
-            group,
-            version,
-            resource,
-            if ns.is_empty() { None } else { Some(ns) },
-        )
-        .await;
         for item in items {
-            let owned = t::KubeObject::parse(&item)
+            let owned = t::KubeObject::parse(item)
                 .metadata
                 .owner_references
                 .map(|owners| {
@@ -344,19 +354,18 @@ async fn xray_children(
                         .any(|o| o.name == Some(name) && o.kind.is_none_or(|k| k == kind))
                 })
                 .unwrap_or(false);
-            let labeled = !name.is_empty() && obj_name(&item).starts_with(name);
+            let labeled = !name.is_empty() && obj_name(item).starts_with(name);
             // The root itself matches the prefix test (a Pod is
             // not its own child, #124).
-            let is_root =
-                child_kind == kind && obj_name(&item) == name && obj_namespace(&item) == ns;
+            let is_root = child_kind == kind && obj_name(item) == name && obj_namespace(item) == ns;
             if (owned || labeled) && !is_root {
                 lines.push(format!(
                     "  └─ {child_kind} {}/{}",
-                    obj_namespace(&item),
-                    obj_name(&item)
+                    obj_namespace(item),
+                    obj_name(item)
                 ));
                 if child_kind == "Pod"
-                    && let Some(containers) = t::Pod::parse(&item).spec.containers
+                    && let Some(containers) = t::Pod::parse(item).spec.containers
                 {
                     for container in &containers {
                         lines.push(format!(
@@ -371,8 +380,8 @@ async fn xray_children(
     }
 }
 
-async fn xray_related(
-    runtime: &mut Runtime,
+fn xray_related(
+    lists: &XrayLists,
     root: &serde_json::Value,
     ns: &str,
     kind: &str,
@@ -383,20 +392,15 @@ async fn xray_related(
     if kind == "Service"
         && let Some(Some(selector)) = t::Service::parse(root).spec.selector
     {
-        let pods = list_or_demo(runtime, "", "v1", "pods", Some(ns)).await;
-        for pod in pods {
-            let labels = t::KubeObject::parse(&pod).metadata.labels;
+        for pod in &lists.pods {
+            let labels = t::KubeObject::parse(pod).metadata.labels;
             let matches = labels.as_ref().is_some_and(|labels| {
                 selector
                     .iter()
                     .all(|(k, v)| labels.get(k).copied().flatten() == *v)
             });
             if matches {
-                lines.push(format!(
-                    "  └─ Pod {}/{}",
-                    obj_namespace(&pod),
-                    obj_name(&pod)
-                ));
+                lines.push(format!("  └─ Pod {}/{}", obj_namespace(pod), obj_name(pod)));
             }
         }
     }

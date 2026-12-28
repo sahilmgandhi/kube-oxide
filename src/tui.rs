@@ -618,9 +618,16 @@ async fn event_loop(
     let mut last_metrics = Instant::now();
     let mut last_click: Option<(Instant, usize, String)> = None;
     let mut last_title = String::new();
+    // Dirty-only drawing: idle redraw was every 200ms poll
+    // tick (full table render at 10k rows). Force 1s cadence
+    // for AGE columns/toast/splash (audit 1.2).
+    let mut dirty = true;
+    let mut last_draw = Instant::now() - Duration::from_secs(2);
+    let mut last_config_check = Instant::now() - Duration::from_secs(2);
     loop {
         if app.splash && Instant::now() >= splash_until {
             app.splash = false;
+            dirty = true;
         }
         if app.toast.is_some() {
             match toast_until {
@@ -628,11 +635,17 @@ async fn event_loop(
                 Some(until) if Instant::now() >= until => {
                     app.toast = None;
                     toast_until = None;
+                    dirty = true;
                 }
                 _ => {}
             }
         }
-        event_config_reload(terminal, app, runtime, &mut last_config_mtime).await;
+        if last_config_check.elapsed() >= Duration::from_secs(1) {
+            last_config_check = Instant::now();
+            if event_config_reload(terminal, app, runtime, &mut last_config_mtime).await {
+                dirty = true;
+            }
+        }
         // Pane/window title for multiplexers (tmux, cmux, Rex):
         // context + view + namespace, updated only on change.
         let title = format!(
@@ -652,14 +665,23 @@ async fn event_loop(
             let _ = write!(io::stdout(), "\x1b]2;{clean}\x07");
             let _ = io::stdout().flush();
             last_title = title;
+            dirty = true;
         }
-        terminal.draw(|frame| crate::ui::draw(frame, app))?;
+        if dirty || last_draw.elapsed() >= Duration::from_secs(1) {
+            terminal.draw(|frame| crate::ui::draw(frame, app))?;
+            dirty = false;
+            last_draw = Instant::now();
+        }
 
-        if event_poll(terminal, app, runtime, &mut last_refresh, &mut last_click).await? {
+        let (quit, had_event) =
+            event_poll(terminal, app, runtime, &mut last_refresh, &mut last_click).await?;
+        if quit {
             return Ok(());
         }
+        dirty |= had_event;
         // Background plugin completions (#155).
         while let Ok((is_error, message)) = runtime.plugin_rx.try_recv() {
+            dirty = true;
             if is_error {
                 app.error = Some(message);
             } else {
@@ -674,6 +696,7 @@ async fn event_loop(
             }
             if !lines.is_empty() {
                 app.push_log_lines(lines);
+                dirty = true;
             }
         }
         if !matches!(app.mode, Mode::Logs { .. }) && runtime.log_rx.is_some() {
@@ -682,8 +705,13 @@ async fn event_loop(
         // Watch events.
         let mut watch_broken = false;
         if let Some(rx) = &mut runtime.watch_rx {
+            let mut events = Vec::new();
             while let Ok(event) = rx.try_recv() {
-                if app.apply_watch_event(&event) {
+                events.push(event);
+            }
+            if !events.is_empty() {
+                dirty = true;
+                if app.apply_watch_events(&events) {
                     runtime.watch_failures = 0;
                 } else {
                     watch_broken = true;
@@ -704,6 +732,7 @@ async fn event_loop(
             runtime.watch_retry_at = None;
             load(app, runtime).await;
             last_refresh = Instant::now();
+            dirty = true;
         }
         // Metrics keep refreshing while a watch is open (#156):
         // watch events carry no CPU/MEM, so gauges froze.
@@ -715,6 +744,7 @@ async fn event_loop(
         {
             if let Some(client) = runtime.client.clone() {
                 refresh_metrics(app, &client).await;
+                dirty = true;
             }
             last_metrics = Instant::now();
         }
@@ -728,6 +758,7 @@ async fn event_loop(
         {
             load(app, runtime).await;
             last_refresh = Instant::now();
+            dirty = true;
         }
     }
 }
@@ -737,8 +768,8 @@ async fn event_config_reload(
     app: &mut App,
     runtime: &mut Runtime,
     last_config_mtime: &mut Option<std::time::SystemTime>,
-) {
-    // Config hot-reload (checked on the poll cadence).
+) -> bool {
+    // Config hot-reload (checked at 1s cadence by caller).
     let mtime = config_mtime(&runtime.cli).await;
     if mtime != *last_config_mtime {
         *last_config_mtime = mtime;
@@ -809,7 +840,9 @@ async fn event_config_reload(
             };
         }
         app.set_toast("config reloaded".into());
+        return true;
     }
+    false
 }
 
 async fn event_poll(
@@ -818,16 +851,16 @@ async fn event_poll(
     runtime: &mut Runtime,
     last_refresh: &mut Instant,
     last_click: &mut Option<(Instant, usize, String)>,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     if event::poll(Duration::from_millis(200))? {
         match event::read()? {
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 let action = app.on_key(key);
                 if handle_action(terminal, app, runtime, action).await? {
-                    return Ok(true);
+                    return Ok((true, true));
                 }
                 *last_refresh = Instant::now();
             }
@@ -916,13 +949,14 @@ async fn event_poll(
                     _ => Action::None,
                 };
                 if handle_action(terminal, app, runtime, action).await? {
-                    return Ok(true);
+                    return Ok((true, true));
                 }
             }
             _ => {}
         }
+        return Ok((false, true));
     }
-    Ok(false)
+    Ok((false, false))
 }
 
 /// Table row index for a mouse click, bounded to the visible
