@@ -2,8 +2,8 @@
 class KubeOxide < Formula
   desc "k9s, kubectl, Helm, and Krew rewritten in Rust"
   homepage "https://www.sahilmgandhi.com/kube-oxide/"
-  url "https://crates.io/api/v1/crates/kube-oxide/1.5.0/download"
-  sha256 "93c206c0f72d5664607a2272265799cc57b0b9ea8da1a62b818aeb49e8d962d4"
+  url "https://crates.io/api/v1/crates/kube-oxide/1.5.1/download"
+  sha256 "66bef810cd2b7d7ea166c770d57c31edc58ec7e365e648c8225724bbf116f1a0"
   license "Apache-2.0"
   depends_on "rust" => :build
   def install
