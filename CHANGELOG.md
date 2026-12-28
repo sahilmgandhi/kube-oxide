@@ -171,6 +171,19 @@ Minor: MCP surface expansion
 - Some functions and files have regrown past the size limits from
   issue #87; a scoped refactor is still owed.
 
+## [1.5.1] - 2026-12-27
+
+Patch: Apple codesigning/notarization removed from release.sh (unsigned macOS binaries ship by default; the fail-closed unsigned gate and `--allow-unsigned` opt-out are gone), M8ven MCP certification badge in README.
+
+### Added
+
+- M8ven MCP certification badge in README top badge row
+
+### Changed
+
+- Apple codesigning and notarization blocks removed from `scripts/release.sh`; macOS publishing is unsigned by default (Gatekeeper online checks apply)
+- `--allow-unsigned` flag removed; the unsigned gate is permanently gone
+
 ## [1.4.1] - 2026-12-27
 
 Patch: RSA 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
