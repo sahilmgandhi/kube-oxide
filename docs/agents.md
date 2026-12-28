@@ -1,6 +1,6 @@
 # Scripting and AI agents
 
-Everything the TUI shows is also available without a terminal.
+Most of what the TUI shows is also available without a terminal.
 Output is JSON by default (`-o yaml` and `-o table` work too),
 errors are JSON on stderr with a non-zero exit code, and global
 flags (`-A`, `-n`, `--demo`, `--write`) work before or after the
@@ -40,12 +40,42 @@ any other MCP client:
 }
 ```
 
-Tools: `resources`, `list`, `get`, `describe`, `logs`, `events`,
-`pulse`, `sanitize`. It's read-only unless you add `"--write"` to
-the args, which also exposes `scale`, `restart`, and `delete`.
-Secret values are redacted in this output by default. Pass
-`--show-secrets` on the CLI, or `show_secrets: true` on an MCP call
-against a `--write` server, if you actually need them.
+Read-only tools (27): `resources`, `list`, `get`, `describe`,
+`logs`, `events`, `pulse`, `sanitize`, `api_resources`, `top`,
+`explain`, `auth_can_i`, `auth_whoami`, `tree`, `capacity`,
+`rollout_status`, `rollout_history`, `conform`, `helm_list`,
+`helm_status`, `helm_history`, `helm_template`, `helm_lint`,
+`helm_search`, `krew_search`, `krew_info`, `krew_list`.
+
+It's read-only unless you add `"--write"` to the args, which
+also exposes the mutating tools (16): `scale`, `restart`,
+`delete`, `apply`, `patch`, `label`, `annotate`, `rollout`,
+`cordon`, `uncordon`, `drain`, `taint`, `helm_install`,
+`helm_upgrade`, `helm_uninstall`, `helm_rollback`. A
+`--readonly` server (or config `readOnly`) never exposes them.
+
+Every tool carries explicit MCP annotations
+(`readOnlyHint`/`destructiveHint`/`idempotentHint`/
+`openWorldHint`) matching what it actually does, so clients
+can gate approvals per tool. Manifests and Helm values are
+passed as strings (`manifest`, `values_yaml`, `set`), not file
+paths. The kubectl/helm/krew tools run this same binary's CLI
+as a subprocess with captured, size-capped output and a
+timeout, inheriting the server's kubeconfig/context flags;
+results are structured JSON where the CLI emits JSON.
+Secret values are redacted in this output by default,
+including Secrets rendered by `helm_template`. Pass
+`--show-secrets` on the CLI, or `show_secrets: true` on an MCP
+call against a `--write` server, if you actually need them.
+
+Not exposed, deliberately: interactive or streaming
+operations (`exec`, `attach`, `port-forward`, `cp`, `proxy`,
+`debug`, watch, stern follow) and local-config mutation
+(`ctx`/`ns` switching, `kubecm`, krew install/uninstall,
+helm repo/plugin management). MCP tool calls are single
+request/response; a pseudo-terminal or long-lived stream has
+no safe bounded form here, and config/plugin mutation is a
+human's job. Use the CLIs for those.
 
 ## Benchmarks
 

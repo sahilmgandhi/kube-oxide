@@ -22,7 +22,8 @@ keybindings, same config files, one much smaller, faster binary.
 
 Extra tools ride along as `kubectl-oxide` subcommands: stern, tree,
 capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
-There's also a JSON CLI and MCP server for scripting and AI agents.
+There's also a JSON CLI and an MCP server (43 tools: kubectl, Helm,
+and Krew reads, plus write-gated mutations) for scripting and AI agents.
 Downloads (Helm charts/repos/OCI, Krew plugins) are in-process
 HTTPS — no `curl`/`helm`/`tar` subprocess; Krew index sync uses
 the system `git`.
