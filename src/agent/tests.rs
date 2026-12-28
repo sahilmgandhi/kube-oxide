@@ -166,6 +166,36 @@ fn mcp_tool_annotations_explicit_for_all_tools() {
     }
 }
 
+#[test]
+fn mcp_tool_hints_are_literal_in_source() {
+    // Static MCP directory scanners (e.g. M8ven) cannot follow
+    // computed annotations, so each tool definition must spell
+    // out all four hints as literal booleans between its name
+    // and its inputSchema. Guard against factoring them back
+    // into a helper or a name-keyed match.
+    let source = include_str!("mcp_tools.rs");
+    for tool in mcp_tools(true) {
+        let name = tool["name"].as_str().unwrap();
+        let needle = format!("\"name\": \"{name}\"");
+        assert_eq!(source.matches(&needle).count(), 1, "{name} defined once");
+        let start = source.find(&needle).unwrap();
+        let rest = &source[start..];
+        let head = &rest[..rest.find("\"inputSchema\"").unwrap()];
+        for hint in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            let value = tool["annotations"][hint].as_bool().unwrap();
+            assert!(
+                head.contains(&format!("\"{hint}\": {value}")),
+                "{name} must literally declare \"{hint}\": {value} next to its name"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn write_gated_without_write() {
     let agent = Agent {
