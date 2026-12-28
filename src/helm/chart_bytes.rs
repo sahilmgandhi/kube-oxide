@@ -101,11 +101,7 @@ pub(crate) fn read_regular_file(
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     if !follow_symlink {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(target_os = "macos"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        options.custom_flags(O_NOFOLLOW);
+        options.custom_flags(crate::fsutil::O_NOFOLLOW);
     }
     let file = options.open(path).ok()?;
     let metadata = file.metadata().ok()?;

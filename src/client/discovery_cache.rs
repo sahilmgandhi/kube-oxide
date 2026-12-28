@@ -235,11 +235,7 @@ pub(crate) fn read_discovery_cache_bytes(path: &std::path::Path) -> Option<Vec<u
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(target_os = "macos"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        options.custom_flags(O_NOFOLLOW);
+        options.custom_flags(crate::fsutil::O_NOFOLLOW);
     }
     #[cfg(all(
         unix,

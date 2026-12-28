@@ -238,17 +238,43 @@ pub fn join_contained(base: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// O_NOFOLLOW value for this platform. It is NOT one constant
+/// across Linux architectures: arm/aarch64/powerpc use 0x8000,
+/// where the generic 0o400000 is O_LARGEFILE (a no-op), which
+/// silently disabled symlink refusal on ARM64 Linux.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn nofollow_flag() -> i32 {
+pub(crate) const O_NOFOLLOW: i32 = {
     #[cfg(target_os = "macos")]
     {
         0x0100
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
+    ))]
     {
         0o400000
     }
-}
+};
 
 /// Open `path` for writing (create/truncate), refusing to follow
 /// a symlink at the final component. A pre-planted symlink where
@@ -275,7 +301,7 @@ pub fn create_file_no_follow(path: &Path) -> Result<std::fs::File> {
         // file keeps the mode its owner chose.
         options.mode(0o600);
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-        options.custom_flags(nofollow_flag());
+        options.custom_flags(O_NOFOLLOW);
     }
     options
         .open(path)
@@ -399,10 +425,6 @@ fn secure_dir(path: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(target_os = "macos"))]
-        const O_NOFOLLOW: i32 = 0o400000;
         let open_dir = || {
             std::fs::OpenOptions::new()
                 .read(true)
