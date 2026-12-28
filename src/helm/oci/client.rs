@@ -94,13 +94,17 @@ impl OciClient {
         // SSRF from a local-registry session).
         let block_private =
             !self.plain_http || !oci_same_authority(&self.host, self.plain_http, &token_url);
+        // mTLS/--insecure/CA overrides are for the registry
+        // origin; a cross-origin token realm gets default TLS.
+        let realm_tls =
+            oci_same_authority(&self.host, self.plain_http, &token_url).then_some(&self.tls);
         let token_resp = oci_http_get_vetted(
             &token_url,
             &token_headers,
             1024 * 1024,
             self.plain_http,
             block_private,
-            Some(&self.tls),
+            realm_tls,
         )
         .await?;
         if token_resp.status != 200 {
@@ -197,7 +201,9 @@ impl OciClient {
                 max_bytes,
                 self.plain_http,
                 block_private,
-                Some(&self.tls),
+                // Cross-authority hop: no registry mTLS cert,
+                // no --insecure inheritance.
+                same_authority.then_some(&self.tls),
             )
             .await?;
             current = location;
@@ -242,14 +248,18 @@ pub async fn load_oci_chart(chart_ref: &str, opts: &OciOpts) -> Result<Chart> {
 /// digest-verified `.tgz` bytes (`helm dependency update` saves
 /// them into `charts/`; `load_oci_chart` unpacks them).
 pub(crate) async fn oci_client_for(parsed: &OciRef, opts: &OciOpts) -> OciClient {
+    // Localhost defaults to plain HTTP like upstream, but
+    // explicit TLS flags mean the user asked for TLS: never
+    // downgrade those to cleartext Basic auth.
     let plain = opts.plain_http
-        || oci_normalize_host(&parsed.host)
-            .map(|h| {
-                h == "localhost"
-                    || h.ends_with(".localhost")
-                    || oci_host_ip(&h).map(|ip| ip.is_loopback()).unwrap_or(false)
-            })
-            .unwrap_or(false);
+        || (opts.tls.is_default()
+            && oci_normalize_host(&parsed.host)
+                .map(|h| {
+                    h == "localhost"
+                        || h.ends_with(".localhost")
+                        || oci_host_ip(&h).map(|ip| ip.is_loopback()).unwrap_or(false)
+                })
+                .unwrap_or(false));
     let scheme = if plain { "http" } else { "https" };
     let host = oci_registry_host(&parsed.host);
     // Docker Hub official images live under library/ (#149).
@@ -676,7 +686,7 @@ async fn oci_push_blob(client: &mut OciClient, bytes: &[u8], digest: &str) -> Re
             4 * 1024 * 1024,
             client.plain_http,
             true,
-            Some(&client.tls),
+            None, // cross-authority: no registry TLS overrides
         )
         .await?
     };

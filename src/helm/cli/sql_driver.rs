@@ -337,6 +337,27 @@ mod imp {
                 .iter()
                 .any(|root| root.as_slice() == end_entity.as_ref())
             {
+                // Pinning must not accept an expired/not-yet-valid
+                // certificate: verify validity + signature with
+                // the pinned cert as its own trust anchor.
+                let cert = webpki::EndEntityCert::try_from(end_entity).map_err(|e| {
+                    rustls::Error::General(format!("invalid server certificate: {e}"))
+                })?;
+                let anchor = webpki::anchor_from_trusted_cert(end_entity).map_err(|e| {
+                    rustls::Error::General(format!("invalid pinned certificate: {e}"))
+                })?;
+                cert.verify_for_usage(
+                    self.provider.signature_verification_algorithms.all,
+                    &[anchor],
+                    &[],
+                    now,
+                    webpki::KeyUsage::server_auth(),
+                    None,
+                    None,
+                )
+                .map_err(|e| {
+                    rustls::Error::General(format!("certificate verification failed: {e}"))
+                })?;
                 if self.check_hostname {
                     let cert = webpki::EndEntityCert::try_from(end_entity).map_err(|e| {
                         rustls::Error::General(format!("invalid server certificate: {e}"))

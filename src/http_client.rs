@@ -192,6 +192,11 @@ pub(crate) async fn get_follow_with_tls(
         // internal origin at an arbitrary path.
         let mut left_initial_origin = false;
         let mut current = url.to_string();
+        // TLS overrides (mTLS client cert, --insecure, custom
+        // CA) belong to the initial origin only: a cross-origin
+        // redirect must not receive the client certificate or
+        // inherit --insecure.
+        let mut hop_tls: Option<TlsOptions> = tls.cloned();
         let mut current_headers: Vec<(String, String)> = headers
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -201,7 +206,7 @@ pub(crate) async fn get_follow_with_tls(
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            let resp = get_inner(&current, &refs, &hop_opts, tls).await?;
+            let resp = get_inner(&current, &refs, &hop_opts, hop_tls.as_ref()).await?;
             if !(300..400).contains(&resp.status) {
                 return Ok(resp);
             }
@@ -254,6 +259,15 @@ pub(crate) async fn get_follow_with_tls(
                     &next_parsed,
                     opts.block_private_dns,
                 );
+            if (next_parsed.https, &next_parsed.host, next_parsed.port)
+                != (
+                    current_parsed.https,
+                    &current_parsed.host,
+                    current_parsed.port,
+                )
+            {
+                hop_tls = None;
+            }
             if !pass_credentials_all
                 && (next_parsed.https, &next_parsed.host, next_parsed.port)
                     != (
