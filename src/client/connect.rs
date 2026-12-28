@@ -83,10 +83,8 @@ impl KubeClient {
         let cluster_url = normalize_cluster_url(&config.cluster_url.to_string());
         let default_namespace = config.default_namespace.clone();
         let client = Client::try_from(config).context("building kubernetes client")?;
-        let refresh = expires_at.map(|expires_at| ExecRefresh {
-            template,
-            expires_at,
-        });
+        let refresh = expires_at
+            .map(|expires_at| ExecRefresh::new(template, expires_at, crate::resource::now_unix()));
 
         let contexts = list_contexts(cli);
         let chosen = cli
@@ -140,6 +138,7 @@ impl KubeClient {
             default_namespace,
             cache_dir: cli.cache_dir.clone(),
             discovery_cache_context,
+            discovery_mem: Default::default(),
         })
     }
 
@@ -246,6 +245,7 @@ impl KubeClient {
             default_namespace: namespace.to_string(),
             cache_dir: cli.cache_dir.clone(),
             discovery_cache_context: "test".into(),
+            discovery_mem: Default::default(),
         })
     }
 

@@ -269,10 +269,7 @@ async fn issue_146_exec_credential_refreshes_on_expiration_timestamp() {
     );
     let mut state = ClientState::new(
         Client::try_from(config).unwrap(),
-        Some(ExecRefresh {
-            template,
-            expires_at: expires_at.unwrap(),
-        }),
+        Some(ExecRefresh::new(template, expires_at.unwrap(), 0)),
     );
     state.current_client().await.unwrap();
     assert_eq!(std::fs::read_to_string(&counter).unwrap(), "2");
@@ -303,14 +300,29 @@ async fn issue_146_exec_refresh_failure_retries_and_malformed_expiry_errors() {
     let expires_at = resolve_exec_auth_once(&mut config).unwrap().unwrap();
     let mut state = ClientState::new(
         Client::try_from(config).unwrap(),
-        Some(ExecRefresh {
-            template,
-            expires_at,
-        }),
+        Some(ExecRefresh::new(template, expires_at, 0)),
     );
     // Failed refresh errors this request but stays due, so the
     // next request retries instead of caching the dead token.
     assert!(state.current_client().await.is_err());
     state.current_client().await.unwrap();
     assert_eq!(std::fs::read_to_string(&counter).unwrap(), "3");
+}
+
+#[test]
+fn exec_refresh_short_ttl_does_not_storm() {
+    let config = config_with_exec("true");
+    // 30s TTL: inside the 60s margin at mint time.
+    let r = ExecRefresh::new(config.clone(), 1_030, 1_000);
+    assert!(!r.due(1_000));
+    assert!(!r.due(1_009));
+    assert!(r.due(1_015));
+    // Already expired / skewed: min interval, not every request.
+    let r = ExecRefresh::new(config.clone(), 900, 1_000);
+    assert!(!r.due(1_000));
+    assert!(r.due(1_010));
+    // Normal TTL: refresh at expiry - margin.
+    let r = ExecRefresh::new(config, 2_000, 1_000);
+    assert!(!r.due(1_939));
+    assert!(r.due(1_940));
 }

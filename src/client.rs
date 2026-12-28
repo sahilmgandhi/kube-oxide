@@ -343,6 +343,9 @@ impl ClientState {
     }
 }
 
+type DiscoveryMemCache =
+    std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Vec<DiscoveredResource>)>>>;
+
 #[derive(Clone)]
 pub struct KubeClient {
     state: std::sync::Arc<tokio::sync::Mutex<ClientState>>,
@@ -357,6 +360,10 @@ pub struct KubeClient {
     /// `--cache-dir` override for the discovery cache (#126).
     cache_dir: Option<String>,
     discovery_cache_context: String,
+    /// In-memory discovery cache (audit 1.3): def_for_object
+    /// ran full discovery per CRD manifest. 60s TTL; a kind
+    /// miss forces one fresh fetch (newly installed CRD).
+    discovery_mem: DiscoveryMemCache,
 }
 
 impl KubeClient {

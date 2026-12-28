@@ -333,17 +333,39 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<Option<i64>>
 #[derive(Clone)]
 pub(crate) struct ExecRefresh {
     pub(crate) template: Config,
-    pub(crate) expires_at: i64,
+    /// Earliest next refresh. Short-TTL (<= margin) or
+    /// clock-skewed credentials would otherwise re-spawn the
+    /// plugin and drop the HTTP/2 pool on every request.
+    pub(crate) refresh_at: i64,
 }
 
 /// Refresh this far before expiry, matching kube-rs/client-go
 /// wiggle room so a request never starts with a token that
 /// expires mid-flight.
 pub(crate) const EXEC_REFRESH_MARGIN_SECS: i64 = 60;
+/// Floor between refreshes when a fresh credential is already
+/// inside the margin (short TTL / skewed expiry).
+pub(crate) const EXEC_REFRESH_MIN_INTERVAL_SECS: i64 = 10;
 
 impl ExecRefresh {
+    pub(crate) fn new(template: Config, expires_at: i64, now: i64) -> Self {
+        let refresh_at = expires_at.saturating_sub(EXEC_REFRESH_MARGIN_SECS);
+        let refresh_at = if refresh_at <= now {
+            // Already inside the margin: refresh halfway to
+            // expiry, at least the min interval from now.
+            let half = now.saturating_add((expires_at.saturating_sub(now)) / 2);
+            half.max(now.saturating_add(EXEC_REFRESH_MIN_INTERVAL_SECS))
+        } else {
+            refresh_at
+        };
+        Self {
+            template,
+            refresh_at,
+        }
+    }
+
     pub(crate) fn due(&self, now: i64) -> bool {
-        now.saturating_add(EXEC_REFRESH_MARGIN_SECS) >= self.expires_at
+        now >= self.refresh_at
     }
 
     /// Re-run the plugin against the template and build the
@@ -353,9 +375,12 @@ impl ExecRefresh {
         let mut config = self.template.clone();
         let expires_at = resolve_exec_auth_once(&mut config)?;
         let client = Client::try_from(config).context("building kubernetes client")?;
-        let refresh = expires_at.map(|expires_at| ExecRefresh {
-            template: self.template.clone(),
-            expires_at,
+        let refresh = expires_at.map(|expires_at| {
+            ExecRefresh::new(
+                self.template.clone(),
+                expires_at,
+                crate::resource::now_unix(),
+            )
         });
         Ok((client, refresh))
     }
