@@ -121,12 +121,61 @@ before upgrading scripts or muscle memory.
   Docker/Homebrew still wait on an official Rust 1.101 image
   (#141).
 
+## [1.5.0] - 2026-12-27
+
+Minor: MCP surface expansion
+- Explicit MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) on all tools so clients can
+  gate approvals per tool
+- Expanded MCP to kubectl/helm/krew tools: 27 read-only tools
+  (`resources`, `list`, `get`, `describe`, `logs`, `events`,
+  `pulse`, `sanitize`, `api_resources`, `top`, `explain`, `auth_can_i`,
+  `auth_whoami`, `tree`, `capacity`, `rollout_status`,
+  `rollout_history`, `conform`, `helm_list`, `helm_status`,
+  `helm_history`, `helm_template`, `helm_lint`, `helm_search`,
+  `krew_search`, `krew_info`, `krew_list`) and 16 mutating tools
+  (`scale`, `restart`, `delete`, `apply`, `patch`, `label`,
+  `annotate`, `rollout`, `cordon`, `uncordon`, `drain`, `taint`,
+  `helm_install`, `helm_upgrade`, `helm_uninstall`, `helm_rollback`)
+- MCP is read-only by default; `--write` or `write: true` exposes
+  mutating tools
+- Manifests and Helm values passed as strings (`manifest`,
+  `values_yaml`, `set`), not file paths
+- MCP tool calls are single request/response; no streaming or
+  pseudo-terminal operations (`exec`, `attach`, `port-forward`,
+  `cp`, `proxy`, `debug`, watch, stern follow)
+- Not exposed interactively: config/plugin mutation (`ctx`/`ns`
+  switching, `kubecm`, krew install/uninstall, helm repo/plugin
+  management)
+- `--readonly` server config or `readOnly` flag never exposes
+  mutating tools
+
+### Added
+
+- MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) on all 43 tools
+- Full MCP tool list documented: 27 read-only + 16 mutating
+
+### Changed
+
+- MCP surface restructured: read-only tools listed first, then
+  mutating tools behind `--write`
+- Manifest/values handling: string payloads instead of file paths
+- All tools now carry explicit MCP annotations matching their
+  actual behavior
+
+### Known issues
+
+- Docker images still pin Rust 1.100.1, below the new MSRV 1.101,
+  until Docker Hub publishes an official 1.101 image.
+- Some functions and files have regrown past the size limits from
+  issue #87; a scoped refactor is still owed.
+
 ## [1.4.1] - 2026-12-27
 
 Patch: RSA 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
 (Marvin Attack timing sidechannel) in `genPrivateKey "rsa"`;
 `cargo audit` is clean again.
-
 ## [1.3.1] - 2026-12-25
 
 ### Added
