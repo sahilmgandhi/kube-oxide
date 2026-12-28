@@ -4,6 +4,7 @@
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![docs.rs](https://docs.rs/kube-oxide/badge.svg)](https://docs.rs/kube-oxide)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/sahilmgandhi/kube-oxide/blob/master/LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/sahilmgandhi-kube-oxide-amdy2m?v=a37f109c37bf4382eb271b4e49190f81)](https://m8ven.ai/mcp/sahilmgandhi-kube-oxide-amdy2m?s=readme)
 
 The Kubernetes tools you use every day, rewritten in Rust:
 [k9s](https://github.com/derailed/k9s),
