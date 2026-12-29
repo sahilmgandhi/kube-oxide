@@ -7,13 +7,10 @@
 # before deploying (versions are pinned by Cargo.lock).
 #
 #   docker build -f Dockerfile.fips -t kube-oxide:fips .
-# NOTE: pin below is still rust 1.100.1 (below MSRV 1.101;
-# no rust:1.101 image on Docker Hub yet), so this build stays
-# below MSRV until the 1.101 images land and both Dockerfiles
-# are bumped. The digest below is the full multi-arch
-# rust:1.100.1-bookworm index (verified via the registry
-# manifest list), not the slim variant.
-FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
+# The pin below matches MSRV 1.101 (Cargo.toml). The digest is
+# the full multi-arch rust:1.101.0-bookworm index (verified via
+# the registry manifest list), not the slim variant.
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       cmake golang-go clang && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

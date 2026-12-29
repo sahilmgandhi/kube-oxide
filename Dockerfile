@@ -1,7 +1,7 @@
-# Pinned toolchain. MSRV is 1.101 (Cargo.toml) but Docker Hub
-# has no rust:1.101 image yet, so this pin is below MSRV and the
-# Docker build fails until it lands; bump both Dockerfiles then.
-FROM rust:1.100.1-slim-bookworm@sha256:2894403668800b13e1f4fb1bc7ef3e24698c7521f25881f689eca511ee1a961e AS build
+# Pinned toolchain, matching MSRV 1.101 (Cargo.toml). The digest
+# is the multi-arch rust:1.101.0-slim-bookworm index (verified
+# via the registry manifest list).
+FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked --bin kube-oxide
