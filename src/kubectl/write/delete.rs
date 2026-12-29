@@ -165,7 +165,7 @@ pub(crate) fn delete_wait_timeout(timeout: Option<&str>) -> Result<std::time::Du
         .map_err(|_| anyhow::anyhow!("error: invalid --timeout value"))
 }
 
-/// `--wait` (default true): poll each deleted object until it
+/// `--wait` (default true): watch each deleted object until it
 /// is gone (NotFound, or recreated under a different UID),
 /// like upstream's IsDeleted wait. A Forbidden/MethodNotAllowed
 /// poll does not fail the delete (upstream: the caller may
@@ -179,60 +179,53 @@ pub(super) async fn wait_for_deleted(
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(std::time::Instant::now);
-    let mut remaining: Vec<&(ResourceDef, Option<String>, String, String)> =
-        targets.iter().collect();
-    loop {
-        let mut still: Vec<&(ResourceDef, Option<String>, String, String)> = Vec::new();
-        for target in remaining {
-            let (def, ns, name, uid) = target;
-            let delete_ns = ns.as_deref().filter(|s| !s.is_empty());
-            match client.get(&def.gvr, delete_ns, name).await {
-                Ok(obj) => {
-                    let live_uid = crate::types::KubeObject::parse(&obj)
-                        .metadata
-                        .uid
-                        .unwrap_or("");
-                    if uid.is_empty() || live_uid.is_empty() || live_uid == uid {
-                        still.push(target);
+    // List+Watch per target (metadata.name field selector),
+    // not 500ms GET polling. Sequential under one deadline:
+    // an already-gone target returns from its initial list.
+    for (def, ns, name, uid) in targets {
+        let delete_ns = ns.as_deref().filter(|s| !s.is_empty());
+        let field = format!("metadata.name={name}");
+        let uid = uid.clone();
+        let met = client
+            .watch_until(
+                &def.gvr,
+                delete_ns,
+                None,
+                Some(&field),
+                Some(deadline),
+                |items| match items.first() {
+                    None => true,
+                    Some(obj) => {
+                        let live_uid = obj
+                            .pointer("/metadata/uid")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        !(uid.is_empty() || live_uid.is_empty() || live_uid == uid)
                     }
-                    // Different UID: the deleted object is gone
-                    // and a new one took the name.
-                }
-                Err(e) => {
-                    let msg = format!("{e}");
-                    if msg.contains("NotFound")
-                        || msg.contains("code: 404")
-                        || msg.contains("404 Not Found")
-                        || msg.contains("Forbidden")
-                        || msg.contains("code: 403")
-                        || msg.contains("MethodNotAllowed")
-                        || msg.contains("code: 405")
-                    {
-                        // Gone, or not allowed to observe it.
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        remaining = still;
-        if remaining.is_empty() {
-            return Ok(());
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let (def, _, name, _) = remaining[0];
-            bail!(
+                },
+            )
+            .await;
+        match met {
+            Ok(true) => {}
+            Ok(false) => bail!(
                 "error: timed out waiting for the condition on {}/{}",
                 def.kind.to_lowercase(),
                 crate::ui::clean_text(name)
-            );
+            ),
+            Err(e) => {
+                let msg = format!("{e}");
+                if !(msg.contains("Forbidden")
+                    || msg.contains("code: 403")
+                    || msg.contains("MethodNotAllowed")
+                    || msg.contains("code: 405"))
+                {
+                    return Err(e);
+                }
+                // Not allowed to observe it: delete stands.
+            }
         }
-        tokio::time::sleep(
-            std::time::Duration::from_millis(500).min(deadline.saturating_duration_since(now)),
-        )
-        .await;
     }
+    Ok(())
 }
 
 pub(crate) async fn cmd_delete(opts: &GlobalOpts) -> Result<()> {
@@ -518,7 +511,7 @@ async fn delete_targets(
                         "error: --all/selector delete requires a cluster connection (cannot list objects offline)"
                     );
                 };
-                let objects = filter_objects(opts, client.list(&def.gvr, ns.as_deref()).await?);
+                let objects = list_filtered(opts, client, &def, ns.as_deref()).await?;
                 for obj in objects {
                     targets.push((
                         def.clone(),

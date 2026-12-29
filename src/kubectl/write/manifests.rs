@@ -368,7 +368,7 @@ pub(crate) async fn load_manifests_async(opts: &GlobalOpts) -> Result<Vec<Value>
     Ok(docs)
 }
 
-pub(super) fn parse_manifest_sources(sources: &[String]) -> Result<Vec<Value>> {
+pub(crate) fn parse_manifest_sources(sources: &[String]) -> Result<Vec<Value>> {
     let mut docs = Vec::new();
     for source in sources {
         for value in crate::yaml::from_str_multiple::<Value>(source)? {

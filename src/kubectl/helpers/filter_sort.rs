@@ -198,6 +198,31 @@ pub(crate) fn filter_objects(opts: &GlobalOpts, objects: Vec<Value>) -> Vec<Valu
         .collect()
 }
 
+/// List with selectors pushed to the apiserver (label selector
+/// always; field selector only for universally supported
+/// metadata.name/namespace terms), then re-checked locally so
+/// a server ignoring selectors cannot widen a mutation set.
+pub(crate) async fn list_filtered(
+    opts: &GlobalOpts,
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+) -> Result<Vec<Value>> {
+    let field = opts.field_selector.as_deref().filter(|fs| {
+        fs.split(',').all(|term| {
+            let term = term.trim();
+            term.starts_with("metadata.name=")
+                || term.starts_with("metadata.name!=")
+                || term.starts_with("metadata.namespace=")
+                || term.starts_with("metadata.namespace!=")
+        })
+    });
+    let (items, _) = client
+        .list_with_rv_selectors(&def.gvr, ns, opts.selector.as_deref(), field)
+        .await?;
+    Ok(filter_objects(opts, items))
+}
+
 pub(crate) fn sort_objects(opts: &GlobalOpts, objects: &mut [Value]) {
     if let Some(sort_by) = &opts.sort_by {
         // `.metadata.creationTimestamp`, with `\.` for literal

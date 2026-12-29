@@ -92,7 +92,14 @@ pub(crate) async fn cmd_stern(opts: &GlobalOpts) -> Result<()> {
     } else {
         Some(effective_namespace(opts, &client))
     };
-    let pods = client.list(&Gvr::new("", "v1", "pods"), ns).await?;
+    let pods = match opts.selector.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(sel) => {
+            client
+                .list_label_selector(&Gvr::new("", "v1", "pods"), ns, sel)
+                .await?
+        }
+        None => client.list(&Gvr::new("", "v1", "pods"), ns).await?,
+    };
     let tail: u32 = match &args.tail {
         Some(v) => v
             .parse()
