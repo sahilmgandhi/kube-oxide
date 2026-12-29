@@ -275,7 +275,15 @@ pub(crate) fn capped_error_text(text: String) -> String {
 }
 
 pub(crate) fn tool_result(value: Value, structured_ok: bool) -> Value {
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    // structuredContent already carries the full value; the
+    // text block is the backwards-compat copy, so serialize
+    // it compact instead of pretty (same JSON, no duplicate
+    // indentation bytes on every large result).
+    let text = if structured_ok {
+        serde_json::to_string(&value).unwrap_or_else(|_| value.to_string())
+    } else {
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+    };
     if text.len() > MCP_MAX_RESULT_BYTES {
         return json!({
             "content": [{"type": "text", "text": format!(

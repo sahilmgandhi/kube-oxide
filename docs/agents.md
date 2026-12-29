@@ -62,9 +62,11 @@ passed as strings (`manifest`, `values_yaml`, `set`), not file
 paths. Most kubectl/helm/krew tools run this same binary's CLI
 as a subprocess with captured, size-capped output and a
 timeout, inheriting the server's kubeconfig/context flags;
-`api_resources`, `auth_can_i`, `auth_whoami`, `conform`, and
-`helm_list`/`helm_status`/`helm_history` run in-process on
-the server's connected client instead. Results are
+`api_resources`, `auth_can_i`, `auth_whoami`, `top`,
+`conform`, `helm_list`/`helm_status`/`helm_history`,
+`helm_template`/`helm_lint`, and
+`krew_search`/`krew_info`/`krew_list` run in-process on
+the server's connected client (or local index) instead. Results are
 structured JSON where the CLI emits JSON.
 Secret values are redacted in this output by default,
 including Secrets rendered by `helm_template`. Pass

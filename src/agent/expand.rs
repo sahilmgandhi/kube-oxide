@@ -5,8 +5,9 @@ use tokio::io::AsyncReadExt;
 // Expanded MCP tools mostly delegate to this same binary's
 // kubectl/helm/krew CLI (selector form) with captured,
 // capped stdout/stderr; reads with value-returning cores
-// (api_resources, auth, conform, helm list/status/history)
-// run in-process on the connected client. Delegation reuses the full CLI
+// (api_resources, auth, top, conform, helm list/status/
+// history/template/lint, krew search/info/list) run
+// in-process on the connected client / local index. Delegation reuses the full CLI
 // implementations (apply three-way merge, helm release
 // storage, krew index, drain eviction, ...) instead of
 // duplicating them, and keeps CLI output off the MCP
@@ -403,13 +404,28 @@ impl Agent {
                 if kind != "pods" && kind != "nodes" {
                     return Err(bad("argument \"kind\" must be \"pods\" or \"nodes\"".into()));
                 }
-                let mut argv = vec!["top".into(), kind];
-                if flag_bool(args, "all_namespaces") {
-                    argv.push("-A".into());
-                } else if argv[1] == "pods" {
-                    self.ns_arg(args, &mut argv)?;
-                }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let ns = if flag_bool(args, "all_namespaces") || kind == "nodes" {
+                    None
+                } else {
+                    Some(
+                        self.ns_value(args)?
+                            .unwrap_or_else(|| client.default_namespace.clone()),
+                    )
+                };
+                let metrics = client.metrics_result(&kind, ns.as_deref()).await?;
+                let mut items: Vec<Value> = metrics
+                    .iter()
+                    .map(|(key, (cpu, mem))| {
+                        let (ns, name) = key.split_once('/').unwrap_or(("", key));
+                        json!({"namespace": ns, "name": name, "cpu": cpu, "memory": mem})
+                    })
+                    .collect();
+                items.sort_by(|a, b| {
+                    (a["namespace"].as_str(), a["name"].as_str())
+                        .cmp(&(b["namespace"].as_str(), b["name"].as_str()))
+                });
+                Ok(self.in_process(json!(items)))
             }
             "explain" => {
                 let mut argv = vec!["explain".into(), req_token(args, "resource")?];
@@ -633,27 +649,7 @@ impl Agent {
                     .collect();
                 Ok(self.in_process(json!(items)))
             }
-            "helm_template" => {
-                let chart = req_token(args, "chart")?;
-                let release =
-                    token(args, "release", false)?.unwrap_or_else(|| "release-name".into());
-                let mut argv = vec!["template".into(), release, chart];
-                self.ns_arg(args, &mut argv)?;
-                if flag_bool(args, "include_crds") {
-                    argv.push("--include-crds".into());
-                }
-                let _keep = self.helm_chart_args(args, &mut argv)?;
-                let result = self.helm(argv, false, DEFAULT_TIMEOUT_SECS).await?;
-                Ok(self.template_manifests(result))
-            }
-            "helm_lint" => {
-                let mut argv = vec!["lint".into(), req_token(args, "chart")?];
-                if flag_bool(args, "strict") {
-                    argv.push("--strict".into());
-                }
-                let _keep = self.helm_chart_args(args, &mut argv)?;
-                self.helm(argv, false, DEFAULT_TIMEOUT_SECS).await
-            }
+            "helm_template" | "helm_lint" => self.helm_template_in_process(name, args).await,
             "helm_search" => {
                 let mut argv = vec![
                     "search".into(),
@@ -671,35 +667,82 @@ impl Agent {
                 }
                 self.helm(argv, false, DEFAULT_TIMEOUT_SECS).await
             }
-            // ---- krew reads ----
+            // ---- krew reads (in-process; local index only) ----
             "krew_search" => {
-                let mut argv = vec!["search".into()];
-                if let Some(kw) = token(args, "keyword", false)? {
-                    argv.push(kw);
-                }
-                let result = self
-                    .run_cli("krew", argv, None, false, DEFAULT_TIMEOUT_SECS)
-                    .await?;
-                self.finish(result, false)
+                let keyword = token(args, "keyword", false)?
+                    .unwrap_or_default()
+                    .to_lowercase();
+                let root = crate::krew::cli::krew_root();
+                let plugins = crate::krew::cli::krew_all_plugins(&root);
+                let installed: std::collections::BTreeSet<String> =
+                    crate::krew::cli::krew_installed(&root)
+                        .into_iter()
+                        .collect();
+                let items: Vec<Value> = plugins
+                    .iter()
+                    .filter(|((index, name), manifest)| {
+                        keyword.is_empty()
+                            || name.to_lowercase().contains(&keyword)
+                            || index.to_lowercase().contains(&keyword)
+                            || manifest
+                                .spec
+                                .short_description
+                                .as_deref()
+                                .is_some_and(|d| d.to_lowercase().contains(&keyword))
+                            || manifest
+                                .spec
+                                .description
+                                .as_deref()
+                                .is_some_and(|d| d.to_lowercase().contains(&keyword))
+                    })
+                    .map(|((index, name), manifest)| {
+                        json!({
+                            "name": if index == "default" { name.clone() } else { format!("{index}/{name}") },
+                            "index": index,
+                            "version": manifest.version(),
+                            "description": manifest.spec.short_description.clone().unwrap_or_default(),
+                            "installed": installed.contains(name),
+                        })
+                    })
+                    .collect();
+                Ok(self.in_process(json!(items)))
             }
             "krew_info" => {
-                let argv = vec!["info".into(), req_token(args, "plugin")?];
-                let result = self
-                    .run_cli("krew", argv, None, false, DEFAULT_TIMEOUT_SECS)
-                    .await?;
-                self.finish(result, false)
+                let raw = req_token(args, "plugin")?;
+                let (index, name) = match raw.split_once('/') {
+                    Some((idx, n)) => (idx.to_string(), n.to_string()),
+                    None => ("default".to_string(), raw),
+                };
+                let root = crate::krew::cli::krew_root();
+                let Some(manifest) =
+                    crate::krew::cli::krew_plugin_in_index(&root, Some(&index), &name)
+                else {
+                    bail!("error: plugin \"{name}\" does not exist in the plugin index");
+                };
+                Ok(self.in_process(json!({
+                    "name": name,
+                    "index": index,
+                    "version": manifest.version(),
+                    "homepage": manifest.spec.homepage.clone().unwrap_or_default(),
+                    "description": manifest.spec.description.clone()
+                        .unwrap_or_else(|| manifest.spec.short_description.clone().unwrap_or_default()),
+                    "short_description": manifest.spec.short_description.clone().unwrap_or_default(),
+                })))
             }
             "krew_list" => {
-                let result = self
-                    .run_cli(
-                        "krew",
-                        vec!["list".into()],
-                        None,
-                        false,
-                        DEFAULT_TIMEOUT_SECS,
-                    )
-                    .await?;
-                self.finish(result, false)
+                let root = crate::krew::cli::krew_root();
+                let items: Vec<Value> = crate::krew::cli::krew_installed(&root)
+                    .into_iter()
+                    .map(|name| {
+                        let receipt = crate::krew::cli::krew_receipt(&root, &name);
+                        json!({
+                            "name": name,
+                            "version": receipt.as_ref().map(|r| r.version().to_string()).unwrap_or_default(),
+                            "index": receipt.as_ref().and_then(|r| r.source_index().map(str::to_string)).unwrap_or_else(|| "default".into()),
+                        })
+                    })
+                    .collect();
+                Ok(self.in_process(json!(items)))
             }
             // ---- kubectl writes (write-gated) ----
             "apply" => {
@@ -953,23 +996,116 @@ impl Agent {
         Ok(Some(result?))
     }
 
-    /// helm template stdout is multi-doc YAML: return parsed,
-    /// redacted manifests instead of raw text so Secret
-    /// templates do not leak values.
-    fn template_manifests(&self, mut result: Value) -> Value {
-        let Some(stdout) = result["stdout"].as_str().map(str::to_string) else {
-            return result;
+    /// helm template/lint in-process: same chart loading,
+    /// values merging and rendering as the CLI, without a
+    /// cold subprocess. Manifests are parsed and Secret-
+    /// redacted like the delegated form was.
+    async fn helm_template_in_process(&self, name: &str, args: &Value) -> Result<Value> {
+        let chart_ref = req_token(args, "chart")?;
+        let release = token(args, "release", false)?.unwrap_or_else(|| "release-name".into());
+        let namespace = self
+            .ns_value(args)?
+            .unwrap_or_else(|| "default".to_string());
+        let _keep = self.values_file(args)?;
+        let mut opts = crate::kubectl::GlobalOpts {
+            namespace: Some(namespace.clone()),
+            kubeconfig: self.kubeconfig.clone(),
+            context: self.context.clone(),
+            cluster: self.cluster.clone(),
+            user: self.user.clone(),
+            ..Default::default()
         };
-        if let Ok(docs) = crate::yaml::from_str_multiple::<Value>(&stdout) {
-            let mut docs: Vec<Value> = docs.into_iter().filter(|d| !d.is_null()).collect();
-            for doc in &mut docs {
-                clean_with_known(doc, self.show_secrets, None);
+        if let Some((_, path)) = &_keep {
+            opts.ordered_values.push(path.clone());
+        }
+        let chart_args = crate::kubectl::typed::HelmChartArgs {
+            set: set_entries(args)?,
+            version: token(args, "version", false)?,
+            ..Default::default()
+        };
+        opts.typed = crate::kubectl::typed::TypedCommand::Helm(if name == "helm_lint" {
+            let lint = crate::kubectl::typed::HelmLintArgs {
+                chart: chart_args,
+                strict: flag_bool(args, "strict"),
+                ..Default::default()
+            };
+            crate::kubectl::typed::HelmCommand::Lint(lint)
+        } else {
+            let template = crate::kubectl::typed::HelmTemplateArgs {
+                chart: chart_args,
+                include_crds: flag_bool(args, "include_crds"),
+                ..Default::default()
+            };
+            crate::kubectl::typed::HelmCommand::Template(template)
+        });
+        let chart = crate::helm::cli::helm_load_chart_ref(&chart_ref, &opts).await?;
+        let (values, _config) =
+            crate::helm::cli::helm_values_async(opts.clone(), chart.clone(), None).await?;
+        let manifests = crate::helm::render_chart_opts_async_lookup(
+            chart.clone(),
+            release,
+            namespace,
+            values.clone(),
+            1,
+            false,
+            name == "helm_template",
+            None,
+            name == "helm_lint",
+        )
+        .await?;
+        if name == "helm_lint" {
+            let mut errors = Vec::new();
+            if !crate::helm::valid_semver(&chart.version) {
+                errors.push(format!(
+                    "[ERROR] Chart.yaml: version '{}' is not a valid SemVer",
+                    chart.version
+                ));
             }
-            result["manifests"] = json!(docs);
-            if let Some(map) = result.as_object_mut() {
-                map.remove("stdout");
+            if chart.name.is_empty() {
+                errors.push("[ERROR] Chart.yaml: name is required".to_string());
+            }
+            for (path, rendered) in &manifests {
+                if path.ends_with("NOTES.txt") {
+                    continue;
+                }
+                for doc in rendered.split("\n---") {
+                    let doc = doc.trim();
+                    if !doc.is_empty() && crate::yaml::from_str::<Value>(doc).is_err() {
+                        errors.push(format!("[ERROR] {path}: invalid YAML"));
+                    }
+                }
+            }
+            let mut result = self.in_process(json!({
+                "chart": chart_ref,
+                "errors": errors,
+                "linted": 1,
+                "failed": if errors.is_empty() { 0 } else { 1 },
+            }));
+            if !errors.is_empty() {
+                result["exit_code"] = json!(1);
+                result["stderr"] = json!("Error: 1 chart(s) linted, 1 chart(s) failed");
+            }
+            return Ok(result);
+        }
+        let mut docs: Vec<Value> = Vec::new();
+        if flag_bool(args, "include_crds") {
+            for crd in crate::helm::chart_crds(&chart, &values)? {
+                if let Ok(parsed) = crate::yaml::from_str_multiple::<Value>(&crd) {
+                    docs.extend(parsed.into_iter().filter(|d| !d.is_null()));
+                }
             }
         }
-        result
+        for (path, rendered) in &manifests {
+            if path.ends_with("NOTES.txt") || rendered.trim().is_empty() {
+                continue;
+            }
+            let parsed = crate::yaml::from_str_multiple::<Value>(rendered)
+                .map_err(|e| anyhow::anyhow!("error: parsing rendered {path}: {e}"))?;
+            docs.extend(parsed.into_iter().filter(|d| !d.is_null()));
+        }
+        for doc in &mut docs {
+            clean_with_known(doc, self.show_secrets, None);
+        }
+        Ok(json!({"exit_code": 0, "stderr": "", "manifests": docs}))
     }
 }
