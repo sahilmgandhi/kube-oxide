@@ -258,6 +258,129 @@ impl KubeClient {
         Ok(capped_lines(stream, MAX_WATCH_EVENT_BYTES, LineCap::Error))
     }
 
+    /// List + Watch until `check(items)` holds or `deadline`
+    /// passes (`Ok(false)`). Replaces sleep-poll GET loops
+    /// (wait/delete/rollout/drain/helm uninstall): one list,
+    /// then watch events upsert/remove in place; ERROR/410 or
+    /// a dropped stream relists (with a short pause, which is
+    /// also the poll fallback for servers without watch).
+    pub async fn watch_until<F>(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+        field_selector: Option<&str>,
+        deadline: Option<std::time::Instant>,
+        mut check: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&[Value]) -> bool,
+    {
+        use futures::StreamExt;
+        fn key(obj: &Value) -> (String, String) {
+            (
+                obj.pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                obj.pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+        let mut first = true;
+        loop {
+            if !first && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(false);
+            }
+            first = false;
+            // First list always runs: --timeout=0 is a
+            // single-shot check, not an instant timeout.
+            let (mut items, rv) = self
+                .list_with_rv_selectors(gvr, namespace, selector, field_selector)
+                .await?;
+            if check(&items) {
+                return Ok(true);
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(false);
+            }
+            let stream = self
+                .watch_stream_selectors(
+                    gvr,
+                    namespace,
+                    rv.as_deref().unwrap_or("0"),
+                    selector,
+                    field_selector,
+                )
+                .await;
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => {
+                    // No watch (aggregated API / RBAC): poll
+                    // fallback at the old cadence.
+                    let pause = deadline.map_or(std::time::Duration::from_millis(500), |d| {
+                        d.saturating_duration_since(std::time::Instant::now())
+                            .min(std::time::Duration::from_millis(500))
+                    });
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+            };
+            loop {
+                let next = match deadline {
+                    Some(d) => {
+                        let remaining = d.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Ok(false);
+                        }
+                        match tokio::time::timeout(remaining, stream.next()).await {
+                            Ok(next) => next,
+                            Err(_) => return Ok(false),
+                        }
+                    }
+                    None => stream.next().await,
+                };
+                let Some(line) = next else { break };
+                let Ok(line) = line else { break };
+                let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                match event.get("type").and_then(Value::as_str) {
+                    Some("ADDED" | "MODIFIED") => {
+                        if let Some(obj) = event.get("object") {
+                            let k = key(obj);
+                            match items.iter_mut().find(|i| key(i) == k) {
+                                Some(slot) => *slot = obj.clone(),
+                                None => items.push(obj.clone()),
+                            }
+                        }
+                    }
+                    Some("DELETED") => {
+                        if let Some(obj) = event.get("object") {
+                            let k = key(obj);
+                            items.retain(|i| key(i) != k);
+                        }
+                    }
+                    Some("BOOKMARK") => continue,
+                    // ERROR (incl. 410 Gone): relist.
+                    _ => break,
+                }
+                if check(&items) {
+                    return Ok(true);
+                }
+            }
+            // Stream ended: brief pause before relist so a
+            // server closing watches instantly cannot spin.
+            let pause = deadline.map_or(std::time::Duration::from_millis(200), |d| {
+                d.saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(200))
+            });
+            tokio::time::sleep(pause).await;
+        }
+    }
+
     pub async fn get(&self, gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<Value> {
         self.request_json(Method::GET, &gvr.object_path(namespace, name), None)
             .await

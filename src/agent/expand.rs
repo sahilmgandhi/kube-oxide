@@ -2,9 +2,11 @@ use super::*;
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 
-// Expanded MCP tools delegate to this same binary's
+// Expanded MCP tools mostly delegate to this same binary's
 // kubectl/helm/krew CLI (selector form) with captured,
-// capped stdout/stderr. That reuses the full CLI
+// capped stdout/stderr; reads with value-returning cores
+// (api_resources, auth, conform, helm list/status/history)
+// run in-process on the connected client. Delegation reuses the full CLI
 // implementations (apply three-way merge, helm release
 // storage, krew index, drain eviction, ...) instead of
 // duplicating them, and keeps CLI output off the MCP
@@ -157,6 +159,33 @@ impl Agent {
                 argv.push(value.clone());
             }
         }
+    }
+
+    /// In-process tools reuse the already-connected client
+    /// instead of spawning a cold subprocess (re-auth +
+    /// discovery per call). Same demo refusal as run_cli.
+    fn cluster_client(&self) -> Result<&KubeClient> {
+        if self.demo {
+            bail!("not available in --demo mode (needs a real cluster)");
+        }
+        self.client
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cluster connection (use --demo or a kubeconfig)"))
+    }
+
+    fn ns_value(&self, args: &Value) -> Result<Option<String>> {
+        let ns = token(args, "namespace", false)?.or_else(|| self.default_namespace.clone());
+        if let Some(ns) = &ns {
+            validate_name("namespace", ns)?;
+        }
+        Ok(ns)
+    }
+
+    /// run_cli-shaped result for an in-process tool, with the
+    /// same Secret redaction on structured output.
+    fn in_process(&self, mut output: Value) -> Value {
+        clean_with_known(&mut output, self.show_secrets, None);
+        json!({"exit_code": 0, "stderr": "", "output": output})
     }
 
     /// Run `kube-oxide <selector> <argv...>` capturing output.
@@ -350,20 +379,24 @@ impl Agent {
         let result = match name {
             // ---- kubectl reads ----
             "api_resources" => {
-                let mut argv = vec!["api-resources".into(), "-o".into(), "json".into()];
-                if let Some(group) = token(args, "api_group", false)? {
-                    argv.push(format!("--api-group={group}"));
-                }
-                if let Some(ns) = args.get("namespaced").and_then(Value::as_bool) {
-                    argv.push(format!("--namespaced={ns}"));
-                }
-                if let Some(verbs) = token(args, "verbs", false)? {
-                    argv.push(format!("--verbs={verbs}"));
-                }
-                if let Some(cats) = token(args, "categories", false)? {
-                    argv.push(format!("--categories={cats}"));
-                }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let discovered = client.discover_resources().await?;
+                let split = |v: Option<String>| {
+                    v.map(|v| v.split(',').map(str::to_string).collect())
+                        .unwrap_or_default()
+                };
+                let api_args = crate::kubectl::typed::ApiResourcesArgs {
+                    api_group: token(args, "api_group", false)?,
+                    namespaced: args.get("namespaced").and_then(Value::as_bool),
+                    verbs: split(token(args, "verbs", false)?),
+                    categories: split(token(args, "categories", false)?),
+                    ..Default::default()
+                };
+                Ok(self.in_process(crate::kubectl::api_resources_value(
+                    &discovered,
+                    &api_args,
+                    None,
+                )))
             }
             "top" => {
                 let kind = req_token(args, "kind")?;
@@ -386,24 +419,41 @@ impl Agent {
                 self.kubectl(argv, None, true).await
             }
             "auth_can_i" => {
-                let mut argv = vec![
-                    "auth".into(),
-                    "can-i".into(),
-                    req_token(args, "verb")?,
-                    req_token(args, "resource")?,
-                ];
-                self.ns_arg(args, &mut argv)?;
-                let result = self
-                    .run_cli("kubectl", argv, None, true, DEFAULT_TIMEOUT_SECS)
-                    .await?;
-                // Exit 1 with "no" is the answer, not an error.
-                let mut result = self.finish(result, true)?;
-                result["allowed"] = json!(result["exit_code"] == 0);
+                let client = self.cluster_client()?;
+                let verb = req_token(args, "verb")?;
+                let resource = req_token(args, "resource")?;
+                let ns = self.ns_value(args)?.unwrap_or_default();
+                // resource may be pods, pods/log, or
+                // deployments.apps (kubectl auth can-i forms).
+                let (base, sub) = match resource.split_once('/') {
+                    Some((b, sub)) => (b.to_string(), Some(sub.to_string())),
+                    None => (resource.clone(), None),
+                };
+                let def = crate::kubectl::resolve_def(client, &base).await?;
+                let resource = match sub {
+                    Some(sub) => format!("{}/{sub}", def.gvr.resource),
+                    None => def.gvr.resource.clone(),
+                };
+                let allowed = client.can_i(&verb, &def.gvr.group, &resource, &ns).await?;
+                let mut result = self.in_process(json!({"allowed": allowed}));
+                result["allowed"] = json!(allowed);
+                result["exit_code"] = json!(if allowed { 0 } else { 1 });
+                result["stdout"] = json!(if allowed { "yes" } else { "no" });
                 Ok(result)
             }
             "auth_whoami" => {
-                self.kubectl(vec!["auth".into(), "whoami".into()], None, true)
-                    .await
+                let client = self.cluster_client()?;
+                let resp = client
+                    .raw_request(
+                        "POST",
+                        "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                        Some(json!({
+                            "apiVersion": "authentication.k8s.io/v1",
+                            "kind": "SelfSubjectReview"
+                        })),
+                    )
+                    .await?;
+                Ok(self.in_process(resp))
             }
             "tree" => {
                 let mut argv = vec![
@@ -446,83 +496,142 @@ impl Agent {
                 self.kubectl(argv, None, true).await
             }
             "conform" => {
-                let mut argv = vec![
-                    "conform".into(),
-                    "-f".into(),
-                    "-".into(),
-                    "-o".into(),
-                    "json".into(),
-                ];
-                if flag_bool(args, "ignore_missing_schemas") {
-                    argv.push("-ignore-missing-schemas".into());
+                // Offline validation in-process; no subprocess.
+                let _ = token(args, "kubernetes_version", false)?;
+                let manifests =
+                    crate::kubectl::parse_manifest_sources(&[manifest(args, "manifest")?])?;
+                if manifests.is_empty() {
+                    return Err(bad("argument \"manifest\" has no documents".into()));
                 }
-                if let Some(v) = token(args, "kubernetes_version", false)? {
-                    argv.push(format!("--kubernetes-version={v}"));
+                let (results, invalid) = crate::kubectl::conform_validate(
+                    &manifests,
+                    flag_bool(args, "ignore_missing_schemas"),
+                );
+                let mut result = self.in_process(json!(results));
+                if invalid > 0 {
+                    result["exit_code"] = json!(1);
                 }
-                let result = self
-                    .run_cli(
-                        "kubectl",
-                        argv,
-                        Some(manifest(args, "manifest")?),
-                        false,
-                        DEFAULT_TIMEOUT_SECS,
-                    )
-                    .await?;
-                // Schema findings exit non-zero with JSON output.
-                if result.get("output").is_some() {
-                    Ok(result)
-                } else {
-                    self.finish(result, false)
-                }
+                Ok(result)
             }
             // ---- helm reads ----
             "helm_list" => {
-                let mut argv = vec!["list".into(), "-o".into(), "json".into()];
-                if flag_bool(args, "all_namespaces") {
-                    argv.push("-A".into());
+                let client = self.cluster_client()?;
+                let ns = if flag_bool(args, "all_namespaces") {
+                    None
                 } else {
-                    self.ns_arg(args, &mut argv)?;
+                    Some(
+                        self.ns_value(args)?
+                            .unwrap_or_else(|| client.default_namespace.clone()),
+                    )
+                };
+                let releases = crate::helm::cli::helm_releases(client, ns.as_deref()).await?;
+                let mut keys: Vec<(String, String)> = releases
+                    .iter()
+                    .filter_map(|r| r.name.clone().map(|name| (r.namespace().to_string(), name)))
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                let filter = token(args, "filter", false)?
+                    .map(|f| {
+                        crate::util::cached_regex(&f)
+                            .map_err(|e| bad(format!("invalid filter regex: {e}")))
+                    })
+                    .transpose()?;
+                let mut items = Vec::new();
+                for (release_ns, name) in keys {
+                    if filter.as_ref().is_some_and(|re| !re.is_match(&name)) {
+                        continue;
+                    }
+                    if let Some(release) = releases
+                        .iter()
+                        .filter(|r| r.name() == name && r.namespace() == release_ns)
+                        .max_by_key(|r| r.version())
+                    {
+                        if !flag_bool(args, "all") && release.status() != "deployed" {
+                            continue;
+                        }
+                        let meta = release.chart_metadata();
+                        items.push(json!({
+                            "name": name, "namespace": release.namespace(),
+                            "revision": release.version.map(|v| v.to_string()).unwrap_or_default(),
+                            "updated": release.last_deployed(),
+                            "status": release.status(),
+                            "chart": format!("{}-{}", meta.map(|m| m.name()).unwrap_or(""), meta.map(|m| m.version()).unwrap_or("")),
+                            "app_version": meta.map(|m| m.app_version()).unwrap_or(""),
+                        }));
+                    }
                 }
-                if flag_bool(args, "all") {
-                    argv.push("-a".into());
+                if let Some(max) = flag_u64(args, "max", 10_000)?
+                    && max > 0
+                {
+                    items.truncate(max as usize);
                 }
-                if let Some(filter) = token(args, "filter", false)? {
-                    argv.push("-f".into());
-                    argv.push(filter);
-                }
-                if let Some(max) = flag_u64(args, "max", 10_000)? {
-                    argv.push("-m".into());
-                    argv.push(max.to_string());
-                }
-                self.helm(argv, true, DEFAULT_TIMEOUT_SECS).await
+                Ok(self.in_process(json!(items)))
             }
             "helm_status" => {
-                let mut argv = vec![
-                    "status".into(),
-                    req_token(args, "release")?,
-                    "-o".into(),
-                    "json".into(),
-                ];
-                self.ns_arg(args, &mut argv)?;
-                if let Some(rev) = flag_u64(args, "revision", 1_000_000)? {
-                    argv.push("--revision".into());
-                    argv.push(rev.to_string());
-                }
-                self.helm(argv, true, DEFAULT_TIMEOUT_SECS).await
+                let client = self.cluster_client()?;
+                let release_name = req_token(args, "release")?;
+                let ns = self
+                    .ns_value(args)?
+                    .unwrap_or_else(|| client.default_namespace.clone());
+                let releases = crate::helm::cli::helm_releases(client, Some(&ns)).await?;
+                let release = match flag_u64(args, "revision", 1_000_000)? {
+                    Some(rev) => releases
+                        .iter()
+                        .find(|r| r.name() == release_name && r.version() == rev)
+                        .cloned(),
+                    None => crate::helm::cli::helm_latest(&releases, &release_name),
+                };
+                let Some(release) = release else {
+                    bail!("Error: release: not found");
+                };
+                Ok(self.in_process(json!({
+                    "name": release_name,
+                    "info": {
+                        "status": release.status(),
+                        "description": release.description(),
+                        "notes": release.notes(),
+                        "last_deployed": release.last_deployed(),
+                    },
+                    "namespace": ns,
+                    "version": release.version(),
+                })))
             }
             "helm_history" => {
-                let mut argv = vec![
-                    "history".into(),
-                    req_token(args, "release")?,
-                    "-o".into(),
-                    "json".into(),
-                ];
-                self.ns_arg(args, &mut argv)?;
-                if let Some(max) = flag_u64(args, "max", 10_000)? {
-                    argv.push("--max".into());
-                    argv.push(max.to_string());
+                let client = self.cluster_client()?;
+                let release_name = req_token(args, "release")?;
+                let ns = self
+                    .ns_value(args)?
+                    .unwrap_or_else(|| client.default_namespace.clone());
+                let releases = crate::helm::cli::helm_releases(client, Some(&ns)).await?;
+                let mut history: Vec<_> = releases
+                    .iter()
+                    .filter(|r| r.name() == release_name)
+                    .collect();
+                if history.is_empty() {
+                    bail!("Error: release: not found");
                 }
-                self.helm(argv, true, DEFAULT_TIMEOUT_SECS).await
+                history.sort_by_key(|r| r.version());
+                if let Some(max) = flag_u64(args, "max", 10_000)?
+                    && max > 0
+                    && history.len() > max as usize
+                {
+                    history = history.split_off(history.len() - max as usize);
+                }
+                let items: Vec<Value> = history
+                    .iter()
+                    .map(|r| {
+                        let meta = r.chart_metadata();
+                        json!({
+                            "revision": r.version(),
+                            "updated": r.last_deployed(), "status": r.status(),
+                            "chart": format!("{}-{}", meta.map(|m| m.name()).unwrap_or(""), meta.map(|m| m.version()).unwrap_or("")),
+                            "app_version": meta.map(|m| m.app_version()).unwrap_or(""),
+                            "description": r.description(),
+                        })
+                    })
+                    .collect();
+                Ok(self.in_process(json!(items)))
             }
             "helm_template" => {
                 let chart = req_token(args, "chart")?;

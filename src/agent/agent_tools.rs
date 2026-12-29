@@ -325,7 +325,18 @@ impl Agent {
     pub async fn events(&self, namespace: Option<&str>, warnings_only: bool) -> Result<Value> {
         validate_namespace(namespace)?;
         let def = self.resolve_def("events")?;
-        let mut items = self.list_objects(&def, namespace).await?;
+        let mut items = if warnings_only && !self.demo {
+            // type=Warning to the apiserver, not list-all.
+            match &self.client {
+                Some(client) => client
+                    .list_field_selector(&def.gvr, namespace, "type=Warning")
+                    .await
+                    .map_err(|e| anyhow::anyhow!("list events: {e}"))?,
+                None => self.list_objects(&def, namespace).await?,
+            }
+        } else {
+            self.list_objects(&def, namespace).await?
+        };
         if warnings_only {
             items.retain(|e| {
                 crate::types::Event::parse(e).and_then(|ev| ev.type_) == Some("Warning")
