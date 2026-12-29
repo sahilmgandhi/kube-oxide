@@ -28,7 +28,7 @@ pub(crate) async fn cmd_describe(opts: &GlobalOpts) -> Result<()> {
             let def = resolve_def(&client, &ty).await?;
             let ns = scope_ns(opts, &client, &def);
             let objects = if names.is_empty() {
-                filter_objects(opts, client.list(&def.gvr, ns).await?)
+                list_filtered(opts, &client, &def, ns).await?
             } else {
                 let mut found = Vec::new();
                 for name in &names {

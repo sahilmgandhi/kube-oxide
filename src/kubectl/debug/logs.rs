@@ -59,13 +59,14 @@ pub(crate) async fn resolve_pod(
             // has no explicit selector.
             sel = format!("job-name={name}");
         }
-        let pods = client
-            .list_field_selector(&Gvr::new("", "v1", "pods"), Some(&ns), "")
-            .await
-            .unwrap_or_default();
         if sel.is_empty() {
             bail!("error: {target} has no selector; specify a pod directly");
         }
+        // Selector to the apiserver, not list-all-then-filter.
+        let pods = client
+            .list_label_selector(&Gvr::new("", "v1", "pods"), Some(&ns), &sel)
+            .await
+            .unwrap_or_default();
         // Prefer Running, but a completed Job's Succeeded pod
         // still has logs (#118): fall back to any live pod.
         let matching: Vec<&Value> = pods

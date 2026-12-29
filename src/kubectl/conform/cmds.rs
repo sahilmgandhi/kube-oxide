@@ -61,6 +61,26 @@ pub(crate) async fn cmd_conform(opts: &GlobalOpts) -> Result<()> {
     Ok(())
 }
 
+/// Offline conform validation returning JSON results, shared
+/// by the CLI and the in-process MCP `conform` tool.
+pub(crate) fn conform_validate(manifests: &[Value], ignore_missing: bool) -> (Vec<Value>, usize) {
+    let definitions = Default::default();
+    let builtin = registry();
+    let ctx = ConformCtx {
+        definitions: &definitions,
+        builtin: &builtin,
+        ignore_missing,
+        live: false,
+        strict: false,
+        json_out: true,
+    };
+    let mut tally = ConformTally::default();
+    for manifest in manifests {
+        conform_manifest(manifest, &ctx, &mut tally);
+    }
+    (tally.results, tally.invalid)
+}
+
 /// Validation inputs shared across manifests in one run.
 struct ConformCtx<'a> {
     definitions: &'a serde_json::Map<String, Value>,

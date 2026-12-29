@@ -480,7 +480,42 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
     // Collection resourceVersion (not the newest filtered
     // item's): watching from a filtered item replays events
     // already shown, and from "0" replays everything (#146).
-    let (listed, list_rv) = client.list_with_rv(&gvr, ns).await?;
+    // Push --for/--types/label selector to the apiserver as
+    // field/label selectors; client filter still re-checks.
+    let mut field_terms: Vec<String> = Vec::new();
+    if let Some((_, _, name)) = &filter.for_object {
+        // Name only: kind case in stored events is canonical
+        // Kind, but an unresolved --for type may not be.
+        field_terms.push(format!("involvedObject.name={name}"));
+    }
+    if filter.types.len() == 1 {
+        // Canonical case: apiserver field match is exact.
+        let ty = &filter.types[0];
+        let canon = if ty.eq_ignore_ascii_case("warning") {
+            "Warning"
+        } else if ty.eq_ignore_ascii_case("normal") {
+            "Normal"
+        } else {
+            ty.as_str()
+        };
+        field_terms.push(format!("type={canon}"));
+    }
+    if let Some(fs) = opts
+        .field_selector
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        field_terms.push(fs.to_string());
+    }
+    let field_selector = (!field_terms.is_empty()).then(|| field_terms.join(","));
+    let (listed, list_rv) = client
+        .list_with_rv_selectors(
+            &gvr,
+            ns,
+            opts.selector.as_deref(),
+            field_selector.as_deref(),
+        )
+        .await?;
     let mut events: Vec<Value> = listed
         .into_iter()
         .filter(|e| filter.matches(opts, e))
@@ -496,7 +531,16 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         return Ok(());
     }
     let rv = rv_or_max_item(&events, list_rv);
-    watch_events(&client, opts, &def, ns, &filter, rv).await
+    watch_events(
+        &client,
+        opts,
+        &def,
+        ns,
+        &filter,
+        rv,
+        field_selector.as_deref(),
+    )
+    .await
 }
 
 /// Stream new events as they arrive, in the same format and
@@ -512,11 +556,15 @@ async fn watch_events(
     ns: Option<&str>,
     filter: &EventFilter,
     mut rv: String,
+    field_selector: Option<&str>,
 ) -> Result<()> {
     let gvr = &def.gvr;
     let mut failures = 0u32;
     loop {
-        let stream = match client.watch_stream(gvr, ns, &rv).await {
+        let stream = match client
+            .watch_stream_selectors(gvr, ns, &rv, opts.selector.as_deref(), field_selector)
+            .await
+        {
             Ok(stream) => stream,
             Err(e) => {
                 failures += 1;
@@ -524,7 +572,9 @@ async fn watch_events(
                     return Err(e);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let (items, fresh) = client.list_with_rv(gvr, ns).await?;
+                let (items, fresh) = client
+                    .list_with_rv_selectors(gvr, ns, opts.selector.as_deref(), field_selector)
+                    .await?;
                 rv = rv_or_max_item(&items, fresh);
                 continue;
             }
@@ -590,7 +640,9 @@ async fn watch_events(
             }
         }
         if relist {
-            let (items, fresh) = client.list_with_rv(gvr, ns).await?;
+            let (items, fresh) = client
+                .list_with_rv_selectors(gvr, ns, opts.selector.as_deref(), field_selector)
+                .await?;
             rv = rv_or_max_item(&items, fresh);
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
