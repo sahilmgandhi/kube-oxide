@@ -126,6 +126,17 @@ pub(crate) fn b32_decode(text: &str) -> Vec<u8> {
     out
 }
 
+/// rand* length: exact within the template budget, error
+/// beyond it (a silent clamp to 1024 corrupted generated
+/// passwords/secrets that asked for more).
+pub(crate) fn rand_count(value: &Value) -> Result<usize> {
+    let n = to_i64_cast(value);
+    if !(0..=1_000_000).contains(&n) {
+        bail!("error: rand length {n} exceeds template budget");
+    }
+    Ok(n as usize)
+}
+
 /// Random string over `charset` with rejection sampling: plain
 /// `byte % len` biases toward the first `256 % len` symbols
 /// (#116).

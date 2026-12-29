@@ -424,3 +424,20 @@ fn lookup_cached_per_render() {
     assert_eq!(out, "aab");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+#[test]
+fn sprig_size_caps_error_instead_of_silent_clamp() {
+    // Silent clamps corrupt output: until 20000 rendered
+    // 10000 items, trunc 20000 cut at 10000, repeat/rand*
+    // truncated. Exact within budget, error beyond it.
+    assert_eq!(render("{{ until 20000 | len }}").unwrap(), "20000");
+    assert!(render("{{ until 2000000 | len }}").is_err());
+    assert_eq!(render(r#"{{ repeat 2000 "ab" | len }}"#).unwrap(), "4000");
+    assert_eq!(render("{{ randAlphaNum 2048 | len }}").unwrap(), "2048");
+    assert!(render("{{ randAlphaNum -1 }}").is_err());
+    let long = "x".repeat(20_000);
+    let template = format!(r#"{{{{ trunc 20000 "{long}" | len }}}}"#);
+    assert_eq!(render(&template).unwrap(), "20000");
+    let template = format!(r#"{{{{ trunc -20000 "{long}" | len }}}}"#);
+    assert_eq!(render(&template).unwrap(), "20000");
+}

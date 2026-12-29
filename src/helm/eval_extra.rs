@@ -507,12 +507,12 @@ impl Renderer {
                 Ok(Value::String(format!("{}", (b << 16) | a)))
             }
             "randAscii" => {
-                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
+                let n = rand_count(&last)?;
                 let charset: Vec<u8> = (b'!'..=b'~').collect();
                 Ok(Value::String(random_string(&charset, n)?))
             }
             "randBytes" => {
-                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
+                let n = rand_count(&last)?;
                 let bytes = random_bytes(n)?;
                 Ok(Value::String(b64_encode(&bytes)))
             }
@@ -1265,7 +1265,10 @@ impl Renderer {
             "until" => {
                 // Sprig until counts toward the bound: until -3
                 // is [0 -1 -2].
-                let count = to_i64_cast(&last).clamp(-10000, 10000);
+                let count = to_i64_cast(&last);
+                if !(-1_000_000..=1_000_000).contains(&count) {
+                    bail!("error: until count {count} exceeds template budget");
+                }
                 let step = if count < 0 { -1 } else { 1 };
                 let mut out = Vec::new();
                 let mut i = 0i64;

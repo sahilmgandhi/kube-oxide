@@ -648,7 +648,7 @@ impl Renderer {
             "trim" => Ok(Value::String(value_to_string(&last).trim().to_string())),
             "title" => Ok(Value::String(title_case(&value_to_string(&last), true))),
             "trunc" => {
-                let n = to_i64_cast(&arg(0)).clamp(-10000, 10000);
+                let n = to_i64_cast(&arg(0));
                 let s = value_to_string(&last);
                 let chars: Vec<char> = s.chars().collect();
                 let taken: String = if n >= 0 {
@@ -656,7 +656,7 @@ impl Renderer {
                 } else {
                     chars
                         .iter()
-                        .skip(chars.len().saturating_sub((-n) as usize))
+                        .skip(chars.len().saturating_sub(n.unsigned_abs() as usize))
                         .collect()
                 };
                 Ok(Value::String(taken))
@@ -1124,7 +1124,7 @@ impl Renderer {
                 Ok(Value::String(result?))
             }
             "randAlphaNum" | "randAlpha" | "randNumeric" => {
-                let n = to_i64_cast(&last).clamp(0, 1024) as usize;
+                let n = rand_count(&last)?;
                 let charset: &[u8] = if head == "randNumeric" {
                     b"0123456789"
                 } else if head == "randAlpha" {

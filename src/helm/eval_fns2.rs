@@ -644,7 +644,8 @@ impl Renderer {
                 if count_i < 0 {
                     bail!("error: repeat count must not be negative");
                 }
-                let count = count_i.min(1000) as usize;
+                let count = usize::try_from(count_i)
+                    .map_err(|_| anyhow::anyhow!("error: repeat count too large"))?;
                 // Check before allocating: pipelined repeats
                 // multiply (1000 x 1000 x 1000 from one byte).
                 if source.len().saturating_mul(count) > MAX_TEMPLATE_STRING {
