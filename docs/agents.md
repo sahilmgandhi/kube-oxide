@@ -82,25 +82,27 @@ human's job. Use the CLIs for those.
 
 ## Benchmarks
 
-Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
+Measured 2026-12-29 for issue #171 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `b7a117d7` (`1.6.0`, release build, LTO). CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 3, 12 runs) against local k3s v1.32.2. Ratios travel better than absolutes.
 
 Agent CLI against local k3s:
 
 | Command | Mean ± SD | Peak RSS |
 |---|---:|---:|
-| `list pods -A -o json` | 12.35 ± 1.36 ms | 13.6 MiB |
-| `list pods -A -o yaml` | 12.04 ± 2.70 ms | 13.7 MiB |
-| `pulse -o json` | 16.82 ± 1.53 ms | 13.4 MiB |
-| `events -A -o json` | 13.30 ± 0.75 ms | 14.2 MiB |
-| `describe deploy coredns` | 12.91 ± 0.66 ms | 13.4 MiB |
-| `--demo pulse -o json` (offline) | 6.21 ± 0.31 ms | 10.8 MiB |
+| `list pods -A -o json` | 9.30 ± 0.82 ms | 13.8 MiB |
+| `list pods -A -o yaml` | 7.63 ± 0.28 ms | 13.8 MiB |
+| `pulse -o json` | 15.81 ± 10.09 ms | 13.4 MiB |
+| `events -A -o json` | 9.71 ± 0.79 ms | 14.3 MiB |
+| `describe deploy coredns` | 10.67 ± 2.79 ms | 13.5 MiB |
+| `--demo pulse -o json` (offline) | 4.17 ± 0.51 ms | 10.8 MiB |
 
-MCP server over stdio (median, local k3s):
+MCP server over stdio (median, local k3s, 27 read-only tools):
 
 | Operation | Median |
 |---|---:|
-| Cold spawn to `initialize` | 8.97 ms |
-| Cold spawn to `tools/list` | 9.15 ms |
-| Cold spawn to first `tools/call(list pods)` | 13.13 ms |
-| Warm `tools/call(list pods)` | **1.60 ms** |
-| Warm `tools/call(pulse)` | 9.59 ms |
+| Cold spawn to `initialize` | 7.58 ms |
+| Cold spawn to `tools/list` | 7.95 ms |
+| Cold spawn to first `tools/call(list pods)` | 12.96 ms |
+| Warm `tools/call(list pods)` | **1.39 ms** |
+| Warm `tools/call(pulse)` | 6.23 ms |
+| Warm `tools/call(helm_list)` (in-process) | **1.42 ms** |
+| Warm `tools/call(krew_list)` (in-process) | **0.29 ms** |

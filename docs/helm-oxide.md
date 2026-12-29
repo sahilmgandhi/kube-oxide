@@ -76,38 +76,40 @@ URL itself, while redirects to a different origin stay vetted.
 
 ## Benchmarks
 
-Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
+Measured 2026-12-29 for issue #171 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `b7a117d7` (`1.6.0`, release build, LTO), against Helm v4.3.3 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 6-15 runs). Ratios travel better than absolutes.
 
-Live operations used local k3s with 10 installed releases.
+Live operations used local k3s v1.32.2 with 10 installed releases.
 
 | Metric | Helm v4.3.3 | helm-oxide |
 |---|---:|---:|
-| Startup (`version`) | 21.29 ± 0.69 ms / 44.7 MiB | **6.15 ± 0.39 ms / 14.5 MiB** |
-| k3s `list -A` (10 releases) | 37.59 ± 1.41 ms / 47.6 MiB | **13.70 ± 1.14 ms / 18.6 MiB** |
-| k3s `status` | 42.11 ± 2.18 ms / 50.9 MiB | **13.61 ± 2.28 ms / 18.3 MiB** |
-| k3s `history` (4 revisions) | 36.76 ± 0.90 ms / 47.5 MiB | **13.50 ± 0.25 ms / 18.4 MiB** |
-| k3s install + uninstall | 148.29 ± 2.34 ms / 63.6 MiB | **65.07 ± 8.49 ms / 20.5 MiB** |
-| `lint` ingress-nginx | 71.40 ± 3.06 ms / 49.8 MiB | **30.34 ± 0.43 ms / 20.5 MiB** |
-| `search repo nginx` (7 repos) | 473.86 ± 2.46 ms / 193.0 MiB | **339.54 ± 2.55 ms / 65.7 MiB** |
-| `repo list` | 29.85 ± 0.65 ms / 44.8 MiB | **8.77 ± 0.42 ms / 14.9 MiB** |
+| Startup (`version`) | 22.77 ± 0.68 ms / 44.9 MiB | **6.20 ± 0.25 ms / 14.5 MiB** |
+| k3s `list -A` (10 releases) | 26.96 ± 0.89 ms / 47.7 MiB | **10.58 ± 0.36 ms / 18.5 MiB** |
+| k3s `status` | 29.42 ± 0.52 ms / 50.0 MiB | **10.98 ± 1.15 ms / 18.3 MiB** |
+| k3s `history` (4 revisions) | 27.00 ± 0.66 ms / 47.3 MiB | **12.73 ± 4.58 ms / 18.3 MiB** |
+| k3s install + uninstall | 95.12 ± 2.66 ms / 62.0 MiB | **38.16 ± 1.50 ms / 20.6 MiB** |
+| `lint` ingress-nginx | 56.38 ± 4.61 ms / 49.8 MiB | **20.56 ± 0.72 ms / 20.2 MiB** |
+| `show all` ingress-nginx | 31.84 ± 0.54 ms / 45.9 MiB | **18.03 ± 1.77 ms / 16.1 MiB** |
+| `search repo nginx` (7 repos) | 373.07 ± 30.10 ms / 189.9 MiB | **321.96 ± 3.76 ms / 102.2 MiB** |
+| `repo list` | 24.34 ± 0.59 ms / 44.8 MiB | **8.45 ± 2.63 ms / 15.0 MiB** |
 
 `template` on unpacked chart directories (`.tgz` input adds
-roughly 15-60 ms here because archives are unpacked to disk;
+roughly 8-43 ms here because archives are unpacked to disk;
 upstream untars in memory):
 
 | Chart | Helm v4.3.3 | helm-oxide |
 |---|---:|---:|
-| metrics-server 3.14.0 | 37.36 ± 0.88 ms / 46.8 MiB | **12.58 ± 0.94 ms / 17.1 MiB** |
-| kube-state-metrics 9.2.0 | 38.87 ± 1.14 ms / 47.1 MiB | **14.60 ± 0.39 ms / 18.6 MiB** |
-| cert-manager v1.22.0 | 64.27 ± 7.67 ms / 54.2 MiB | **33.04 ± 0.79 ms / 27.2 MiB** |
-| ingress-nginx 4.15.1 | 47.71 ± 0.74 ms / 47.8 MiB | **29.20 ± 0.83 ms / 20.6 MiB** |
-| traefik 43.4.0 | 58.32 ± 1.11 ms / 52.7 MiB | **42.90 ± 0.66 ms / 41.8 MiB** |
-| vault 0.35.0 | 44.46 ± 0.76 ms / 48.2 MiB | 47.41 ± 4.36 ms / 21.4 MiB |
-| argo-cd 10.20.14 | 138.88 ± 1.82 ms / 87.7 MiB | 256.53 ± 9.87 ms / 42.9 MiB |
-| kube-prometheus-stack 96.11.0 | 133.99 ± 2.17 ms / 89.3 MiB | 993.64 ± 30.64 ms / 122.2 MiB |
+| metrics-server 3.14.0 | 29.56 ± 0.80 ms / 47.1 MiB | **10.49 ± 0.54 ms / 17.3 MiB** |
+| kube-state-metrics 9.2.0 | 32.67 ± 0.97 ms / 46.7 MiB | **12.63 ± 1.32 ms / 18.5 MiB** |
+| cert-manager v1.22.0 | 50.57 ± 9.94 ms / 53.9 MiB | **19.73 ± 0.99 ms / 26.3 MiB** |
+| ingress-nginx 4.15.1 | 36.86 ± 0.57 ms / 48.1 MiB | **20.86 ± 0.91 ms / 20.2 MiB** |
+| vault 0.35.0 | 34.76 ± 1.68 ms / 47.7 MiB | **24.18 ± 0.56 ms / 21.0 MiB** |
+| traefik 43.4.0 | 42.41 ± 0.91 ms / 52.5 MiB | **29.29 ± 0.90 ms / 39.7 MiB** |
+| argo-cd 10.20.14 | 105.24 ± 1.15 ms / 87.4 MiB | 126.13 ± 1.67 ms / 41.9 MiB |
 
-Honest tradeoff: small and medium charts render faster with
-much less RAM, but giant umbrella charts are slower than Go
-`text/template` today (argo-cd 0.54x, kube-prometheus-stack
-0.13x). Diff template output against upstream Helm for your
-charts either way.
+Honest tradeoff: small, medium, and vault/cert-manager charts
+render 1.4x-2.8x faster with half the RAM, while giant umbrella
+charts still trail Go `text/template` slightly (argo-cd cut from
+256.5 ms to 126.1 ms in 1.6.0, now 0.83x at 2.1x less RAM;
+`kube-prometheus-stack` hit a `mustRegexReplaceAllLiteral`
+dispatch-guard regression on `b7a117d7`, tracked in #170). Diff
+template output against upstream Helm for your charts either way.
