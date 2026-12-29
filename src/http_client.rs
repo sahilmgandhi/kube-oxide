@@ -271,13 +271,7 @@ pub(crate) async fn get_follow_with_tls(
                     next_parsed.host
                 );
             }
-            if (next_parsed.https, &next_parsed.host, next_parsed.port)
-                != (
-                    initial_parsed.https,
-                    &initial_parsed.host,
-                    initial_parsed.port,
-                )
-            {
+            if next_parsed.origin() != initial_parsed.origin() {
                 left_initial_origin = true;
             }
             hop_opts.block_private_dns = left_initial_origin
@@ -286,24 +280,12 @@ pub(crate) async fn get_follow_with_tls(
                     &next_parsed,
                     opts.block_private_dns,
                 );
-            if (next_parsed.https, &next_parsed.host, next_parsed.port)
-                != (
-                    current_parsed.https,
-                    &current_parsed.host,
-                    current_parsed.port,
-                )
-            {
-                hop_tls = None;
-            }
-            if (next_parsed.https, &next_parsed.host, next_parsed.port)
-                != (
-                    current_parsed.https,
-                    &current_parsed.host,
-                    current_parsed.port,
-                )
-            {
+            if next_parsed.origin() != current_parsed.origin() {
                 // Cross-origin (incl. https->http downgrade and
-                // port change).
+                // port change): TLS overrides and credential /
+                // validator headers stay on the origin that
+                // received them.
+                hop_tls = None;
                 strip_cross_origin_headers(&mut current_headers, pass_credentials_all);
             }
             current = next;
@@ -588,6 +570,155 @@ mod tests {
             headers,
             vec![("Authorization".to_string(), "Basic x".to_string())]
         );
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn keep_alive_pool_reuses_one_connection_for_two_gets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // No Connection: close: HTTP/1.1 keep-alive. The second
+        // GET must reuse the pooled connection, so the server
+        // accepts exactly once and serves both requests on it.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = server.accept().await else {
+                    return;
+                };
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = find_subslice(&buf, b"\r\n\r\n") {
+                            buf.drain(..end + 4);
+                            if sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let opts = Options {
+            allow_http: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let resp = get_with_tls(&format!("http://127.0.0.1:{port}/x"), &[], &opts, None)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn keep_alive_pool_retries_get_on_stale_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Server closes after the first response despite
+        // keep-alive (idle timeout): the pooled sender is
+        // stale, and the second GET must land on a fresh
+        // connection instead of erroring.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = accepts.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = server.accept().await else {
+                    return;
+                };
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                    // Close immediately: pooled sender goes stale.
+                });
+            }
+        });
+        let opts = Options {
+            allow_http: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let resp = get_with_tls(&format!("http://127.0.0.1:{port}/x"), &[], &opts, None)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+
+    #[test]
+    fn pool_key_separates_origin_proxy_tls_and_vetting() {
+        let parsed = parse_url("https://charts.example.com:8443/index.yaml", false).unwrap();
+        let opts = Options::default();
+        let addrs: Vec<std::net::SocketAddr> = vec!["203.0.113.7:8443".parse().unwrap()];
+        let base = pool_key(&parsed, &opts, None, None, &addrs);
+        // Address order does not matter; a different vetted set does.
+        let mut two = addrs.clone();
+        two.push("203.0.113.8:8443".parse().unwrap());
+        assert_ne!(base, pool_key(&parsed, &opts, None, None, &two));
+        let blocked = Options {
+            block_private_dns: true,
+            ..Default::default()
+        };
+        assert_ne!(base, pool_key(&parsed, &blocked, None, None, &addrs));
+        let insecure = TlsOptions {
+            insecure: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            base,
+            pool_key(&parsed, &opts, Some(&insecure), None, &addrs)
+        );
+        let proxy = Proxy {
+            host: "proxy.example".into(),
+            port: 3128,
+            basic_auth: Some("dXNlcjpwYXNz".into()),
+            unsupported: None,
+        };
+        assert_ne!(base, pool_key(&parsed, &opts, None, Some(&proxy), &addrs));
+        let other_auth = Proxy {
+            basic_auth: Some("b3RoZXI6cGFzcw==".into()),
+            ..Proxy {
+                host: "proxy.example".into(),
+                port: 3128,
+                basic_auth: None,
+                unsupported: None,
+            }
+        };
+        assert_ne!(
+            pool_key(&parsed, &opts, None, Some(&proxy), &addrs),
+            pool_key(&parsed, &opts, None, Some(&other_auth), &addrs)
+        );
+        // Secrets never appear in the key itself.
+        assert!(!pool_key(&parsed, &opts, None, Some(&proxy), &addrs).contains("dXNlcjpwYXNz"));
     }
 
     #[tokio::test]

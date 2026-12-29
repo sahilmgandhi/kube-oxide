@@ -9,8 +9,15 @@ pub(crate) fn redirect_needs_private_vet(
     next: &Parsed,
     caller_block: bool,
 ) -> bool {
-    caller_block
-        || (next.https, &next.host, next.port) != (initial.https, &initial.host, initial.port)
+    caller_block || next.origin() != initial.origin()
+}
+
+impl Parsed {
+    /// (scheme, host, port): the origin identity redirects,
+    /// TLS overrides, and pool reuse are scoped to.
+    pub(crate) fn origin(&self) -> (bool, &str, u16) {
+        (self.https, &self.host, self.port)
+    }
 }
 
 pub(crate) struct Parsed {

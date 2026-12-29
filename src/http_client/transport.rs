@@ -86,20 +86,26 @@ async fn connect_proxy(proxy: &Proxy) -> Result<TcpStream> {
     connect_pinned(&addrs, &proxy.host).await
 }
 
-pub(crate) async fn connect_direct(parsed: &Parsed, opts: &Options) -> Result<TcpStream> {
+/// Resolve + vet the target for a direct connection. Runs on
+/// every request, pooled or not: a pooled connection is only
+/// reused when this request's vetted address set matches the
+/// set the connection was opened to (see pool key), so reuse
+/// cannot bypass DNS vetting or ride a rebound name.
+pub(crate) async fn vet_direct_target(
+    parsed: &Parsed,
+    opts: &Options,
+) -> Result<Vec<std::net::SocketAddr>> {
     if opts.block_private_dns {
         // Resolve ourselves so a public name cannot rebind to an
         // internal address (and a literal internal address is
         // refused, not exempted); connect to a vetted address.
-        let addrs = vet_private_dns(parsed).await?;
-        return connect_pinned(&addrs, &parsed.host).await;
+        vet_private_dns(parsed).await
+    } else {
+        // Private/loopback initial origins are the caller's
+        // explicit choice here, but a DNS name must never
+        // resolve to a cloud metadata address (#109).
+        resolve_vetted(&parsed.host, parsed.port, ip_is_metadata, "metadata").await
     }
-    // Private/loopback initial origins are the caller's explicit
-    // choice here, but a DNS name must never resolve to a cloud
-    // metadata address (#109): resolve, refuse metadata
-    // answers, and connect to the vetted address.
-    let addrs = resolve_vetted(&parsed.host, parsed.port, ip_is_metadata, "metadata").await?;
-    connect_pinned(&addrs, &parsed.host).await
 }
 
 /// Vet a proxied target's addresses locally and return them
@@ -266,51 +272,64 @@ pub(crate) async fn get_inner_with_proxy(
     if let Some(scheme) = proxy.and_then(|p| p.unsupported.as_ref()) {
         bail!("Error: unsupported proxy scheme {scheme}:// (only http proxies)");
     }
-    // Always vet + pin a proxied target (#109): handing the
-    // proxy the hostname (CONNECT authority or absolute-form
-    // URI) lets it resolve the name to a cloud-metadata
-    // address even when private origins are allowed
-    // (block_private_dns=false, e.g. a user-typed manifest URL
-    // or the private-repo opt-in). Plain HTTP therefore also
-    // tunnels via CONNECT to the vetted IP and uses
-    // origin-form, never absolute-form with the hostname.
-    let stream = match proxy {
-        Some(proxy) => {
-            let vetted = vet_proxy_target(parsed, opts.block_private_dns).await?;
-            connect_proxy_tunnel(proxy, &vetted).await?
+    // Always vet + pin the target (#109), pooled or not:
+    // handing a proxy the hostname (CONNECT authority or
+    // absolute-form URI) lets it resolve the name to a
+    // cloud-metadata address even when private origins are
+    // allowed (block_private_dns=false, e.g. a user-typed
+    // manifest URL or the private-repo opt-in). Plain HTTP
+    // therefore also tunnels via CONNECT to the vetted IP
+    // and uses origin-form, never absolute-form with the
+    // hostname. The vetted set is part of the pool key, so a
+    // connection is only reused for the exact addresses this
+    // request just vetted.
+    let vetted = match proxy {
+        Some(_) => vet_proxy_target(parsed, opts.block_private_dns).await?,
+        None => vet_direct_target(parsed, opts).await?,
+    };
+    let key = pool_key(parsed, opts, tls, proxy, &vetted);
+    let body = Bytes::from(body);
+    let build_request = || {
+        let mut builder = hyper::Request::builder()
+            .method(method)
+            .uri(&parsed.path_and_query)
+            .header("host", &parsed.authority)
+            .header(
+                "user-agent",
+                format!("kube-oxide/{}", env!("CARGO_PKG_VERSION")),
+            )
+            .header("accept-encoding", "gzip");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
-        None => connect_direct(parsed, opts).await?,
+        builder
+            .body(Full::new(body.clone()))
+            .map_err(|e| anyhow::anyhow!("Error: building request for {redacted}: {e}"))
     };
-
-    let request_uri = parsed.path_and_query.clone();
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(&request_uri)
-        .header("host", &parsed.authority)
-        .header(
-            "user-agent",
-            format!("kube-oxide/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .header("accept-encoding", "gzip");
-    for (name, value) in headers {
-        builder = builder.header(*name, *value);
-    }
-    let request = builder
-        .body(Full::new(Bytes::from(body)))
-        .map_err(|e| anyhow::anyhow!("Error: building request for {redacted}: {e}"))?;
-
-    let response = if parsed.https {
-        let connector = tokio_rustls::TlsConnector::from(tls_config_for(tls)?);
-        let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
-            .map_err(|_| anyhow::anyhow!("Error: invalid TLS server name: {}", parsed.host))?;
-        let tls = connector
-            .connect(server_name, stream)
-            .await
-            .map_err(|e| anyhow::anyhow!("Error: TLS handshake with {}: {e}", parsed.host))?;
-        send_request(TokioIo::new(tls), request, url).await?
-    } else {
-        send_request(TokioIo::new(stream), request, url).await?
+    // A pooled connection may have been closed by the server
+    // while idle; hyper only learns that on send. Idempotent
+    // methods retry once on a fresh connection.
+    let idempotent = matches!(method, "GET" | "HEAD");
+    let mut attempt = 0;
+    let (sender, response) = loop {
+        attempt += 1;
+        let (mut sender, reused) = match pool_checkout(&key) {
+            Some(sender) => (sender, true),
+            None => (
+                connect_sender(parsed, tls, proxy, &vetted, url).await?,
+                false,
+            ),
+        };
+        match sender.send_request(build_request()?).await {
+            Ok(response) => break (sender, response),
+            Err(e) if reused && idempotent && attempt == 1 => {
+                let _ = e;
+                continue;
+            }
+            Err(e) => bail!("Error: fetching {redacted}: {e}"),
+        }
     };
+    let reusable = response_reusable(&response);
 
     let status = response.status().as_u16();
     let headers: Vec<(String, String)> = response
@@ -336,6 +355,12 @@ pub(crate) async fn get_inner_with_proxy(
             }
             body.extend_from_slice(&data);
         }
+    }
+    // Body fully consumed: the connection may be reused.
+    // On any error above the sender is dropped instead, so a
+    // half-read response never returns to the pool.
+    if reusable && !sender.is_closed() {
+        pool_checkin(key, sender);
     }
     // Bounded gzip: max_bytes applies to decompressed size.
     let gzipped = headers.iter().any(|(k, v)| {
@@ -364,23 +389,174 @@ pub(crate) async fn get_inner_with_proxy(
     })
 }
 
-pub(crate) async fn send_request<S>(
-    io: TokioIo<S>,
-    request: hyper::Request<Full<Bytes>>,
+// ---- keep-alive connection pool ----
+//
+// Process-global and bounded. Reuse is keyed by everything
+// that decided how the connection was opened -- origin,
+// vetted address set, proxy identity, TLS overrides,
+// private-DNS mode -- so a connection opened with mTLS /
+// --insecure / a custom CA, through a proxy, or to a
+// since-rebound address is never reused for a request that
+// did not ask for exactly that. DNS is still resolved and
+// vetted on every request before checkout.
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+const POOL_MAX_PER_KEY: usize = 4;
+const POOL_MAX_TOTAL: usize = 64;
+const POOL_IDLE: Duration = Duration::from_secs(60);
+
+struct Pooled {
+    sender: Sender,
+    idle_since: std::time::Instant,
+}
+
+fn pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<Pooled>>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<Pooled>>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn fingerprint(parts: &[Option<&[u8]>]) -> String {
+    let mut buf = Vec::new();
+    for part in parts {
+        match part {
+            Some(bytes) => {
+                buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+            None => buf.extend_from_slice(&u64::MAX.to_be_bytes()),
+        }
+    }
+    crate::util::sha256_hex(&buf)
+}
+
+pub(crate) fn pool_key(
+    parsed: &Parsed,
+    opts: &Options,
+    tls: Option<&TlsOptions>,
+    proxy: Option<&Proxy>,
+    vetted: &[std::net::SocketAddr],
+) -> String {
+    let mut addrs: Vec<String> = vetted.iter().map(|a| a.to_string()).collect();
+    addrs.sort();
+    addrs.dedup();
+    let proxy_id = match proxy {
+        Some(proxy) => format!(
+            "{}:{}:{}",
+            proxy.host,
+            proxy.port,
+            fingerprint(&[proxy.basic_auth.as_deref().map(str::as_bytes)])
+        ),
+        None => "direct".to_string(),
+    };
+    let tls_id = match tls.filter(|tls| !tls.is_default()) {
+        Some(tls) => fingerprint(&[
+            Some(&[u8::from(tls.insecure)]),
+            tls.ca_pem.as_deref(),
+            tls.cert_pem.as_deref(),
+            tls.key_pem.as_deref(),
+        ]),
+        None => "default".to_string(),
+    };
+    format!(
+        "{}://{}:{}|{}|{}|{}|{}",
+        if parsed.https { "https" } else { "http" },
+        parsed.host,
+        parsed.port,
+        addrs.join(","),
+        proxy_id,
+        tls_id,
+        opts.block_private_dns,
+    )
+}
+
+fn pool_checkout(key: &str) -> Option<Sender> {
+    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let entries = pool.get_mut(key)?;
+    entries.retain(|entry| entry.idle_since.elapsed() < POOL_IDLE && !entry.sender.is_closed());
+    let sender = entries.pop().map(|entry| entry.sender);
+    if entries.is_empty() {
+        pool.remove(key);
+    }
+    sender
+}
+
+fn pool_checkin(key: String, sender: Sender) {
+    let mut pool = pool().lock().unwrap_or_else(|e| e.into_inner());
+    for entries in pool.values_mut() {
+        entries.retain(|entry| entry.idle_since.elapsed() < POOL_IDLE);
+    }
+    pool.retain(|_, entries| !entries.is_empty());
+    let total: usize = pool.values().map(Vec::len).sum();
+    let entries = pool.entry(key).or_default();
+    if entries.len() < POOL_MAX_PER_KEY && total < POOL_MAX_TOTAL {
+        entries.push(Pooled {
+            sender,
+            idle_since: std::time::Instant::now(),
+        });
+    }
+}
+
+/// HTTP/1.1 keep-alive unless `Connection: close`; HTTP/1.0
+/// only with explicit `Connection: keep-alive`.
+fn response_reusable(response: &hyper::Response<hyper::body::Incoming>) -> bool {
+    let tokens: Vec<String> = response
+        .headers()
+        .get_all("connection")
+        .iter()
+        .flat_map(|value| {
+            String::from_utf8_lossy(value.as_bytes())
+                .split(',')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    match response.version() {
+        hyper::Version::HTTP_11 => !tokens.iter().any(|token| token == "close"),
+        hyper::Version::HTTP_10 => tokens.iter().any(|token| token == "keep-alive"),
+        _ => false,
+    }
+}
+
+/// Open a fresh connection to a vetted address (direct, or
+/// CONNECT tunnel through the proxy) and hand it to hyper.
+async fn connect_sender(
+    parsed: &Parsed,
+    tls: Option<&TlsOptions>,
+    proxy: Option<&Proxy>,
+    vetted: &[std::net::SocketAddr],
     url: &str,
-) -> Result<hyper::Response<hyper::body::Incoming>>
+) -> Result<Sender> {
+    let redacted = crate::util::redact_url(url);
+    let stream = match proxy {
+        Some(proxy) => connect_proxy_tunnel(proxy, vetted).await?,
+        None => connect_pinned(vetted, &parsed.host).await?,
+    };
+    if parsed.https {
+        let connector = tokio_rustls::TlsConnector::from(tls_config_for(tls)?);
+        let server_name = rustls::pki_types::ServerName::try_from(parsed.host.clone())
+            .map_err(|_| anyhow::anyhow!("Error: invalid TLS server name: {}", parsed.host))?;
+        let tls = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| anyhow::anyhow!("Error: TLS handshake with {}: {e}", parsed.host))?;
+        handshake(TokioIo::new(tls), &redacted).await
+    } else {
+        handshake(TokioIo::new(stream), &redacted).await
+    }
+}
+
+async fn handshake<S>(io: TokioIo<S>, redacted: &str) -> Result<Sender>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let redacted = crate::util::redact_url(url);
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+    let (sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| anyhow::anyhow!("Error: HTTP handshake for {redacted}: {e}"))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    sender
-        .send_request(request)
-        .await
-        .map_err(|e| anyhow::anyhow!("Error: fetching {redacted}: {e}"))
+    Ok(sender)
 }
