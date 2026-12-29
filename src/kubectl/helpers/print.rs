@@ -616,67 +616,53 @@ fn print_objects_c(
 }
 
 fn print_objects_cell(col: &str, obj: &Value, full: &[String], full_cols: &[&str]) -> String {
-    let pod = crate::types::Pod::parse(obj);
-    let node = crate::types::Node::parse(obj);
-    let svc = crate::types::Service::parse(obj);
+    // Direct JSON lookups: this runs per cell, and parsing
+    // Pod+Node+Service projections here deserialized the
+    // whole object three times per cell (custom-columns /
+    // wide output on 10k objects).
+    let str_at = |path: &[&str]| -> Option<&str> {
+        let mut cur = obj;
+        for seg in path {
+            cur = cur.get(seg)?;
+        }
+        cur.as_str()
+    };
+    let addr = |want: &str| -> Option<&str> {
+        obj.pointer("/status/addresses")?
+            .as_array()?
+            .iter()
+            .find(|a| a.get("type").and_then(Value::as_str) == Some(want))
+            .and_then(|a| a.get("address"))
+            .and_then(Value::as_str)
+    };
     match col {
-        "IP" => pod.status.pod_ip.unwrap_or("<none>").to_string(),
-        "NODE" => pod.spec.node_name.unwrap_or("<none>").to_string(),
-        "INTERNAL-IP" => node
-            .status
-            .addresses
-            .iter()
-            .flatten()
-            .find(|a| a.type_ == Some("InternalIP"))
-            .and_then(|a| a.address)
+        "IP" => str_at(&["status", "podIP"]).unwrap_or("<none>").to_string(),
+        "NODE" => str_at(&["spec", "nodeName"])
             .unwrap_or("<none>")
             .to_string(),
-        "EXTERNAL-IP" => node
-            .status
-            .addresses
-            .iter()
-            .flatten()
-            .find(|a| a.type_ == Some("ExternalIP"))
-            .and_then(|a| a.address)
-            .unwrap_or("<none>")
-            .to_string(),
-        "KERNEL-VERSION" => node
-            .status
-            .node_info
-            .as_ref()
-            .and_then(|i| i.kernel_version)
+        "INTERNAL-IP" => addr("InternalIP").unwrap_or("<none>").to_string(),
+        "EXTERNAL-IP" => addr("ExternalIP").unwrap_or("<none>").to_string(),
+        "KERNEL-VERSION" => str_at(&["status", "nodeInfo", "kernelVersion"])
             .unwrap_or("<unknown>")
             .to_string(),
-        "CONTAINER-RUNTIME" => node
-            .status
-            .node_info
-            .as_ref()
-            .and_then(|i| i.container_runtime_version)
+        "CONTAINER-RUNTIME" => str_at(&["status", "nodeInfo", "containerRuntimeVersion"])
             .unwrap_or("<unknown>")
             .to_string(),
-        "OS-IMAGE" => node
-            .status
-            .node_info
-            .as_ref()
-            .and_then(|i| i.os_image)
+        "OS-IMAGE" => str_at(&["status", "nodeInfo", "osImage"])
             .unwrap_or("<unknown>")
             .to_string(),
-        "SELECTOR" => match svc.spec.selector.as_ref() {
-            Some(Some(map)) => map
+        "SELECTOR" => match obj.pointer("/spec/selector").and_then(Value::as_object) {
+            Some(map) => map
                 .iter()
-                .map(|(k, v)| format!("{k}={}", v.unwrap_or("")))
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
                 .collect::<Vec<_>>()
                 .join(","),
-            _ => "<none>".into(),
+            None => "<none>".into(),
         },
-        "CREATED AT" => pod
-            .metadata
-            .creation_timestamp
+        "CREATED AT" => str_at(&["metadata", "creationTimestamp"])
             .unwrap_or("<unknown>")
             .to_string(),
-        "NOMINATED NODE" => pod
-            .status
-            .nominated_node_name
+        "NOMINATED NODE" => str_at(&["status", "nominatedNodeName"])
             .unwrap_or("<none>")
             .to_string(),
         "READINESS GATES" => "<none>".into(),

@@ -361,3 +361,66 @@ fn inplace_set_append_lazy_binding_semantics() {
     .unwrap();
     assert_eq!(out, "true:true");
 }
+
+#[test]
+fn inplace_merge_subpath_and_generic_semantics() {
+    // Statement merge into plain var, dest-wins + overwrite.
+    assert_eq!(
+        render(r#"{{ $d := dict "a" 1 "n" (dict "x" 1) }}{{ $_ := merge $d (dict "a" 2 "b" 3 "n" (dict "y" 2)) }}{{ $d.a }}/{{ $d.b }}/{{ $d.n.x }}/{{ $d.n.y }}"#).unwrap(),
+        "1/3/1/2"
+    );
+    assert_eq!(
+        render(r#"{{ $d := dict "a" 1 }}{{ $_ := mergeOverwrite $d (dict "a" 2) }}{{ $d.a }}"#)
+            .unwrap(),
+        "2"
+    );
+    // Piped merge source.
+    assert_eq!(
+        render(r#"{{ $d := dict "a" 1 }}{{ $_ := dict "b" 2 | merge $d }}{{ $d.b }}"#).unwrap(),
+        "2"
+    );
+    // Subpath destinations: set/append/merge on $d.sub.
+    assert_eq!(
+        render(r#"{{ $d := dict "sub" (dict) "list" (list 1) }}{{ $_ := set $d.sub "k" "v" }}{{ $_ := append $d.list 2 }}{{ $_ := merge $d.sub (dict "m" 1) }}{{ $d.sub.k }}/{{ $d.sub.m }}/{{ len $d.list }}"#).unwrap(),
+        "v/1/2"
+    );
+    // Generic (non-statement) forms mutate destination too.
+    assert_eq!(
+        render(r#"{{ $d := dict }}{{ $x := dict "r" (set $d "k" "v") }}{{ $d.k }}/{{ $x.r.k }}"#)
+            .unwrap(),
+        "v/v"
+    );
+    assert_eq!(
+        render(r#"{{ $d := dict "a" 1 }}{{ $x := merge $d (dict "b" 2) }}{{ $d.b }}/{{ $x.b }}"#)
+            .unwrap(),
+        "2/2"
+    );
+    assert_eq!(
+        render(r#"{{ $l := list 1 }}{{ $x := append $l 2 }}{{ len $l }}/{{ len $x }}"#).unwrap(),
+        "2/2"
+    );
+    // Alias visibility through subpath merge.
+    assert_eq!(
+        render(r#"{{ $d := dict "sub" (dict "a" 1) }}{{ $e := $d.sub }}{{ $_ := merge $d.sub (dict "b" 2) }}{{ $e.b }}"#).unwrap(),
+        "2"
+    );
+    // Errors preserved.
+    assert!(render(r#"{{ $d := dict }}{{ $_ := merge $d 3 }}"#).is_err());
+    assert!(render(r#"{{ $d := dict }}{{ merge $d "x" }}"#).is_err());
+}
+
+#[test]
+fn lookup_cached_per_render() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _guard = install_lookup(Some(std::sync::Arc::new(move |_, _, _, name| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(json!({"metadata": {"name": name}}))
+    })));
+    let out = render(
+        r#"{{ (lookup "v1" "ConfigMap" "ns" "a").metadata.name }}{{ (lookup "v1" "ConfigMap" "ns" "a").metadata.name }}{{ (lookup "v1" "ConfigMap" "ns" "b").metadata.name }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "aab");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

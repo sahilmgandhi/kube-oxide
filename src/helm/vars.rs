@@ -231,19 +231,6 @@ fn clear_dirty(name: &str) {
     });
 }
 
-/// Resolve a plain variable through lazy bindings to the plain
-/// variable that actually holds its storage, if any.
-pub(crate) fn resolve_lazy_var(name: &str) -> String {
-    let mut cur = name.to_string();
-    for _ in 0..16 {
-        match lazy_target(&cur) {
-            Some(target) if target != cur && !target.contains(['.', '[']) => cur = target,
-            _ => break,
-        }
-    }
-    cur
-}
-
 /// Current binding state of a variable, for scope save.
 pub(crate) fn saved_var_state(name: &str) -> SavedVar {
     if let Some(target) = lazy_target(name) {
@@ -1173,45 +1160,172 @@ pub(crate) fn container_keys(path: &str) -> Option<Vec<Value>> {
     }
 }
 
-/// Whether a plain variable currently holds an object/array in
-/// backing storage (in-place set/append eligibility, checked
-/// before evaluating the other arguments).
-pub(crate) fn var_is_object(name: &str) -> bool {
-    let name = resolve_lazy_var(name);
-    VARS.with(|v| v.borrow().get(&name).is_some_and(Value::is_object))
-}
-
-pub(crate) fn var_is_array(name: &str) -> bool {
-    let name = resolve_lazy_var(name);
-    VARS.with(|v| v.borrow().get(&name).is_some_and(Value::is_array))
-}
-
 pub(crate) enum InplaceOp {
-    Set { key: String, value: Value },
-    Unset { key: String },
-    Append { value: Value },
+    Set {
+        key: String,
+        value: Value,
+    },
+    Unset {
+        key: String,
+    },
+    Append {
+        value: Value,
+    },
+    Merge {
+        sources: Vec<Value>,
+        overwrite: bool,
+    },
 }
 
-/// Mutate the dict/list held by plain variable `dest` in
-/// place: no destination clone, no result clone, no whole-
-/// value size walk. The size cap is enforced from the tracked
-/// size plus the inserted subtree; aliases are synced with
-/// one clone each (lazy aliases read through). Returns the
-/// resolved destination variable, or `None` when `dest` does
-/// not hold a matching container (caller falls back to the
-/// generic path, which produces the usual error).
-pub(crate) fn inplace_mutate(dest: &str, op: InplaceOp) -> Option<Result<String>> {
-    let dest = resolve_lazy_var(dest);
-    let want_object = matches!(op, InplaceOp::Set { .. } | InplaceOp::Unset { .. });
-    let eligible = VARS.with(|v| {
-        v.borrow().get(&dest).is_some_and(|value| {
-            if want_object {
-                value.is_object()
-            } else {
-                value.is_array()
+/// Whether the container at an absolute path (`$d`, `$d.sub`,
+/// `$.Values.x`, `$list[0]`) is an object/array in backing
+/// storage, without cloning it.
+pub(crate) fn path_is_object(path: &str) -> bool {
+    with_path_ref(path, Value::is_object).unwrap_or(false)
+}
+
+pub(crate) fn path_is_array(path: &str) -> bool {
+    with_path_ref(path, Value::is_array).unwrap_or(false)
+}
+
+/// Resolve lazy-variable prefix of a path to its storage path.
+fn resolve_lazy_path(path: &str) -> String {
+    if let Some((Some(var), _)) = parse_abs(path)
+        && let Some(target) = lazy_target(&var)
+        && target != var
+    {
+        return format!("{target}{}", &path[var.len()..]);
+    }
+    path.to_string()
+}
+
+fn navigate<'a>(mut cur: &'a Value, segs: &[Seg]) -> Option<&'a Value> {
+    for seg in segs {
+        cur = match seg {
+            Seg::Field(f) => cur.get(f)?,
+            Seg::Index(i) => cur.get(*i)?,
+        };
+    }
+    Some(cur)
+}
+
+fn navigate_mut<'a>(mut cur: &'a mut Value, segs: &[Seg]) -> Option<&'a mut Value> {
+    for seg in segs {
+        cur = match seg {
+            Seg::Field(f) => cur.get_mut(f)?,
+            Seg::Index(i) => cur.get_mut(*i)?,
+        };
+    }
+    Some(cur)
+}
+
+fn with_path_ref<T>(path: &str, f: impl FnOnce(&Value) -> T) -> Option<T> {
+    let path = resolve_lazy_path(path);
+    let (root, segs) = parse_abs(&path)?;
+    match root {
+        None => {
+            flush_pending_root_syncs();
+            ROOT_OVERRIDE.with(|r| {
+                let slot = r.borrow();
+                navigate(slot.as_ref()?, &segs).map(f)
+            })
+        }
+        Some(var) => VARS.with(|v| {
+            let vars = v.borrow();
+            navigate(vars.get(&var)?, &segs).map(f)
+        }),
+    }
+}
+
+/// Mutate the container at `path` in place. Root paths bump
+/// the root write generation; variable paths mark the root
+/// variable dirty for include-frame flush.
+fn with_path_mut<T>(path: &str, f: impl FnOnce(&mut Value) -> T) -> Option<T> {
+    let path = resolve_lazy_path(path);
+    let (root, segs) = parse_abs(&path)?;
+    match root {
+        None => {
+            flush_pending_root_syncs();
+            ROOT_WRITE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+            ROOT_OVERRIDE.with(|r| {
+                let mut slot = r.borrow_mut();
+                let rc = slot.as_mut()?;
+                navigate_mut(Rc::make_mut(rc), &segs).map(f)
+            })
+        }
+        Some(var) => {
+            let result = VARS.with(|v| {
+                let mut vars = v.borrow_mut();
+                navigate_mut(vars.get_mut(&var)?, &segs).map(f)
+            });
+            if result.is_some() {
+                DIRTY_INPLACE.with(|d| {
+                    if let Some(top) = d.borrow_mut().last_mut() {
+                        top.insert(var.clone());
+                    }
+                });
+                // A subpath write changes the root variable's
+                // tracked size; the path's own tracked size is
+                // maintained by the caller.
+                if path != var {
+                    invalidate_size(&var);
+                }
             }
-        })
-    });
+            result
+        }
+    }
+}
+
+fn merge_is_zero(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(b) => !*b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+    }
+}
+
+/// Sprig merge into `dest` in place (dest-wins unless
+/// overwrite; zero dest values fill from source). Only
+/// source subtrees are cloned, never the destination.
+fn merge_into_inplace(dest: &mut Value, src: &Value, overwrite: bool) {
+    match (dest, src) {
+        (Value::Object(out), Value::Object(b)) => {
+            for (key, src_value) in b {
+                match out.get_mut(key) {
+                    Some(existing) if existing.is_object() && src_value.is_object() => {
+                        merge_into_inplace(existing, src_value, overwrite);
+                    }
+                    Some(existing) if !overwrite && !merge_is_zero(existing) => {}
+                    _ => {
+                        out.insert(key.clone(), src_value.clone());
+                    }
+                }
+            }
+        }
+        (dest, src) => *dest = src.clone(),
+    }
+}
+
+/// Mutate the dict/list at absolute path `dest` in place:
+/// no destination clone, no result clone, no whole-value
+/// size walk. The size cap is enforced from the tracked
+/// size plus the inserted/merged subtrees; aliases are
+/// synced with one clone each (lazy aliases read through).
+/// Returns the resolved destination path, or `None` when
+/// `dest` does not hold a matching container (caller falls
+/// back to the generic path, which produces the usual
+/// error).
+pub(crate) fn inplace_mutate(dest: &str, op: InplaceOp) -> Option<Result<String>> {
+    let dest = resolve_lazy_path(dest);
+    let want_object = !matches!(op, InplaceOp::Append { .. });
+    let eligible = if want_object {
+        path_is_object(&dest)
+    } else {
+        path_is_array(&dest)
+    };
     if !eligible {
         return None;
     }
@@ -1219,87 +1333,165 @@ pub(crate) fn inplace_mutate(dest: &str, op: InplaceOp) -> Option<Result<String>
 }
 
 fn inplace_mutate_inner(dest: String, op: InplaceOp) -> Result<String> {
-    // Tracked size, measured once per variable between
+    // Tracked size, measured once per path between
     // non-in-place writes.
     let (mut nodes, mut bytes) = match VAR_SIZES.with(|sizes| sizes.borrow().get(&dest).copied()) {
         Some(size) => size,
-        None => VARS.with(|v| {
-            let vars = v.borrow();
-            measure_value(vars.get(&dest).unwrap_or(&Value::Null))
-        })?,
+        None => with_path_ref(&dest, measure_value)
+            .transpose()?
+            .unwrap_or((0, 0)),
     };
-    let inserted = match &op {
-        InplaceOp::Set { value, .. } | InplaceOp::Append { value } => Some(measure_value(value)?),
-        InplaceOp::Unset { .. } => None,
-    };
-    // Replaced/removed subtree size, measured before mutation.
-    let replaced = match &op {
-        InplaceOp::Set { key, .. } | InplaceOp::Unset { key } => VARS.with(|v| {
-            let vars = v.borrow();
-            match vars.get(&dest).and_then(|d| d.get(key)) {
-                // Set keeps the key (subtract subtree only);
-                // unset removes key bytes too.
-                Some(old) => measure_value(old).map(|(n, b)| {
-                    if matches!(op, InplaceOp::Unset { .. }) {
-                        (n, b + key.len())
-                    } else {
-                        (n, b)
+    match &op {
+        InplaceOp::Merge { sources, .. } => {
+            // Size tracking by overestimate: tracked += source
+            // sizes (dest-wins/overlap means actual growth is
+            // less). Measuring touched keys before+after every
+            // merge made merge loops O(N^2) in key count. Only
+            // when the overestimate crosses the cap do we
+            // re-measure the destination once and reset to the
+            // true size; a merge that still crosses after that
+            // is rejected before mutating.
+            let mut inserted = (0usize, 0usize);
+            for src in sources {
+                let size = measure_value(src)?;
+                inserted.0 += size.0;
+                inserted.1 += size.1;
+            }
+            budget_charge(((inserted.0 + inserted.1) / 64 + 1) as u64)?;
+            if nodes + inserted.0 > MAX_VALUE_NODES || bytes + inserted.1 > MAX_VALUE_BYTES {
+                let (true_nodes, true_bytes) = with_path_ref(&dest, measure_value)
+                    .transpose()?
+                    .unwrap_or((0, 0));
+                nodes = true_nodes;
+                bytes = true_bytes;
+                if nodes + inserted.0 > MAX_VALUE_NODES || bytes + inserted.1 > MAX_VALUE_BYTES {
+                    bail!("error: template value too large");
+                }
+            }
+            nodes += inserted.0;
+            bytes += inserted.1;
+            let overwrite = matches!(
+                op,
+                InplaceOp::Merge {
+                    overwrite: true,
+                    ..
+                }
+            );
+            if ALIASES.with(|g| !g.borrow().is_empty()) {
+                // Only keys with a registered alias child can
+                // need detaching; scanning every source key
+                // (and deduping with Vec::contains) made merge
+                // loops O(keys^2) per iteration.
+                let alias_paths: std::collections::HashSet<String> = ALIASES.with(|g| {
+                    g.borrow()
+                        .iter()
+                        .flat_map(|group| group.iter().cloned())
+                        .collect()
+                });
+                let prefix = format!("{dest}.");
+                let bracket = format!("{dest}[");
+                let mut keys: Vec<String> = Vec::new();
+                for path in &alias_paths {
+                    let rest = path
+                        .strip_prefix(&prefix)
+                        .or_else(|| path.strip_prefix(&bracket));
+                    if let Some(rest) = rest {
+                        let key = rest
+                            .split(['.', '['])
+                            .next()
+                            .unwrap_or(rest)
+                            .trim_matches('"')
+                            .to_string();
+                        if !key.is_empty() && !keys.contains(&key) {
+                            keys.push(key);
+                        }
                     }
-                }),
-                None => Ok((0, 0)),
+                }
+                for key in &keys {
+                    if !sources.iter().any(|s| s.get(key).is_some()) {
+                        continue;
+                    }
+                    let dest_wins = !overwrite
+                        && with_path_ref(&join_field(&dest, key), |v| !merge_is_zero(v))
+                            .unwrap_or(false);
+                    if !dest_wins {
+                        detach_child(&dest, key);
+                    }
+                }
             }
-        })?,
-        InplaceOp::Append { .. } => (0, 0),
-    };
-    if let Some((in_nodes, in_bytes)) = inserted {
-        let key_bytes = match &op {
-            InplaceOp::Set { key, .. } if replaced.0 == 0 => key.len(),
-            _ => 0,
-        };
-        nodes = nodes.saturating_sub(replaced.0) + in_nodes;
-        bytes = bytes.saturating_sub(replaced.1) + in_bytes + key_bytes;
-        if nodes > MAX_VALUE_NODES || bytes > MAX_VALUE_BYTES {
-            bail!("error: template value too large");
+            let sources = match op {
+                InplaceOp::Merge { sources, .. } => sources,
+                _ => unreachable!(),
+            };
+            with_path_mut(&dest, |container| {
+                for src in &sources {
+                    merge_into_inplace(container, src, overwrite);
+                }
+            });
         }
-        budget_charge(((in_nodes + in_bytes) / 64 + 1) as u64)?;
-    } else {
-        nodes = nodes.saturating_sub(replaced.0);
-        bytes = bytes.saturating_sub(replaced.1);
-        budget_charge(1)?;
-    }
-    if let InplaceOp::Set { key, .. } | InplaceOp::Unset { key } = &op {
-        detach_child(&dest, key);
-    }
-    VARS.with(|v| {
-        let mut vars = v.borrow_mut();
-        let Some(container) = vars.get_mut(&dest) else {
-            return;
-        };
-        match op {
-            InplaceOp::Set { key, value } => {
-                if let Some(obj) = container.as_object_mut() {
-                    obj.insert(key, value);
+        _ => {
+            let inserted = match &op {
+                InplaceOp::Set { value, .. } | InplaceOp::Append { value } => {
+                    Some(measure_value(value)?)
                 }
-            }
-            InplaceOp::Unset { key } => {
-                if let Some(obj) = container.as_object_mut() {
-                    obj.remove(&key);
+                _ => None,
+            };
+            let replaced = match &op {
+                InplaceOp::Set { key, .. } | InplaceOp::Unset { key } => {
+                    match with_path_ref(&join_field(&dest, key), measure_value).transpose()? {
+                        Some((n, b)) => {
+                            if matches!(op, InplaceOp::Unset { .. }) {
+                                (n, b + key.len())
+                            } else {
+                                (n, b)
+                            }
+                        }
+                        None => (0, 0),
+                    }
                 }
-            }
-            InplaceOp::Append { value } => {
-                if let Some(items) = container.as_array_mut() {
-                    items.push(value);
+                _ => (0, 0),
+            };
+            if let Some((in_nodes, in_bytes)) = inserted {
+                let key_bytes = match &op {
+                    InplaceOp::Set { key, .. } if replaced.0 == 0 => key.len(),
+                    _ => 0,
+                };
+                nodes = nodes.saturating_sub(replaced.0) + in_nodes;
+                bytes = bytes.saturating_sub(replaced.1) + in_bytes + key_bytes;
+                if nodes > MAX_VALUE_NODES || bytes > MAX_VALUE_BYTES {
+                    bail!("error: template value too large");
                 }
+                budget_charge(((in_nodes + in_bytes) / 64 + 1) as u64)?;
+            } else {
+                nodes = nodes.saturating_sub(replaced.0);
+                bytes = bytes.saturating_sub(replaced.1);
+                budget_charge(1)?;
             }
+            if let InplaceOp::Set { key, .. } | InplaceOp::Unset { key } = &op {
+                detach_child(&dest, key);
+            }
+            with_path_mut(&dest, |container| match op {
+                InplaceOp::Set { key, value } => {
+                    if let Some(obj) = container.as_object_mut() {
+                        obj.insert(key, value);
+                    }
+                }
+                InplaceOp::Unset { key } => {
+                    if let Some(obj) = container.as_object_mut() {
+                        obj.remove(&key);
+                    }
+                }
+                InplaceOp::Append { value } => {
+                    if let Some(items) = container.as_array_mut() {
+                        items.push(value);
+                    }
+                }
+                InplaceOp::Merge { .. } => unreachable!(),
+            });
         }
-    });
+    }
     VAR_SIZES.with(|sizes| {
         sizes.borrow_mut().insert(dest.clone(), (nodes, bytes));
-    });
-    DIRTY_INPLACE.with(|d| {
-        if let Some(top) = d.borrow_mut().last_mut() {
-            top.insert(dest.clone());
-        }
     });
     // Sync non-lazy aliases (one clone each, as before);
     // the common no-alias loop pays nothing here.
@@ -1311,10 +1503,15 @@ fn inplace_mutate_inner(dest: String, op: InplaceOp) -> Result<String> {
             .collect();
         let mut value: Option<Value> = None;
         for path in aliases {
-            if path == "$" || path.starts_with("$.") {
-                defer_root_sync(&path, &dest);
+            if (path == "$" || path.starts_with("$."))
+                && !dest.starts_with("$.")
+                && dest != "$"
+                && let Some((Some(var), segs)) = parse_abs(&dest)
+                && segs.is_empty()
+            {
+                defer_root_sync(&path, &var);
             } else {
-                let value = value.get_or_insert_with(|| get_var(&dest).unwrap_or(Value::Null));
+                let value = value.get_or_insert_with(|| read_path(&dest).unwrap_or(Value::Null));
                 write_path(&path, value.clone());
             }
         }
@@ -1609,6 +1806,14 @@ pub type LookupFn = std::sync::Arc<dyn Fn(&str, &str, &str, &str) -> Result<Valu
 thread_local! {
     static LOOKUP_FN: std::cell::RefCell<Option<LookupFn>> =
         const { std::cell::RefCell::new(None) };
+    /// Per-render lookup cache: charts commonly look up the
+    /// same object from many templates/subcharts; each miss
+    /// is a discovery+GET/LIST round trip. Cleared whenever
+    /// a callback is installed or restored, so it never
+    /// outlives one render. Errors are not cached.
+    static LOOKUP_CACHE: std::cell::RefCell<
+        std::collections::HashMap<(String, String, String, String), Value>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Install `lookup` on this thread until the guard drops,
@@ -1616,11 +1821,13 @@ thread_local! {
 pub(crate) struct LookupGuard(Option<LookupFn>);
 
 pub(crate) fn install_lookup(lookup: Option<LookupFn>) -> LookupGuard {
+    LOOKUP_CACHE.with(|c| c.borrow_mut().clear());
     LookupGuard(LOOKUP_FN.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), lookup)))
 }
 
 impl Drop for LookupGuard {
     fn drop(&mut self) {
+        LOOKUP_CACHE.with(|c| c.borrow_mut().clear());
         LOOKUP_FN.with(|slot| *slot.borrow_mut() = self.0.take());
     }
 }
@@ -1633,7 +1840,27 @@ pub(crate) fn lookup_resource(
     name: &str,
 ) -> Option<Result<Value>> {
     let lookup = LOOKUP_FN.with(|slot| slot.borrow().clone())?;
-    Some(lookup(api_version, kind, namespace, name))
+    let key = (
+        api_version.to_string(),
+        kind.to_string(),
+        namespace.to_string(),
+        name.to_string(),
+    );
+    if let Some(hit) = LOOKUP_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(Ok(hit));
+    }
+    let result = lookup(api_version, kind, namespace, name);
+    if let Ok(value) = &result {
+        LOOKUP_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            // Bound: a chart generating unbounded distinct
+            // lookups must not grow this without limit.
+            if cache.len() < 1024 {
+                cache.insert(key, value.clone());
+            }
+        });
+    }
+    Some(result)
 }
 
 /// No-argument method access on a value: `.Files.AsConfig`,

@@ -578,18 +578,20 @@ impl Renderer {
         let head = *parts.first()?;
         let is_set = matches!(head, "set" | "unset");
         let is_append = matches!(head, "append" | "mustAppend" | "push" | "mustPush");
-        if !is_set && !is_append {
+        let is_merge = matches!(
+            head,
+            "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
+        );
+        if !is_set && !is_append && !is_merge {
             return None;
         }
         let piped = stages.len() > 1;
-        // Destination must be a plain variable holding the
-        // matching container; checked before evaluating any
-        // other argument so ineligible shapes fall through
-        // with no side effects.
-        let dest = *parts.get(1)?;
-        if !valid_var_name(dest) || dest == "$" {
-            return None;
-        }
+        // Destination must resolve to a container in backing
+        // storage (plain var, $d.sub, $.Values.x, .sub via
+        // ctx path); checked before evaluating any other
+        // argument so ineligible shapes fall through with no
+        // side effects.
+        let dest = resolve_alias_expr(parts.get(1)?)?;
         // Redeclaring the destination itself needs the scope
         // save of its old value; keep the generic path.
         if declare && target == dest {
@@ -600,19 +602,20 @@ impl Renderer {
             ("set", true) => parts.len() == 3,
             ("unset", false) => parts.len() == 3,
             ("unset", true) => parts.len() == 2,
+            _ if is_merge => parts.len() >= 2 && (piped || parts.len() >= 3),
             (_, false) => parts.len() == 3,
             (_, true) => parts.len() == 2,
         };
         if !arity_ok {
             return None;
         }
-        if is_set && !var_is_object(dest) {
+        if (is_set || is_merge) && !path_is_object(&dest) {
             return None;
         }
-        if is_append && !var_is_array(dest) {
+        if is_append && !path_is_array(&dest) {
             return None;
         }
-        Some(self.inplace_statement_inner(target, dest, head, &parts, &stages, declare, ctx, root))
+        Some(self.inplace_statement_inner(target, &dest, head, &parts, &stages, declare, ctx, root))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -655,6 +658,22 @@ impl Renderer {
                 };
                 InplaceOp::Unset { key }
             }
+            "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite" => {
+                let mut sources: Vec<Value> = parts[2..]
+                    .iter()
+                    .map(|a| self.eval_atom(a, ctx, root))
+                    .collect::<Result<_>>()?;
+                if let Some(value) = piped_value {
+                    sources.push(value);
+                }
+                if sources.is_empty() || !sources.iter().all(Value::is_object) {
+                    bail!("error: {head} requires dict arguments");
+                }
+                InplaceOp::Merge {
+                    sources,
+                    overwrite: head.contains("Overwrite"),
+                }
+            }
             _ => {
                 let value = match piped_value {
                     Some(value) => value,
@@ -669,6 +688,7 @@ impl Renderer {
             ("set", false) => Some(parts[3]),
             ("set", true) => None,
             ("unset", _) => None,
+            ("merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite", _) => None,
             (_, false) => Some(parts[2]),
             (_, true) => None,
         };
