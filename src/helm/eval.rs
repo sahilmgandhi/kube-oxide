@@ -639,6 +639,7 @@ impl Renderer {
                             "%q",
                             std::slice::from_ref(&Value::String(value_to_string(a))),
                         )
+                        .unwrap_or_default()
                     })
                     .collect::<Vec<_>>()
                     .join(" "),
@@ -754,13 +755,17 @@ impl Renderer {
                         eff_args.first().map(go_type_name).unwrap_or("<nil>")
                     );
                 };
-                Ok(Value::String(printf(format, &eff_args[1..])))
+                Ok(Value::String(printf(format, &eff_args[1..])?))
             }
             "toYaml" | "mustToYaml" => Ok(Value::String(to_yaml_helm(&last))),
             "toYamlPretty" | "mustToYamlPretty" => Ok(Value::String(to_yaml_pretty(&last))),
             "toJson" | "mustToJson" => Ok(Value::String(helm_json_string(&last, false, false))),
             "nindent" | "indent" => {
-                let n = (to_i64_cast(&arg(0)).max(0) as usize).min(200);
+                let raw_n = to_i64_cast(&arg(0));
+                if raw_n < 0 {
+                    bail!("error: indent count must not be negative");
+                }
+                let n = raw_n as usize;
                 let source = value_to_string(&last);
                 // Pad is added per line; indenting an indented
                 // string repeatedly amplifies past the per-call cap.

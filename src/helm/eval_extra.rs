@@ -360,7 +360,7 @@ impl Renderer {
                 value_to_string(&arg(1))
             })),
             "wrap" | "wrapWith" => {
-                let width = (to_i64_cast(&arg(0))).clamp(1, 100_000) as usize;
+                let width = (to_i64_cast(&arg(0))).max(1) as usize;
                 let separator = if head == "wrap" {
                     "\n".to_string()
                 } else {

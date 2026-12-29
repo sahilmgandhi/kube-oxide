@@ -3,10 +3,12 @@ use super::*;
 /// Go fmt.Sprintf subset charts use: flags (-, +, space, #, 0),
 /// width, precision, explicit argument indexes, and the
 /// s/d/i/f/e/E/g/G/q/v/t/x/X/o/c/% verbs.
-/// Max printf field width/precision honored (allocation guard).
-pub(crate) const PRINTF_MAX: usize = 100_000;
+/// Max printf precision honored; beyond it we error rather
+/// than silently clamp (width is exact up to
+/// MAX_TEMPLATE_STRING, then errors too).
+pub(crate) const PRINTF_MAX_PRECISION: usize = 10_000;
 
-pub(crate) fn printf(format: &str, args: &[Value]) -> String {
+pub(crate) fn printf(format: &str, args: &[Value]) -> Result<String> {
     let chars: Vec<char> = format.chars().collect();
     let mut out = String::new();
     let mut idx = 0usize;
@@ -23,7 +25,7 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
             &mut out,
             &mut max_used,
             &mut reordered,
-        ) {
+        )? {
             break;
         }
     }
@@ -39,7 +41,10 @@ pub(crate) fn printf(format: &str, args: &[Value]) -> String {
             .collect();
         out.push_str(&format!("%!(EXTRA {})", extras.join(", ")));
     }
-    out
+    if out.len() > MAX_TEMPLATE_STRING {
+        bail!("error: template string too large");
+    }
+    Ok(out)
 }
 
 fn printf_step(
@@ -50,22 +55,19 @@ fn printf_step(
     out: &mut String,
     max_used: &mut Option<usize>,
     reordered: &mut bool,
-) -> bool {
-    // Per-verb width is capped, but a format string with many
-    // wide verbs (values-supplied) still amplifies without a
-    // total cap.
+) -> Result<bool> {
     if out.len() > MAX_TEMPLATE_STRING {
-        return false;
+        bail!("error: template string too large");
     }
     if chars[*i] != '%' {
         out.push(chars[*i]);
         *i += 1;
-        return true;
+        return Ok(true);
     }
     *i += 1;
     if *i >= chars.len() {
         out.push_str("%!(NOVERB)");
-        return false;
+        return Ok(false);
     }
     // Explicit argument index: %[2]s (1-based in Go).
     let mut explicit = None;
@@ -87,24 +89,24 @@ fn printf_step(
         flags.push(chars[*i]);
         *i += 1;
     }
-    let (width, precision) = printf_width_precision(chars, args, i, idx, &mut flags, max_used);
+    let (width, precision) = printf_width_precision(chars, args, i, idx, &mut flags, max_used)?;
     if *i >= chars.len() {
         out.push_str("%!(NOVERB)");
-        return false;
+        return Ok(false);
     }
     let verb = chars[*i];
     *i += 1;
     if verb == '%' {
         // %% takes no argument, but width/flags still apply.
         out.push_str(&pad_formatted("%".into(), &flags, width, verb, precision));
-        return true;
+        return Ok(true);
     }
     let arg_index = match explicit {
         Some(n) => {
             if n == 0 || n > args.len() {
                 out.push_str(&format!("%!{verb}(BADINDEX)"));
                 *idx = n;
-                return true;
+                return Ok(true);
             }
             *idx = n; // next implicit arg follows the indexed one
             n - 1
@@ -118,11 +120,11 @@ fn printf_step(
     *max_used = Some(max_used.map_or(arg_index, |m: usize| m.max(arg_index)));
     let Some(arg) = args.get(arg_index) else {
         out.push_str(&format!("%!{verb}(MISSING)"));
-        return true;
+        return Ok(true);
     };
     let rendered = format_verb(verb, arg, &flags, precision);
     out.push_str(&pad_formatted(rendered, &flags, width, verb, precision));
-    true
+    Ok(true)
 }
 
 fn printf_width_precision(
@@ -132,10 +134,10 @@ fn printf_width_precision(
     idx: &mut usize,
     flags: &mut String,
     max_used: &mut Option<usize>,
-) -> (usize, Option<usize>) {
+) -> Result<(usize, Option<usize>)> {
     // Width: digits or '*' (consumes an int argument; a
     // negative star width means left-justify).
-    let mut width: usize;
+    let width: usize;
     if *i < chars.len() && chars[*i] == '*' {
         *i += 1;
         let w = args.get(*idx).map(to_i64_cast).unwrap_or(0);
@@ -155,9 +157,15 @@ fn printf_width_precision(
             digits.push(chars[*i]);
             *i += 1;
         }
-        width = digits.parse().unwrap_or(0);
+        width = if digits.is_empty() {
+            0
+        } else {
+            digits.parse().unwrap_or(usize::MAX)
+        };
     }
-    width = width.min(PRINTF_MAX);
+    if width > MAX_TEMPLATE_STRING {
+        bail!("error: printf width {width} exceeds template budget");
+    }
     let mut precision = None;
     if *i < chars.len() && chars[*i] == '.' {
         *i += 1;
@@ -167,23 +175,30 @@ fn printf_width_precision(
             *max_used = Some(max_used.map_or(*idx, |m: usize| m.max(*idx)));
             *idx = idx.saturating_add(1);
             // Negative star precision is treated as omitted.
-            precision = if prec < 0 {
-                None
-            } else {
-                Some((prec as usize).min(10_000))
-            };
+            if prec > PRINTF_MAX_PRECISION as i64 {
+                bail!("error: printf precision {prec} exceeds template budget");
+            }
+            precision = if prec < 0 { None } else { Some(prec as usize) };
         } else {
             let mut digits = String::new();
             while *i < chars.len() && chars[*i].is_ascii_digit() {
                 digits.push(chars[*i]);
                 *i += 1;
             }
-            // Cap precision: huge float precision panics in
-            // core fmt well below PRINTF_MAX.
-            precision = Some(digits.parse::<usize>().unwrap_or(0).min(10_000));
+            // Huge float precision panics in core fmt; error
+            // instead of silently clamping it.
+            let prec = if digits.is_empty() {
+                0
+            } else {
+                digits.parse().unwrap_or(usize::MAX)
+            };
+            if prec > PRINTF_MAX_PRECISION {
+                bail!("error: printf precision {prec} exceeds template budget");
+            }
+            precision = Some(prec);
         }
     }
-    (width, precision)
+    Ok((width, precision))
 }
 
 pub(crate) fn sign_prefix(negative: bool, flags: &str) -> &'static str {

@@ -440,4 +440,20 @@ fn sprig_size_caps_error_instead_of_silent_clamp() {
     assert_eq!(render(&template).unwrap(), "20000");
     let template = format!(r#"{{{{ trunc -20000 "{long}" | len }}}}"#);
     assert_eq!(render(&template).unwrap(), "20000");
+    // indent/nindent/wrap/printf had the same silent clamps
+    // (200 / 100000 / 100000+10000).
+    assert_eq!(render(r#"{{ indent 300 "x" | len }}"#).unwrap(), "301");
+    assert_eq!(render(r#"{{ nindent 300 "x" | len }}"#).unwrap(), "302");
+    assert!(render(r#"{{ indent 20000000 "x" }}"#).is_err());
+    assert_eq!(
+        render(r#"{{ wrap 200000 "hello world" }}"#).unwrap(),
+        "hello world"
+    );
+    assert_eq!(
+        render(r#"{{ printf "%200000s" "x" | len }}"#).unwrap(),
+        "200000"
+    );
+    assert!(render(r#"{{ printf "%99999999s" "x" }}"#).is_err());
+    assert!(render(r#"{{ printf "%.99999999f" 1.5 }}"#).is_err());
+    assert_eq!(render(r#"{{ printf "%.20f" 1.5 }}"#).unwrap().len(), 22);
 }

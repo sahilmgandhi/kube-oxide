@@ -11,15 +11,14 @@ fn split_truthy_and_printf() {
     assert!(truthy(&json!("x")));
     assert!(!truthy(&json!("")));
     assert!(!truthy(&json!(0)));
-    assert_eq!(printf("%s-%d", &[json!("web"), json!(3)]), "web-3");
+    assert_eq!(printf("%s-%d", &[json!("web"), json!(3)]).unwrap(), "web-3");
     assert_eq!(b64_decode(&b64_encode(b"hello")), b"hello");
     // Fuzz regressions: huge width/precision and explicit index
     // must not panic or allocate unboundedly.
-    assert!(printf("%99999999s", &[json!("a")]).len() <= PRINTF_MAX);
+    assert!(printf("%99999999s", &[json!("a")]).is_err());
+    assert_eq!(printf("%200000s", &[json!("a")]).unwrap().len(), 200_000);
     // Many wide verbs in one format string are total-capped.
-    assert!(
-        printf(&"%100000s".repeat(300), &[json!("a")]).len() <= MAX_TEMPLATE_STRING + PRINTF_MAX
-    );
+    assert!(printf(&"%100000s".repeat(300), &vec![json!("a"); 300]).is_err());
     // Glob matching is not exponential in ** segments.
     assert!(!glob_match_path(
         "**/**/**/**/**/**/**/**/nomatch",
@@ -34,8 +33,8 @@ fn split_truthy_and_printf() {
     ));
     assert!(glob_match_path("a/**/b", "a/b"));
     assert!(glob_match_path("a/**/b", "a/x/y/b"));
-    assert!(printf("%.99999999f", &[json!(1.5)]).len() <= PRINTF_MAX + 2);
-    assert!(printf("%.99999999d", &[json!(1)]).len() <= PRINTF_MAX);
+    assert!(printf("%.99999999f", &[json!(1.5)]).is_err());
+    assert!(printf("%.99999999d", &[json!(1)]).is_err());
     let _ = printf("%[18446744073709551615]s %s", &[json!("a"), json!("b")]);
     // Absurd years must not overflow-panic in date formatting.
     let _ = format_go_date("2006-01-02 Mon", "9223372036854775807-01-01");
