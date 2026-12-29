@@ -447,13 +447,22 @@ pub(crate) async fn download_repo_dependency(
     // Repo credentials only go to the repo origin itself,
     // unless pass_credentials_all is configured (#149).
     let chart_auth = auth.filter(|_| repo.pass_credentials_all || same_origin(repo_url, &full_url));
-    let bytes = fetch_bytes_auth_tls(
-        &full_url,
-        chart_auth,
-        Some(&repo.tls),
-        repo.pass_credentials_all,
-    )
-    .await?;
+    let bytes = match chart_cache_get(cache_dir, &digest) {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = fetch_bytes_auth_tls(
+                &full_url,
+                chart_auth,
+                Some(&repo.tls),
+                repo.pass_credentials_all,
+            )
+            .await?;
+            if sha256_hex(&bytes) == digest {
+                chart_cache_put(cache_dir, &digest, &bytes);
+            }
+            bytes
+        }
+    };
     if sha256_hex(&bytes) != digest {
         bail!("Error: chart digest verification failed for {name}-{version}");
     }
@@ -493,20 +502,39 @@ async fn download_repo_index(
     let index_text = match cached {
         Some(index_text) => index_text,
         None => {
-            let index_text = fetch_text_auth_tls(
-                &format!("{}/index.yaml", repo_url.trim_end_matches('/')),
-                auth,
-                Some(&repo.tls),
-                repo.pass_credentials_all,
-            )
-            .await?;
-            if !dep_opts.skip_refresh
-                && let Some(path) = &cache_path
+            // Dedupe within this process: 20 deps on one repo
+            // fetch its index once (then ETag-revalidate across
+            // processes via fetch_index_cached).
+            static INDEX_MEMO: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<String, String>>,
+            > = std::sync::OnceLock::new();
+            let memo = INDEX_MEMO.get_or_init(Default::default);
+            let index_url = format!("{}/index.yaml", repo_url.trim_end_matches('/'));
+            let identity =
+                repo_fetch_identity(&index_url, auth, Some(&repo.tls), repo.pass_credentials_all);
+            if let Some(hit) = memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&identity)
+                .cloned()
             {
-                let _ = std::fs::create_dir_all(cache_dir);
-                let _ = crate::fsutil::atomic_write_private(path, index_text.as_bytes());
+                hit
+            } else {
+                let index_text = fetch_index_cached(
+                    (!dep_opts.skip_refresh)
+                        .then_some(cache_path.as_deref())
+                        .flatten(),
+                    &index_url,
+                    auth,
+                    Some(&repo.tls),
+                    repo.pass_credentials_all,
+                )
+                .await?;
+                memo.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(identity, index_text.clone());
+                index_text
             }
-            index_text
         }
     };
     let index: crate::types::HelmIndex =
