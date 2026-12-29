@@ -164,6 +164,8 @@ pub(crate) fn measure_value(value: &Value) -> Result<(usize, usize)> {
 
 thread_local! {
     pub(crate) static FLOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; // 1=break 2=continue
+    pub(crate) static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static INCLUDE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Enclosing `range` bodies; `break`/`continue` outside one
     /// are parse errors in Go, not silent no-ops.
     pub(crate) static RANGE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -317,6 +319,51 @@ pub(crate) fn reset_lazy_state() {
     VAR_SIZES.with(|sizes| sizes.borrow_mut().clear());
     DIRTY_INPLACE.with(|d| d.borrow_mut().clear());
     SAVED_LAZY_SIZES.with(|saved| saved.borrow_mut().clear());
+}
+
+/// Clear every per-render thread-local after a panic unwinds
+/// through a top-level render. Renders run on the shared
+/// blocking pool: without this, the next chart on this thread
+/// would inherit the panicked chart's variables/root (values
+/// included) and a permanently elevated render depth.
+/// Best-effort (`try_borrow_mut`): the panic may have happened
+/// while one of these was borrowed, and a second panic here
+/// would abort the process.
+pub(crate) fn reset_render_state() {
+    macro_rules! clear {
+        ($slot:expr) => {
+            $slot.with(|c| {
+                if let Ok(mut v) = c.try_borrow_mut() {
+                    v.clear();
+                }
+            })
+        };
+    }
+    clear!(ALIASES);
+    clear!(CTX_PATH);
+    clear!(WRITE_LOG);
+    clear!(DECLARED);
+    clear!(SAVED_FRAMES);
+    clear!(SCOPES);
+    clear!(SAVED_SCOPES);
+    clear!(VARS);
+    ROOT_OVERRIDE.with(|r| {
+        if let Ok(mut v) = r.try_borrow_mut() {
+            *v = None;
+        }
+    });
+    TEMPLATE_OVERRIDE.with(|r| {
+        if let Ok(mut v) = r.try_borrow_mut() {
+            *v = None;
+        }
+    });
+    FRAME_DEPTH.with(|d| d.set(0));
+    EVAL_DEPTH.with(|d| d.set(0));
+    INCLUDE_DEPTH.with(|d| d.set(0));
+    FLOW.with(|f| f.set(0));
+    RANGE_DEPTH.with(|d| d.set(0));
+    SYNTHETIC.with(|d| d.set(0));
+    reset_lazy_state();
 }
 
 pub(crate) fn set_var(name: &str, value: Value) {

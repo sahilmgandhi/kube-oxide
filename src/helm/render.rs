@@ -389,7 +389,28 @@ impl Renderer {
             })
         });
         let root_gen = ROOT_WRITE_GEN.with(|g| g.get());
-        let result = self.render_nodes(nodes, &effective, &effective, &mut out);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.render_nodes(nodes, &effective, &effective, &mut out)
+        })) {
+            Ok(result) => result,
+            Err(payload) => {
+                // A panic (hostile chart hitting an unwrap /
+                // overflow) must not poison this blocking-pool
+                // thread for the next render: restore the
+                // caller's root/depth, and at the top level
+                // clear all per-render state before resuming.
+                RENDER_DEPTH.with(|d| d.set(depth - 1));
+                if top {
+                    reset_render_state();
+                } else {
+                    ROOT_OVERRIDE.with(|r| *r.borrow_mut() = saved_root);
+                    set_template_override(saved_template.flatten());
+                    FLOW.with(|f| f.set(saved_flow));
+                    RANGE_DEPTH.with(|d| d.set(saved_range_depth));
+                }
+                std::panic::resume_unwind(payload);
+            }
+        };
         // Deferred root-alias syncs must land before the
         // mutated root is captured for the next file / caller.
         flush_pending_root_syncs();
@@ -1081,9 +1102,6 @@ impl Renderer {
     }
 
     pub(crate) fn eval(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
-        thread_local! {
-            static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
         let depth = EVAL_DEPTH.with(|d| {
             let v = d.get() + 1;
             d.set(v);
@@ -1093,9 +1111,14 @@ impl Renderer {
             EVAL_DEPTH.with(|d| d.set(d.get() - 1));
             bail!("error: template expression nested too deep");
         }
-        let result = self.eval_inner(expr, ctx, root);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.eval_inner(expr, ctx, root)
+        }));
         EVAL_DEPTH.with(|d| d.set(d.get() - 1));
-        result
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn eval_inner(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
@@ -1192,16 +1215,13 @@ impl Renderer {
                 None => bail!("error: template \"{name}\" not defined"),
             },
         };
-        thread_local! {
-            static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
-        let depth = DEPTH.with(|d| {
+        let depth = INCLUDE_DEPTH.with(|d| {
             let v = d.get() + 1;
             d.set(v);
             v
         });
         if depth > 50 {
-            DEPTH.with(|d| d.set(d.get() - 1));
+            INCLUDE_DEPTH.with(|d| d.set(d.get() - 1));
             bail!("error: template include depth exceeded");
         }
         // Depth caps recursion, not branching: a define that
@@ -1209,7 +1229,7 @@ impl Renderer {
         // Frame setup also clones the variable map, so charge
         // well above one node per include.
         if let Err(e) = budget_charge(1_000) {
-            DEPTH.with(|d| d.set(d.get() - 1));
+            INCLUDE_DEPTH.with(|d| d.set(d.get() - 1));
             return Err(e);
         }
         let mut out = String::new();
@@ -1292,7 +1312,7 @@ impl Renderer {
         }
         FLOW.with(|f| f.set(saved_flow));
         RANGE_DEPTH.with(|d| d.set(saved_range_depth));
-        DEPTH.with(|d| d.set(d.get() - 1));
+        INCLUDE_DEPTH.with(|d| d.set(d.get() - 1));
         result?;
         Ok(out)
     }
@@ -1344,6 +1364,32 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_render_state_clears_leaked_vars_and_root() {
+        // Simulate a panic mid-render leaving state behind on
+        // this (blocking-pool) thread.
+        VARS.with(|v| {
+            v.borrow_mut()
+                .insert("$secret".to_string(), json!("hunter2"));
+        });
+        ROOT_OVERRIDE.with(|r| {
+            *r.borrow_mut() = Some(Rc::new(json!({"Values": {"pw": "hunter2"}})));
+        });
+        EVAL_DEPTH.with(|d| d.set(7));
+        INCLUDE_DEPTH.with(|d| d.set(3));
+        reset_render_state();
+        assert!(VARS.with(|v| v.borrow().is_empty()));
+        assert!(ROOT_OVERRIDE.with(|r| r.borrow().is_none()));
+        assert_eq!(EVAL_DEPTH.with(|d| d.get()), 0);
+        assert_eq!(INCLUDE_DEPTH.with(|d| d.get()), 0);
+        // The next render on this thread sees only its own ctx.
+        let renderer = Renderer::new(&Chart::default());
+        let out = renderer
+            .render("hi {{ .Values.name }}", &json!({"Values": {"name": "web"}}))
+            .unwrap();
+        assert_eq!(out, "hi web");
+    }
 
     #[test]
     fn render_substitutes_values() {

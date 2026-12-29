@@ -154,6 +154,28 @@ pub(crate) async fn request_with_tls(
     .map_err(|_| anyhow::anyhow!("Error: fetching {redacted}: timed out"))?
 }
 
+/// Headers that must not cross an origin boundary on a
+/// redirect: credentials (unless pass_credentials_all) and
+/// cache validators (always; an ETag is origin-scoped).
+fn strip_cross_origin_headers(headers: &mut Vec<(String, String)>, pass_credentials_all: bool) {
+    headers.retain(|(k, _)| {
+        let conditional = ["if-none-match", "if-modified-since"]
+            .iter()
+            .any(|h| k.eq_ignore_ascii_case(h));
+        let credential = [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "api-key",
+            "x-auth-token",
+            "x-amz-security-token",
+        ]
+        .iter()
+        .any(|h| k.eq_ignore_ascii_case(h));
+        !conditional && (pass_credentials_all || !credential)
+    });
+}
+
 /// GET following up to 5 redirects. `Authorization` is stripped
 /// when a redirect crosses hosts (curl behavior); scheme and
 /// internal-host rules are re-checked on every hop.
@@ -207,7 +229,12 @@ pub(crate) async fn get_follow_with_tls(
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             let resp = get_inner(&current, &refs, &hop_opts, hop_tls.as_ref()).await?;
-            if !(300..400).contains(&resp.status) {
+            // Only real redirect statuses are followed. Other
+            // 3xx (304 Not Modified above all) are answers, not
+            // hops: following a 304's Location would let a
+            // server turn a cache revalidation into a fetch of
+            // an arbitrary URL.
+            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
             let Some(location) = resp.header("location") else {
@@ -268,28 +295,16 @@ pub(crate) async fn get_follow_with_tls(
             {
                 hop_tls = None;
             }
-            if !pass_credentials_all
-                && (next_parsed.https, &next_parsed.host, next_parsed.port)
-                    != (
-                        current_parsed.https,
-                        &current_parsed.host,
-                        current_parsed.port,
-                    )
+            if (next_parsed.https, &next_parsed.host, next_parsed.port)
+                != (
+                    current_parsed.https,
+                    &current_parsed.host,
+                    current_parsed.port,
+                )
             {
                 // Cross-origin (incl. https->http downgrade and
-                // port change): credentials must not follow.
-                current_headers.retain(|(k, _)| {
-                    ![
-                        "authorization",
-                        "cookie",
-                        "x-api-key",
-                        "api-key",
-                        "x-auth-token",
-                        "x-amz-security-token",
-                    ]
-                    .iter()
-                    .any(|sensitive| k.eq_ignore_ascii_case(sensitive))
-                });
+                // port change).
+                strip_cross_origin_headers(&mut current_headers, pass_credentials_all);
             }
             current = next;
         }
@@ -521,6 +536,58 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status, 200);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn not_modified_is_not_a_redirect_and_validators_stay_on_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 304 + Location is an answer, not a redirect hop.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = server.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 304 Not Modified\r\nLocation: /evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let opts = Options {
+            allow_http: true,
+            ..Default::default()
+        };
+        let resp = get_follow(
+            &format!("http://127.0.0.1:{port}/index.yaml"),
+            &[("If-None-Match", "\"abc\"")],
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 304);
+        task.await.unwrap();
+
+        // Validators/credentials never cross origins; with
+        // pass_credentials_all only the validators are stripped.
+        let mut headers = vec![
+            ("Authorization".to_string(), "Basic x".to_string()),
+            ("If-None-Match".to_string(), "\"abc\"".to_string()),
+            ("If-Modified-Since".to_string(), "today".to_string()),
+            ("Accept".to_string(), "*/*".to_string()),
+        ];
+        strip_cross_origin_headers(&mut headers, false);
+        assert_eq!(headers, vec![("Accept".to_string(), "*/*".to_string())]);
+        let mut headers = vec![
+            ("Authorization".to_string(), "Basic x".to_string()),
+            ("If-None-Match".to_string(), "\"abc\"".to_string()),
+        ];
+        strip_cross_origin_headers(&mut headers, true);
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "Basic x".to_string())]
+        );
     }
 
     #[tokio::test]

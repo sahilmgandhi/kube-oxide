@@ -619,3 +619,19 @@ fn auth_whoami_output_and_server_combo_136() {
     .unwrap();
     assert!(validate_impersonation(&o).is_ok());
 }
+
+#[test]
+fn captured_emit_is_capped() {
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let opts = GlobalOpts {
+        capture: Some(sink.clone()),
+        ..Default::default()
+    };
+    let big = "x".repeat(1024 * 1024);
+    for _ in 0..16 {
+        opts.emit(&big);
+    }
+    let buf = sink.lock().unwrap();
+    assert!(buf.len() <= 8 * 1024 * 1024 + 64, "{}", buf.len());
+    assert!(buf.ends_with("... [captured output truncated]\n"));
+}

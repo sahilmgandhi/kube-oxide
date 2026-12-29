@@ -900,7 +900,7 @@ pub(crate) fn repo_fetch_identity(
     material.push(0);
     if let Some(tls) = tls {
         material.push(u8::from(tls.insecure));
-        for part in [&tls.ca_pem, &tls.cert_pem] {
+        for part in [&tls.ca_pem, &tls.cert_pem, &tls.key_pem] {
             if let Some(bytes) = part {
                 material.extend_from_slice(bytes);
             }
@@ -948,9 +948,15 @@ pub(crate) async fn fetch_index_cached(
     if let Some(lm) = &last_modified {
         extra.push(("If-Modified-Since", lm));
     }
+    let sent_validators = !extra.is_empty();
     let response = fetch_response_auth_tls(url, auth, tls, pass_credentials_all, &extra).await?;
     if response.status == 304 {
-        if let Some(cached) = cached {
+        // Only a solicited 304 (validators sent, identity
+        // matched) may resurrect the cache. An unsolicited
+        // 304 — repo URL/credentials changed, or a hostile /
+        // misconfigured server — must not pin the index that
+        // happens to sit at this cache path.
+        if sent_validators && let Some(cached) = cached {
             return Ok(cached);
         }
         bail!(
@@ -989,14 +995,26 @@ pub(crate) async fn fetch_index_cached(
 /// Content-addressed chart archive cache: bytes are only ever
 /// returned after sha256 verification against `digest`, and
 /// only verified bytes are stored.
+fn valid_sha256_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub(crate) fn chart_cache_get(cache_dir: &std::path::Path, digest: &str) -> Option<Vec<u8>> {
+    // The digest becomes a path component; callers validate
+    // it today, but the cache must not trust that (a future
+    // caller passing an index-controlled string would get
+    // path traversal out of the cache dir).
+    if !valid_sha256_digest(digest) {
+        return None;
+    }
     let path = cache_dir.join(format!("charts/sha256-{}.tgz", digest.to_ascii_lowercase()));
     let bytes = crate::fsutil::read_bytes_capped(&path, 100 * 1024 * 1024)?;
     (crate::util::sha256_hex(&bytes) == digest.to_ascii_lowercase()).then_some(bytes)
 }
 
 pub(crate) fn chart_cache_put(cache_dir: &std::path::Path, digest: &str, bytes: &[u8]) {
-    if crate::util::sha256_hex(bytes) != digest.to_ascii_lowercase() {
+    if !valid_sha256_digest(digest) || crate::util::sha256_hex(bytes) != digest.to_ascii_lowercase()
+    {
         return;
     }
     let path = cache_dir.join(format!("charts/sha256-{}.tgz", digest.to_ascii_lowercase()));
@@ -1188,6 +1206,8 @@ mod tests {
             for response in [
                 "HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
                 "HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                // Unsolicited 304 under different credentials.
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ] {
                 let (mut sock, _) = server.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
@@ -1214,6 +1234,15 @@ mod tests {
                 .unwrap(),
             "hello"
         );
+        // Different credentials = different identity: no
+        // validators are sent, and the unsolicited 304 must
+        // not resurrect the cached index.
+        let other_auth = ("alice".to_string(), "secret".to_string());
+        assert!(
+            fetch_index_cached(Some(&cache), &url, Some(&other_auth), None, false)
+                .await
+                .is_err()
+        );
         let seen = task.await.unwrap();
         assert!(
             seen[1]
@@ -1222,12 +1251,21 @@ mod tests {
             "{}",
             seen[1]
         );
+        assert!(
+            !seen[2].to_ascii_lowercase().contains("if-none-match"),
+            "{}",
+            seen[2]
+        );
         // Digest cache: verified bytes round-trip, corrupt miss.
         let digest = crate::util::sha256_hex(b"chart-bytes");
         chart_cache_put(&dir, &digest, b"chart-bytes");
         assert_eq!(chart_cache_get(&dir, &digest).unwrap(), b"chart-bytes");
         std::fs::write(dir.join(format!("charts/sha256-{digest}.tgz")), b"evil").unwrap();
         assert!(chart_cache_get(&dir, &digest).is_none());
+        // A non-digest must never become a cache path.
+        assert!(chart_cache_get(&dir, "../../etc/passwd").is_none());
+        chart_cache_put(&dir, "../escape", b"chart-bytes");
+        assert!(!dir.join("escape").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -86,7 +86,20 @@ impl GlobalOpts {
     pub(crate) fn emit(&self, line: &str) {
         match &self.capture {
             Some(sink) => {
+                // Captured output is an MCP response, not a
+                // terminal: cap it so a drain/apply/helm run
+                // over a huge cluster cannot buffer unbounded
+                // text (and then serialize it twice).
+                const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
                 let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
+                const TRUNCATED: &str = "... [captured output truncated]\n";
+                if buf.ends_with(TRUNCATED) {
+                    return;
+                }
+                if buf.len() + line.len() + 1 > MAX_CAPTURE_BYTES {
+                    buf.push_str(TRUNCATED);
+                    return;
+                }
                 buf.push_str(line);
                 buf.push('\n');
             }
