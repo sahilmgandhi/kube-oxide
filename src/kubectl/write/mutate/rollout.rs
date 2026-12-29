@@ -227,8 +227,7 @@ async fn cmd_rollout_a(ctx: &RolloutCtx<'_>) -> Result<bool> {
             // only an explicit --watch=false prints once (#60).
             let watch = !opts.watch_set || opts.watch;
             let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-            let mut last_reason: Option<String> = None;
-            loop {
+            if !watch {
                 let obj = await_before_deadline(
                     deadline,
                     "error: timed out waiting for the condition",
@@ -239,39 +238,69 @@ async fn cmd_rollout_a(ctx: &RolloutCtx<'_>) -> Result<bool> {
                     bail!("{err}");
                 }
                 match rollout_waiting_reason(&def.kind, &obj) {
-                    None => {
-                        println!(
-                            "{}/{} successfully rolled out",
-                            crate::ui::clean_text(&def.kind.to_lowercase()),
-                            crate::ui::clean_text(name)
-                        );
-                        break;
-                    }
-                    Some(reason) => {
-                        if last_reason.as_deref() != Some(&reason) {
-                            println!(
-                                "Waiting for {}/{name} rollout to finish: {reason}",
-                                def.kind.to_lowercase()
-                            );
-                            last_reason = Some(reason);
-                        }
-                        if !watch {
-                            break;
-                        }
-                        let sleep = match deadline {
-                            Some(deadline) => {
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                if remaining.is_zero() {
-                                    bail!("error: timed out waiting for the condition");
-                                }
-                                remaining.min(std::time::Duration::from_secs(2))
-                            }
-                            None => std::time::Duration::from_secs(2),
-                        };
-                        tokio::time::sleep(sleep).await;
-                    }
+                    None => println!(
+                        "{}/{} successfully rolled out",
+                        crate::ui::clean_text(&def.kind.to_lowercase()),
+                        crate::ui::clean_text(name)
+                    ),
+                    Some(reason) => println!(
+                        "Waiting for {}/{name} rollout to finish: {reason}",
+                        def.kind.to_lowercase()
+                    ),
                 }
+            } else {
+                // List+Watch, not 2s GET polling.
+                let field = format!("metadata.name={name}");
+                let kind = def.kind.clone();
+                let mut last_reason: Option<String> = None;
+                let mut status_err: Option<String> = None;
+                let mut seen = false;
+                let met = client
+                    .watch_until(
+                        &def.gvr,
+                        ns.as_deref(),
+                        None,
+                        Some(&field),
+                        deadline,
+                        |items| match items.first() {
+                            None => seen, // deleted mid-rollout: stop, error below
+                            Some(obj) => {
+                                seen = true;
+                                if let Some(err) = rollout_status_error(&kind, obj) {
+                                    status_err = Some(err);
+                                    return true;
+                                }
+                                match rollout_waiting_reason(&kind, obj) {
+                                    None => true,
+                                    Some(reason) => {
+                                        if last_reason.as_deref() != Some(&reason) {
+                                            println!(
+                                                "Waiting for {}/{name} rollout to finish: {reason}",
+                                                kind.to_lowercase()
+                                            );
+                                            last_reason = Some(reason);
+                                        }
+                                        false
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .await?;
+                if let Some(err) = status_err {
+                    bail!("{err}");
+                }
+                if !seen {
+                    bail!("error: {}/{name} not found", def.kind.to_lowercase());
+                }
+                if !met {
+                    bail!("error: timed out waiting for the condition");
+                }
+                println!(
+                    "{}/{} successfully rolled out",
+                    crate::ui::clean_text(&def.kind.to_lowercase()),
+                    crate::ui::clean_text(name)
+                );
             }
         }
         _ => return Ok(false),

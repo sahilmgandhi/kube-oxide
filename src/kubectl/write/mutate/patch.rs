@@ -105,8 +105,8 @@ pub(crate) async fn cmd_scale(opts: &GlobalOpts) -> Result<()> {
     };
     let mut names: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
     if names.is_empty() && opts.selector.is_some() {
-        let objects = client.list(&def.gvr, ns.as_deref()).await?;
-        names = filter_objects(opts, objects)
+        let objects = list_filtered(opts, &client, &def, ns.as_deref()).await?;
+        names = objects
             .iter()
             .map(|o| {
                 (
@@ -217,8 +217,8 @@ pub(crate) async fn cmd_label_annotate(opts: &GlobalOpts, annotate: bool) -> Res
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     let mut names: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
     if names.is_empty() && select_by_label {
-        let objects = client.list(&def.gvr, ns.as_deref()).await?;
-        names = filter_objects(opts, objects)
+        let objects = list_filtered(opts, &client, &def, ns.as_deref()).await?;
+        names = objects
             .iter()
             .map(|o| {
                 (

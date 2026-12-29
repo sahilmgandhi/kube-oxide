@@ -581,3 +581,35 @@ async fn websocket_requests_carry_user_agent() {
     assert!(requests[1].contains("/attach"), "{}", requests[1]);
     assert!(requests[2].contains("/portforward"), "{}", requests[2]);
 }
+
+#[tokio::test]
+async fn watch_until_sees_watch_event_and_times_out() {
+    let (url, _requests) = mock_apiserver();
+    let client = KubeClient::from_url(&url, "default").unwrap();
+    let pods = Gvr::new("", "v1", "pods");
+    // Initial list has web-abc only; new-pod arrives via watch.
+    let met = client
+        .watch_until(
+            &pods,
+            Some("default"),
+            None,
+            None,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            |items| items.iter().any(|i| i["metadata"]["name"] == "new-pod"),
+        )
+        .await
+        .unwrap();
+    assert!(met);
+    let met = client
+        .watch_until(
+            &pods,
+            Some("default"),
+            None,
+            None,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(300)),
+            |_| false,
+        )
+        .await
+        .unwrap();
+    assert!(!met);
+}

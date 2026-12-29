@@ -100,89 +100,109 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
         .unwrap_or_else(|| "condition=Ready".into());
     validate_wait_for(&condition)?;
     let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
-    loop {
-        if names.is_empty() && selector_given {
-            // wait -l app=web --for=condition=Ready: resolve the
-            // selector each round so --for=create also waits for
-            // a matching object to appear (#121).
-            let objects = client.list(&def.gvr, ns.as_deref()).await?;
-            names = filter_objects(opts, objects)
-                .iter()
-                .map(|o| {
-                    (
-                        obj_name(o).to_string(),
-                        def.namespaced.then(|| obj_namespace(o).to_string()),
-                    )
-                })
-                .collect();
-        }
-        if names.is_empty() {
-            if !selector_given {
-                bail!("error: You must specify a resource name to wait on.");
-            }
-            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                bail!(
-                    "error: timed out waiting for the condition on {}",
-                    def.kind.to_lowercase()
-                );
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            continue;
-        }
-        let mut all_met = true;
-        for (name, target_ns) in &names {
-            let obj = match client
-                .get(&def.gvr, target_ns.as_deref().or(ns.as_deref()), name)
-                .await
-            {
-                Ok(obj) => obj,
-                Err(e)
-                    if (condition == "delete" || condition == "create")
-                        && (e.to_string().contains("NotFound")
-                            || e.to_string().contains("404")) =>
-                {
-                    if condition == "delete" {
-                        continue;
+    if names.is_empty() && selector_given {
+        // wait -l app=web: watch the selector until a match
+        // appears (#121), selectors pushed to the apiserver.
+        let mut found: Vec<(String, Option<String>)> = Vec::new();
+        let field = opts.field_selector.clone();
+        let met = client
+            .watch_until(
+                &def.gvr,
+                ns.as_deref(),
+                opts.selector.as_deref(),
+                field.as_deref(),
+                deadline,
+                |items| {
+                    let matched: Vec<Value> = items
+                        .iter()
+                        .filter(|o| !filter_objects(opts, vec![(*o).clone()]).is_empty())
+                        .cloned()
+                        .collect();
+                    if matched.is_empty() {
+                        return false;
                     }
-                    all_met = false;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let met = if let Some(cond) = condition.strip_prefix("condition=") {
-                let (cond, want) = match cond.split_once('=') {
-                    Some((c, w)) => (c, w),
-                    None => (cond, "True"),
-                };
-                wait_condition_met(&obj, cond, want)
-            } else if let Some(expr) = condition.strip_prefix("jsonpath=") {
-                // --for=jsonpath='{.status.phase}'=Running
-                match split_jsonpath_wait(expr) {
-                    (path, Some(want)) => {
-                        jsonpath(path, &obj).first().map(|v| v.as_str()) == Some(want)
+                    found = matched
+                        .iter()
+                        .map(|o| {
+                            (
+                                obj_name(o).to_string(),
+                                def.namespaced.then(|| obj_namespace(o).to_string()),
+                            )
+                        })
+                        .collect();
+                    true
+                },
+            )
+            .await?;
+        if !met {
+            bail!(
+                "error: timed out waiting for the condition on {}",
+                def.kind.to_lowercase()
+            );
+        }
+        names = found;
+    }
+    if names.is_empty() {
+        bail!("error: You must specify a resource name to wait on.");
+    }
+    // List+Watch per named object, not 500ms GET polling.
+    for (name, target_ns) in &names {
+        let field = format!("metadata.name={name}");
+        let condition = condition.clone();
+        let mut missing = false;
+        let mut first = true;
+        let met = client
+            .watch_until(
+                &def.gvr,
+                target_ns.as_deref().or(ns.as_deref()),
+                None,
+                Some(&field),
+                deadline,
+                |items| {
+                    let was_first = first;
+                    first = false;
+                    match items.first() {
+                        None => {
+                            if condition == "delete" {
+                                true
+                            } else if condition == "create" {
+                                false
+                            } else if was_first {
+                                // Named wait on a missing object
+                                // errors at once, like upstream.
+                                missing = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Some(obj) => {
+                            if let Some(cond) = condition.strip_prefix("condition=") {
+                                let (cond, want) = match cond.split_once('=') {
+                                    Some((c, w)) => (c, w),
+                                    None => (cond, "True"),
+                                };
+                                wait_condition_met(obj, cond, want)
+                            } else if let Some(expr) = condition.strip_prefix("jsonpath=") {
+                                match split_jsonpath_wait(expr) {
+                                    (path, Some(want)) => {
+                                        jsonpath(path, obj).first().map(|v| v.as_str())
+                                            == Some(want)
+                                    }
+                                    (path, None) => !jsonpath(path, obj).is_empty(),
+                                }
+                            } else {
+                                condition == "create"
+                            }
+                        }
                     }
-                    (path, None) => !jsonpath(path, &obj).is_empty(),
-                }
-            } else if condition == "create" {
-                true // get succeeded: it exists
-            } else {
-                false // delete: get succeeded, so not deleted yet
-            };
-            if !met {
-                all_met = false;
-            }
+                },
+            )
+            .await?;
+        if missing {
+            bail!("error: {} \"{name}\" not found", def.kind.to_lowercase());
         }
-        if all_met {
-            for (name, _) in &names {
-                println!(
-                    "{}/{} condition met",
-                    crate::ui::clean_text(&def.kind.to_lowercase()),
-                    crate::ui::clean_text(name)
-                );
-            }
-            return Ok(());
-        }
-        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+        if !met {
             bail!(
                 "error: timed out waiting for the condition on {}/{}",
                 def.kind.to_lowercase(),
@@ -193,8 +213,15 @@ pub(crate) async fn cmd_wait(opts: &GlobalOpts) -> Result<()> {
                     .join(", ")
             );
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    for (name, _) in &names {
+        println!(
+            "{}/{} condition met",
+            crate::ui::clean_text(&def.kind.to_lowercase()),
+            crate::ui::clean_text(name)
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn cmd_diff(opts: &GlobalOpts) -> Result<()> {
