@@ -20,6 +20,15 @@ impl Renderer {
         if let Some(value) = self.eval_call_early(head, &parts, ctx, root, &piped)? {
             return Ok(value);
         }
+        // Generic (non-statement) set/unset/append/merge on a
+        // destination in backing storage: mutate in place and
+        // clone only the returned result, instead of cloning
+        // the destination as an argument, again as the result,
+        // walking it for the size check, and cloning it into
+        // every alias in postprocess.
+        if let Some(value) = self.eval_inplace_generic(head, &parts, ctx, root, &piped)? {
+            return Ok(value);
+        }
         let args: Vec<Value> = parts[1..]
             .iter()
             .map(|a| self.eval_atom(a, ctx, root))
@@ -101,6 +110,98 @@ impl Renderer {
         };
         self.eval_call_postprocess(head, &parts, eff_slice, &result)?;
         result
+    }
+
+    fn eval_inplace_generic(
+        &self,
+        head: &str,
+        parts: &[&str],
+        ctx: &Value,
+        root: &Value,
+        piped: &Option<Value>,
+    ) -> Result<Option<Value>> {
+        let is_set = matches!(head, "set" | "unset");
+        let is_append = matches!(head, "append" | "mustAppend" | "push" | "mustPush");
+        let is_merge = matches!(
+            head,
+            "merge" | "mustMerge" | "mergeOverwrite" | "mustMergeOverwrite"
+        );
+        if !is_set && !is_append && !is_merge {
+            return Ok(None);
+        }
+        let Some(dest) = parts.get(1).and_then(|d| resolve_alias_expr(d)) else {
+            return Ok(None);
+        };
+        let arity_ok = match (head, piped.is_some()) {
+            ("set", false) => parts.len() == 4,
+            ("set", true) => parts.len() == 3,
+            ("unset", false) => parts.len() == 3,
+            ("unset", true) => parts.len() == 2,
+            _ if is_merge => parts.len() >= 2 && (piped.is_some() || parts.len() >= 3),
+            (_, false) => parts.len() == 3,
+            (_, true) => parts.len() == 2,
+        };
+        if !arity_ok {
+            return Ok(None);
+        }
+        if (is_set || is_merge) && !path_is_object(&dest) {
+            return Ok(None);
+        }
+        if is_append && !path_is_array(&dest) {
+            return Ok(None);
+        }
+        budget_charge(1)?;
+        let op = match head {
+            "set" => {
+                let key = self.eval_atom(parts[2], ctx, root)?;
+                let Value::String(key) = key else {
+                    bail!("error: set requires a dict, a string key, and a value");
+                };
+                let value = match piped {
+                    Some(value) => value.clone(),
+                    None => self.eval_atom(parts[3], ctx, root)?,
+                };
+                InplaceOp::Set { key, value }
+            }
+            "unset" => {
+                let key = match piped {
+                    Some(value) => value.clone(),
+                    None => self.eval_atom(parts[2], ctx, root)?,
+                };
+                let Value::String(key) = key else {
+                    bail!("error: unset requires a dict and a string key");
+                };
+                InplaceOp::Unset { key }
+            }
+            _ if is_merge => {
+                let mut sources: Vec<Value> = parts[2..]
+                    .iter()
+                    .map(|a| self.eval_atom(a, ctx, root))
+                    .collect::<Result<_>>()?;
+                if let Some(value) = piped {
+                    sources.push(value.clone());
+                }
+                if sources.is_empty() || !sources.iter().all(Value::is_object) {
+                    bail!("error: {head} requires dict arguments");
+                }
+                InplaceOp::Merge {
+                    sources,
+                    overwrite: head.contains("Overwrite"),
+                }
+            }
+            _ => {
+                let value = match piped {
+                    Some(value) => value.clone(),
+                    None => self.eval_atom(parts[2], ctx, root)?,
+                };
+                InplaceOp::Append { value }
+            }
+        };
+        let resolved = match inplace_mutate(&dest, op) {
+            Some(result) => result?,
+            None => return Ok(None),
+        };
+        Ok(Some(read_path(&resolved).unwrap_or(Value::Null)))
     }
 
     fn eval_call_needs_eff(head: &str) -> bool {

@@ -369,24 +369,34 @@ pub async fn fetch_oci_chart_bytes(chart_ref: &str, opts: &OciOpts) -> Result<Ve
     // against the (paginated) tag list; exact tags/digests and
     // non-SemVer tags keep working as literal references.
     let mut version = opts.version.clone();
+    // Exact SemVer version: fetch /manifests/<version>
+    // directly instead of paginating /tags/list (up to 100k
+    // tags, and pull-only registries may deny tag listing).
+    // Only constraints resolve against the tag list; if the
+    // exact manifest 404s (e.g. registry tags are v-prefixed
+    // while --version is not), fall back to tag resolution
+    // below.
+    let exact_version = version.as_ref().is_some_and(|want| {
+        !want.starts_with("sha256:")
+            && !oci_version_is_constraint(want)
+            && crate::helm::valid_semver(want.trim_start_matches('v'))
+    });
     if let Some(want) = &version
         && !want.starts_with("sha256:")
-        && (oci_version_is_constraint(want)
-            || crate::helm::valid_semver(want.trim_start_matches('v')))
+        && oci_version_is_constraint(want)
     {
         let tags = list_oci_tags_client(&mut client, chart_ref).await?;
         match oci_select_tag(&tags, want, opts.devel) {
             Some(tag) => version = Some(tag),
-            None if oci_version_is_constraint(want) => {
+            None => {
                 bail!("Error: no tag of {chart_ref} satisfies version {want}")
             }
-            None => {}
         }
     }
     if let Some(version) = &version {
         oci_validate_reference(version)?;
     }
-    let reference = match version.or(parsed.reference) {
+    let reference = match version.clone().or(parsed.reference) {
         Some(reference) => reference,
         None => {
             // No tag: pick the highest stable semver tag
@@ -400,7 +410,24 @@ pub async fn fetch_oci_chart_bytes(chart_ref: &str, opts: &OciOpts) -> Result<Ve
         }
     };
     // Fetch manifest; resolve an index/manifest-list to its first entry.
-    let manifest = fetch_oci_manifest(&mut client, chart_ref, &reference).await?;
+    let manifest = match fetch_oci_manifest(&mut client, chart_ref, &reference).await {
+        Ok(manifest) => manifest,
+        Err(e) if exact_version => {
+            // Exact tag not present as written; resolve via
+            // the tag list (v-prefix etc.) and retry once.
+            let want = version.as_deref().unwrap_or(&reference);
+            let Ok(tags) = list_oci_tags_client(&mut client, chart_ref).await else {
+                return Err(e);
+            };
+            match oci_select_tag(&tags, want, opts.devel) {
+                Some(tag) if tag != reference => {
+                    fetch_oci_manifest(&mut client, chart_ref, &tag).await?
+                }
+                _ => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let layers = manifest.layers.unwrap_or_default();
     let layer = layers
         .iter()

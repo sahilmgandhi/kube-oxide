@@ -1340,6 +1340,8 @@ fn mcp_result_and_error_caps() {
     let small = tool_result(json!({"ok": true}), true);
     assert_eq!(small["isError"], false);
     assert_eq!(small["structuredContent"]["ok"], true);
+    // Text copy is compact JSON when structuredContent carries the value.
+    assert_eq!(small["content"][0]["text"], "{\"ok\":true}");
     assert_eq!(capped_error_text("short".into()), "short");
     let capped = capped_error_text("x".repeat(100_000));
     assert!(capped.len() < 4200, "{}", capped.len());
@@ -1453,4 +1455,43 @@ fn audit_redaction_bypasses() {
     assert!(embeds_secret_manifest(&format!(
         "{prefix} kind: Secret data: pw=hunter2"
     )));
+}
+
+#[tokio::test]
+async fn helm_template_and_lint_in_process() {
+    let dir = crate::fsutil::private_temp_dir("kube-oxide-mcp-chart").unwrap();
+    let chart = dir.path().join("demo");
+    std::fs::create_dir_all(chart.join("templates")).unwrap();
+    std::fs::write(
+        chart.join("Chart.yaml"),
+        "apiVersion: v2\nname: demo\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(chart.join("values.yaml"), "msg: hello\n").unwrap();
+    std::fs::write(
+        chart.join("templates/cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  msg: {{ .Values.msg }}\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: s\nstringData:\n  pw: hunter2\n",
+    )
+    .unwrap();
+    let agent = demo_agent();
+    let out = agent
+        .call_tool(
+            "helm_template",
+            &json!({"chart": chart.to_string_lossy(), "set": ["msg=world"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["manifests"][0]["data"]["msg"], "world", "{out}");
+    assert!(!out.to_string().contains("hunter2"), "{out}");
+    let out = agent
+        .call_tool("helm_lint", &json!({"chart": chart.to_string_lossy()}))
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert_eq!(out["output"]["failed"], 0, "{out}");
+    // krew reads are in-process local-index reads.
+    let out = agent.call_tool("krew_list", &json!({})).await.unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    assert!(out["output"].is_array(), "{out}");
 }
