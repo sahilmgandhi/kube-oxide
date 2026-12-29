@@ -1477,16 +1477,19 @@ impl Renderer {
                 } else if let Some(piped_value) = piped {
                     piped_value.clone()
                 } else {
-                    ctx.clone()
+                    (**ctx).clone()
                 };
                 let ctx_expr = match parts.get(2) {
                     Some(expr) => *expr,
                     None if piped.is_some() && args.len() <= 1 => "",
                     None => ".",
                 };
-                Ok(Value::String(
-                    self.render_include(&name, &inner_ctx, ctx_expr, root)?,
-                ))
+                Ok(Value::String(self.render_include(
+                    &name,
+                    &Rc::new(inner_ctx),
+                    ctx_expr,
+                    root,
+                )?))
             }
             _ => return Ok(None),
         };

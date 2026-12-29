@@ -536,7 +536,7 @@ pub(crate) fn split_args(expr: &str) -> Vec<&str> {
     out
 }
 
-pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Result<Value> {
+pub(crate) fn lookup(path: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
     // Fast paths traverse by reference and clone only the leaf.
     // (Previously every .Values access deep-cloned the whole root.)
     // Checked traversal: final missing key is nil (missingkey=zero),
@@ -576,7 +576,7 @@ pub(crate) fn lookup(path: &str, ctx: &Value, root: &Value) -> Result<Value> {
             None => {}
         }
         if path == "." {
-            return Ok(ctx.clone());
+            return Ok((**ctx).clone());
         }
         let fields: Vec<&str> = path
             .trim_start_matches('.')

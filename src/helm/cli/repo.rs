@@ -1047,17 +1047,62 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         .first()
         .cloned()
         .unwrap_or_default();
-    let keyword = raw_keyword.to_lowercase();
     let (all_versions, version_filter, use_regexp, devel) = match opts.typed.helm() {
         crate::kubectl::typed::HelmCommand::SearchRepo(a) => {
             (a.versions, a.version.clone(), a.regexp, a.devel)
         }
         _ => (false, None, false, false),
     };
+    let rows = helm_search_repo_rows(
+        &raw_keyword,
+        all_versions,
+        version_filter.as_deref(),
+        use_regexp,
+        devel,
+    )?;
+    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row[0], "chart_version": row[1],
+                    "app_version": row[2], "description": row[3],
+                })
+            })
+            .collect();
+        return print_helm_items(opts, items);
+    }
+    if rows.is_empty() {
+        println!("No results found");
+        return Ok(());
+    }
+    print_table(
+        &[
+            "NAME".into(),
+            "CHART VERSION".into(),
+            "APP VERSION".into(),
+            "DESCRIPTION".into(),
+        ],
+        &rows,
+        false,
+    );
+    Ok(())
+}
+
+/// `helm search repo` rows from the cached indexes (CLI
+/// prints them, MCP returns them in-process).
+pub(crate) fn helm_search_repo_rows(
+    raw_keyword: &str,
+    all_versions: bool,
+    version_filter: Option<&str>,
+    use_regexp: bool,
+    devel: bool,
+) -> Result<Vec<Vec<String>>> {
+    let keyword = raw_keyword.to_lowercase();
     // --regexp is case-sensitive: do not lowercase it (#139).
     let keyword_regex = if use_regexp && !raw_keyword.is_empty() {
         Some(
-            crate::util::cached_regex(&raw_keyword)
+            crate::util::cached_regex(raw_keyword)
                 .map_err(|e| anyhow::anyhow!("Error: invalid search regexp: {e}"))?,
         )
     } else {
@@ -1092,9 +1137,6 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                 if !matches {
                     continue;
                 }
-                // Highest first, not index order (#149); a
-                // --version constraint matches by SemVer range,
-                // not string equality.
                 let mut matched: Vec<Vec<String>> = versions
                     .iter()
                     .filter_map(|entry| {
@@ -1102,7 +1144,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
                         if !devel && version_filter.is_none() && version.contains('-') {
                             return None;
                         }
-                        if let Some(want) = &version_filter
+                        if let Some(want) = version_filter
                             && !crate::helm::semver_satisfies(want, &version)
                         {
                             return None;
@@ -1128,33 +1170,7 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
         }
     }
     rows.sort();
-    if matches!(opts.output.as_deref(), Some("json" | "yaml")) {
-        let items: Vec<Value> = rows
-            .iter()
-            .map(|row| {
-                json!({
-                    "name": row[0], "chart_version": row[1],
-                    "app_version": row[2], "description": row[3],
-                })
-            })
-            .collect();
-        return print_helm_items(opts, items);
-    }
-    if rows.is_empty() {
-        println!("No results found");
-        return Ok(());
-    }
-    print_table(
-        &[
-            "NAME".into(),
-            "CHART VERSION".into(),
-            "APP VERSION".into(),
-            "DESCRIPTION".into(),
-        ],
-        &rows,
-        false,
-    );
-    Ok(())
+    Ok(rows)
 }
 
 #[cfg(test)]

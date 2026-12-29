@@ -12,7 +12,7 @@ pub(crate) async fn helm_cmd_uninstall(
     let releases = helm_releases(&client, Some(&namespace)).await?;
     let Some(latest) = helm_latest(&releases, &release_name) else {
         if opts.ignore_not_found {
-            println!("release \"{release_name}\" uninstalled");
+            opts.emit(&format!("release \"{release_name}\" uninstalled"));
             return Ok(());
         }
         bail!("Error: uninstall: Release not loaded: {release_name}: release: not found");
@@ -32,7 +32,7 @@ pub(crate) async fn helm_cmd_uninstall(
         }
     }
     if opts.dry_run.is_some() {
-        println!("release \"{release_name}\" uninstalled (dry run)");
+        opts.emit(&format!("release \"{release_name}\" uninstalled (dry run)"));
         return Ok(());
     }
     let release_namespace = latest
@@ -145,7 +145,7 @@ pub(crate) async fn helm_cmd_uninstall(
         )
         .await?;
     }
-    println!("release \"{release_name}\" uninstalled");
+    opts.emit(&format!("release \"{release_name}\" uninstalled"));
     Ok(())
 }
 

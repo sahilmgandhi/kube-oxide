@@ -7,7 +7,7 @@ impl Renderer {
     pub(crate) fn eval_call(
         &self,
         expr: &str,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         piped: Option<Value>,
     ) -> Result<Value> {
@@ -116,7 +116,7 @@ impl Renderer {
         &self,
         head: &str,
         parts: &[&str],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         piped: &Option<Value>,
     ) -> Result<Option<Value>> {
@@ -439,7 +439,7 @@ impl Renderer {
         &self,
         head: &str,
         parts: &[&str],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         piped: &Option<Value>,
     ) -> Result<Option<Value>> {
@@ -494,14 +494,21 @@ impl Renderer {
                 None if piped.is_some() => "",
                 None => ".",
             };
-            let owned;
-            let inner_ctx: &Value = match ctx_expr {
+            let inner_rc;
+            let inner_ctx: &Rc<Value> = match ctx_expr {
+                // Rc clone, not a deep clone of the dot.
                 "." => ctx,
-                "$" => root,
-                "" => piped.as_ref().unwrap_or(ctx),
+                "$" => {
+                    inner_rc = Rc::new(root.clone());
+                    &inner_rc
+                }
+                "" => {
+                    inner_rc = Rc::new(piped.as_ref().unwrap_or(ctx).clone());
+                    &inner_rc
+                }
                 other => {
-                    owned = self.eval_atom(other, ctx, root)?;
-                    &owned
+                    inner_rc = Rc::new(self.eval_atom(other, ctx, root)?);
+                    &inner_rc
                 }
             };
             let rendered = self.render_include(&name, inner_ctx, ctx_expr, root)?;
@@ -1104,7 +1111,7 @@ impl Renderer {
                 } else if let Some(piped_value) = piped {
                     piped_value.clone()
                 } else {
-                    ctx.clone()
+                    (**ctx).clone()
                 };
                 let ctx_expr = match parts.get(2) {
                     Some(expr) => *expr,
@@ -1302,7 +1309,7 @@ impl Renderer {
         head: &str,
         args: &[Value],
         piped: Option<&Value>,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
     ) -> Result<Option<Value>> {
         let Some((receiver_expr, method)) = head.rsplit_once('.') else {
@@ -1405,7 +1412,7 @@ impl Renderer {
     fn eval_method_receiver(
         &self,
         receiver_expr: &str,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
     ) -> Result<Option<Value>> {
         // Receiver is a variable/dot path or a parenthesized expr.

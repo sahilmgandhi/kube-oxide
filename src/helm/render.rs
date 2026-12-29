@@ -450,7 +450,7 @@ impl Renderer {
     pub(crate) fn render_nodes(
         &self,
         nodes: &[Node],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
@@ -492,7 +492,7 @@ impl Renderer {
     fn render_action(
         &self,
         action: &str,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
@@ -569,7 +569,7 @@ impl Renderer {
         target: &str,
         expr: &str,
         declare: bool,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
     ) -> Option<Result<()>> {
         let stages = split_pipeline(expr);
@@ -627,7 +627,7 @@ impl Renderer {
         parts: &[&str],
         stages: &[&str],
         declare: bool,
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
     ) -> Result<()> {
         budget_charge(1)?;
@@ -726,7 +726,7 @@ impl Renderer {
         cond: &str,
         then: &[Node],
         els: &[Node],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
@@ -742,7 +742,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn render_range_items(&self, expr: &str, ctx: &Value, root: &Value) -> Result<RangeItems> {
+    fn render_range_items(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<RangeItems> {
         // `range $v := ...` declares; `range $v = ...`
         // assigns to an already-declared variable (the
         // value survives the range, as in Go).
@@ -918,7 +918,7 @@ impl Renderer {
         expr: &str,
         body: &[Node],
         els: &[Node],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
@@ -1005,7 +1005,7 @@ impl Renderer {
             }
             CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
             RANGE_DEPTH.with(|d| d.set(d.get() + 1));
-            result = self.render_nodes(body, &item, root, out);
+            result = self.render_nodes(body, &Rc::new(item), root, out);
             RANGE_DEPTH.with(|d| d.set(d.get() - 1));
             end_scope();
             CTX_PATH.with(|c| {
@@ -1026,7 +1026,7 @@ impl Renderer {
         expr: &str,
         body: &[Node],
         els: &[Node],
-        ctx: &Value,
+        ctx: &Rc<Value>,
         root: &Value,
         out: &mut String,
     ) -> Result<()> {
@@ -1045,7 +1045,7 @@ impl Renderer {
             };
             let (abs, synthetic) = ctx_for(inner_expr, &value);
             CTX_PATH.with(|c| c.borrow_mut().push(abs.clone()));
-            let result = self.render_nodes(body, &value, root, out);
+            let result = self.render_nodes(body, &Rc::new(value), root, out);
             CTX_PATH.with(|c| {
                 c.borrow_mut().pop();
             });
@@ -1059,7 +1059,7 @@ impl Renderer {
         Ok(())
     }
 
-    pub(crate) fn eval_decl(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+    pub(crate) fn eval_decl(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
         if let Some((var, rest)) = expr.split_once(":=") {
             let var = var.trim();
             if valid_var_name(var) {
@@ -1080,7 +1080,7 @@ impl Renderer {
         self.eval(expr, ctx, root)
     }
 
-    pub(crate) fn eval(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+    pub(crate) fn eval(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
         thread_local! {
             static EVAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         }
@@ -1098,7 +1098,7 @@ impl Renderer {
         result
     }
 
-    fn eval_inner(&self, expr: &str, ctx: &Value, root: &Value) -> Result<Value> {
+    fn eval_inner(&self, expr: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
         let expr = expr.trim();
         if expr.starts_with('(') {
             // (expr), (expr).field.subfield, and either form as the
@@ -1181,7 +1181,7 @@ impl Renderer {
     pub(crate) fn render_include(
         &self,
         name: &str,
-        inner_ctx: &Value,
+        inner_ctx: &Rc<Value>,
         ctx_expr: &str,
         root: &Value,
     ) -> Result<String> {
@@ -1217,7 +1217,7 @@ impl Renderer {
         // break/continue cannot cross a template boundary.
         let saved_range_depth = RANGE_DEPTH.with(|d| d.replace(0));
         let (saved, mark) = begin_frame();
-        let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx);
+        let (abs, synthetic) = ctx_for(ctx_expr, inner_ctx.as_ref());
         // Go rebinds `$` to the argument inside a named template
         // (#113: Bitnami common passes a dict and reads
         // `$.context.Values`; keeping the caller's root broke it).
@@ -1233,11 +1233,11 @@ impl Renderer {
         // distinct-but-equal contexts on the old path.
         let rebind = !saved_root
             .as_deref()
-            .is_some_and(|r| std::ptr::eq(r, inner_ctx))
-            && saved_root.as_deref() != Some(inner_ctx);
+            .is_some_and(|r| std::ptr::eq(r, inner_ctx.as_ref()))
+            && saved_root.as_deref() != Some(inner_ctx.as_ref());
         let saved_template = if rebind {
             ROOT_OVERRIDE.with(|r| {
-                *r.borrow_mut() = Some(Rc::new(inner_ctx.clone()));
+                *r.borrow_mut() = Some(Rc::clone(inner_ctx));
             });
             Some(set_template_override(inner_ctx.get("Template").cloned()))
         } else {
@@ -1286,7 +1286,7 @@ impl Renderer {
         if let (Some(mutated), Some(path)) = (mutated, &abs)
             && synthetic.is_none()
             && ROOT_WRITE_GEN.with(|g| g.get()) != root_gen
-            && mutated.as_ref() != inner_ctx
+            && mutated.as_ref() != inner_ctx.as_ref()
         {
             write_path(path, (*mutated).clone());
         }
@@ -1297,7 +1297,7 @@ impl Renderer {
         Ok(out)
     }
 
-    pub(crate) fn eval_atom(&self, atom: &str, ctx: &Value, root: &Value) -> Result<Value> {
+    pub(crate) fn eval_atom(&self, atom: &str, ctx: &Rc<Value>, root: &Value) -> Result<Value> {
         let atom = atom.trim();
         if atom.starts_with('(') {
             // (expr), (expr).field, (pipeline | stage): eval handles
