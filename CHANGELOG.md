@@ -7,6 +7,151 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [1.6.0] - 2026-12-29
+
+Minor release: the friend-dogfooding audit (#161-169) worked
+through end to end — security, data-loss, panic/hang, and
+correctness fixes, then the performance batches — plus MCP
+tools running in-process. No intended breaking API change;
+behavior changes that align with upstream or fail closed are
+called out under "Changed".
+
+### Added
+
+- All 43 MCP tools now run in-process (value-returning cores
+  on the connected client, captured-output cores for
+  apply/drain/helm writes): no cold subprocess, re-auth, or
+  re-discovery per tool call. Tool annotations are literal in
+  the source so static directory scanners can read them.
+- HTTP keep-alive connection pool for chart/repo/OCI
+  downloads (keyed by origin, vetted addresses, proxy, and
+  TLS identity; DNS still vetted per request), gzip
+  responses, Helm index ETag/Last-Modified revalidation,
+  dependency index deduplication, and a content-addressed
+  chart archive cache (only sha256-verified bytes are
+  stored or returned).
+- `kubectl wait`, `delete --wait`, `rollout status`,
+  `drain`, and `helm uninstall --wait` watch instead of
+  sleep-polling (poll fallback when watch is unavailable).
+  Server-side label/field selectors on the remaining
+  client-filter paths; PartialObjectMetadataList / limit=1
+  counts where only names or counts are needed.
+- Dockerfiles pin the official `rust:1.101.0` image and
+  Homebrew's rust formula meets the 1.101 MSRV again
+  (#141 closed out).
+
+### Changed
+
+- Helm template size caps fail loudly instead of silently
+  clamping: `until`, `repeat`, and `rand*` are exact within
+  the template budget and error beyond it; `trunc` is exact
+  at any length. Charts that relied on truncated output
+  will now render fully or error.
+- Malformed Helm manifests error instead of being silently
+  dropped (a dropped object could then be pruned on
+  upgrade); `helm rollback` honors `--dry-run`/`--wait`/
+  `--force`, and `--cleanup-on-fail` no longer deletes
+  release pods on unrelated errors.
+- Kubernetes API responses are capped (128 MiB body,
+  1 MiB error) instead of buffered unbounded.
+
+### Fixed
+
+- Security: arch-correct `O_NOFOLLOW` on ARM Linux, TUI
+  plugin shell/interpreter injection bypasses, Agent/TUI
+  Secret redaction bypasses, cross-origin TLS credential
+  leaks, `kubectl proxy` path-normalization bypass, krew
+  git redirect downgrade, FIPS RNG via the validated DRBG,
+  MCP selector injection and error-text Secret leaks, and
+  poisoned Helm index validators.
+- Data loss: atomic named lists replace wholesale in
+  three-way apply, server-side-apply prune eligibility,
+  `set selector` nulls removed keys, CronJob pod-spec path,
+  `create role --resource` parsing, TUI synthetic-view
+  actions hitting the displayed row, kubeconfig
+  counterpart-field and multi-file `unset` handling, and
+  `helm pull` preserving the original archive bytes.
+- Panics/hangs: exec-plugin stdout drop, post-renderer and
+  MCP pipe deadlocks, drain identity tracking,
+  `--timeout=0` semantics, TUI out-of-bounds/overflow
+  panics, `fromToml` depth cap, and overflow-safe template
+  arithmetic.
+- Performance: Helm dispatch/in-place set/append/merge
+  (synthetic merge loop 27.4s → 1.16s, set loop 3.2s →
+  0.5s), TUI watch bursts and viewport-only rows
+  (synthetic 100-event burst 108s → 18ms), in-memory
+  discovery cache, and borrowed jsonpath/conform `$ref`
+  evaluation. Synthetic debug-build numbers; see #165-169.
+
+## [1.5.1] - 2026-12-27
+
+Patch: Apple codesigning/notarization removed from release.sh (unsigned macOS binaries ship by default; the fail-closed unsigned gate and `--allow-unsigned` opt-out are gone), M8ven MCP certification badge in README.
+
+### Added
+
+- M8ven MCP certification badge in README top badge row
+
+### Changed
+
+- Apple codesigning and notarization blocks removed from `scripts/release.sh`; macOS publishing is unsigned by default (Gatekeeper online checks apply)
+- `--allow-unsigned` flag removed; the unsigned gate is permanently gone
+
+## [1.5.0] - 2026-12-27
+
+Minor: MCP surface expansion
+- Explicit MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) on all tools so clients can
+  gate approvals per tool
+- Expanded MCP to kubectl/helm/krew tools: 27 read-only tools
+  (`resources`, `list`, `get`, `describe`, `logs`, `events`,
+  `pulse`, `sanitize`, `api_resources`, `top`, `explain`, `auth_can_i`,
+  `auth_whoami`, `tree`, `capacity`, `rollout_status`,
+  `rollout_history`, `conform`, `helm_list`, `helm_status`,
+  `helm_history`, `helm_template`, `helm_lint`, `helm_search`,
+  `krew_search`, `krew_info`, `krew_list`) and 16 mutating tools
+  (`scale`, `restart`, `delete`, `apply`, `patch`, `label`,
+  `annotate`, `rollout`, `cordon`, `uncordon`, `drain`, `taint`,
+  `helm_install`, `helm_upgrade`, `helm_uninstall`, `helm_rollback`)
+- MCP is read-only by default; `--write` or `write: true` exposes
+  mutating tools
+- Manifests and Helm values passed as strings (`manifest`,
+  `values_yaml`, `set`), not file paths
+- MCP tool calls are single request/response; no streaming or
+  pseudo-terminal operations (`exec`, `attach`, `port-forward`,
+  `cp`, `proxy`, `debug`, watch, stern follow)
+- Not exposed interactively: config/plugin mutation (`ctx`/`ns`
+  switching, `kubecm`, krew install/uninstall, helm repo/plugin
+  management)
+- `--readonly` server config or `readOnly` flag never exposes
+  mutating tools
+
+### Added
+
+- MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+  `idempotentHint`, `openWorldHint`) on all 43 tools
+- Full MCP tool list documented: 27 read-only + 16 mutating
+
+### Changed
+
+- MCP surface restructured: read-only tools listed first, then
+  mutating tools behind `--write`
+- Manifest/values handling: string payloads instead of file paths
+- All tools now carry explicit MCP annotations matching their
+  actual behavior
+
+### Known issues
+
+- Docker images still pin Rust 1.100.1, below the new MSRV 1.101,
+  until Docker Hub publishes an official 1.101 image.
+- Some functions and files have regrown past the size limits from
+  issue #87; a scoped refactor is still owed.
+
+## [1.4.1] - 2026-12-27
+
+Patch: RSA 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
+(Marvin Attack timing sidechannel) in `genPrivateKey "rsa"`;
+`cargo audit` is clean again.
+
 ## [1.4.0] - 2026-12-26
 
 Minor release: large parity/feature batch since 1.3.1
@@ -121,74 +266,6 @@ before upgrading scripts or muscle memory.
   Docker/Homebrew still wait on an official Rust 1.101 image
   (#141).
 
-## [1.5.0] - 2026-12-27
-
-Minor: MCP surface expansion
-- Explicit MCP tool annotations (`readOnlyHint`, `destructiveHint`,
-  `idempotentHint`, `openWorldHint`) on all tools so clients can
-  gate approvals per tool
-- Expanded MCP to kubectl/helm/krew tools: 27 read-only tools
-  (`resources`, `list`, `get`, `describe`, `logs`, `events`,
-  `pulse`, `sanitize`, `api_resources`, `top`, `explain`, `auth_can_i`,
-  `auth_whoami`, `tree`, `capacity`, `rollout_status`,
-  `rollout_history`, `conform`, `helm_list`, `helm_status`,
-  `helm_history`, `helm_template`, `helm_lint`, `helm_search`,
-  `krew_search`, `krew_info`, `krew_list`) and 16 mutating tools
-  (`scale`, `restart`, `delete`, `apply`, `patch`, `label`,
-  `annotate`, `rollout`, `cordon`, `uncordon`, `drain`, `taint`,
-  `helm_install`, `helm_upgrade`, `helm_uninstall`, `helm_rollback`)
-- MCP is read-only by default; `--write` or `write: true` exposes
-  mutating tools
-- Manifests and Helm values passed as strings (`manifest`,
-  `values_yaml`, `set`), not file paths
-- MCP tool calls are single request/response; no streaming or
-  pseudo-terminal operations (`exec`, `attach`, `port-forward`,
-  `cp`, `proxy`, `debug`, watch, stern follow)
-- Not exposed interactively: config/plugin mutation (`ctx`/`ns`
-  switching, `kubecm`, krew install/uninstall, helm repo/plugin
-  management)
-- `--readonly` server config or `readOnly` flag never exposes
-  mutating tools
-
-### Added
-
-- MCP tool annotations (`readOnlyHint`, `destructiveHint`,
-  `idempotentHint`, `openWorldHint`) on all 43 tools
-- Full MCP tool list documented: 27 read-only + 16 mutating
-
-### Changed
-
-- MCP surface restructured: read-only tools listed first, then
-  mutating tools behind `--write`
-- Manifest/values handling: string payloads instead of file paths
-- All tools now carry explicit MCP annotations matching their
-  actual behavior
-
-### Known issues
-
-- Docker images still pin Rust 1.100.1, below the new MSRV 1.101,
-  until Docker Hub publishes an official 1.101 image.
-- Some functions and files have regrown past the size limits from
-  issue #87; a scoped refactor is still owed.
-
-## [1.5.1] - 2026-12-27
-
-Patch: Apple codesigning/notarization removed from release.sh (unsigned macOS binaries ship by default; the fail-closed unsigned gate and `--allow-unsigned` opt-out are gone), M8ven MCP certification badge in README.
-
-### Added
-
-- M8ven MCP certification badge in README top badge row
-
-### Changed
-
-- Apple codesigning and notarization blocks removed from `scripts/release.sh`; macOS publishing is unsigned by default (Gatekeeper online checks apply)
-- `--allow-unsigned` flag removed; the unsigned gate is permanently gone
-
-## [1.4.1] - 2026-12-27
-
-Patch: RSA 0.9.10 → 0.10.0, fixing RUSTSEC-2023-0071
-(Marvin Attack timing sidechannel) in `genPrivateKey "rsa"`;
-`cargo audit` is clean again.
 ## [1.3.1] - 2026-12-25
 
 ### Added
