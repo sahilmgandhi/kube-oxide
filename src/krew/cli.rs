@@ -338,18 +338,48 @@ pub(crate) fn krew_plugins(
     let plugins_dir = index_dir.join("plugins");
     let entries = std::fs::read_dir(&plugins_dir)
         .map_err(|_| anyhow::anyhow!("error: plugin index not found; run `krew update` first"))?;
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .take(100_000)
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "yaml").unwrap_or(false))
+        .collect();
+    paths.sort();
+    // Parse manifests in parallel (444 files in the default
+    // index; sequential YAML parse dominated `krew search`).
+    // Sorted paths + in-order merge keep duplicate-name
+    // resolution deterministic.
+    let parse = |path: &std::path::Path| {
+        let text = read_text_capped_local(path, 4 * 1024 * 1024)?;
+        let plugin = crate::types::from_yaml_lenient::<crate::types::KrewPlugin>(&text).ok()?;
+        let name = plugin.name().to_string();
+        (!name.is_empty()).then_some((name, plugin))
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let parsed: Vec<Option<(String, crate::types::KrewPlugin)>> =
+        if threads <= 1 || paths.len() < 32 {
+            paths.iter().map(|p| parse(p)).collect()
+        } else {
+            let chunk = paths.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .chunks(chunk)
+                    .map(|chunk| {
+                        scope.spawn(move || chunk.iter().map(|p| parse(p)).collect::<Vec<_>>())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        };
     let mut out = std::collections::BTreeMap::new();
-    for entry in entries.flatten().take(100_000) {
-        let path = entry.path();
-        if path.extension().map(|e| e == "yaml").unwrap_or(false)
-            && let Some(text) = read_text_capped_local(&path, 4 * 1024 * 1024)
-            && let Ok(plugin) = crate::types::from_yaml_lenient::<crate::types::KrewPlugin>(&text)
-        {
-            let name = plugin.name().to_string();
-            if !name.is_empty() {
-                out.insert(name, plugin);
-            }
-        }
+    for (name, plugin) in parsed.into_iter().flatten() {
+        out.insert(name, plugin);
     }
     Ok(out)
 }

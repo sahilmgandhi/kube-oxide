@@ -31,20 +31,20 @@ pub(crate) fn validate_schema(
 /// `#/properties/...`), and unknown fields are allowed unless
 /// `additionalProperties: false` (#150).
 pub(crate) fn validate_schema_root(value: &Value, schema: &Value, path: &str) -> Vec<String> {
+    let empty = serde_json::Map::new();
     let definitions = schema
         .get("$defs")
         .or_else(|| schema.get("definitions"))
         .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&empty);
     let mut state = ValidateState {
         budget: 100_000,
         errors: Vec::new(),
         truncated: false,
         strict: false,
-        root: Some(schema.clone()),
+        root: Some(schema),
     };
-    validate_inner(value, schema, &definitions, path, 0, &mut state);
+    validate_inner(value, schema, definitions, path, 0, &mut state);
     if state.truncated {
         state.errors.push("... further errors truncated".into());
     }
@@ -65,17 +65,17 @@ pub(crate) fn validate_schema_mode(
 /// `allOf` schema from a cluster must terminate) and a capped
 /// error list (a huge invalid manifest must not produce an
 /// unbounded report).
-struct ValidateState {
+struct ValidateState<'a> {
     budget: usize,
     errors: Vec<String>,
     truncated: bool,
     strict: bool,
     /// Root schema document for JSON Pointer `$ref` resolution
     /// (Helm values schemas); `None` for conform definitions.
-    root: Option<Value>,
+    root: Option<&'a Value>,
 }
 
-impl ValidateState {
+impl ValidateState<'_> {
     fn push(&mut self, error: String) {
         if self.errors.len() < 100 {
             self.errors.push(error);
@@ -85,10 +85,10 @@ impl ValidateState {
     }
 }
 
-pub(crate) fn validate_schema_depth(
+pub(crate) fn validate_schema_depth<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
     strict: bool,
@@ -107,13 +107,13 @@ pub(crate) fn validate_schema_depth(
     state.errors
 }
 
-fn validate_inner(
+fn validate_inner<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
-    state: &mut ValidateState,
+    state: &mut ValidateState<'a>,
 ) {
     if state.budget == 0 {
         state.push(format!("{path}: validation budget exceeded"));
@@ -149,7 +149,7 @@ fn validate_inner(
     }
     if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str()) {
         match resolve_ref(reference, definitions, state) {
-            Some(def) => validate_inner(value, &def, definitions, path, depth + 1, state),
+            Some(def) => validate_inner(value, def, definitions, path, depth + 1, state),
             // Fail closed: an unresolvable local ref used to
             // silently skip validation entirely (#150).
             None => state.push(format!("{path}: unresolved $ref {reference}")),
@@ -347,13 +347,13 @@ fn validate_numeric(number: f64, schema: &Value, path: &str, state: &mut Validat
 }
 
 /// items (schema or tuple form), prefixItems, contains (#150).
-fn validate_array_items(
+fn validate_array_items<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
-    state: &mut ValidateState,
+    state: &mut ValidateState<'a>,
 ) {
     let Some(array) = value.as_array() else {
         return;
@@ -361,7 +361,7 @@ fn validate_array_items(
     let prefix = schema
         .get("prefixItems")
         .and_then(|v| v.as_array())
-        .cloned()
+        .map(|a| a.as_slice())
         .unwrap_or_default();
     for (i, item_schema) in prefix.iter().enumerate() {
         if let Some(item) = array.get(i) {
@@ -441,13 +441,13 @@ fn validate_array_items(
 
 /// Does `value` validate against `schema` with no errors?
 /// Branch errors are discarded; the shared budget still drains.
-fn schema_matches(
+fn schema_matches<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
-    state: &mut ValidateState,
+    state: &mut ValidateState<'a>,
 ) -> bool {
     let saved = std::mem::take(&mut state.errors);
     let saved_truncated = state.truncated;
@@ -500,21 +500,21 @@ fn canonical_json(value: &Value) -> String {
 /// document when present (`#/$defs/Foo`, `#/properties/bar`),
 /// else `#/definitions/<name>` / `#/$defs/<name>` against the
 /// definitions map (#150).
-fn resolve_ref(
+fn resolve_ref<'a>(
     reference: &str,
-    definitions: &serde_json::Map<String, Value>,
-    state: &ValidateState,
-) -> Option<Value> {
+    definitions: &'a serde_json::Map<String, Value>,
+    state: &ValidateState<'a>,
+) -> Option<&'a Value> {
     let pointer = reference.strip_prefix('#')?;
     if pointer.is_empty() {
-        return state.root.clone();
+        return state.root;
     }
     let segments: Vec<String> = pointer
         .strip_prefix('/')?
         .split('/')
         .map(|seg| seg.replace("~1", "/").replace("~0", "~"))
         .collect();
-    if let Some(root) = &state.root {
+    if let Some(root) = state.root {
         let mut cur = root;
         for seg in &segments {
             cur = match cur {
@@ -523,7 +523,7 @@ fn resolve_ref(
                 _ => return None,
             };
         }
-        return Some(cur.clone());
+        return Some(cur);
     }
     // Conform mode: definitions map holds the named schemas.
     let (first, rest) = segments.split_first()?;
@@ -533,14 +533,14 @@ fn resolve_ref(
         for seg in rest {
             cur = cur.get(seg)?;
         }
-        return Some(cur.clone());
+        return Some(cur);
     } else {
         definitions.get(first)?
     };
     for seg in rest {
         cur = cur.get(seg)?;
     }
-    Some(cur.clone())
+    Some(cur)
 }
 
 fn validate_type(value: &Value, schema: &Value, path: &str, state: &mut ValidateState) -> bool {
@@ -586,13 +586,13 @@ fn validate_type(value: &Value, schema: &Value, path: &str, state: &mut Validate
     true
 }
 
-fn validate_combinators(
+fn validate_combinators<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
-    state: &mut ValidateState,
+    state: &mut ValidateState<'a>,
 ) {
     for (key, want) in [("allOf", None), ("anyOf", Some(1usize)), ("oneOf", Some(1))] {
         if let Some(branches) = schema.get(key).and_then(|v| v.as_array()) {
@@ -626,13 +626,13 @@ fn validate_combinators(
     }
 }
 
-fn validate_object(
+fn validate_object<'a>(
     value: &Value,
-    schema: &Value,
-    definitions: &serde_json::Map<String, Value>,
+    schema: &'a Value,
+    definitions: &'a serde_json::Map<String, Value>,
     path: &str,
     depth: usize,
-    state: &mut ValidateState,
+    state: &mut ValidateState<'a>,
 ) {
     if let Some(object) = value.as_object() {
         let properties = schema.get("properties").and_then(|v| v.as_object());

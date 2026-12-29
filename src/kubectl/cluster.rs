@@ -509,51 +509,37 @@ async fn drain_wait(
     evicted: &[(String, String, String, String)],
     deadline: Option<std::time::Instant>,
 ) -> Result<()> {
+    // List+Watch per pod instead of 500ms GET polling.
     for (ns, name, uid, node_name) in evicted {
-        loop {
-            let got = await_before_deadline(
+        let field = format!("metadata.name={name}");
+        let (uid, node_name) = (uid.clone(), node_name.clone());
+        let met = client
+            .watch_until(
+                &Gvr::new("", "v1", "pods"),
+                Some(ns),
+                None,
+                Some(&field),
                 deadline,
-                &format!("error: timed out waiting for pod {ns}/{name} to terminate"),
-                client.get(&Gvr::new("", "v1", "pods"), Some(ns), name),
-            )
-            .await;
-            match got {
-                Err(e) if is_not_found(&e.to_string()) => break,
-                Err(e) => return Err(e),
-                Ok(pod)
-                    if (!uid.is_empty()
-                        && pod.pointer("/metadata/uid").and_then(|v| v.as_str())
-                            != Some(uid.as_str()))
-                        || (!node_name.is_empty()
-                            && pod.pointer("/spec/nodeName").and_then(|v| v.as_str())
-                                != Some(node_name.as_str())) =>
-                {
-                    break;
-                }
-                Ok(pod)
-                    if {
-                        let pod = crate::types::Pod::parse(&pod);
-                        pod.metadata.deletion_timestamp.is_some()
-                            && matches!(pod.status.phase, Some("Succeeded" | "Failed"))
-                    } =>
-                {
-                    break;
-                }
-                Ok(_) => {
-                    let sleep = match deadline {
-                        Some(deadline) => {
-                            let remaining =
-                                deadline.saturating_duration_since(std::time::Instant::now());
-                            if remaining.is_zero() {
-                                bail!("error: timed out waiting for pod {ns}/{name} to terminate");
+                |items| match items.first() {
+                    None => true,
+                    Some(pod) => {
+                        (!uid.is_empty()
+                            && pod.pointer("/metadata/uid").and_then(|v| v.as_str())
+                                != Some(uid.as_str()))
+                            || (!node_name.is_empty()
+                                && pod.pointer("/spec/nodeName").and_then(|v| v.as_str())
+                                    != Some(node_name.as_str()))
+                            || {
+                                let pod = crate::types::Pod::parse(pod);
+                                pod.metadata.deletion_timestamp.is_some()
+                                    && matches!(pod.status.phase, Some("Succeeded" | "Failed"))
                             }
-                            remaining.min(std::time::Duration::from_millis(500))
-                        }
-                        None => std::time::Duration::from_millis(500),
-                    };
-                    tokio::time::sleep(sleep).await;
-                }
-            }
+                    }
+                },
+            )
+            .await?;
+        if !met {
+            bail!("error: timed out waiting for pod {ns}/{name} to terminate");
         }
         println!("pod/{} evicted", crate::ui::clean_text(name));
     }
@@ -601,7 +587,7 @@ pub(crate) async fn cmd_taint(opts: &GlobalOpts) -> Result<()> {
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
     if nodes.is_empty() {
-        let objects = filter_objects(opts, client.list(&def.gvr, None).await?);
+        let objects = list_filtered(opts, &client, &def, None).await?;
         nodes = objects.iter().map(|o| obj_name(o).to_string()).collect();
         if nodes.is_empty() {
             bail!("error: no resources found");

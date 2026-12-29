@@ -89,23 +89,29 @@ pub(crate) async fn helm_cmd_uninstall(
         }
     }
     if opts.typed.helm().wait() {
-        // --wait: block until deleted objects are gone.
+        // --wait: List+Watch each deleted object until gone,
+        // not 500ms GET polling.
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_secs(hook_timeout.max(1));
-        loop {
-            let mut remaining = 0;
-            for (gvr, obj_ns, name) in &deleted {
-                if client.get(gvr, obj_ns.as_deref(), name).await.is_ok() {
-                    remaining += 1;
-                }
+        let mut remaining = 0;
+        for (gvr, obj_ns, name) in &deleted {
+            let field = format!("metadata.name={name}");
+            let met = client
+                .watch_until(
+                    gvr,
+                    obj_ns.as_deref(),
+                    None,
+                    Some(&field),
+                    Some(deadline),
+                    |items| items.is_empty(),
+                )
+                .await?;
+            if !met {
+                remaining += 1;
             }
-            if remaining == 0 {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                bail!("Error: timed out waiting for {remaining} resource(s) to be deleted");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if remaining > 0 {
+            bail!("Error: timed out waiting for {remaining} resource(s) to be deleted");
         }
     }
     if opts.typed.helm().keep_history() {
