@@ -192,6 +192,9 @@ impl Renderer {
                 | "regexMatch"
                 | "mustRegexMatch"
                 | "regexReplaceAll"
+                | "mustRegexReplaceAll"
+                | "regexReplaceAllLiteral"
+                | "mustRegexReplaceAllLiteral"
                 | "regexQuoteMeta"
         ) {
             return Ok(None);

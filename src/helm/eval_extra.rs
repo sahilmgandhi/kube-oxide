@@ -915,6 +915,7 @@ impl Renderer {
                 | "durationSec"
                 | "mustToDuration"
                 | "toDuration"
+                | "durationWeeks"
                 | "durationDays"
                 | "durationHours"
                 | "durationMinutes"

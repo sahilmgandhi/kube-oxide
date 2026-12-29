@@ -768,3 +768,74 @@ fn audit_batch34_helm() {
     let deep = format!("a = {}", "[".repeat(500));
     assert!(render(&format!(r#"{{{{ hasKey (fromToml "{deep}") "Error" }}}}"#)).unwrap() == "true");
 }
+
+#[test]
+fn dispatch_guards_accept_every_match_arm_170() {
+    // Exact #170 repro (kube-prometheus-stack): the three
+    // regexReplaceAll variants were implemented but dropped by
+    // the eval_call_fns2_b dispatch guard. Literal forms must
+    // not expand $1; the non-literal form must.
+    assert_eq!(
+        render(r#"{{ mustRegexReplaceAll "(a+)" "aa b" "[$1]" }}"#).unwrap(),
+        "[aa] b"
+    );
+    assert_eq!(
+        render(r#"{{ regexReplaceAllLiteral "(a+)" "aa b" "[$1]" }}"#).unwrap(),
+        "[$1] b"
+    );
+    assert_eq!(
+        render(r#"{{ mustRegexReplaceAllLiteral "(a+)" "aa b" "[$1]" }}"#).unwrap(),
+        "[$1] b"
+    );
+    // Same audit found durationWeeks dropped by eval_call_fns4_c.
+    assert_eq!(render(r#"{{ durationWeeks "336h" }}"#).unwrap(), "2");
+
+    // Meta-test: every top-level `match head` arm in a guarded
+    // dispatch group must be accepted by that group's guard, so
+    // a future guard edit cannot silently drop a function again.
+    for source in [
+        include_str!("../eval.rs"),
+        include_str!("../eval_fns2.rs"),
+        include_str!("../eval_extra.rs"),
+    ] {
+        let mut rest = source;
+        while let Some(at) = rest.find("// Dispatch guard") {
+            rest = &rest[at..];
+            let guard_end = rest
+                .find("return Ok(None);")
+                .expect("dispatch guard returns None");
+            let guard = &rest[..guard_end];
+            let quoted = |text: &str| -> Vec<String> {
+                text.split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_string)
+                    .collect()
+            };
+            let guard_names = quoted(guard);
+            let after = &rest[guard_end..];
+            let match_at = after.find("match head {").expect("guarded match head");
+            let body = &after[match_at..];
+            let body_end = body
+                .find("\n            _ => return Ok(None),")
+                .expect("match head fallback arm");
+            for line in body[..body_end].lines() {
+                // Top-level arms sit at 12-space indent; nested
+                // matches are deeper and are not dispatch heads.
+                let arm = line
+                    .strip_prefix("            ")
+                    .filter(|l| l.starts_with('"') || l.starts_with("| \""));
+                if let Some(arm) = arm {
+                    let pattern = arm.split("=>").next().unwrap_or(arm);
+                    for name in quoted(pattern) {
+                        assert!(
+                            guard_names.contains(&name),
+                            "dispatch guard drops implemented function {name:?}"
+                        );
+                    }
+                }
+            }
+            rest = &after[match_at + body_end..];
+        }
+    }
+}
