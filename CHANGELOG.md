@@ -83,6 +83,13 @@ called out under "Changed".
   (synthetic 100-event burst 108s → 18ms), in-memory
   discovery cache, and borrowed jsonpath/conform `$ref`
   evaluation. Synthetic debug-build numbers; see #165-169.
+- Regression (#170): Helm dispatch guards dropped
+  `mustRegexReplaceAll`, `(must)RegexReplaceAllLiteral`, and
+  `durationWeeks`, breaking charts that use them (e.g.
+  kube-prometheus-stack); restored, with a guard-coverage
+  test so dispatch tables can't silently drop functions.
+- Benchmarks refreshed on Apple M4 Max for 1.6.0 (#171);
+  README/docs/site tables updated.
 
 ## [1.5.1] - 2026-12-27
 
