@@ -310,3 +310,54 @@ fn issue19_template_regressions() {
         "01"
     );
 }
+
+#[test]
+fn inplace_set_append_lazy_binding_semantics() {
+    // $_ discard binding reads through to the mutated dict;
+    // alias sees in-place writes; scope restore drops $_.
+    let out = render(
+        r#"{{- $d := dict }}{{- range $i := until 3 }}{{- $_ := set $d (printf "k%d" $i) $i }}{{- end }}{{- $_ := set $d "z" 9 }}{{ $_.z }}|{{ $d.k2 }}|{{ len $d }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "9|2|4");
+    let out = render(
+        r#"{{- $d := dict "a" 1 }}{{- $e := $d }}{{- $_ := set $d "b" 2 }}{{ $e.b }}:{{ $d.b }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "2:2");
+    // Result binding to another variable is by reference.
+    let out = render(
+        r#"{{- $d := dict }}{{- $e := set $d "a" 1 }}{{- $_ := set $d "b" 2 }}{{ $e.a }}:{{ $e.b }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "1:2");
+    // Append assigned back, piped item, unset.
+    let out = render(
+        r#"{{- $l := list }}{{- range $i := until 3 }}{{- $l = append $l $i }}{{- end }}{{- 9 | append $l | len }}:{{ index $l 2 }}"#,
+    )
+    .unwrap();
+    // Note: `9 | append $l` is the generic path (result not
+    // assigned); $l itself still has 3 elements.
+    assert_eq!(out, "4:2");
+    let out =
+        render(r#"{{- $d := dict "a" 1 "b" 2 }}{{- $_ := unset $d "a" }}{{ len $d }}:{{ $d.b }}"#)
+            .unwrap();
+    assert_eq!(out, "1:2");
+    // In-place mutation inside include replays to caller once.
+    let out = render_with_defines(
+        r#"{{- $d := dict }}{{ include "fill" $d }}:{{ len $d }}:{{ $d.k1 }}"#,
+        &[(
+            "fill",
+            r#"{{- range $i := until 3 }}{{- $_ := set $ (printf "k%d" $i) $i }}{{- end }}done"#,
+        )],
+    )
+    .unwrap();
+    assert_eq!(out, "done:3:1");
+    // Range item variable binds by reference: set through it
+    // mutates the source list element.
+    let out = render(
+        r#"{{- range $item := .Values.items }}{{- $_ := set $item "seen" true }}{{- end }}{{ (index .Values.items 0).seen }}:{{ (index .Values.items 1).seen }}"#,
+    )
+    .unwrap();
+    assert_eq!(out, "true:true");
+}
