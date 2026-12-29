@@ -452,13 +452,23 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     let header = table_header(app, &columns, &keep);
 
     let now = now_unix();
+    // Viewport-only rows: building all N ratatui rows per
+    // frame was O(N) for ~30 shown. Window start preserves
+    // the previous offset; app.table_offset still holds the
+    // absolute first row so mouse mapping is unchanged.
+    let body_h = (area.height as usize).saturating_sub(3).max(1);
+    let selected = if count > 0 {
+        app.selected.min(count - 1)
+    } else {
+        0
+    };
+    let start = table_window_start(count, selected, app.table_offset.get(), body_h);
     let rows: Vec<Row> = if let Some((_, synthetic)) = &app.synthetic {
         synthetic
             .iter()
-            // Same filter semantics as selected_synthetic():
-            // literal substring here acted on a different row
-            // than displayed for regex/!inverse/-f filters.
             .filter(|r| synthetic_matches(r, &app.filter))
+            .skip(start)
+            .take(body_h)
             .map(|r| {
                 Row::new(
                     keep.iter()
@@ -470,7 +480,8 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             })
             .collect()
     } else {
-        draw_table_rows(app, &visible, &keep, now)
+        let end = (start + body_h).min(visible.len());
+        draw_table_rows(app, &visible[start.min(visible.len())..end], &keep, now)
     };
 
     let widths = table_widths(&columns);
@@ -487,10 +498,25 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut state = TableState::default();
     if count > 0 {
-        state.select(Some(app.selected.min(count - 1)));
+        state.select(Some(selected - start));
     }
     frame.render_stateful_widget(table, area, &mut state);
-    app.table_offset.set(state.offset());
+    app.table_offset.set(start);
+}
+
+/// First visible row for a viewport of `height`, keeping the
+/// previous offset unless selection moved out of view.
+fn table_window_start(count: usize, selected: usize, prev_offset: usize, height: usize) -> usize {
+    if count <= height || height == 0 {
+        return 0;
+    }
+    let mut start = prev_offset.min(count - height);
+    if selected < start {
+        start = selected;
+    } else if selected >= start + height {
+        start = selected + 1 - height;
+    }
+    start.min(count - height)
 }
 
 fn table_header(app: &App, columns: &[String], keep: &[usize]) -> Row<'static> {
@@ -1213,6 +1239,48 @@ mod tests {
         app.error = Some("invalid regex: unclosed".into());
         let text = render(&app);
         assert!(text.contains("invalid regex"), "{text}");
+    }
+
+    #[test]
+    fn viewport_rows_and_mouse_offset() {
+        assert_eq!(table_window_start(100, 0, 0, 10), 0);
+        assert_eq!(table_window_start(100, 50, 0, 10), 41);
+        assert_eq!(table_window_start(100, 45, 41, 10), 41);
+        assert_eq!(table_window_start(100, 10, 41, 10), 10);
+        assert_eq!(table_window_start(5, 4, 3, 10), 0);
+        let def = registry()
+            .into_iter()
+            .find(|d| d.gvr.resource == "pods")
+            .unwrap();
+        let mut app = App::new(def, Scope::All);
+        app.set_rows(
+            (0..100)
+                .map(|i| {
+                    json!({
+                        "metadata": {"name": format!("pod-{i:03}"), "namespace": "default"},
+                        "status": {"phase": "Running"}
+                    })
+                })
+                .collect(),
+        );
+        app.selected = 50;
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("pod-050"), "{text}");
+        assert!(!text.contains("pod-000"), "{text}");
+        // Mouse mapping: first body row click = table_offset.
+        assert!(app.table_offset.get() > 0 && app.table_offset.get() <= 50);
+        let first = app.table_offset.get();
+        app.on_mouse(None, Some(first));
+        assert_eq!(app.selected, first);
     }
 
     #[test]
