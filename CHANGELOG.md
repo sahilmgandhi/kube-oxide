@@ -43,7 +43,8 @@ called out under "Changed".
 ### Changed
 
 - Helm template size caps fail loudly instead of silently
-  clamping: `until`, `repeat`, and `rand*` are exact within
+  clamping: `until`, `repeat`, `rand*`, `indent`/`nindent`,
+  `wrap`, and `printf` width are exact within
   the template budget and error beyond it; `trunc` is exact
   at any length. Charts that relied on truncated output
   will now render fully or error.
