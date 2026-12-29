@@ -1,5 +1,68 @@
 use super::*;
 
+/// Cap on objects held by `watch_until`: the initial list is
+/// already in memory, but a hostile/broken apiserver must not
+/// grow it without bound via distinct watch events.
+pub(crate) const MAX_WATCH_ITEMS: usize = 100_000;
+
+pub(crate) fn watch_key(obj: &Value) -> (String, String) {
+    (
+        obj.pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        obj.pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+/// Apply one watch event to the held list via a key index
+/// (the old linear scan re-allocated every key per event:
+/// O(n^2) on drain/delete of many pods). Returns false for
+/// ERROR/unknown events, meaning relist.
+pub(crate) fn apply_watch_event(
+    items: &mut Vec<Value>,
+    index: &mut std::collections::HashMap<(String, String), usize>,
+    event: &Value,
+) -> Result<bool> {
+    match event.get("type").and_then(Value::as_str) {
+        Some("ADDED" | "MODIFIED") => {
+            if let Some(obj) = event.get("object") {
+                let key = watch_key(obj);
+                match index.get(&key) {
+                    Some(&slot) => items[slot] = obj.clone(),
+                    None => {
+                        if items.len() >= MAX_WATCH_ITEMS {
+                            return Err(anyhow!(
+                                "error: watch holds more than {MAX_WATCH_ITEMS} objects; refusing to buffer more"
+                            ));
+                        }
+                        index.insert(key, items.len());
+                        items.push(obj.clone());
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Some("DELETED") => {
+            if let Some(obj) = event.get("object") {
+                let key = watch_key(obj);
+                if let Some(slot) = index.remove(&key) {
+                    items.swap_remove(slot);
+                    if let Some(moved) = items.get(slot) {
+                        index.insert(watch_key(moved), slot);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Some("BOOKMARK") => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 impl KubeClient {
     pub(crate) fn list_path(
         gvr: &Gvr,
@@ -275,18 +338,6 @@ impl KubeClient {
         F: FnMut(&[Value]) -> bool,
     {
         use futures::StreamExt;
-        fn key(obj: &Value) -> (String, String) {
-            (
-                obj.pointer("/metadata/namespace")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                obj.pointer("/metadata/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        }
         let mut first = true;
         loop {
             if !first && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -298,6 +349,11 @@ impl KubeClient {
             let (mut items, rv) = self
                 .list_with_rv_selectors(gvr, namespace, selector, field_selector)
                 .await?;
+            let mut index: std::collections::HashMap<(String, String), usize> =
+                std::collections::HashMap::with_capacity(items.len());
+            for (slot, obj) in items.iter().enumerate() {
+                index.entry(watch_key(obj)).or_insert(slot);
+            }
             if check(&items) {
                 return Ok(true);
             }
@@ -345,25 +401,12 @@ impl KubeClient {
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                match event.get("type").and_then(Value::as_str) {
-                    Some("ADDED" | "MODIFIED") => {
-                        if let Some(obj) = event.get("object") {
-                            let k = key(obj);
-                            match items.iter_mut().find(|i| key(i) == k) {
-                                Some(slot) => *slot = obj.clone(),
-                                None => items.push(obj.clone()),
-                            }
-                        }
-                    }
-                    Some("DELETED") => {
-                        if let Some(obj) = event.get("object") {
-                            let k = key(obj);
-                            items.retain(|i| key(i) != k);
-                        }
-                    }
-                    Some("BOOKMARK") => continue,
-                    // ERROR (incl. 410 Gone): relist.
-                    _ => break,
+                // BOOKMARK: no state change, no check.
+                if event.get("type").and_then(Value::as_str) == Some("BOOKMARK") {
+                    continue;
+                }
+                if !apply_watch_event(&mut items, &mut index, &event)? {
+                    break;
                 }
                 if check(&items) {
                     return Ok(true);

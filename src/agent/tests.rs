@@ -1516,3 +1516,76 @@ async fn helm_template_and_lint_in_process() {
     assert_eq!(out["exit_code"], 0, "{out}");
     assert!(out["output"].is_array(), "{out}");
 }
+
+#[tokio::test]
+async fn expanded_names_validated_and_ignored_args_rejected() {
+    let mut agent = demo_agent();
+    agent.write = true;
+    // Selector/path injection through name-shaped arguments
+    // is invalid params, not a widened query.
+    for (name, args) in [
+        ("drain", json!({"node": "x,metadata.namespace=kube-system"})),
+        ("cordon", json!({"node": "../secrets/x"})),
+        ("helm_uninstall", json!({"release": "a/b"})),
+        ("helm_rollback", json!({"release": "a=b"})),
+    ] {
+        let err = agent.call_tool(name, &args).await.unwrap_err();
+        assert!(format!("{err}").contains("invalid"), "{name}: {err}");
+    }
+    // kubernetes_version was advertised but never wired;
+    // it is now rejected instead of silently ignored.
+    let err = agent
+        .call_tool(
+            "conform",
+            &json!({"manifest": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n",
+                    "kubernetes_version": "1.32.0"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("unknown argument"), "{err}");
+    // MCP error text is Secret-redacted like output.
+    let text = mcp_error_text(
+        "error: kind: Secret\ndata:\n  pw: hunter2\n".to_string(),
+        false,
+    );
+    assert_eq!(text, "<redacted embedded Secret>");
+    assert!(mcp_error_text("error: boom".to_string(), false).contains("boom"));
+}
+
+#[tokio::test]
+async fn helm_lint_strict_promotes_directory_warning() {
+    let dir = crate::fsutil::private_temp_dir("kube-oxide-mcp-lint").unwrap();
+    let chart = dir.path().join("demo");
+    std::fs::create_dir_all(chart.join("templates")).unwrap();
+    std::fs::write(
+        chart.join("Chart.yaml"),
+        "apiVersion: v2\nname: other\nversion: 0.1.0\n",
+    )
+    .unwrap();
+    std::fs::write(chart.join("values.yaml"), "{}\n").unwrap();
+    std::fs::write(
+        chart.join("templates/cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n",
+    )
+    .unwrap();
+    let agent = demo_agent();
+    let out = agent
+        .call_tool("helm_lint", &json!({"chart": chart.to_string_lossy()}))
+        .await
+        .unwrap();
+    assert_eq!(out["output"]["failed"], 0, "{out}");
+    assert_eq!(
+        out["output"]["warnings"].as_array().unwrap().len(),
+        1,
+        "{out}"
+    );
+    let out = agent
+        .call_tool(
+            "helm_lint",
+            &json!({"chart": chart.to_string_lossy(), "strict": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 1, "{out}");
+    assert_eq!(out["output"]["failed"], 1, "{out}");
+}

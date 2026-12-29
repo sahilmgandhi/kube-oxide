@@ -23,6 +23,8 @@ mod connect;
 mod discovery;
 mod discovery_methods;
 mod list;
+#[cfg(test)]
+pub(crate) use list::{MAX_WATCH_ITEMS, apply_watch_event, watch_key};
 mod logs_exec;
 pub(crate) use discovery::*;
 mod discovery_cache;

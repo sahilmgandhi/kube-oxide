@@ -93,3 +93,32 @@ async fn collect_capped_refuses_oversized_api_body() {
     assert!(err.to_string().contains("ApiError"), "{err}");
     assert!(err.to_string().contains("code: 404"), "{err}");
 }
+
+#[test]
+fn watch_event_index_upsert_delete_and_cap() {
+    let obj = |name: &str, v: i64| serde_json::json!({"metadata": {"namespace": "ns", "name": name}, "v": v});
+    let mut items = vec![obj("a", 1), obj("b", 1), obj("c", 1)];
+    let mut index: std::collections::HashMap<(String, String), usize> = items
+        .iter()
+        .enumerate()
+        .map(|(slot, o)| (watch_key(o), slot))
+        .collect();
+    let ev = |ty: &str, o: Value| serde_json::json!({"type": ty, "object": o});
+    // Upsert in place, delete swaps the tail into the hole
+    // and re-indexes it, unknown types signal relist.
+    assert!(apply_watch_event(&mut items, &mut index, &ev("MODIFIED", obj("b", 2))).unwrap());
+    assert_eq!(items[1]["v"], 2);
+    assert!(apply_watch_event(&mut items, &mut index, &ev("DELETED", obj("a", 1))).unwrap());
+    assert_eq!(items.len(), 2);
+    assert!(apply_watch_event(&mut items, &mut index, &ev("MODIFIED", obj("c", 3))).unwrap());
+    assert!(
+        items
+            .iter()
+            .any(|o| o["metadata"]["name"] == "c" && o["v"] == 3)
+    );
+    assert!(!apply_watch_event(&mut items, &mut index, &ev("ERROR", obj("c", 3))).unwrap());
+    // Growth past the cap errors instead of buffering.
+    let mut items = vec![Value::Null; MAX_WATCH_ITEMS];
+    let mut index = std::collections::HashMap::new();
+    assert!(apply_watch_event(&mut items, &mut index, &ev("ADDED", obj("new", 1))).is_err());
+}

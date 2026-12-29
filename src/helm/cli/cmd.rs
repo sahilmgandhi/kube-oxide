@@ -623,6 +623,67 @@ fn helm_template_show(
     Ok(true)
 }
 
+/// Lint findings shared by the CLI and the MCP helm_lint
+/// tool (which previously duplicated this logic, dropped
+/// --strict, and split docs differently): (errors, warnings).
+/// Strict promotes the directory-name warning to an error.
+pub(crate) fn helm_lint_findings(
+    chart: &crate::helm::Chart,
+    manifests: &[(String, String)],
+    chart_path: &str,
+    strict: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    // SemVer version check (prerelease/build metadata are valid
+    // SemVer: 1.0.0-alpha.1 linted as an error before, #114).
+    if !crate::helm::valid_semver(&chart.version) {
+        errors.push(format!(
+            "[ERROR] Chart.yaml: version '{}' is not a valid SemVer",
+            chart.version
+        ));
+    }
+    if chart.name.is_empty() {
+        errors.push("[ERROR] Chart.yaml: name is required".into());
+    }
+    let dir_name = std::path::Path::new(&chart_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !dir_name.is_empty()
+        && dir_name != chart.name
+        && !chart_path.ends_with(".tgz")
+        && !chart_path.ends_with(".tar.gz")
+    {
+        let warning = format!(
+            "[WARNING] Chart.yaml: directory name ({dir_name}) and chart name ({}) must be the same",
+            chart.name
+        );
+        if strict {
+            errors.push(warning.replace("[WARNING]", "[ERROR]"));
+        } else {
+            warnings.push(warning);
+        }
+    }
+    for (path, rendered) in manifests {
+        if path.ends_with("NOTES.txt") {
+            continue;
+        }
+        for doc in split_manifest_docs(rendered) {
+            let doc = doc.trim();
+            if doc.is_empty() {
+                continue;
+            }
+            if crate::yaml::from_str::<Value>(doc).is_err() {
+                // Parser errors embed source snippets; the
+                // rendered doc may contain secret values.
+                errors.push(format!("[ERROR] {}: invalid YAML", clean_control(path)));
+            }
+        }
+    }
+    (errors, warnings)
+}
+
 fn helm_template_lint(
     opts: &GlobalOpts,
     sub: &str,
@@ -656,51 +717,10 @@ fn helm_template_lint(
             }
         }
     }
-    let mut errors = Vec::new();
-    // SemVer version check (prerelease/build metadata are valid
-    // SemVer: 1.0.0-alpha.1 linted as an error before, #114).
-    if !crate::helm::valid_semver(&chart.version) {
-        errors.push(format!(
-            "[ERROR] Chart.yaml: version '{}' is not a valid SemVer",
-            chart.version
-        ));
-    }
-    if chart.name.is_empty() {
-        errors.push("[ERROR] Chart.yaml: name is required".into());
-    }
-    let dir_name = std::path::Path::new(&chart_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if !dir_name.is_empty()
-        && dir_name != chart.name
-        && !chart_path.ends_with(".tgz")
-        && !chart_path.ends_with(".tar.gz")
-    {
-        let warning = format!(
-            "[WARNING] Chart.yaml: directory name ({dir_name}) and chart name ({}) must be the same",
-            chart.name
-        );
-        if strict {
-            errors.push(warning.replace("[WARNING]", "[ERROR]"));
-        } else if !quiet {
+    let (errors, warnings) = helm_lint_findings(chart, manifests, chart_path, strict);
+    if !quiet {
+        for warning in &warnings {
             println!("{warning}");
-        }
-    }
-    for (path, rendered) in manifests {
-        if path.ends_with("NOTES.txt") {
-            continue;
-        }
-        for doc in split_manifest_docs(rendered) {
-            let doc = doc.trim();
-            if doc.is_empty() {
-                continue;
-            }
-            if crate::yaml::from_str::<Value>(doc).is_err() {
-                // Parser errors embed source snippets; the
-                // rendered doc may contain secret values.
-                errors.push(format!("[ERROR] {}: invalid YAML", clean_control(path)));
-            }
         }
     }
     if !quiet {
