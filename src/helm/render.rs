@@ -66,7 +66,11 @@ pub(crate) fn split_assignment(expr: &str) -> Option<(&str, &str)> {
 /// absolute value path when it aliases chart values.
 struct RangeEntry {
     key: Value,
-    item: Value,
+    /// Element clone, only for scalars / entries with no
+    /// backing storage. Container elements are read from
+    /// `item_abs` storage per iteration instead of cloning
+    /// every element up front.
+    item: Option<Value>,
     item_abs: Option<String>,
 }
 
@@ -76,6 +80,11 @@ struct RangeItems {
     assign: bool,
     entries: Vec<RangeEntry>,
     synthetic: Option<String>,
+    /// Evaluated source, retained as the fallback element
+    /// source when backing storage no longer resolves an
+    /// entry (deleted mid-iteration). `None` for canonical
+    /// paths, whose source was never cloned.
+    source: Option<Value>,
 }
 
 impl Renderer {
@@ -336,6 +345,7 @@ impl Renderer {
             SCOPES.with(|scopes| scopes.borrow_mut().clear());
             SAVED_SCOPES.with(|saved| saved.borrow_mut().clear());
             FRAME_DEPTH.with(|d| d.set(0));
+            reset_lazy_state();
         }
         // Top-level: reuse the chart root so $.Values mutations from
         // earlier template files persist. Nested (tpl): the passed
@@ -380,6 +390,9 @@ impl Renderer {
         });
         let root_gen = ROOT_WRITE_GEN.with(|g| g.get());
         let result = self.render_nodes(nodes, &effective, &effective, &mut out);
+        // Deferred root-alias syncs must land before the
+        // mutated root is captured for the next file / caller.
+        flush_pending_root_syncs();
         CTX_PATH.with(|c| {
             c.borrow_mut().pop();
         });
@@ -403,6 +416,7 @@ impl Renderer {
             SAVED_SCOPES.with(|saved| {
                 saved.borrow_mut().pop();
             });
+            finish_top_frame();
             FRAME_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
             None
         } else {
@@ -498,8 +512,9 @@ impl Renderer {
         if let Some((var, expr)) = action.split_once(":=") {
             let var = var.trim();
             if var.starts_with('$') && valid_var_name(var) {
-                if !valid_var_name(var) {
-                    bail!("error: invalid variable name {var:?}");
+                if let Some(result) = self.try_inplace_statement(var, expr.trim(), true, ctx, root)
+                {
+                    return result;
                 }
                 let value = self.eval(expr.trim(), ctx, root)?;
                 assign_var(var, expr.trim(), value, true);
@@ -516,6 +531,10 @@ impl Renderer {
                 // Go: assignment to an undeclared
                 // variable is a parse error.
                 check_defined_var(var)?;
+                if let Some(result) = self.try_inplace_statement(var, expr.trim(), false, ctx, root)
+                {
+                    return result;
+                }
                 let value = self.eval(expr.trim(), ctx, root)?;
                 assign_var(var, expr.trim(), value, false);
                 return Ok(());
@@ -533,6 +552,152 @@ impl Renderer {
         };
         budget_charge((rendered.len() / 64) as u64)?;
         out.push_str(&rendered);
+        Ok(())
+    }
+
+    /// Statement-level `$_ := set $d "k" v` / `$l = append $l v`
+    /// (and unset/push, piped-value forms): mutate the
+    /// destination dict/list in place and bind the result by
+    /// reference, instead of cloning the destination as an
+    /// argument, cloning it again as the result, walking it
+    /// for the size check, and cloning it into every alias —
+    /// O(N^2) in building loops. `None` when the shape or
+    /// destination does not qualify; the generic path then
+    /// runs unchanged (including its errors).
+    fn try_inplace_statement(
+        &self,
+        target: &str,
+        expr: &str,
+        declare: bool,
+        ctx: &Value,
+        root: &Value,
+    ) -> Option<Result<()>> {
+        let stages = split_pipeline(expr);
+        let last_stage = stages.last()?.trim();
+        let parts = split_args(last_stage);
+        let head = *parts.first()?;
+        let is_set = matches!(head, "set" | "unset");
+        let is_append = matches!(head, "append" | "mustAppend" | "push" | "mustPush");
+        if !is_set && !is_append {
+            return None;
+        }
+        let piped = stages.len() > 1;
+        // Destination must be a plain variable holding the
+        // matching container; checked before evaluating any
+        // other argument so ineligible shapes fall through
+        // with no side effects.
+        let dest = *parts.get(1)?;
+        if !valid_var_name(dest) || dest == "$" {
+            return None;
+        }
+        // Redeclaring the destination itself needs the scope
+        // save of its old value; keep the generic path.
+        if declare && target == dest {
+            return None;
+        }
+        let arity_ok = match (head, piped) {
+            ("set", false) => parts.len() == 4,
+            ("set", true) => parts.len() == 3,
+            ("unset", false) => parts.len() == 3,
+            ("unset", true) => parts.len() == 2,
+            (_, false) => parts.len() == 3,
+            (_, true) => parts.len() == 2,
+        };
+        if !arity_ok {
+            return None;
+        }
+        if is_set && !var_is_object(dest) {
+            return None;
+        }
+        if is_append && !var_is_array(dest) {
+            return None;
+        }
+        Some(self.inplace_statement_inner(target, dest, head, &parts, &stages, declare, ctx, root))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inplace_statement_inner(
+        &self,
+        target: &str,
+        dest: &str,
+        head: &str,
+        parts: &[&str],
+        stages: &[&str],
+        declare: bool,
+        ctx: &Value,
+        root: &Value,
+    ) -> Result<()> {
+        budget_charge(1)?;
+        let piped_value = if stages.len() > 1 {
+            Some(self.eval(&stages[..stages.len() - 1].join("|"), ctx, root)?)
+        } else {
+            None
+        };
+        let op = match head {
+            "set" => {
+                let key = self.eval_atom(parts[2], ctx, root)?;
+                let Value::String(key) = key else {
+                    bail!("error: set requires a dict, a string key, and a value");
+                };
+                let value = match piped_value {
+                    Some(value) => value,
+                    None => self.eval_atom(parts[3], ctx, root)?,
+                };
+                InplaceOp::Set { key, value }
+            }
+            "unset" => {
+                let key = match piped_value {
+                    Some(value) => value,
+                    None => self.eval_atom(parts[2], ctx, root)?,
+                };
+                let Value::String(key) = key else {
+                    bail!("error: unset requires a dict and a string key");
+                };
+                InplaceOp::Unset { key }
+            }
+            _ => {
+                let value = match piped_value {
+                    Some(value) => value,
+                    None => self.eval_atom(parts[2], ctx, root)?,
+                };
+                InplaceOp::Append { value }
+            }
+        };
+        // Containment: an inserted container aliased from
+        // another path stays mutable through both names.
+        let value_expr = match (head, stages.len() > 1) {
+            ("set", false) => Some(parts[3]),
+            ("set", true) => None,
+            ("unset", _) => None,
+            (_, false) => Some(parts[2]),
+            (_, true) => None,
+        };
+        let resolved = match inplace_mutate(dest, op) {
+            Some(result) => result?,
+            None => bail!("error: {head} destination is not a dict/list"),
+        };
+        if let Some(value_expr) = value_expr
+            && let Some(alias) = resolve_alias_expr(value_expr)
+        {
+            match head {
+                "set" => {
+                    // Key was consumed by the op; re-derive the
+                    // child path from the literal key when known.
+                    if let Some(key) = literal_string(parts[2]) {
+                        register_alias(&join_field(&resolved, &key), &alias);
+                    }
+                }
+                _ => {
+                    let len = container_keys(&resolved).map(|k| k.len()).unwrap_or(0);
+                    if len > 0 {
+                        register_alias(&format!("{resolved}[{}]", len - 1), &alias);
+                    }
+                }
+            }
+        }
+        if target != resolved {
+            bind_lazy_var(target, &resolved, declare);
+        }
         Ok(())
     }
 
@@ -589,6 +754,46 @@ impl Renderer {
                 check_defined_var(var)?;
             }
         }
+        // Canonical path to a container in backing storage
+        // ($list, $.Values.items, .items): collect keys only,
+        // without cloning the whole list/map as the range
+        // value (and again into a synthetic variable).
+        // Dot-derived bases are only authoritative when they
+        // resolve to the root: a callee may shadow the caller
+        // variable named by the ctx path (#138), in which case
+        // storage holds the callee's local, not dot.
+        if let Some(base) = canonical_path(&range_expr)
+            && (!range_expr.starts_with('.') || base == "$" || base.starts_with("$."))
+            && let Some(keys) = container_keys(&base)
+        {
+            let item_count = keys.len() as u64;
+            budget_charge(item_count)?;
+            if item_count > 1_000_000 {
+                bail!("error: template render budget exceeded");
+            }
+            let entries = keys
+                .into_iter()
+                .map(|key| {
+                    let item_abs = match &key {
+                        Value::Number(i) => format!("{base}[{i}]"),
+                        Value::String(k) => join_field(&base, k),
+                        _ => base.clone(),
+                    };
+                    RangeEntry {
+                        key,
+                        item: None,
+                        item_abs: Some(item_abs),
+                    }
+                })
+                .collect();
+            return Ok(RangeItems {
+                vars: range_vars,
+                assign: range_assign,
+                entries,
+                synthetic: None,
+                source: None,
+            });
+        }
         let value = self.eval(&range_expr, ctx, root)?;
         // Item storage: $list[i] / $.Values.items[i] /
         // $map.key, so set $item / set . propagates.
@@ -639,39 +844,50 @@ impl Renderer {
             assign: range_assign,
             entries,
             synthetic,
+            source: Some(value),
         })
     }
 
     fn render_range_collect(value: &Value, base: Option<&String>) -> Vec<RangeEntry> {
-        let entry = |key: Value, item: Value, item_abs: Option<String>| RangeEntry {
+        // Container elements with backing storage are read
+        // from storage per iteration; cloning every element
+        // here (then again per iteration) was O(N) deep
+        // clones before the body even ran.
+        let entry = |key: Value, item: &Value, item_abs: Option<String>| RangeEntry {
             key,
-            item,
+            item: if item_abs.is_some() && (item.is_object() || item.is_array()) {
+                None
+            } else {
+                Some(item.clone())
+            },
             item_abs,
         };
         match value {
             Value::Number(n) => (0..n.as_i64().unwrap_or(0).max(0))
-                .map(|i| entry(json!(i), json!(i), None))
+                .map(|i| RangeEntry {
+                    key: json!(i),
+                    item: Some(json!(i)),
+                    item_abs: None,
+                })
                 .collect(),
             Value::Array(items) => items
                 .iter()
                 .enumerate()
-                .map(|(i, v)| entry(json!(i), v.clone(), base.map(|b| format!("{b}[{i}]"))))
+                .map(|(i, v)| entry(json!(i), v, base.map(|b| format!("{b}[{i}]"))))
                 .collect(),
             Value::Object(map) => map
                 .iter()
-                .map(|(k, v)| {
-                    entry(
-                        Value::String(k.clone()),
-                        v.clone(),
-                        base.map(|b| join_field(b, k)),
-                    )
-                })
+                .map(|(k, v)| entry(Value::String(k.clone()), v, base.map(|b| join_field(b, k))))
                 .collect(),
             // Go: key is the byte offset, element the
             // rune (an integer code point).
             Value::String(text) => text
                 .char_indices()
-                .map(|(i, c)| entry(json!(i), json!(c as u32), None))
+                .map(|(i, c)| RangeEntry {
+                    key: json!(i),
+                    item: Some(json!(c as u32)),
+                    item_abs: None,
+                })
                 .collect(),
             _ => Vec::new(),
         }
@@ -691,6 +907,7 @@ impl Renderer {
             assign: range_assign,
             entries: items,
             synthetic,
+            source,
         } = self.render_range_items(expr, ctx, root)?;
         let mut result = Ok(());
         if items.is_empty() {
@@ -722,7 +939,18 @@ impl Renderer {
             let item = item_abs
                 .as_ref()
                 .and_then(|abs| read_path(abs))
-                .unwrap_or_else(|| item.clone());
+                .or_else(|| item.clone())
+                .or_else(|| {
+                    // Backing storage no longer resolves the
+                    // entry (deleted mid-iteration): fall back
+                    // to the evaluated source snapshot.
+                    source.as_ref().and_then(|src| match key {
+                        Value::Number(i) => i.as_u64().and_then(|i| src.get(i as usize).cloned()),
+                        Value::String(k) => src.get(k).cloned(),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(Value::Null);
             begin_scope();
             let bind = |var: &str, value: Value| {
                 break_var_aliases(var);
@@ -732,19 +960,28 @@ impl Renderer {
                     declare_var(var, value);
                 }
             };
+            // Container element with backing storage: bind the
+            // variable by reference instead of cloning the
+            // element a second time (dot already holds one).
+            let bind_item = |var: &str| {
+                if let Some(abs) = item_abs
+                    && (item.is_object() || item.is_array())
+                {
+                    bind_lazy_var(var, abs, !range_assign);
+                } else {
+                    bind(var, item.clone());
+                    if let Some(abs) = item_abs {
+                        register_alias(var, abs);
+                    }
+                }
+            };
             if range_vars.len() == 2 {
                 bind(&range_vars[0], key.clone());
-                bind(&range_vars[1], item.clone());
-                if let Some(abs) = item_abs {
-                    register_alias(&range_vars[1], abs);
-                }
+                bind_item(&range_vars[1]);
             } else if range_vars.len() == 1 {
                 // Go templates: one variable is the element
                 // value, not the index/key (#72).
-                bind(&range_vars[0], item.clone());
-                if let Some(abs) = item_abs {
-                    register_alias(&range_vars[0], abs);
-                }
+                bind_item(&range_vars[0]);
             }
             CTX_PATH.with(|c| c.borrow_mut().push(item_abs.clone()));
             RANGE_DEPTH.with(|d| d.set(d.get() + 1));

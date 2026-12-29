@@ -3,7 +3,19 @@
 
 use super::*;
 
-pub(crate) type ScopeStack = Vec<BTreeMap<String, Option<Value>>>;
+/// Saved variable state for block-scope restore. `Lazy` is a
+/// variable bound by reference to another path (see LAZY_VARS):
+/// saving it must not deep-clone the referenced dict/list.
+#[derive(Clone)]
+pub(crate) enum SavedVar {
+    Absent,
+    Value(Value),
+    Lazy(String),
+}
+
+pub(crate) type ScopeStack = Vec<BTreeMap<String, SavedVar>>;
+
+type LazySizes = (BTreeMap<String, String>, BTreeMap<String, (usize, usize)>);
 
 // ---- Render resource budget ----
 //
@@ -103,6 +115,15 @@ pub(crate) fn check_value_size(value: &Value) -> Result<()> {
         Value::Array(_) | Value::Object(_) => {}
         _ => return Ok(()),
     }
+    let (nodes, bytes) = measure_value(value)?;
+    budget_charge(((nodes + bytes) / 64) as u64)
+}
+
+/// Node/byte size of a value with the same caps as
+/// [`check_value_size`], without charging the render budget.
+/// Iterative with early exit so self-referential dicts built by
+/// repeated `set $d "self" $d` cannot grow unbounded.
+pub(crate) fn measure_value(value: &Value) -> Result<(usize, usize)> {
     let mut nodes = 0usize;
     let mut bytes = 0usize;
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
@@ -122,7 +143,9 @@ pub(crate) fn check_value_size(value: &Value) -> Result<()> {
                 }
             }
             Value::Array(items) => {
-                stack.extend(items.iter().map(|item| (item, depth + 1)));
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
             }
             Value::Object(map) => {
                 for (key, item) in map {
@@ -136,7 +159,7 @@ pub(crate) fn check_value_size(value: &Value) -> Result<()> {
             _ => {}
         }
     }
-    budget_charge(((nodes + bytes) / 64) as u64)
+    Ok((nodes, bytes))
 }
 
 thread_local! {
@@ -148,29 +171,184 @@ thread_local! {
     /// value before its first declaration in the scope, restored
     /// on exit so `:=` inside a block does not leak (Go rules),
     /// while `=` reassignment of outer variables persists.
-    pub(crate) static SCOPES: std::cell::RefCell<Vec<BTreeMap<String, Option<Value>>>> =
+    pub(crate) static SCOPES: std::cell::RefCell<ScopeStack> =
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static VARS: std::cell::RefCell<std::collections::BTreeMap<String, Value>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// Variables bound by reference to another absolute path
+    /// (`$_ := set $d ...`, `$e := set $d ...`, range item vars):
+    /// reads resolve through the target storage instead of
+    /// holding a deep clone of the dict/list. This is the
+    /// copy-on-write half of set/append loops: the destination
+    /// is mutated in place and the result binding is a path,
+    /// not a copy. A lazy variable has no VARS entry.
+    pub(crate) static LAZY_VARS: std::cell::RefCell<BTreeMap<String, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    /// Tracked (nodes, bytes) per variable mutated in place, so
+    /// the size cap is enforced incrementally instead of
+    /// walking the whole dict/list on every set/append.
+    /// Invalidated by any non-in-place write to the variable.
+    static VAR_SIZES: std::cell::RefCell<BTreeMap<String, (usize, usize)>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    /// Variables mutated in place per include/tpl frame. Their
+    /// final value is flushed into the write log once at frame
+    /// exit instead of cloning the whole dict/list per write.
+    static DIRTY_INPLACE: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Caller-frame LAZY_VARS/VAR_SIZES saved by begin_frame.
+    /// Deferred root-alias syncs from in-place mutation:
+    /// (root path, source variable). `$d := .Values.big` then
+    /// `set $d ...` in a loop otherwise clones the whole dict
+    /// into the root on every iteration; the sync is flushed
+    /// once before the next root read/write or frame exit.
+    static PENDING_ROOT_SYNCS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SAVED_LAZY_SIZES: std::cell::RefCell<Vec<LazySizes>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn lazy_target(name: &str) -> Option<String> {
+    LAZY_VARS.with(|l| l.borrow().get(name).cloned())
+}
+
+fn clear_lazy(name: &str) {
+    LAZY_VARS.with(|l| {
+        l.borrow_mut().remove(name);
+    });
+}
+
+fn invalidate_size(name: &str) {
+    VAR_SIZES.with(|sizes| {
+        sizes.borrow_mut().remove(name);
+    });
+}
+
+fn clear_dirty(name: &str) {
+    DIRTY_INPLACE.with(|d| {
+        if let Some(top) = d.borrow_mut().last_mut() {
+            top.remove(name);
+        }
+    });
+}
+
+/// Resolve a plain variable through lazy bindings to the plain
+/// variable that actually holds its storage, if any.
+pub(crate) fn resolve_lazy_var(name: &str) -> String {
+    let mut cur = name.to_string();
+    for _ in 0..16 {
+        match lazy_target(&cur) {
+            Some(target) if target != cur && !target.contains(['.', '[']) => cur = target,
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Current binding state of a variable, for scope save.
+pub(crate) fn saved_var_state(name: &str) -> SavedVar {
+    if let Some(target) = lazy_target(name) {
+        return SavedVar::Lazy(target);
+    }
+    match VARS.with(|v| v.borrow().get(name).cloned()) {
+        Some(value) => SavedVar::Value(value),
+        None => SavedVar::Absent,
+    }
+}
+
+pub(crate) fn restore_saved_var(name: &str, saved: SavedVar) {
+    flush_pending_for(name);
+    invalidate_size(name);
+    clear_dirty(name);
+    match saved {
+        SavedVar::Absent => {
+            clear_lazy(name);
+            VARS.with(|v| {
+                v.borrow_mut().remove(name);
+            });
+        }
+        SavedVar::Value(value) => {
+            clear_lazy(name);
+            VARS.with(|v| {
+                v.borrow_mut().insert(name.to_string(), value);
+            });
+        }
+        SavedVar::Lazy(target) => {
+            VARS.with(|v| {
+                v.borrow_mut().remove(name);
+            });
+            LAZY_VARS.with(|l| {
+                l.borrow_mut().insert(name.to_string(), target);
+            });
+        }
+    }
+}
+
+/// Bind `name` by reference to absolute `target` path without
+/// cloning the referenced value. Caller handles alias
+/// registration and scope saving.
+pub(crate) fn bind_lazy(name: &str, target: &str) {
+    flush_pending_for(name);
+    invalidate_size(name);
+    VARS.with(|v| {
+        v.borrow_mut().remove(name);
+    });
+    LAZY_VARS.with(|l| {
+        l.borrow_mut().insert(name.to_string(), target.to_string());
+    });
+}
+
+/// Clear lazy/size/dirty state (top-level render reset).
+/// Flush deferred root-alias syncs (see PENDING_ROOT_SYNCS).
+pub(crate) fn flush_pending_root_syncs() {
+    let pending: Vec<(String, String)> =
+        PENDING_ROOT_SYNCS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (root_path, var) in pending {
+        if let Some(value) = get_var(&var) {
+            write_path(&root_path, value);
+        }
+    }
+}
+
+fn defer_root_sync(root_path: &str, var: &str) {
+    PENDING_ROOT_SYNCS.with(|p| {
+        let mut pending = p.borrow_mut();
+        pending.retain(|(path, _)| path != root_path);
+        pending.push((root_path.to_string(), var.to_string()));
+    });
+}
+
+fn flush_pending_for(name: &str) {
+    let needed = PENDING_ROOT_SYNCS.with(|p| p.borrow().iter().any(|(_, var)| var == name));
+    if needed {
+        flush_pending_root_syncs();
+    }
+}
+
+pub(crate) fn reset_lazy_state() {
+    PENDING_ROOT_SYNCS.with(|p| p.borrow_mut().clear());
+    LAZY_VARS.with(|l| l.borrow_mut().clear());
+    VAR_SIZES.with(|sizes| sizes.borrow_mut().clear());
+    DIRTY_INPLACE.with(|d| d.borrow_mut().clear());
+    SAVED_LAZY_SIZES.with(|saved| saved.borrow_mut().clear());
 }
 
 pub(crate) fn set_var(name: &str, value: Value) {
+    flush_pending_for(name);
+    clear_lazy(name);
+    invalidate_size(name);
+    clear_dirty(name);
     VARS.with(|v| v.borrow_mut().insert(name.to_string(), value));
 }
 
 pub(crate) fn take_var(name: &str) -> Option<Value> {
+    flush_pending_for(name);
+    invalidate_size(name);
+    clear_dirty(name);
+    if let Some(target) = lazy_target(name) {
+        clear_lazy(name);
+        return read_path(&target);
+    }
     VARS.with(|v| v.borrow_mut().remove(name))
-}
-
-pub(crate) fn restore_var(name: &str, value: Option<Value>) {
-    VARS.with(|v| match value {
-        Some(value) => {
-            v.borrow_mut().insert(name.to_string(), value);
-        }
-        None => {
-            v.borrow_mut().remove(name);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -198,6 +376,11 @@ pub(crate) fn check_defined_var(atom: &str) -> Result<()> {
 }
 
 pub(crate) fn get_var(name: &str) -> Option<Value> {
+    if let Some(target) = lazy_target(name)
+        && target != name
+    {
+        return read_path(&target);
+    }
     VARS.with(|v| v.borrow().get(name).cloned())
 }
 
@@ -593,6 +776,9 @@ pub(crate) fn equivalent_paths(path: &str) -> Vec<String> {
 
 /// Replacing dest[key] detaches aliases of the old dest.key storage.
 pub(crate) fn detach_child(dest: &str, key: &str) {
+    if ALIASES.with(|g| g.borrow().is_empty()) {
+        return;
+    }
     let child = join_field(dest, key);
     let equivs: std::collections::BTreeSet<String> = equivalent_paths(&child).into_iter().collect();
     remove_alias_paths(|p| equivs.contains(p));
@@ -607,6 +793,9 @@ pub(crate) fn parse_abs(path: &str) -> Option<(Option<String>, Vec<Seg>)> {
     // (None = root $, Some(var) = variable)
     let (root, mut rest) = if path == "$" {
         (None, "")
+    } else if path.starts_with("$[") {
+        // Root list element: $[0] (range over a list dot/root).
+        (None, &path[1..])
     } else if let Some(rest) = path.strip_prefix("$.") {
         (None, rest)
     } else if path.starts_with('$') {
@@ -663,6 +852,25 @@ fn traverse_template_override(segs: &[Seg], path: &str) -> Option<Result<Value>>
 
 pub(crate) fn read_path(path: &str) -> Option<Value> {
     let (root, segs) = parse_abs(path)?;
+    if root.is_none() {
+        flush_pending_root_syncs();
+    }
+    if let Some(var) = &root
+        && segs.is_empty()
+        && let Some(target) = lazy_target(var)
+        && target != *var
+    {
+        return read_path(&target);
+    }
+    if let Some(var) = &root
+        && !segs.is_empty()
+        && let Some(target) = lazy_target(var)
+        && target != *var
+    {
+        // $e.sub where $e is lazy to $d / $list[0]: read through.
+        let suffix = &path[var.len()..];
+        return read_path(&format!("{target}{suffix}"));
+    }
     if root.is_none()
         && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
         && let Some(value) = traverse_template_override(&segs, path)
@@ -698,6 +906,7 @@ pub(crate) fn read_path(path: &str) -> Option<Value> {
 /// Read `$.a.b.c` (rest = "a.b.c") from the root override without
 /// cloning the whole root (the .Values hot path).
 pub(crate) fn read_root_fields(rest: &str) -> Option<Value> {
+    flush_pending_root_syncs();
     if let Some(template) = template_override()
         && (rest == "Template" || rest.starts_with("Template."))
     {
@@ -801,6 +1010,16 @@ pub(crate) fn traverse_fields(cur: &Value, fields: &[&str], path: &str) -> Resul
 /// deep-missing errors.
 pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
     let (root, segs) = parse_abs(path)?;
+    if root.is_none() {
+        flush_pending_root_syncs();
+    }
+    if let Some(var) = &root
+        && let Some(target) = lazy_target(var)
+        && target != *var
+    {
+        let suffix = &path[var.len()..];
+        return read_path_checked(&format!("{target}{suffix}"));
+    }
     if root.is_none()
         && matches!(segs.first(), Some(Seg::Field(f)) if f == "Template")
         && let Some(value) = traverse_template_override(&segs, path)
@@ -821,6 +1040,7 @@ pub(crate) fn read_path_checked(path: &str) -> Option<Result<Value>> {
 
 /// Checked [`read_root_fields`] (see [`read_path_checked`]).
 pub(crate) fn read_root_fields_checked(rest: &str, path: &str) -> Option<Result<Value>> {
+    flush_pending_root_syncs();
     let fields: Vec<&str> = rest.split('.').filter(|p| !p.is_empty()).collect();
     if fields.first() == Some(&"Template") {
         let segs: Vec<Seg> = fields.iter().map(|f| Seg::Field(f.to_string())).collect();
@@ -878,6 +1098,7 @@ pub(crate) fn write_path(path: &str, value: Value) {
     };
     match root {
         None => {
+            flush_pending_root_syncs();
             ROOT_WRITE_GEN.with(|g| g.set(g.get().wrapping_add(1)));
             ROOT_OVERRIDE.with(|r| {
                 let mut slot = r.borrow_mut();
@@ -905,8 +1126,200 @@ pub(crate) fn write_path(path: &str, value: Value) {
 /// Write a mutated dict to its destination and every alias of it.
 pub(crate) fn propagate_write(dest: &str, value: &Value) {
     for path in equivalent_paths(dest) {
+        // Lazy variables read through their target storage;
+        // writing a clone into them would defeat the binding
+        // (and clear it). Their target is dest or an alias of
+        // dest that is written directly.
+        if !path.contains(['.', '[']) && lazy_target(&path).is_some() {
+            continue;
+        }
         write_path(&path, value.clone());
     }
+}
+
+/// Keys of the container at an absolute path, borrowed from
+/// storage (range over a canonical path without cloning the
+/// whole list/map first). `None` when the path does not
+/// resolve to an array/object in backing storage.
+pub(crate) fn container_keys(path: &str) -> Option<Vec<Value>> {
+    let (root, segs) = parse_abs(path)?;
+    if let Some(var) = &root
+        && let Some(target) = lazy_target(var)
+        && target != *var
+    {
+        let suffix = &path[var.len()..];
+        return container_keys(&format!("{target}{suffix}"));
+    }
+    let keys_of = |cur: &Value| -> Option<Vec<Value>> {
+        let mut cur = cur;
+        for seg in &segs {
+            cur = match seg {
+                Seg::Field(f) => cur.get(f)?,
+                Seg::Index(i) => cur.get(*i)?,
+            };
+        }
+        match cur {
+            Value::Array(items) => Some((0..items.len()).map(|i| json!(i)).collect()),
+            Value::Object(map) => Some(map.keys().map(|k| Value::String(k.clone())).collect()),
+            _ => None,
+        }
+    };
+    match root {
+        None => {
+            flush_pending_root_syncs();
+            ROOT_OVERRIDE.with(|r| r.borrow().as_ref().and_then(|cur| keys_of(cur)))
+        }
+        Some(var) => VARS.with(|v| v.borrow().get(&var).and_then(keys_of)),
+    }
+}
+
+/// Whether a plain variable currently holds an object/array in
+/// backing storage (in-place set/append eligibility, checked
+/// before evaluating the other arguments).
+pub(crate) fn var_is_object(name: &str) -> bool {
+    let name = resolve_lazy_var(name);
+    VARS.with(|v| v.borrow().get(&name).is_some_and(Value::is_object))
+}
+
+pub(crate) fn var_is_array(name: &str) -> bool {
+    let name = resolve_lazy_var(name);
+    VARS.with(|v| v.borrow().get(&name).is_some_and(Value::is_array))
+}
+
+pub(crate) enum InplaceOp {
+    Set { key: String, value: Value },
+    Unset { key: String },
+    Append { value: Value },
+}
+
+/// Mutate the dict/list held by plain variable `dest` in
+/// place: no destination clone, no result clone, no whole-
+/// value size walk. The size cap is enforced from the tracked
+/// size plus the inserted subtree; aliases are synced with
+/// one clone each (lazy aliases read through). Returns the
+/// resolved destination variable, or `None` when `dest` does
+/// not hold a matching container (caller falls back to the
+/// generic path, which produces the usual error).
+pub(crate) fn inplace_mutate(dest: &str, op: InplaceOp) -> Option<Result<String>> {
+    let dest = resolve_lazy_var(dest);
+    let want_object = matches!(op, InplaceOp::Set { .. } | InplaceOp::Unset { .. });
+    let eligible = VARS.with(|v| {
+        v.borrow().get(&dest).is_some_and(|value| {
+            if want_object {
+                value.is_object()
+            } else {
+                value.is_array()
+            }
+        })
+    });
+    if !eligible {
+        return None;
+    }
+    Some(inplace_mutate_inner(dest, op))
+}
+
+fn inplace_mutate_inner(dest: String, op: InplaceOp) -> Result<String> {
+    // Tracked size, measured once per variable between
+    // non-in-place writes.
+    let (mut nodes, mut bytes) = match VAR_SIZES.with(|sizes| sizes.borrow().get(&dest).copied()) {
+        Some(size) => size,
+        None => VARS.with(|v| {
+            let vars = v.borrow();
+            measure_value(vars.get(&dest).unwrap_or(&Value::Null))
+        })?,
+    };
+    let inserted = match &op {
+        InplaceOp::Set { value, .. } | InplaceOp::Append { value } => Some(measure_value(value)?),
+        InplaceOp::Unset { .. } => None,
+    };
+    // Replaced/removed subtree size, measured before mutation.
+    let replaced = match &op {
+        InplaceOp::Set { key, .. } | InplaceOp::Unset { key } => VARS.with(|v| {
+            let vars = v.borrow();
+            match vars.get(&dest).and_then(|d| d.get(key)) {
+                // Set keeps the key (subtract subtree only);
+                // unset removes key bytes too.
+                Some(old) => measure_value(old).map(|(n, b)| {
+                    if matches!(op, InplaceOp::Unset { .. }) {
+                        (n, b + key.len())
+                    } else {
+                        (n, b)
+                    }
+                }),
+                None => Ok((0, 0)),
+            }
+        })?,
+        InplaceOp::Append { .. } => (0, 0),
+    };
+    if let Some((in_nodes, in_bytes)) = inserted {
+        let key_bytes = match &op {
+            InplaceOp::Set { key, .. } if replaced.0 == 0 => key.len(),
+            _ => 0,
+        };
+        nodes = nodes.saturating_sub(replaced.0) + in_nodes;
+        bytes = bytes.saturating_sub(replaced.1) + in_bytes + key_bytes;
+        if nodes > MAX_VALUE_NODES || bytes > MAX_VALUE_BYTES {
+            bail!("error: template value too large");
+        }
+        budget_charge(((in_nodes + in_bytes) / 64 + 1) as u64)?;
+    } else {
+        nodes = nodes.saturating_sub(replaced.0);
+        bytes = bytes.saturating_sub(replaced.1);
+        budget_charge(1)?;
+    }
+    if let InplaceOp::Set { key, .. } | InplaceOp::Unset { key } = &op {
+        detach_child(&dest, key);
+    }
+    VARS.with(|v| {
+        let mut vars = v.borrow_mut();
+        let Some(container) = vars.get_mut(&dest) else {
+            return;
+        };
+        match op {
+            InplaceOp::Set { key, value } => {
+                if let Some(obj) = container.as_object_mut() {
+                    obj.insert(key, value);
+                }
+            }
+            InplaceOp::Unset { key } => {
+                if let Some(obj) = container.as_object_mut() {
+                    obj.remove(&key);
+                }
+            }
+            InplaceOp::Append { value } => {
+                if let Some(items) = container.as_array_mut() {
+                    items.push(value);
+                }
+            }
+        }
+    });
+    VAR_SIZES.with(|sizes| {
+        sizes.borrow_mut().insert(dest.clone(), (nodes, bytes));
+    });
+    DIRTY_INPLACE.with(|d| {
+        if let Some(top) = d.borrow_mut().last_mut() {
+            top.insert(dest.clone());
+        }
+    });
+    // Sync non-lazy aliases (one clone each, as before);
+    // the common no-alias loop pays nothing here.
+    if ALIASES.with(|g| !g.borrow().is_empty()) {
+        let aliases: Vec<String> = equivalent_paths(&dest)
+            .into_iter()
+            .filter(|path| path != &dest)
+            .filter(|path| path.contains(['.', '[']) || lazy_target(path).is_none())
+            .collect();
+        let mut value: Option<Value> = None;
+        for path in aliases {
+            if path == "$" || path.starts_with("$.") {
+                defer_root_sync(&path, &dest);
+            } else {
+                let value = value.get_or_insert_with(|| get_var(&dest).unwrap_or(Value::Null));
+                write_path(&path, value.clone());
+            }
+        }
+    }
+    Ok(dest)
 }
 
 pub(crate) fn begin_scope() {
@@ -918,7 +1331,7 @@ pub(crate) fn end_scope() {
     if let Some(scope) = scope {
         for (var, old) in scope {
             break_var_aliases(&var);
-            restore_var(&var, old);
+            restore_saved_var(&var, old);
         }
     }
 }
@@ -928,7 +1341,7 @@ pub(crate) fn declare_var(name: &str, value: Value) {
         if let Some(scope) = scopes.borrow_mut().last_mut()
             && !scope.contains_key(name)
         {
-            scope.insert(name.to_string(), get_var(name));
+            scope.insert(name.to_string(), saved_var_state(name));
         }
     });
     DECLARED.with(|frames| {
@@ -942,6 +1355,33 @@ pub(crate) fn declare_var(name: &str, value: Value) {
 /// Bind $var to the already-evaluated value of `expr`, recording
 /// aliasing ($e := $d, $e := get $d "sub") and containment
 /// ($o := dict "inner" $d) so later mutations propagate.
+/// Bind `name` by reference to `target` (the result of an
+/// in-place set/append on target, or a range item), with the
+/// same scope-save and alias registration a value binding
+/// would get, but no deep clone.
+pub(crate) fn bind_lazy_var(name: &str, target: &str, declare: bool) {
+    if name == target {
+        return;
+    }
+    break_var_aliases(name);
+    register_alias(name, target);
+    if declare {
+        SCOPES.with(|scopes| {
+            if let Some(scope) = scopes.borrow_mut().last_mut()
+                && !scope.contains_key(name)
+            {
+                scope.insert(name.to_string(), saved_var_state(name));
+            }
+        });
+        DECLARED.with(|frames| {
+            if let Some(frame) = frames.borrow_mut().last_mut() {
+                frame.insert(name.to_string());
+            }
+        });
+    }
+    bind_lazy(name, target);
+}
+
 pub(crate) fn assign_var(var: &str, expr: &str, value: Value, declare: bool) {
     let alias = resolve_alias_expr(expr);
     if alias.as_deref() != Some(var) {
@@ -1048,7 +1488,29 @@ pub(crate) fn cleanup_synthetic(name: &Option<String>) {
 /// include/tpl run with a fresh variable scope. Mutations of caller
 /// storage (via dot/aliases) are logged and replayed into the
 /// caller's scope afterwards; define-local declarations are not.
+/// Restore caller-frame lazy bindings / tracked sizes saved by
+/// begin_frame. Replay writes after this invalidate sizes of
+/// the variables they touch.
+pub(crate) fn restore_lazy_sizes() {
+    if let Some((lazy, sizes)) = SAVED_LAZY_SIZES.with(|saved| saved.borrow_mut().pop()) {
+        LAZY_VARS.with(|l| *l.borrow_mut() = lazy);
+        VAR_SIZES.with(|s| *s.borrow_mut() = sizes);
+    }
+}
+
+/// Top-level render frame teardown counterpart to end_frame
+/// for the lazy/size/dirty state (render.rs restores VARS and
+/// the other stacks itself).
+pub(crate) fn finish_top_frame() {
+    flush_pending_root_syncs();
+    DIRTY_INPLACE.with(|d| {
+        d.borrow_mut().pop();
+    });
+    restore_lazy_sizes();
+}
+
 pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
+    flush_pending_root_syncs();
     FRAME_DEPTH.with(|d| d.set(d.get() + 1));
     DECLARED.with(|frames| frames.borrow_mut().push(Default::default()));
     // Included templates declare in their own scope stack; the
@@ -1059,12 +1521,29 @@ pub(crate) fn begin_frame() -> (BTreeMap<String, Value>, usize) {
             .push(SCOPES.with(|scopes| std::mem::take(&mut *scopes.borrow_mut())))
     });
     let saved = VARS.with(|v| std::mem::take(&mut *v.borrow_mut()));
-    SAVED_FRAMES.with(|frames| frames.borrow_mut().push(saved.keys().cloned().collect()));
+    // Lazy bindings and tracked sizes name caller-frame
+    // variables; the callee starts with neither.
+    SAVED_LAZY_SIZES.with(|saved| {
+        saved.borrow_mut().push((
+            LAZY_VARS.with(|l| std::mem::take(&mut *l.borrow_mut())),
+            VAR_SIZES.with(|sizes| std::mem::take(&mut *sizes.borrow_mut())),
+        ))
+    });
+    DIRTY_INPLACE.with(|d| d.borrow_mut().push(Default::default()));
+    // Caller variables known to the callee include lazy ones.
+    let mut known: std::collections::BTreeSet<String> = saved.keys().cloned().collect();
+    SAVED_LAZY_SIZES.with(|saved| {
+        if let Some((lazy, _)) = saved.borrow().last() {
+            known.extend(lazy.keys().cloned());
+        }
+    });
+    SAVED_FRAMES.with(|frames| frames.borrow_mut().push(known));
     let mark = WRITE_LOG.with(|log| log.borrow().len());
     (saved, mark)
 }
 
 pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
+    flush_pending_root_syncs();
     FRAME_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     SAVED_SCOPES.with(|saved| {
         if let Some(scopes) = saved.borrow_mut().pop() {
@@ -1074,12 +1553,23 @@ pub(crate) fn end_frame(saved: BTreeMap<String, Value>, mark: usize) {
     let declared = DECLARED
         .with(|frames| frames.borrow_mut().pop())
         .unwrap_or_default();
-    let entries: Vec<(String, Value)> = WRITE_LOG.with(|log| {
+    let mut entries: Vec<(String, Value)> = WRITE_LOG.with(|log| {
         let mut log = log.borrow_mut();
         let start = mark.min(log.len());
         log.drain(start..).collect()
     });
+    // Flush in-place mutations once, with their final value,
+    // after any logged intermediate writes to the same path.
+    let dirty = DIRTY_INPLACE
+        .with(|d| d.borrow_mut().pop())
+        .unwrap_or_default();
+    for var in dirty {
+        if let Some(value) = get_var(&var) {
+            entries.push((var, value));
+        }
+    }
     VARS.with(|v| *v.borrow_mut() = saved);
+    restore_lazy_sizes();
     if entries.is_empty() {
         SAVED_FRAMES.with(|frames| {
             frames.borrow_mut().pop();
