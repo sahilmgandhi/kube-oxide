@@ -165,9 +165,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .current_client()
-            .await?
-            .request_stream(req)
+            .request_stream_capped(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
         let mut lines = capped_lines(stream, max_line_bytes, LineCap::Truncate);
@@ -254,9 +252,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .current_client()
-            .await?
-            .request_stream(req)
+            .request_stream_capped(req)
             .await
             .map_err(|e| anyhow!("logs {namespace}/{pod}: {e}"))?;
         Ok(capped_lines(stream, max_line_bytes, LineCap::Truncate))

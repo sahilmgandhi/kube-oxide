@@ -39,7 +39,7 @@ pub(crate) struct CallArgs<'a> {
     pub eff_args: &'a [Value],
     pub last: &'a Value,
     pub piped: &'a Option<Value>,
-    pub ctx: &'a Value,
+    pub ctx: &'a std::rc::Rc<Value>,
     pub root: &'a Value,
 }
 pub(crate) use crypto::decode_release_payload;

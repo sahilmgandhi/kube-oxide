@@ -20,7 +20,7 @@ pub(crate) async fn helm_cmd_install(
     ) = helm_install_render(opts, sub, args, namespace).await?;
     let (hook_entries, manifest_text) = helm_install_manifest_parts(&chart.name, &manifests)?;
     if opts.dry_run.is_some() {
-        println!("{manifest_text}");
+        opts.emit(&manifest_text);
         return Ok(());
     }
     // Past dry-run a client is guaranteed (offline is client
@@ -131,14 +131,14 @@ pub(crate) async fn helm_cmd_install(
         let _ = helm_store_release(&client, &prev).await;
     }
     helm_prune_history(&client, &namespace, &release_name, history_max).await?;
-    println!("NAME: {release_name}");
-    println!("LAST DEPLOYED: {}", crate::util::now_rfc3339());
-    println!("NAMESPACE: {namespace}");
-    println!("STATUS: deployed");
-    println!("REVISION: {revision}");
+    opts.emit(&format!("NAME: {release_name}"));
+    opts.emit(&format!("LAST DEPLOYED: {}", crate::util::now_rfc3339()));
+    opts.emit(&format!("NAMESPACE: {namespace}"));
+    opts.emit("STATUS: deployed");
+    opts.emit(&format!("REVISION: {revision}"));
     let notes = release.notes();
     if !notes.trim().is_empty() {
-        println!("NOTES:\n{notes}");
+        opts.emit(&format!("NOTES:\n{notes}"));
     }
     Ok(())
 }

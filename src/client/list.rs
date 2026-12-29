@@ -250,9 +250,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .body(Vec::new())?;
         let stream = self
-            .current_client()
-            .await?
-            .request_stream(req)
+            .request_stream_capped(req)
             .await
             .map_err(|e| anyhow!("watch {}: {e}", gvr.resource))?;
         Ok(capped_lines(stream, MAX_WATCH_EVENT_BYTES, LineCap::Error))
@@ -593,7 +591,7 @@ impl KubeClient {
             .header("accept", "application/json")
             .header("content-type", "application/merge-patch+json")
             .body(serde_json::to_vec(&patch)?)?;
-        let value: Value = self.current_client().await?.request(req).await?;
-        Ok(value)
+        let bytes = self.send_capped(req).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 }

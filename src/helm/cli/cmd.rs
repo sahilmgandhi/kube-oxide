@@ -340,7 +340,7 @@ async fn helm_dispatch_rollback(opts: &GlobalOpts, args: &[String], namespace: &
         }
     }
     helm_prune_history(&client, namespace, &release_name, history_max).await?;
-    println!("Rollback was a success! Happy Helming!");
+    opts.emit("Rollback was a success! Happy Helming!");
     Ok(())
 }
 async fn helm_dispatch_b(

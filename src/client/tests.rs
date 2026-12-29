@@ -71,3 +71,25 @@ async fn capped_lines_watch_error_and_log_truncate() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].as_ref().unwrap().ends_with("…[truncated]"));
 }
+
+#[tokio::test]
+async fn collect_capped_refuses_oversized_api_body() {
+    let ok = KubeClient::collect_capped(kube::client::Body::from(vec![b'x'; 16]), 16)
+        .await
+        .unwrap();
+    assert_eq!(ok.len(), 16);
+    let err = KubeClient::collect_capped(kube::client::Body::from(vec![b'x'; 17]), 16)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds 16 byte cap"), "{err}");
+    // Error bodies keep the kube ApiError shape callers match on.
+    let err = KubeClient::api_error(
+        http::StatusCode::NOT_FOUND,
+        kube::client::Body::from(
+            br#"{"kind":"Status","status":"Failure","reason":"NotFound","code":404,"message":"pods \"x\" not found"}"#.to_vec(),
+        ),
+    )
+    .await;
+    assert!(err.to_string().contains("ApiError"), "{err}");
+    assert!(err.to_string().contains("code: 404"), "{err}");
+}
