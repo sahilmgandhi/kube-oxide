@@ -181,31 +181,15 @@ build from source and validate against your compliance
 requirements (module version, operational environment) before
 use in regulated environments.
 
-## Release signing, notarization, and verification
+## Release signing and verification
 
-### macOS signing + notarization
+### macOS binaries are unsigned
 
-`scripts/release.sh` codesigns the macOS binary when
-`APPLE_SIGNING_IDENTITY` is set (Developer ID Application
-certificate), with hardened runtime and timestamp; this path is
-wired but untested without a cert (blocked on an Apple
-Developer ID certificate + notarization credentials; nothing
-in the repo can substitute for those). Set `NOTARY_PROFILE`
-(a `notarytool` keychain profile) or `APPLE_ID` +
-`APPLE_TEAM_ID` + `APPLE_APP_PASSWORD` (app-specific password)
-to also notarize. Bare binaries cannot be stapled, so
-Gatekeeper verifies notarization online on first run. Without
-these variables, macOS tarballs are unsigned.
-
-Fail-closed requirement for `scripts/release.sh` (specified
-here; the script change itself is tracked separately): a
-release that includes macOS artifacts must refuse to publish
-unsigned/unnotarized macOS binaries unless the releaser passes
-an explicit `--allow-unsigned` flag, and that flag must print
-a loud warning naming the unsigned artifacts. Signing or
-notarization failure (codesign error, `notarytool` status
-other than Accepted) must abort the release, never fall back
-to unsigned artifacts silently.
+macOS release binaries are unsigned and unnotarized (signing
+support was removed from `scripts/release.sh` in 1.5.1; there
+is no Developer ID certificate). Gatekeeper will warn on first
+run. Verify downloads against `SHA256SUMS` as below instead of
+relying on code signing.
 
 ### Checksums, cosign, and attestation verification
 

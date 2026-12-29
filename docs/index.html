@@ -49,22 +49,22 @@ img{max-width:100%;border:1px solid var(--border);border-radius:8px}
 footer{color:var(--muted);margin-top:48px;font-size:14px}
 </style>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"kube-oxide","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"1.4.0","license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://www.sahilmgandhi.com/kube-oxide/","downloadUrl":"https://github.com/sahilmgandhi/kube-oxide/releases","description":"kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"kube-oxide","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"1.5.1","license":"https://www.apache.org/licenses/LICENSE-2.0","url":"https://www.sahilmgandhi.com/kube-oxide/","downloadUrl":"https://github.com/sahilmgandhi/kube-oxide/releases","description":"kube-oxide rewrites k9s, kubectl, Helm, and Krew in Rust: one small, fast Kubernetes binary with the same keybindings and config, plus a JSON CLI and MCP server.","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 </head>
 <body>
 <main>
 <h1>kube-<span class="oxide">oxide</span></h1>
 <p class="tag">k9s, kubectl, helm, and krew, in Rust. Same keybindings, same config files, one much smaller, faster binary.</p>
-<p>Latest release: <a href="https://github.com/sahilmgandhi/kube-oxide/releases">v1.4.0</a>
-(2026-12-26) — see the
+<p>Latest release: <a href="https://github.com/sahilmgandhi/kube-oxide/releases">v1.5.1</a>
+(2026-12-27) — see the
 <a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/CHANGELOG.md">changelog</a>.</p>
 
 <h2>Install</h2>
-<p>Homebrew (macOS/Linux, installs the tool-name symlinks for you):</p>
+<p>Homebrew (macOS/Linux, installs the tool-name symlinks for you; Homebrew's rust formula is at 1.101.0, meeting the MSRV):</p>
 <pre><code>brew tap sahilmgandhi/tap
 brew install kube-oxide</code></pre>
-<p>Cargo (Rust 1.101 or newer) installs one multicall binary;
+<p>Cargo (Rust 1.101 or newer; the Dockerfiles likewise build with the official rust:1.101.0 images) installs one multicall binary;
 add the tool-name symlinks yourself:</p>
 <pre><code>cargo install kube-oxide
 for n in k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o; do
@@ -90,7 +90,7 @@ krew-oxide search ctx</code></pre>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/helm-oxide.md">helm-oxide</a> <code>h-o</code></h3><p>The Helm port. Template, lint, install, upgrade, rollback, repos. Renders common charts (ingress-nginx, prometheus, and others) — experimental for releases; diff against upstream Helm first.</p></div>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/krew-oxide.md">krew-oxide</a> <code>k-o</code></h3><p>The Krew plugin manager port. Search, install, upgrade, custom indexes, checksum-verified.</p></div>
 <div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md">Extra tools</a></h3><p>stern, tree, capacity, ctx/ns, popeye, conform, kubecm, and --color as kubectl-oxide subcommands.</p></div>
-<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md">Agents</a></h3><p>JSON CLI subcommands and an MCP server over stdio, read-only by default, secret values redacted by default. Built for Claude Code, Cursor, and scripts.</p></div>
+<div class="card"><h3><a href="https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md">Agents</a></h3><p>JSON CLI subcommands and an MCP server over stdio (43 tools, all in-process — no cold subprocess per call), read-only by default, secret values redacted by default. Built for Claude Code, Cursor, and scripts.</p></div>
 </div>
 
 <h2>Benchmarks</h2>

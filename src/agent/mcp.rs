@@ -262,6 +262,18 @@ pub(crate) fn initialize_result(protocol: &str) -> Value {
 /// client's context (or the pipe) without bound.
 pub(crate) const MCP_MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Error text for an MCP caller: capped, and Secret-redacted
+/// like successful output. API/admission errors can embed a
+/// whole Secret manifest; the check runs on the full text
+/// before truncation so a manifest past the cap cannot slip
+/// its head through.
+pub(crate) fn mcp_error_text(text: String, show_secrets: bool) -> String {
+    if !show_secrets && embeds_secret_manifest(&text) {
+        return "<redacted embedded Secret>".to_string();
+    }
+    capped_error_text(text)
+}
+
 pub(crate) fn capped_error_text(text: String) -> String {
     const MAX: usize = 4096;
     if text.len() <= MAX {
@@ -554,6 +566,7 @@ async fn handle_mcp_method_b(
                 && agent.write
                 && !agent.readonly;
             let call_result = agent.call_tool(name, &args).await;
+            let show_secrets = agent.show_secrets;
             agent.show_secrets = restore;
             match call_result {
                 Ok(value) => Some(mcp_result(
@@ -567,13 +580,13 @@ async fn handle_mcp_method_b(
                 Err(e) if e.downcast_ref::<InvalidParams>().is_some() => Some(mcp_error(
                     id.clone(),
                     -32602,
-                    capped_error_text(format!("{e:#}")),
+                    mcp_error_text(format!("{e:#}"), show_secrets),
                 )),
                 Err(e) => Some(mcp_result(
                     id.clone(),
                     json!({
                         "content": [{"type": "text",
-                                     "text": capped_error_text(format!("error: {e:#}"))}],
+                                     "text": mcp_error_text(format!("error: {e:#}"), show_secrets)}],
                         "isError": true,
                     }),
                 )),

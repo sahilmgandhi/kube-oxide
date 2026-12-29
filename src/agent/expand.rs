@@ -65,6 +65,27 @@ fn req_token(args: &Value, key: &str) -> Result<String> {
     Ok(token(args, key, true)?.unwrap())
 }
 
+/// Object/node/release name: token shape plus the same
+/// name validation the original tools apply. Without it a
+/// name like `x,metadata.namespace=kube-system` injects
+/// extra field-selector terms (rollout_status), and
+/// `../secrets/x` reaches paths/selectors as-is.
+fn req_name(args: &Value, key: &str) -> Result<String> {
+    let name = req_token(args, key)?;
+    validate_name(key, &name)?;
+    Ok(name)
+}
+
+/// Optional `--timeout=<n>s` argv entry; returns the seconds
+/// (0 when omitted) for the captured-run deadline.
+fn timeout_arg(args: &Value, argv: &mut Vec<String>) -> Result<u64> {
+    let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(0);
+    if timeout > 0 {
+        argv.push(format!("--timeout={timeout}s"));
+    }
+    Ok(timeout)
+}
+
 fn flag_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -200,8 +221,12 @@ impl Agent {
 
     /// Result envelope for an in-process tool, with the
     /// same Secret redaction on structured output.
-    fn in_process(&self, mut output: Value) -> Value {
-        clean_with_known(&mut output, self.show_secrets, None);
+    fn in_process(&self, output: Value) -> Value {
+        self.in_process_kind(output, None)
+    }
+
+    fn in_process_kind(&self, mut output: Value, kind: Option<&str>) -> Value {
+        clean_with_known(&mut output, self.show_secrets, kind);
         json!({"exit_code": 0, "stderr": "", "output": output})
     }
 
@@ -233,7 +258,9 @@ impl Agent {
     /// Write result: structured patched object (redacted)
     /// plus the kubectl result line as stdout.
     fn write_result(&self, kind: &str, name: &str, verb: &str, output: Value) -> Value {
-        let mut result = self.in_process(output);
+        // Known kind: a patch response that omits kind (some
+        // aggregated APIs) must still redact Secret data.
+        let mut result = self.in_process_kind(output, Some(kind));
         result["stdout"] = json!(format!("{}/{name} {verb}", kind.to_lowercase()));
         result
     }
@@ -445,7 +472,7 @@ impl Agent {
                     client,
                     &def,
                     ns.as_deref(),
-                    &req_token(args, "name")?,
+                    &req_name(args, "name")?,
                 )
                 .await?;
                 // Delegated form ran with NO_COLOR=1.
@@ -465,7 +492,7 @@ impl Agent {
                 let client = self.cluster_client()?;
                 let def =
                     crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
-                let name = req_token(args, "name")?;
+                let name = req_name(args, "name")?;
                 let ns = self.ns_for(client, &def, args)?;
                 let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(30);
                 let deadline =
@@ -524,7 +551,7 @@ impl Agent {
                 let client = self.cluster_client()?;
                 let def =
                     crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
-                let name = req_token(args, "name")?;
+                let name = req_name(args, "name")?;
                 let ns = self.ns_for(client, &def, args)?;
                 let revisions =
                     crate::kubectl::rollout_revisions(client, &def, ns.as_deref(), &name).await?;
@@ -539,11 +566,15 @@ impl Agent {
                         .map(|(rev, cause, _)| json!({"revision": rev, "change_cause": cause}))
                         .collect::<Vec<_>>()
                 );
+                // change-cause is an annotation: it can embed
+                // a whole Secret manifest. The text form was
+                // redacted by text_result; the structured
+                // form added after it must be too.
+                clean_with_known(&mut result, self.show_secrets, None);
                 Ok(result)
             }
             "conform" => {
                 // Offline validation in-process; no subprocess.
-                let _ = token(args, "kubernetes_version", false)?;
                 let manifests =
                     crate::kubectl::parse_manifest_sources(&[manifest(args, "manifest")?])?;
                 if manifests.is_empty() {
@@ -616,7 +647,7 @@ impl Agent {
             }
             "helm_status" => {
                 let client = self.cluster_client()?;
-                let release_name = req_token(args, "release")?;
+                let release_name = req_name(args, "release")?;
                 let ns = self
                     .ns_value(args)?
                     .unwrap_or_else(|| client.default_namespace.clone());
@@ -645,7 +676,7 @@ impl Agent {
             }
             "helm_history" => {
                 let client = self.cluster_client()?;
-                let release_name = req_token(args, "release")?;
+                let release_name = req_name(args, "release")?;
                 let ns = self
                     .ns_value(args)?
                     .unwrap_or_else(|| client.default_namespace.clone());
@@ -847,7 +878,7 @@ impl Agent {
                 let client = self.cluster_client()?;
                 let def =
                     crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
-                let name = req_token(args, "name")?;
+                let name = req_name(args, "name")?;
                 let ns = self.ns_for(client, &def, args)?;
                 let patched = client
                     .patch_typed(
@@ -877,7 +908,7 @@ impl Agent {
                 let client = self.cluster_client()?;
                 let def =
                     crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
-                let obj_name = req_token(args, "name")?;
+                let obj_name = req_name(args, "name")?;
                 let ns = self.ns_for(client, &def, args)?;
                 if !flag_bool(args, "overwrite") {
                     let current = client.get(&def.gvr, ns.as_deref(), &obj_name).await?;
@@ -925,7 +956,7 @@ impl Agent {
                 let client = self.cluster_client()?;
                 let def =
                     crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
-                let obj_name = req_token(args, "name")?;
+                let obj_name = req_name(args, "name")?;
                 let ns = self.ns_for(client, &def, args)?;
                 let (patched, verb) = match action.as_str() {
                     "restart" => (
@@ -999,7 +1030,7 @@ impl Agent {
             }
             "cordon" | "uncordon" => {
                 self.require_write()?;
-                let node = req_token(args, "node")?;
+                let node = req_name(args, "node")?;
                 let client = self.cluster_client()?;
                 let def = crate::kubectl::resolve_def(client, "nodes").await?;
                 let patched = client
@@ -1023,7 +1054,7 @@ impl Agent {
             }
             "drain" => {
                 self.require_write()?;
-                let mut argv = vec!["drain".into(), req_token(args, "node")?];
+                let mut argv = vec!["drain".into(), req_name(args, "node")?];
                 if flag_bool(args, "ignore_daemonsets") {
                     argv.push("--ignore-daemonsets".into());
                 }
@@ -1033,10 +1064,7 @@ impl Agent {
                 if flag_bool(args, "force") {
                     argv.push("--force".into());
                 }
-                let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(0);
-                if timeout > 0 {
-                    argv.push(format!("--timeout={timeout}s"));
-                }
+                let timeout = timeout_arg(args, &mut argv)?;
                 if let Some(grace) = flag_u64(args, "grace_period", 3600)? {
                     argv.push(format!("--grace-period={grace}"));
                 }
@@ -1072,7 +1100,7 @@ impl Agent {
                     specs.push(t.to_string());
                 }
                 crate::kubectl::validate_taint_ops(&specs)?;
-                let node = req_token(args, "node")?;
+                let node = req_name(args, "node")?;
                 let client = self.cluster_client()?;
                 let def = crate::kubectl::resolve_def(client, "nodes").await?;
                 let obj = client.get(&def.gvr, None, &node).await?;
@@ -1103,7 +1131,7 @@ impl Agent {
                 };
                 let mut argv = vec![
                     verb.into(),
-                    req_token(args, "release")?,
+                    req_name(args, "release")?,
                     req_token(args, "chart")?,
                 ];
                 self.ns_arg(args, &mut argv)?;
@@ -1128,10 +1156,7 @@ impl Agent {
                 if flag_bool(args, "dry_run") {
                     argv.push("--dry-run".into());
                 }
-                let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(0);
-                if timeout > 0 {
-                    argv.push(format!("--timeout={timeout}s"));
-                }
+                let timeout = timeout_arg(args, &mut argv)?;
                 let _keep = self.helm_chart_args(args, &mut argv)?;
                 self.run_captured(
                     crate::cli_shared::CliTool::Helm,
@@ -1144,7 +1169,7 @@ impl Agent {
             }
             "helm_uninstall" => {
                 self.require_write()?;
-                let mut argv = vec!["uninstall".into(), req_token(args, "release")?];
+                let mut argv = vec!["uninstall".into(), req_name(args, "release")?];
                 self.ns_arg(args, &mut argv)?;
                 if flag_bool(args, "keep_history") {
                     argv.push("--keep-history".into());
@@ -1155,10 +1180,7 @@ impl Agent {
                 if flag_bool(args, "dry_run") {
                     argv.push("--dry-run".into());
                 }
-                let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(0);
-                if timeout > 0 {
-                    argv.push(format!("--timeout={timeout}s"));
-                }
+                let timeout = timeout_arg(args, &mut argv)?;
                 self.run_captured(
                     crate::cli_shared::CliTool::Helm,
                     argv,
@@ -1170,7 +1192,7 @@ impl Agent {
             }
             "helm_rollback" => {
                 self.require_write()?;
-                let mut argv = vec!["rollback".into(), req_token(args, "release")?];
+                let mut argv = vec!["rollback".into(), req_name(args, "release")?];
                 if let Some(rev) = flag_u64(args, "revision", 1_000_000)? {
                     argv.push(rev.to_string());
                 }
@@ -1178,10 +1200,7 @@ impl Agent {
                 if flag_bool(args, "wait") {
                     argv.push("--wait".into());
                 }
-                let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(0);
-                if timeout > 0 {
-                    argv.push(format!("--timeout={timeout}s"));
-                }
+                let timeout = timeout_arg(args, &mut argv)?;
                 self.run_captured(
                     crate::cli_shared::CliTool::Helm,
                     argv,
@@ -1203,6 +1222,7 @@ impl Agent {
     async fn helm_template_in_process(&self, name: &str, args: &Value) -> Result<Value> {
         let chart_ref = req_token(args, "chart")?;
         let release = token(args, "release", false)?.unwrap_or_else(|| "release-name".into());
+        validate_name("release", &release)?;
         let namespace = self
             .ns_value(args)?
             .unwrap_or_else(|| "default".to_string());
@@ -1254,34 +1274,21 @@ impl Agent {
         )
         .await?;
         if name == "helm_lint" {
-            let mut errors = Vec::new();
-            if !crate::helm::valid_semver(&chart.version) {
-                errors.push(format!(
-                    "[ERROR] Chart.yaml: version '{}' is not a valid SemVer",
-                    chart.version
-                ));
-            }
-            if chart.name.is_empty() {
-                errors.push("[ERROR] Chart.yaml: name is required".to_string());
-            }
-            for (path, rendered) in &manifests {
-                if path.ends_with("NOTES.txt") {
-                    continue;
-                }
-                for doc in rendered.split("\n---") {
-                    let doc = doc.trim();
-                    if !doc.is_empty() && crate::yaml::from_str::<Value>(doc).is_err() {
-                        errors.push(format!("[ERROR] {path}: invalid YAML"));
-                    }
-                }
-            }
+            let (errors, warnings) = crate::helm::cli::helm_lint_findings(
+                &chart,
+                &manifests,
+                &chart_ref,
+                flag_bool(args, "strict"),
+            );
+            let failed = if errors.is_empty() { 0 } else { 1 };
             let mut result = self.in_process(json!({
                 "chart": chart_ref,
                 "errors": errors,
+                "warnings": warnings,
                 "linted": 1,
-                "failed": if errors.is_empty() { 0 } else { 1 },
+                "failed": failed,
             }));
-            if !errors.is_empty() {
+            if failed == 1 {
                 result["exit_code"] = json!(1);
                 result["stderr"] = json!("Error: 1 chart(s) linted, 1 chart(s) failed");
             }

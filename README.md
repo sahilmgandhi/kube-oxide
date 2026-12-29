@@ -25,6 +25,7 @@ Extra tools ride along as `kubectl-oxide` subcommands: stern, tree,
 capacity, ctx/ns, popeye, conform, kubecm, and `--color` output.
 There's also a JSON CLI and an MCP server (43 tools: kubectl, Helm,
 and Krew reads, plus write-gated mutations) for scripting and AI agents.
+All 43 MCP tools run in-process — no cold subprocess per call.
 Downloads (Helm charts/repos/OCI, Krew plugins) are in-process
 HTTPS — no `curl`/`helm`/`tar` subprocess; Krew index sync uses
 the system `git`.
@@ -61,8 +62,8 @@ template integers do not distinguish Go `int` literals from
 real-cluster-only verification (multi-node drain, TUI mutations, mTLS
 intermediates, macOS/ARM release builds); FIPS build is build/test
 verified on Linux with no FIPS artifacts published (macOS FIPS
-needs the AWS-LC dylib shipped next to the binary, see SECURITY.md); macOS signing/notarization
-is wired in release.sh but untested without a cert. Internally,
+needs the AWS-LC dylib shipped next to the binary, see SECURITY.md);
+macOS release binaries are unsigned and unnotarized. Internally,
 helm/krew have their own entry points and dispatch
 (`src/helm/cli`, `src/krew/cli`); shared flag parsing
 (GlobalOpts) still lives under the kubectl module.
@@ -80,7 +81,8 @@ helm/krew have their own entry points and dispatch
 
 ## Install
 
-Homebrew (macOS/Linux, installs the tool-name symlinks for you):
+Homebrew (macOS/Linux, installs the tool-name symlinks for you;
+Homebrew's `rust` formula is at 1.101.0, meeting the MSRV below):
 
 ```sh
 brew tap sahilmgandhi/tap
@@ -103,7 +105,9 @@ form `kube-oxide k9s|kubectl|helm|krew ...`.)
 Prebuilt tarballs are on the
 [GitHub releases page](https://github.com/sahilmgandhi/kube-oxide/releases)
 (they include the symlinks). Or build from source with
-`cargo build --release`.
+`cargo build --release`. The Dockerfiles build with the official
+`rust:1.101.0` images (slim for `Dockerfile`, full for
+`Dockerfile.fips`), matching the MSRV.
 
 ## Try it
 
@@ -198,7 +202,7 @@ bash scripts/cluster-e2e.sh --context kind-test --watch-seconds 30
 ```
 
 Release integrity (checksums, cosign/attestation verification,
-macOS signing/notarization, FIPS builds) is documented in
+unsigned macOS binaries, FIPS builds) is documented in
 [SECURITY.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/SECURITY.md).
 Changes per release are in
 [CHANGELOG.md](https://github.com/sahilmgandhi/kube-oxide/blob/master/CHANGELOG.md).
