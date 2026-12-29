@@ -89,6 +89,18 @@ const DISCOVERY_CACHE_TTL_SECS: u64 = 600;
 /// waiting for a newline that may never come. Exceeding it ends
 /// the watch with an error, and callers relist.
 pub(crate) const MAX_WATCH_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Largest non-streaming API response buffered whole. kube-rs
+/// `Client::request`/`request_text` collect the body with no
+/// bound, so a broken/hostile apiserver (or proxy) could OOM
+/// the client with one list/OpenAPI response. 128 MiB covers
+/// a 1000-item list page and /openapi/v2 on large clusters;
+/// past it the request errors instead of buffering more.
+/// Streaming paths (watch/logs) keep their per-line caps and
+/// only cap the error body (see MAX_API_ERROR_BYTES).
+pub(crate) const MAX_API_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+/// Largest API error body read before giving up on parsing a
+/// metav1.Status out of it (kube-rs collects it unbounded).
+pub(crate) const MAX_API_ERROR_BYTES: usize = 1024 * 1024;
 /// Largest single log line kept for the TUI/agent surfaces
 /// (matches the caps those surfaces already applied after the
 /// fact; now enforced before the line is buffered whole).

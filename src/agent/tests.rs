@@ -63,7 +63,6 @@ fn demo_agent() -> Agent {
         context: None,
         cluster: None,
         user: None,
-        self_exe: None,
     }
 }
 
@@ -210,7 +209,6 @@ async fn write_gated_without_write() {
         context: None,
         cluster: None,
         user: None,
-        self_exe: None,
     };
     assert!(agent.scale("deploy", "default", "web", 2).await.is_err());
     assert!(mcp_tools(false).iter().all(|t| t["name"] != "delete"));
@@ -1226,7 +1224,6 @@ async fn mcp_tools_call_validation_and_write_gating() {
             context: None,
             cluster: None,
             user: None,
-            self_exe: None,
         },
     ] {
         let mut session = mcp_ready(&mut gated, "2025-06-18").await;
@@ -1411,16 +1408,11 @@ async fn expanded_tools_write_gating_and_validation() {
 }
 
 #[tokio::test]
-async fn expanded_offline_tools_delegate_to_cli() {
-    // conform + apply --dry-run=client + krew_list run the
-    // real CLI in a subprocess; needs the built binary.
-    let exe = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/kube-oxide");
-    if !exe.exists() {
-        return;
-    }
+async fn expanded_offline_tools_in_process() {
+    // conform + apply --dry-run=client (captured-output core)
+    // + krew_list + helm_search run in-process, no subprocess.
     let mut agent = demo_agent();
     agent.write = true;
-    agent.self_exe = Some(exe);
     let manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  k: v\n";
     let out = agent
         .call_tool("conform", &json!({"manifest": manifest}))
@@ -1436,6 +1428,35 @@ async fn expanded_offline_tools_delegate_to_cli() {
     assert!(out["stdout"].as_str().unwrap().contains("dry run"), "{out}");
     let out = agent.call_tool("krew_list", &json!({})).await.unwrap();
     assert_eq!(out["exit_code"], 0, "{out}");
+    let out = agent
+        .call_tool("helm_search", &json!({"keyword": "zzz-no-such-chart"}))
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0, "{out}");
+    // Cluster reads/writes refuse in demo, in-process.
+    for (name, args) in [
+        ("explain", json!({"resource": "pods"})),
+        ("tree", json!({"resource": "deployments", "name": "web"})),
+        ("capacity", json!({})),
+        (
+            "rollout_status",
+            json!({"resource": "deployments", "name": "web"}),
+        ),
+        (
+            "rollout_history",
+            json!({"resource": "deployments", "name": "web"}),
+        ),
+        (
+            "patch",
+            json!({"resource": "pods", "name": "p", "patch": {"metadata": {"labels": {"a": "b"}}}}),
+        ),
+        ("apply", json!({"manifest": manifest})),
+        ("drain", json!({"node": "node1"})),
+        ("helm_uninstall", json!({"release": "rel"})),
+    ] {
+        let err = agent.call_tool(name, &args).await.unwrap_err();
+        assert!(format!("{err}").contains("--demo"), "{name}: {err}");
+    }
 }
 
 #[test]

@@ -43,13 +43,10 @@ pub struct Agent {
     /// MCP list/events/pulse/sanitize use it when the call omits
     /// namespace (else all namespaces, as documented) (#124).
     pub default_namespace: Option<String>,
-    /// Startup connection flags, forwarded to delegated
-    /// kubectl/helm MCP tools (src/agent/expand.rs).
+    /// Startup connection flags, forwarded to captured-output
+    /// kubectl/helm MCP cores (src/agent/expand.rs).
     pub kubeconfig: Option<String>,
     pub context: Option<String>,
     pub cluster: Option<String>,
     pub user: Option<String>,
-    /// Binary delegated tools spawn; None = current_exe.
-    /// Tests point this at the built kube-oxide binary.
-    pub self_exe: Option<std::path::PathBuf>,
 }

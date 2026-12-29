@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::bail;
 
 impl KubeClient {
     pub async fn connect(cli: &Cli) -> Result<Self> {
@@ -249,6 +250,102 @@ impl KubeClient {
         })
     }
 
+    /// Collect a response body frame by frame, refusing to
+    /// buffer past `max` bytes. kube-rs `request`/`request_text`
+    /// (and its error handling) collect unbounded; every
+    /// non-streaming API read goes through here instead.
+    pub(crate) async fn collect_capped(body: kube::client::Body, max: usize) -> Result<Vec<u8>> {
+        use http_body_util::BodyExt;
+        let mut body = std::pin::pin!(body);
+        let mut out: Vec<u8> = Vec::new();
+        while let Some(frame) = body.as_mut().frame().await {
+            let frame = frame.map_err(|e| anyhow!("{e}"))?;
+            if let Ok(data) = frame.into_data() {
+                if out.len() + data.len() > max {
+                    bail!(
+                        "error: API response exceeds {} byte cap; refusing to buffer it",
+                        max
+                    );
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        Ok(out)
+    }
+
+    /// kube-rs `handle_api_errors`, with the error body capped:
+    /// a 4xx/5xx becomes the same `ApiError: ...` message
+    /// callers already match on (404/NotFound/406/...).
+    pub(crate) async fn api_error(
+        status: http::StatusCode,
+        body: kube::client::Body,
+    ) -> anyhow::Error {
+        let bytes = Self::collect_capped(body, MAX_API_ERROR_BYTES)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let status_obj = serde_json::from_str::<kube::error::Status>(&text).unwrap_or_else(|_| {
+            kube::error::Status::failure(text.trim(), "Failed to parse error data")
+                .with_code(status.as_u16())
+        });
+        anyhow!("{}", kube::Error::Api(status_obj.boxed()))
+    }
+
+    /// Send a request and buffer the whole response under
+    /// MAX_API_RESPONSE_BYTES (see client.rs).
+    pub(crate) async fn send_capped(&self, req: Request<Vec<u8>>) -> Result<Vec<u8>> {
+        let res = self
+            .current_client()
+            .await?
+            .send(req.map(kube::client::Body::from))
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let status = res.status();
+        if status.is_client_error() || status.is_server_error() {
+            return Err(Self::api_error(status, res.into_body()).await);
+        }
+        if let Some(len) = res
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            && len > MAX_API_RESPONSE_BYTES
+        {
+            bail!(
+                "error: API response exceeds {} byte cap; refusing to buffer it",
+                MAX_API_RESPONSE_BYTES
+            );
+        }
+        Self::collect_capped(res.into_body(), MAX_API_RESPONSE_BYTES).await
+    }
+
+    /// Streaming variant (watch/logs): body stays a stream
+    /// under the callers' per-line caps, but a 4xx/5xx error
+    /// body is capped like send_capped instead of kube-rs
+    /// collecting it unbounded in handle_api_errors.
+    pub(crate) async fn request_stream_capped(
+        &self,
+        req: Request<Vec<u8>>,
+    ) -> Result<impl futures::AsyncBufRead + Send + Unpin + 'static> {
+        use futures::TryStreamExt;
+        use http_body_util::BodyExt;
+        let res = self
+            .current_client()
+            .await?
+            .send(req.map(kube::client::Body::from))
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let status = res.status();
+        if status.is_client_error() || status.is_server_error() {
+            return Err(Self::api_error(status, res.into_body()).await);
+        }
+        let body = res
+            .into_body()
+            .into_data_stream()
+            .map_err(|e| std::io::Error::other(e.to_string()));
+        Ok(body.into_async_read())
+    }
+
     /// Raw API request for kubectl-style subresources/reviews.
     pub async fn raw_request(
         &self,
@@ -274,8 +371,8 @@ impl KubeClient {
             .header("accept", "application/json")
             .header("content-type", content_type)
             .body(body)?;
-        let value: Value = self.current_client().await?.request(req).await?;
-        Ok(value)
+        let bytes = self.send_capped(req).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Raw proxy request (#144): forwards method, path,
@@ -330,13 +427,11 @@ impl KubeClient {
             }
             None => builder.body(Vec::new())?,
         };
-        let value: Value = self
-            .current_client()
-            .await?
-            .request(req)
+        let bytes = self
+            .send_capped(req)
             .await
             .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))?;
-        Ok(value)
+        serde_json::from_slice(&bytes).map_err(|e| anyhow!("{}: {e}", path_for_error(path)))
     }
 
     pub(crate) async fn request_text_accept(&self, path: &str, accept: &str) -> Result<String> {
@@ -346,11 +441,11 @@ impl KubeClient {
             .uri(path)
             .header("accept", accept)
             .body(Vec::new())?;
-        self.current_client()
-            .await?
-            .request_text(req)
+        let bytes = self
+            .send_capped(req)
             .await
-            .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))
+            .map_err(|e| anyhow!("{}: {e}", path_for_error(path)))?;
+        String::from_utf8(bytes).map_err(|e| anyhow!("{}: {e}", path_for_error(path)))
     }
 }
 

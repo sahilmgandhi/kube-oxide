@@ -59,15 +59,13 @@ Every tool carries explicit MCP annotations
 `openWorldHint`) matching what it actually does, so clients
 can gate approvals per tool. Manifests and Helm values are
 passed as strings (`manifest`, `values_yaml`, `set`), not file
-paths. Most kubectl/helm/krew tools run this same binary's CLI
-as a subprocess with captured, size-capped output and a
-timeout, inheriting the server's kubeconfig/context flags;
-`api_resources`, `auth_can_i`, `auth_whoami`, `top`,
-`conform`, `helm_list`/`helm_status`/`helm_history`,
-`helm_template`/`helm_lint`, and
-`krew_search`/`krew_info`/`krew_list` run in-process on
-the server's connected client (or local index) instead. Results are
-structured JSON where the CLI emits JSON.
+paths. All tools run in-process — no cold subprocess per
+call: value-returning cores on the server's connected client
+(or local index) where they exist, and captured-output CLI
+cores for `apply`, `drain`, and the helm write tools, with a
+timeout and the server's kubeconfig/context flags. Write
+tools return the patched object as structured `output` plus
+the kubectl result line as `stdout`.
 Secret values are redacted in this output by default,
 including Secrets rendered by `helm_template`. Pass
 `--show-secrets` on the CLI, or `show_secrets: true` on an MCP

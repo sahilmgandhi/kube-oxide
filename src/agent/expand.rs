@@ -1,23 +1,39 @@
 use super::*;
-use std::process::Stdio;
-use tokio::io::AsyncReadExt;
 
-// Expanded MCP tools mostly delegate to this same binary's
-// kubectl/helm/krew CLI (selector form) with captured,
-// capped stdout/stderr; reads with value-returning cores
-// (api_resources, auth, top, conform, helm list/status/
-// history/template/lint, krew search/info/list) run
-// in-process on the connected client / local index. Delegation reuses the full CLI
-// implementations (apply three-way merge, helm release
-// storage, krew index, drain eviction, ...) instead of
-// duplicating them, and keeps CLI output off the MCP
-// stdio channel. Arguments are built only from validated
-// fields below; there is no shell and no free-form argv
-// passthrough, so a tool call cannot smuggle extra flags.
+// Expanded MCP tools all run in-process: value-returning
+// cores on the connected client / local index where they
+// exist, and captured-output CLI cores (apply, drain, helm
+// install/upgrade/uninstall/rollback via GlobalOpts::emit)
+// for the rest. No cold subprocess per call. Arguments are
+// built only from validated fields below; there is no shell
+// and no free-form argv passthrough, so a tool call cannot
+// smuggle extra flags.
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
-const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
+
+/// Strip ANSI SGR sequences (tree color) for MCP text.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI ... final byte @-~
+            let mut peek = chars.clone();
+            if peek.next() == Some('[') {
+                chars = peek;
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
 
 fn bad(msg: String) -> anyhow::Error {
     invalid_params(msg)
@@ -164,7 +180,7 @@ impl Agent {
 
     /// In-process tools reuse the already-connected client
     /// instead of spawning a cold subprocess (re-auth +
-    /// discovery per call). Same demo refusal as run_cli.
+    /// discovery per call).
     fn cluster_client(&self) -> Result<&KubeClient> {
         if self.demo {
             bail!("not available in --demo mode (needs a real cluster)");
@@ -182,114 +198,44 @@ impl Agent {
         Ok(ns)
     }
 
-    /// run_cli-shaped result for an in-process tool, with the
+    /// Result envelope for an in-process tool, with the
     /// same Secret redaction on structured output.
     fn in_process(&self, mut output: Value) -> Value {
         clean_with_known(&mut output, self.show_secrets, None);
         json!({"exit_code": 0, "stderr": "", "output": output})
     }
 
-    /// Run `kube-oxide <selector> <argv...>` capturing output.
-    /// `cluster` tools refuse in --demo (the subprocess cannot
-    /// see demo data); offline tools (conform, helm
-    /// template/lint/search, krew) still work there.
-    async fn run_cli(
+    /// Namespace for a resolved def: namespaced resources
+    /// default to the agent/context namespace (like the CLI
+    /// scope_ns the delegated form used), cluster-scoped get
+    /// none even if the caller passed one.
+    fn ns_for(
         &self,
-        selector: &str,
-        mut argv: Vec<String>,
-        stdin: Option<String>,
-        cluster: bool,
-        timeout_secs: u64,
-    ) -> Result<Value> {
-        if cluster && self.demo {
-            bail!("not available in --demo mode (needs a real cluster)");
+        client: &KubeClient,
+        def: &crate::resource::ResourceDef,
+        args: &Value,
+    ) -> Result<Option<String>> {
+        if !def.namespaced {
+            return Ok(None);
         }
-        if selector != "krew" {
-            let mut globals = Vec::new();
-            self.global_args(&mut globals);
-            globals.append(&mut argv);
-            argv = globals;
-        }
-        let exe = match &self.self_exe {
-            Some(path) => path.clone(),
-            None => std::env::current_exe()?,
-        };
-        let mut cmd = tokio::process::Command::new(&exe);
-        cmd.arg(selector)
-            .args(&argv)
-            .env("NO_COLOR", "1")
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("spawning {} {selector}: {e}", exe.display()))?;
-        let stdin_pipe = child.stdin.take();
-        let mut out_pipe = child.stdout.take().unwrap();
-        let mut err_pipe = child.stderr.take().unwrap();
-        async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: &mut R) -> Vec<u8> {
-            let mut buf = Vec::new();
-            let _ = pipe.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut buf).await;
-            buf
-        }
-        let (status, out, err) =
-            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-                // Write stdin concurrently with draining stdout/
-                // stderr, inside the timeout: writing first
-                // deadlocks on >64KiB echoing output.
-                let write_stdin = async {
-                    if let (Some(input), Some(mut pipe)) = (stdin, stdin_pipe) {
-                        use tokio::io::AsyncWriteExt;
-                        let _ = pipe.write_all(input.as_bytes()).await;
-                        let _ = pipe.shutdown().await;
-                    }
-                };
-                let ((), out, err) = tokio::join!(
-                    write_stdin,
-                    read_capped(&mut out_pipe),
-                    read_capped(&mut err_pipe)
-                );
-                let status = child.wait().await;
-                (status, out, err)
-            })
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "{selector} {} timed out after {timeout_secs}s",
-                    argv.join(" ")
-                )
-            })?;
-        let (status, out, err) = (status?, out, err);
-        let truncated_out = out.len() as u64 > MAX_OUTPUT_BYTES;
-        let stdout =
-            String::from_utf8_lossy(&out[..out.len().min(MAX_OUTPUT_BYTES as usize)]).into_owned();
-        let stderr =
-            String::from_utf8_lossy(&err[..err.len().min(MAX_OUTPUT_BYTES as usize)]).into_owned();
-        let code = status.code().unwrap_or(-1);
-        let mut result = json!({
-            "exit_code": code,
-            "stderr": self.redact_text(stderr.trim().to_string()),
-        });
-        if truncated_out {
-            result["stdout_truncated"] = json!(true);
-        }
-        // Structured when the CLI emitted JSON, redacted like
-        // every other tool result.
-        match serde_json::from_str::<Value>(stdout.trim()) {
-            Ok(mut parsed) if !stdout.trim().is_empty() => {
-                clean_with_known(&mut parsed, self.show_secrets, None);
-                result["output"] = parsed;
-            }
-            _ => {
-                result["stdout"] = json!(self.redact_text(stdout.trim().to_string()));
-            }
-        }
-        Ok(result)
+        Ok(Some(
+            self.ns_value(args)?
+                .unwrap_or_else(|| client.default_namespace.clone()),
+        ))
+    }
+
+    /// Text result envelope for an in-process tool.
+    fn text_result(&self, text: String) -> Value {
+        json!({"exit_code": 0, "stderr": "",
+               "stdout": self.redact_text(text.trim_end().to_string())})
+    }
+
+    /// Write result: structured patched object (redacted)
+    /// plus the kubectl result line as stdout.
+    fn write_result(&self, kind: &str, name: &str, verb: &str, output: Value) -> Value {
+        let mut result = self.in_process(output);
+        result["stdout"] = json!(format!("{}/{name} {verb}", kind.to_lowercase()));
+        result
     }
 
     fn redact_text(&self, text: String) -> String {
@@ -306,34 +252,49 @@ impl Agent {
         text
     }
 
-    /// Non-zero exit is a tool error unless the caller says the
-    /// exit code itself is the answer (auth can-i, conform).
-    fn finish(&self, result: Value, exit_is_answer: bool) -> Result<Value> {
-        let code = result["exit_code"].as_i64().unwrap_or(-1);
-        if code == 0 || exit_is_answer {
-            return Ok(result);
-        }
-        let stderr = result["stderr"].as_str().unwrap_or_default();
-        let stdout = result["stdout"].as_str().unwrap_or_default();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        bail!("exit {code}: {}", detail.trim())
-    }
-
-    async fn kubectl(
+    /// Captured-output in-process run for apply/drain/helm
+    /// writes: same validated argv + CLI cores, but `emit`
+    /// captures stdout (the MCP channel) instead of a cold
+    /// subprocess. The cores still connect(opts) themselves,
+    /// so exec-plugin auth re-runs; no binary cold start.
+    async fn run_captured(
         &self,
-        argv: Vec<String>,
-        stdin: Option<String>,
+        tool: crate::cli_shared::CliTool,
+        mut argv: Vec<String>,
+        stdin_manifest: Option<String>,
         cluster: bool,
+        timeout_secs: u64,
     ) -> Result<Value> {
-        let result = self
-            .run_cli("kubectl", argv, stdin, cluster, DEFAULT_TIMEOUT_SECS)
-            .await?;
-        self.finish(result, false)
-    }
-
-    async fn helm(&self, argv: Vec<String>, cluster: bool, timeout: u64) -> Result<Value> {
-        let result = self.run_cli("helm", argv, None, cluster, timeout).await?;
-        self.finish(result, false)
+        if cluster && self.demo {
+            bail!("not available in --demo mode (needs a real cluster)");
+        }
+        let mut globals = Vec::new();
+        self.global_args(&mut globals);
+        globals.append(&mut argv);
+        let prepared = crate::cli_shared::prepare(tool, globals)
+            .map_err(|code| anyhow::anyhow!("argument parse failed (exit {code})"))?;
+        let mut opts = prepared.opts;
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        opts.capture = Some(sink.clone());
+        opts.stdin_manifest = stdin_manifest;
+        let fut = async {
+            match tool {
+                crate::cli_shared::CliTool::Helm => crate::helm::cli::cmd_helm(&opts).await,
+                crate::cli_shared::CliTool::Kubectl => match prepared.command.as_str() {
+                    "apply" => crate::kubectl::cmd_apply(&opts).await,
+                    "drain" => crate::kubectl::cmd_drain(&opts).await,
+                    other => bail!("run_captured: unsupported kubectl command {other}"),
+                },
+                crate::cli_shared::CliTool::Krew => {
+                    bail!("run_captured: krew not supported")
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out after {timeout_secs}s"))??;
+        let text = sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(self.text_result(text))
     }
 
     /// Helm values_yaml goes through a private temp file
@@ -428,11 +389,15 @@ impl Agent {
                 Ok(self.in_process(json!(items)))
             }
             "explain" => {
-                let mut argv = vec!["explain".into(), req_token(args, "resource")?];
-                if flag_bool(args, "recursive") {
-                    argv.push("--recursive".into());
-                }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let text = crate::kubectl::explain_text(
+                    client,
+                    &req_token(args, "resource")?,
+                    flag_bool(args, "recursive"),
+                    None,
+                )
+                .await?;
+                Ok(self.text_result(text))
             }
             "auth_can_i" => {
                 let client = self.cluster_client()?;
@@ -472,44 +437,109 @@ impl Agent {
                 Ok(self.in_process(resp))
             }
             "tree" => {
-                let mut argv = vec![
-                    "tree".into(),
-                    req_token(args, "resource")?,
-                    req_token(args, "name")?,
-                ];
-                self.ns_arg(args, &mut argv)?;
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let ns = self.ns_for(client, &def, args)?;
+                let text = crate::kubectl::tree_text(
+                    client,
+                    &def,
+                    ns.as_deref(),
+                    &req_token(args, "name")?,
+                )
+                .await?;
+                // Delegated form ran with NO_COLOR=1.
+                Ok(self.text_result(strip_ansi(&text)))
             }
             "capacity" => {
-                let mut argv = vec!["capacity".into(), "-o".into(), "json".into()];
-                if flag_bool(args, "util") {
-                    argv.push("--util".into());
-                }
-                if flag_bool(args, "pods") {
-                    argv.push("--pods".into());
-                }
-                self.ns_arg(args, &mut argv)?;
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let ns = self
+                    .ns_value(args)?
+                    .unwrap_or_else(|| client.default_namespace.clone());
+                let (_rows, json_rows, _pods, _totals) =
+                    crate::kubectl::capacity_rows(client, Some(&ns), flag_bool(args, "util"))
+                        .await?;
+                Ok(self.in_process(json!(json_rows)))
             }
-            "rollout_status" | "rollout_history" => {
-                let action = if name == "rollout_status" {
-                    "status"
-                } else {
-                    "history"
-                };
-                let mut argv = vec![
-                    "rollout".into(),
-                    action.into(),
-                    req_token(args, "resource")?,
-                    req_token(args, "name")?,
-                ];
-                self.ns_arg(args, &mut argv)?;
-                if action == "status" {
-                    // rollout status watches by default; bound it.
-                    let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(30);
-                    argv.push(format!("--timeout={timeout}s"));
+            "rollout_status" => {
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let name = req_token(args, "name")?;
+                let ns = self.ns_for(client, &def, args)?;
+                let timeout = flag_u64(args, "timeout_seconds", 3600)?.unwrap_or(30);
+                let deadline =
+                    std::time::Instant::now().checked_add(std::time::Duration::from_secs(timeout));
+                let field = format!("metadata.name={name}");
+                let kind = def.kind.clone();
+                let mut seen = false;
+                let mut status_err: Option<String> = None;
+                let mut waiting: Option<String> = None;
+                let met = client
+                    .watch_until(
+                        &def.gvr,
+                        ns.as_deref(),
+                        None,
+                        Some(&field),
+                        deadline,
+                        |items| match items.first() {
+                            None => seen,
+                            Some(obj) => {
+                                seen = true;
+                                if let Some(err) = crate::kubectl::rollout_status_error(&kind, obj)
+                                {
+                                    status_err = Some(err);
+                                    return true;
+                                }
+                                match crate::kubectl::rollout_waiting_reason(&kind, obj) {
+                                    None => true,
+                                    Some(reason) => {
+                                        waiting = Some(reason);
+                                        false
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .await?;
+                if let Some(err) = status_err {
+                    bail!("{err}");
                 }
-                self.kubectl(argv, None, true).await
+                if !seen {
+                    bail!("error: {}/{name} not found", def.kind.to_lowercase());
+                }
+                if !met {
+                    let reason = waiting.unwrap_or_default();
+                    bail!(
+                        "error: timed out waiting for the condition: Waiting for {}/{name} rollout to finish: {reason}",
+                        def.kind.to_lowercase()
+                    );
+                }
+                Ok(self.text_result(format!(
+                    "{}/{name} successfully rolled out",
+                    def.kind.to_lowercase()
+                )))
+            }
+            "rollout_history" => {
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let name = req_token(args, "name")?;
+                let ns = self.ns_for(client, &def, args)?;
+                let revisions =
+                    crate::kubectl::rollout_revisions(client, &def, ns.as_deref(), &name).await?;
+                let mut text = String::from("REVISION  CHANGE-CAUSE\n");
+                for (rev, cause, _) in &revisions {
+                    text.push_str(&format!("{rev}         {}\n", crate::ui::clean_text(cause)));
+                }
+                let mut result = self.text_result(text);
+                result["output"] = json!(
+                    revisions
+                        .iter()
+                        .map(|(rev, cause, _)| json!({"revision": rev, "change_cause": cause}))
+                        .collect::<Vec<_>>()
+                );
+                Ok(result)
             }
             "conform" => {
                 // Offline validation in-process; no subprocess.
@@ -651,21 +681,21 @@ impl Agent {
             }
             "helm_template" | "helm_lint" => self.helm_template_in_process(name, args).await,
             "helm_search" => {
-                let mut argv = vec![
-                    "search".into(),
-                    "repo".into(),
-                    req_token(args, "keyword")?,
-                    "-o".into(),
-                    "json".into(),
-                ];
-                if flag_bool(args, "versions") {
-                    argv.push("--versions".into());
-                }
-                if let Some(v) = token(args, "version", false)? {
-                    argv.push("--version".into());
-                    argv.push(v);
-                }
-                self.helm(argv, false, DEFAULT_TIMEOUT_SECS).await
+                let rows = crate::helm::cli::helm_search_repo_rows(
+                    &req_token(args, "keyword")?,
+                    flag_bool(args, "versions"),
+                    token(args, "version", false)?.as_deref(),
+                    false,
+                    false,
+                )?;
+                let items: Vec<Value> = rows
+                    .iter()
+                    .map(|row| {
+                        json!({"name": row[0], "chart_version": row[1],
+                               "app_version": row[2], "description": row[3]})
+                    })
+                    .collect();
+                Ok(self.in_process(json!(items)))
             }
             // ---- krew reads (in-process; local index only) ----
             "krew_search" => {
@@ -775,8 +805,14 @@ impl Agent {
                 }
                 // Client dry-run needs no cluster.
                 let cluster = !(args.get("dry_run").and_then(Value::as_str) == Some("client"));
-                self.kubectl(argv, Some(manifest(args, "manifest")?), cluster)
-                    .await
+                self.run_captured(
+                    crate::cli_shared::CliTool::Kubectl,
+                    argv,
+                    Some(manifest(args, "manifest")?),
+                    cluster,
+                    DEFAULT_TIMEOUT_SECS,
+                )
+                .await
             }
             "patch" => {
                 self.require_write()?;
@@ -792,23 +828,35 @@ impl Agent {
                 if patch_json.len() > MAX_MANIFEST_BYTES {
                     return Err(bad("argument \"patch\" too large".into()));
                 }
-                let mut argv = vec![
-                    "patch".into(),
-                    req_token(args, "resource")?,
-                    req_token(args, "name")?,
-                    "-p".into(),
-                    patch_json,
-                ];
-                self.ns_arg(args, &mut argv)?;
-                if let Some(ty) = token(args, "patch_type", false)? {
-                    if !matches!(ty.as_str(), "strategic" | "merge" | "json") {
+                let ty = token(args, "patch_type", false)?.unwrap_or_else(|| "strategic".into());
+                let content_type = match ty.as_str() {
+                    "merge" => "application/merge-patch+json",
+                    "json" => "application/json-patch+json",
+                    "strategic" => "application/strategic-merge-patch+json",
+                    _ => {
                         return Err(bad(
                             "argument \"patch_type\" must be strategic|merge|json".into()
                         ));
                     }
-                    argv.push(format!("--type={ty}"));
+                };
+                if ty == "json" && !patch.is_array() {
+                    return Err(bad(
+                        "argument \"patch\" must be an array for json patch".into()
+                    ));
                 }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let name = req_token(args, "name")?;
+                let ns = self.ns_for(client, &def, args)?;
+                let patched = client
+                    .patch_typed(
+                        &def.gvr.object_path(ns.as_deref(), &name),
+                        content_type,
+                        patch_json.into_bytes(),
+                    )
+                    .await?;
+                Ok(self.write_result(&def.kind, &name, "patched", patched))
             }
             "label" | "annotate" => {
                 self.require_write()?;
@@ -817,17 +865,54 @@ impl Agent {
                 } else {
                     "annotations"
                 };
-                let mut argv = vec![
-                    name.into(),
-                    req_token(args, "resource")?,
-                    req_token(args, "name")?,
-                ];
-                argv.extend(kv_entries(args, key)?);
-                self.ns_arg(args, &mut argv)?;
-                if flag_bool(args, "overwrite") {
-                    argv.push("--overwrite".into());
+                let entries = kv_entries(args, key)?;
+                let mut patch_map = serde_json::Map::new();
+                for pair in &entries {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        patch_map.insert(k.into(), Value::String(v.into()));
+                    } else if let Some(k) = pair.strip_suffix('-') {
+                        patch_map.insert(k.into(), Value::Null);
+                    }
                 }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let obj_name = req_token(args, "name")?;
+                let ns = self.ns_for(client, &def, args)?;
+                if !flag_bool(args, "overwrite") {
+                    let current = client.get(&def.gvr, ns.as_deref(), &obj_name).await?;
+                    let existing = current.pointer(&format!("/metadata/{key}"));
+                    for (k, v) in &patch_map {
+                        if v.is_null() {
+                            continue;
+                        }
+                        if let Some(old) = existing.and_then(|m| m.get(k)).and_then(|v| v.as_str())
+                            && Some(old) != v.as_str()
+                        {
+                            bail!(
+                                "error: '{k}' already has a value ({old}), and --overwrite is false"
+                            );
+                        }
+                    }
+                }
+                let patched = client
+                    .merge_patch(
+                        &def.gvr,
+                        ns.as_deref(),
+                        &obj_name,
+                        json!({"metadata": {key: patch_map}}),
+                    )
+                    .await?;
+                Ok(self.write_result(
+                    &def.kind,
+                    &obj_name,
+                    if name == "label" {
+                        "labeled"
+                    } else {
+                        "annotated"
+                    },
+                    patched,
+                ))
             }
             "rollout" => {
                 self.require_write()?;
@@ -837,22 +922,104 @@ impl Agent {
                         "argument \"action\" must be restart|pause|resume|undo (status/history are read tools)".into(),
                     ));
                 }
-                let mut argv = vec![
-                    "rollout".into(),
-                    action,
-                    req_token(args, "resource")?,
-                    req_token(args, "name")?,
-                ];
-                self.ns_arg(args, &mut argv)?;
-                if let Some(rev) = flag_u64(args, "to_revision", 1_000_000)? {
-                    argv.push(format!("--to-revision={rev}"));
-                }
-                self.kubectl(argv, None, true).await
+                let client = self.cluster_client()?;
+                let def =
+                    crate::kubectl::resolve_def(client, &req_token(args, "resource")?).await?;
+                let obj_name = req_token(args, "name")?;
+                let ns = self.ns_for(client, &def, args)?;
+                let (patched, verb) = match action.as_str() {
+                    "restart" => (
+                        client
+                            .merge_patch(
+                                &def.gvr,
+                                ns.as_deref(),
+                                &obj_name,
+                                json!({"spec": {"template": {"metadata": {"annotations": {
+                                    "kubectl.kubernetes.io/restartedAt": crate::util::now_rfc3339()
+                                }}}}}),
+                            )
+                            .await?,
+                        "restarted",
+                    ),
+                    "pause" | "resume" => (
+                        client
+                            .merge_patch(
+                                &def.gvr,
+                                ns.as_deref(),
+                                &obj_name,
+                                json!({"spec": {"paused": action == "pause"}}),
+                            )
+                            .await?,
+                        if action == "pause" {
+                            "paused"
+                        } else {
+                            "resumed"
+                        },
+                    ),
+                    _ => {
+                        // undo
+                        let current = client.get(&def.gvr, ns.as_deref(), &obj_name).await?;
+                        if current.pointer("/spec/paused").and_then(|v| v.as_bool()) == Some(true) {
+                            bail!("error: cannot rollback a paused deployment");
+                        }
+                        let revisions = crate::kubectl::rollout_revisions(
+                            client,
+                            &def,
+                            ns.as_deref(),
+                            &obj_name,
+                        )
+                        .await?;
+                        let target = match flag_u64(args, "to_revision", 1_000_000)? {
+                            Some(rev) => revisions.iter().find(|r| r.0 == rev as i64),
+                            None => revisions.iter().rev().nth(1),
+                        }
+                        .ok_or_else(|| anyhow::anyhow!("error: no rollout history found"))?;
+                        let mut template = target.2.clone();
+                        if let Some(labels) = template
+                            .pointer_mut("/metadata/labels")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            labels.remove("pod-template-hash");
+                        }
+                        let patch =
+                            json!([{"op": "replace", "path": "/spec/template", "value": template}]);
+                        (
+                            client
+                                .patch_typed(
+                                    &def.gvr.object_path(ns.as_deref(), &obj_name),
+                                    "application/json-patch+json",
+                                    serde_json::to_vec(&patch)?,
+                                )
+                                .await?,
+                            "rolled back",
+                        )
+                    }
+                };
+                Ok(self.write_result(&def.kind, &obj_name, verb, patched))
             }
             "cordon" | "uncordon" => {
                 self.require_write()?;
-                self.kubectl(vec![name.into(), req_token(args, "node")?], None, true)
-                    .await
+                let node = req_token(args, "node")?;
+                let client = self.cluster_client()?;
+                let def = crate::kubectl::resolve_def(client, "nodes").await?;
+                let patched = client
+                    .merge_patch(
+                        &def.gvr,
+                        None,
+                        &node,
+                        json!({"spec": {"unschedulable": name == "cordon"}}),
+                    )
+                    .await?;
+                Ok(self.write_result(
+                    &def.kind,
+                    &node,
+                    if name == "cordon" {
+                        "cordoned"
+                    } else {
+                        "uncordoned"
+                    },
+                    patched,
+                ))
             }
             "drain" => {
                 self.require_write()?;
@@ -873,16 +1040,14 @@ impl Agent {
                 if let Some(grace) = flag_u64(args, "grace_period", 3600)? {
                     argv.push(format!("--grace-period={grace}"));
                 }
-                let result = self
-                    .run_cli(
-                        "kubectl",
-                        argv,
-                        None,
-                        true,
-                        timeout.max(DEFAULT_TIMEOUT_SECS) + 30,
-                    )
-                    .await?;
-                self.finish(result, false)
+                self.run_captured(
+                    crate::cli_shared::CliTool::Kubectl,
+                    argv,
+                    None,
+                    true,
+                    timeout.max(DEFAULT_TIMEOUT_SECS) + 30,
+                )
+                .await
             }
             "taint" => {
                 self.require_write()?;
@@ -893,7 +1058,7 @@ impl Agent {
                 if taints.is_empty() || taints.len() > 50 {
                     return Err(bad("argument \"taints\" must have 1..=50 entries".into()));
                 }
-                let mut argv = vec!["taint".into(), req_token(args, "node")?];
+                let mut specs = Vec::new();
                 for t in taints {
                     let t = t
                         .as_str()
@@ -904,12 +1069,29 @@ impl Agent {
                     {
                         return Err(bad(format!("invalid taint {:?}", truncated(t))));
                     }
-                    argv.push(t.to_string());
+                    specs.push(t.to_string());
                 }
-                if flag_bool(args, "overwrite") {
-                    argv.push("--overwrite".into());
-                }
-                self.kubectl(argv, None, true).await
+                crate::kubectl::validate_taint_ops(&specs)?;
+                let node = req_token(args, "node")?;
+                let client = self.cluster_client()?;
+                let def = crate::kubectl::resolve_def(client, "nodes").await?;
+                let obj = client.get(&def.gvr, None, &node).await?;
+                let original: Vec<Value> = obj
+                    .pointer("/spec/taints")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut current = original.clone();
+                crate::kubectl::apply_taints(&mut current, &specs, flag_bool(args, "overwrite"))?;
+                let patch = crate::kubectl::taint_patch(&original, &current);
+                let patched = client
+                    .patch_typed(
+                        &def.gvr.object_path(None, &node),
+                        "application/strategic-merge-patch+json",
+                        serde_json::to_vec(&patch)?,
+                    )
+                    .await?;
+                Ok(self.write_result(&def.kind, &node, "tainted", patched))
             }
             // ---- helm writes (write-gated) ----
             "helm_install" | "helm_upgrade" => {
@@ -951,8 +1133,14 @@ impl Agent {
                     argv.push(format!("--timeout={timeout}s"));
                 }
                 let _keep = self.helm_chart_args(args, &mut argv)?;
-                self.helm(argv, true, timeout.max(DEFAULT_TIMEOUT_SECS) + 30)
-                    .await
+                self.run_captured(
+                    crate::cli_shared::CliTool::Helm,
+                    argv,
+                    None,
+                    true,
+                    timeout.max(DEFAULT_TIMEOUT_SECS) + 30,
+                )
+                .await
             }
             "helm_uninstall" => {
                 self.require_write()?;
@@ -971,8 +1159,14 @@ impl Agent {
                 if timeout > 0 {
                     argv.push(format!("--timeout={timeout}s"));
                 }
-                self.helm(argv, true, timeout.max(DEFAULT_TIMEOUT_SECS) + 30)
-                    .await
+                self.run_captured(
+                    crate::cli_shared::CliTool::Helm,
+                    argv,
+                    None,
+                    true,
+                    timeout.max(DEFAULT_TIMEOUT_SECS) + 30,
+                )
+                .await
             }
             "helm_rollback" => {
                 self.require_write()?;
@@ -988,8 +1182,14 @@ impl Agent {
                 if timeout > 0 {
                     argv.push(format!("--timeout={timeout}s"));
                 }
-                self.helm(argv, true, timeout.max(DEFAULT_TIMEOUT_SECS) + 30)
-                    .await
+                self.run_captured(
+                    crate::cli_shared::CliTool::Helm,
+                    argv,
+                    None,
+                    true,
+                    timeout.max(DEFAULT_TIMEOUT_SECS) + 30,
+                )
+                .await
             }
             _ => return Ok(None),
         };
