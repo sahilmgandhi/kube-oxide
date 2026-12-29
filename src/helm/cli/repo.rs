@@ -914,6 +914,20 @@ fn validators_path(cache_path: &std::path::Path) -> std::path::PathBuf {
     cache_path.with_extension("yaml.validators.json")
 }
 
+/// A validator is replayed as a request header on the next
+/// fetch, so only store/replay values that are safe header
+/// values: bounded, visible ASCII (plus space/tab). A server
+/// (or a planted validators file) returning control bytes
+/// would otherwise poison the cache — every later fetch
+/// fails header validation until the cache is deleted.
+fn sane_validator(value: Option<String>) -> Option<String> {
+    value.filter(|v| {
+        !v.is_empty()
+            && v.len() <= 1024
+            && v.bytes().all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+    })
+}
+
 /// Fetch a repo index with ETag/Last-Modified revalidation
 /// against the on-disk cache: 304 reuses the cached index
 /// instead of re-downloading megabytes per repo/dep. Writes
@@ -936,11 +950,12 @@ pub(crate) async fn fetch_index_cached(
         && let Ok(v) = serde_json::from_str::<Value>(&text)
         && v.get("identity").and_then(Value::as_str) == Some(identity.as_str())
     {
-        etag = v.get("etag").and_then(Value::as_str).map(str::to_string);
-        last_modified = v
-            .get("last_modified")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        etag = sane_validator(v.get("etag").and_then(Value::as_str).map(str::to_string));
+        last_modified = sane_validator(
+            v.get("last_modified")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        );
     }
     if let Some(etag) = &etag {
         extra.push(("If-None-Match", etag));
@@ -971,8 +986,8 @@ pub(crate) async fn fetch_index_cached(
             response.status
         );
     }
-    let new_etag = response.header("etag");
-    let new_last_modified = response.header("last-modified");
+    let new_etag = sane_validator(response.header("etag"));
+    let new_last_modified = sane_validator(response.header("last-modified"));
     let text = String::from_utf8_lossy_owned(response.body);
     if let Some(path) = cache_path {
         if let Some(parent) = path.parent() {
@@ -1437,6 +1452,19 @@ mod tests {
         assert!(repo_url_allows_http("http://charts.example.com/index.yaml"));
         assert!(repo_url_allows_http("HTTP://charts.example.com/index.yaml"));
         assert!(!repo_url_allows_http("ftp://charts.example.com/index.yaml"));
+    }
+
+    #[test]
+    fn validators_must_be_safe_header_values() {
+        assert_eq!(
+            sane_validator(Some("\"abc\"".into())).as_deref(),
+            Some("\"abc\"")
+        );
+        assert_eq!(sane_validator(Some("a\r\nInjected: x".into())), None);
+        assert_eq!(sane_validator(Some("a\u{7f}b".into())), None);
+        assert_eq!(sane_validator(Some("x".repeat(1025))), None);
+        assert_eq!(sane_validator(Some(String::new())), None);
+        assert_eq!(sane_validator(None), None);
     }
 
     #[test]
