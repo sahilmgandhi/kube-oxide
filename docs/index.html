@@ -96,17 +96,17 @@ krew-oxide search ctx</code></pre>
 <h2>Benchmarks</h2>
 <table>
 <tr><th>Metric</th><th>Upstream</th><th>kube-oxide</th></tr>
-<tr><td>Binary size, all four tools</td><td>254.90 MiB combined</td><td><strong>15.94 MiB (16.0x smaller)</strong></td></tr>
-<tr><td>k9s startup / TUI render, 1k pods</td><td>30.39 ms / 747 ms</td><td><strong>3.53 ms / 35 ms</strong></td></tr>
-<tr><td>k9s TUI render, 10k pods</td><td>778 ms / 182 MB</td><td><strong>285 ms / 155 MB</strong></td></tr>
-<tr><td>kubectl startup / <code>get po -A</code>, 10k pods</td><td>19.10 ms / 391.47 ms</td><td><strong>3.19 ms / 61.59 ms</strong></td></tr>
-<tr><td>kubectl remote <code>get pods -A</code> (326 pods, 335 ms RTT)</td><td>1394.36 ms</td><td><strong>1088.98 ms</strong></td></tr>
-<tr><td>Helm startup / k3s <code>list -A</code></td><td>21.29 ms / 37.59 ms</td><td><strong>6.15 ms / 13.70 ms</strong></td></tr>
-<tr><td>Helm template ingress-nginx (unpacked)</td><td>47.71 ms</td><td><strong>29.20 ms</strong></td></tr>
-<tr><td>Krew <code>search</code> (444 plugins)</td><td>60.73 ms</td><td><strong>38.68 ms</strong></td></tr>
-<tr><td>MCP warm <code>list(pods)</code> call</td><td>—</td><td><strong>1.60 ms</strong></td></tr>
+<tr><td>Binary size, all four tools</td><td>254.90 MiB combined</td><td><strong>17.46 MiB (14.6x smaller)</strong></td></tr>
+<tr><td>k9s startup / TUI render, 1k pods</td><td>40.92 ms / 737 ms</td><td><strong>5.76 ms / 12 ms</strong></td></tr>
+<tr><td>k9s TUI render, 10k pods</td><td>786 ms / 178 MB</td><td><strong>42 ms / 121 MB</strong></td></tr>
+<tr><td>kubectl startup / <code>get po -A</code>, 10k pods</td><td>20.25 ms / 396.42 ms</td><td><strong>3.93 ms / 54.46 ms</strong></td></tr>
+<tr><td>kubectl remote <code>get pods -A</code> (326 pods, 335 ms RTT)*</td><td>1394.36 ms</td><td><strong>1088.98 ms</strong></td></tr>
+<tr><td>Helm startup / k3s <code>list -A</code></td><td>22.77 ms / 26.96 ms</td><td><strong>6.20 ms / 10.58 ms</strong></td></tr>
+<tr><td>Helm template ingress-nginx (unpacked)</td><td>36.86 ms</td><td><strong>20.86 ms</strong></td></tr>
+<tr><td>Krew <code>search ctx</code> (444 plugins)</td><td>65.03 ms</td><td><strong>13.44 ms</strong></td></tr>
+<tr><td>MCP warm <code>list(pods)</code> / <code>helm_list</code></td><td>—</td><td><strong>1.39 ms / 1.42 ms</strong></td></tr>
 </table>
-<p>Measured 2026-12-26 (issue #160) on an Apple M4 Max (16-core, 64 GB), macOS 27.2.1 arm64, master at 4693748f, against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine; hyperfine means, localhost mock apiserver and local k3s where noted. Honest tradeoffs: giant umbrella charts (argo-cd, kube-prometheus-stack) template slower than upstream Helm today, and 10k-pod jsonpath uses more RAM. Full tables are in the per-tool docs.</p>
+<p>Measured 2026-12-29 (issue #171) on an Apple M4 Max (16-core, 64 GB), macOS 27.2.1 arm64, master at <code>b7a117d7</code> (1.6.0), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine; hyperfine means, localhost mock apiserver and local k3s where noted (*remote row from 2026-12-26 / <code>4693748f</code>, issue #160). Honest tradeoffs: giant umbrella charts (argo-cd at 0.83x) and <code>.tgz</code> archive unpack template slower than upstream Helm today. Full tables are in the per-tool docs.</p>
 
 <h2>Screenshots</h2>
 <h3>Pods view</h3>

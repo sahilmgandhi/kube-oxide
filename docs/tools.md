@@ -26,15 +26,15 @@ Known gaps are listed in the [README](../README.md).
 
 ## Benchmarks
 
-Measured 2026-12-26 for issue #160 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `4693748f` (release build, LTO), against k9s v0.60.0, kubectl v1.36.1, Helm v4.3.3, and Krew v0.5.0 on the same machine. CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 8-15 runs); TUI numbers are medians of 5 runs of `scripts/benchmark.py` against a localhost mock apiserver. Local cluster numbers used k3s v1.32.2; remote numbers used a managed cluster (326 pods, 82 CRDs, 334.5 ms `/version` RTT, exec-plugin auth). Ratios travel better than absolutes.
+Measured 2026-12-29 for issue #171 on an Apple M4 Max (16-core, 64 GB RAM), macOS 27.2.1 (arm64), `master` at `b7a117d7` (`1.6.0`, release build, LTO). CLI numbers are hyperfine mean ± stddev / peak RSS (warmup 2-3, 10-15 runs). Ratios travel better than absolutes.
 
-Local k3s unless noted.
+Local k3s v1.32.2 unless noted.
 
 | Command | Mean ± SD | Peak RSS |
 |---|---:|---:|
-| `ctx` (list contexts) | 3.68 ± 0.51 ms | 9.3 MiB |
-| `ns` (list namespaces) | 8.61 ± 2.12 ms | 12.8 MiB |
-| `tree deployment/coredns` | 35.26 ± 1.04 ms | 14.8 MiB |
-| `capacity` (node allocation) | 8.97 ± 1.21 ms | 13.6 MiB |
-| `popeye` (cluster lint) | 16.26 ± 3.94 ms | 13.8 MiB |
-| `conform` (offline YAML) | 4.66 ± 0.38 ms | 11.6 MiB |
+| `ctx` (list contexts) | 3.99 ± 0.43 ms | 9.3 MiB |
+| `ns` (list namespaces) | 7.18 ± 0.39 ms | 12.8 MiB |
+| `tree deployment/coredns` | 34.60 ± 4.72 ms | 16.8 MiB |
+| `capacity` (node allocation) | 8.65 ± 0.30 ms | 13.6 MiB |
+| `popeye` (cluster lint) | 10.98 ± 0.54 ms | 13.8 MiB |
+| `conform` (offline YAML) | 5.55 ± 0.25 ms | 11.5 MiB |
