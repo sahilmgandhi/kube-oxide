@@ -276,11 +276,11 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             }
             None => drain_wait(opts, &client, &evicted, deadline).await?,
         }
-        println!(
+        opts.emit(&format!(
             "node/{} {}",
             crate::ui::clean_text(&node),
             dry_verb(opts, "drained")
-        );
+        ));
     }
     Ok(())
 }
@@ -356,11 +356,11 @@ async fn drain_preflight(
         ),
     )
     .await?;
-    println!(
+    opts.emit(&format!(
         "node/{} {}",
         crate::ui::clean_text(node),
         dry_verb(opts, "cordoned")
-    );
+    ));
     Ok(to_evict)
 }
 
@@ -375,11 +375,11 @@ async fn drain_evict(
     let mut evicted: Vec<(String, String, String, String)> = Vec::new();
     for (ns, name, uid, node_name) in to_evict {
         if is_client_dry(opts) {
-            println!(
+            opts.emit(&format!(
                 "evicting pod {}/{} (dry run)",
                 crate::ui::clean_text(ns),
                 crate::ui::clean_text(name)
-            );
+            ));
             continue;
         }
         if is_server_dry(opts) {
@@ -405,11 +405,11 @@ async fn drain_evict(
                 ),
             )
             .await?;
-            println!(
+            opts.emit(&format!(
                 "evicting pod {}/{} (dry run)",
                 crate::ui::clean_text(ns),
                 crate::ui::clean_text(name)
-            );
+            ));
             continue;
         }
         evicted.push((
@@ -480,11 +480,11 @@ async fn drain_evict(
                         }
                         None => std::time::Duration::from_secs(5),
                     };
-                    println!(
+                    opts.emit(&format!(
                         "evicting pod {}/{} blocked by PodDisruptionBudget, retrying",
                         crate::ui::clean_text(ns),
                         crate::ui::clean_text(name)
-                    );
+                    ));
                     tokio::time::sleep(sleep).await;
                 }
                 Err(e) => break Err(e),
@@ -494,17 +494,17 @@ async fn drain_evict(
     .await;
     for ((ns, name, _, _), result) in evicted.iter().zip(results) {
         result?;
-        println!(
+        opts.emit(&format!(
             "evicting pod {}/{}",
             crate::ui::clean_text(ns),
             crate::ui::clean_text(name)
-        );
+        ));
     }
     Ok(evicted)
 }
 
 async fn drain_wait(
-    _opts: &GlobalOpts,
+    opts: &GlobalOpts,
     client: &KubeClient,
     evicted: &[(String, String, String, String)],
     deadline: Option<std::time::Instant>,
@@ -541,7 +541,7 @@ async fn drain_wait(
         if !met {
             bail!("error: timed out waiting for pod {ns}/{name} to terminate");
         }
-        println!("pod/{} evicted", crate::ui::clean_text(name));
+        opts.emit(&format!("pod/{} evicted", crate::ui::clean_text(name)));
     }
     Ok(())
 }

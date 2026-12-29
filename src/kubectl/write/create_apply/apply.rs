@@ -782,24 +782,24 @@ pub(crate) async fn prune_applied(
                             })),
                         )
                         .await?;
-                    println!(
+                    opts.emit(&format!(
                         "{}/{} pruned (dry run)",
                         crate::ui::clean_text(&def.kind.to_lowercase()),
                         crate::ui::clean_text(obj_name(&obj))
-                    );
+                    ));
                 } else if is_client_dry(opts) {
-                    println!(
+                    opts.emit(&format!(
                         "{}/{} pruned (dry run)",
                         crate::ui::clean_text(&def.kind.to_lowercase()),
                         crate::ui::clean_text(obj_name(&obj))
-                    );
+                    ));
                 } else {
                     client.delete(&def.gvr, delete_ns, obj_name(&obj)).await?;
-                    println!(
+                    opts.emit(&format!(
                         "{}/{} pruned",
                         crate::ui::clean_text(&def.kind.to_lowercase()),
                         crate::ui::clean_text(obj_name(&obj))
-                    );
+                    ));
                 }
             }
         }

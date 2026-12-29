@@ -59,7 +59,6 @@ pub(crate) async fn run_agent_command(cli: &Cli) -> Result<()> {
         context: cli.context.clone(),
         cluster: cli.cluster.clone(),
         user: cli.user.clone(),
-        self_exe: None,
     };
     let default_ns_owned = configured_ns.clone().unwrap_or_else(|| context_ns.clone());
     let ns = if all_namespaces {

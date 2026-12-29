@@ -346,13 +346,28 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
     };
     let client = connect(opts).await?;
     let (ty, names) = parse_type_names(&args.args);
-    let def = resolve_def(&client, &ty).await?;
     let name = names
         .first()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("error: specify a resource name"))?;
+    let def = resolve_def(&client, &ty).await?;
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
-    let root = client.get(&def.gvr, ns.as_deref(), &name).await?;
+    print!("{}", tree_text(&client, &def, ns.as_deref(), &name).await?);
+    Ok(())
+}
+
+/// Ownership tree rendered to a string (CLI prints it, MCP
+/// returns it in-process). No color: callers that want color
+/// are the CLI, and it colorizes via the same lines today
+/// only when color_enabled() — preserved inside.
+pub(crate) async fn tree_text(
+    client: &KubeClient,
+    def: &ResourceDef,
+    ns: Option<&str>,
+    name: &str,
+) -> Result<String> {
+    let ns = ns.map(str::to_string);
+    let root = client.get(&def.gvr, ns.as_deref(), name).await?;
     // Collect candidates via discovery (EndpointSlice, CRDs, ...),
     // not a hardcoded kind list.
     let mut all: Vec<Value> = Vec::new();
@@ -406,6 +421,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn print_tree(
         obj: &Value,
         all: &[Value],
@@ -414,6 +430,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         child_prefix: &str,
         depth: usize,
         visited: &mut std::collections::HashSet<String>,
+        out: &mut String,
     ) {
         let kind = obj
             .get("_kind")
@@ -421,17 +438,17 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
             .or_else(|| obj.get("kind").and_then(Value::as_str))
             .unwrap_or("");
         if color_enabled() {
-            println!(
-                "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m",
+            out.push_str(&format!(
+                "{line_prefix}\x1b[36m{}\x1b[0m/\x1b[1m{}\x1b[0m\n",
                 crate::ui::clean_text(kind),
                 crate::ui::clean_text(obj_name(obj))
-            );
+            ));
         } else {
-            println!(
-                "{line_prefix}{}/{}",
+            out.push_str(&format!(
+                "{line_prefix}{}/{}\n",
                 crate::ui::clean_text(kind),
                 crate::ui::clean_text(obj_name(obj))
-            );
+            ));
         }
         if depth > 8 {
             return;
@@ -456,6 +473,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
                 &next_prefix,
                 depth + 1,
                 visited,
+                out,
             );
         }
     }
@@ -463,6 +481,7 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
     if let Some(map) = root.as_object_mut() {
         map.insert("_kind".into(), json!(def.kind));
     }
+    let mut out = String::new();
     print_tree(
         &root,
         &all,
@@ -471,8 +490,9 @@ pub(crate) async fn cmd_tree(opts: &GlobalOpts) -> Result<()> {
         "",
         0,
         &mut std::collections::HashSet::new(),
+        &mut out,
     );
-    Ok(())
+    Ok(out)
 }
 
 pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
@@ -481,12 +501,29 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         unreachable!("dispatch")
     };
     let client = connect(opts).await?;
-    let nodes = client.list(&Gvr::new("", "v1", "nodes"), None).await?;
     let pod_ns = if opts.all_namespaces {
         None
     } else {
         opts.namespace.as_deref()
     };
+    let (rows, json_rows, pods, totals) = capacity_rows(&client, pod_ns, args.util).await?;
+    capacity_output(opts, args, rows, json_rows, &pods, totals)?;
+    Ok(())
+}
+
+/// Capacity rows + JSON rows (CLI prints, MCP returns JSON
+/// in-process). Totals tuple matches capacity_output.
+pub(crate) async fn capacity_rows(
+    client: &KubeClient,
+    pod_ns: Option<&str>,
+    util_enabled: bool,
+) -> Result<(
+    Vec<Vec<String>>,
+    Vec<Value>,
+    Vec<Value>,
+    (usize, f64, f64, f64, f64, f64, f64, f64, f64),
+)> {
+    let nodes = client.list(&Gvr::new("", "v1", "nodes"), None).await?;
     let pods = client.list(&Gvr::new("", "v1", "pods"), pod_ns).await?;
     let mut rows = Vec::new();
     let mut json_rows: Vec<Value> = Vec::new();
@@ -494,7 +531,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         (0usize, 0.0, 0.0, 0.0, 0.0);
     let (mut t_cpu_cap, mut t_mem_cap) = (0.0, 0.0);
     let (mut t_cpu_util, mut t_mem_util) = (0.0, 0.0);
-    let util = if args.util {
+    let util = if util_enabled {
         client.metrics("nodes", None).await
     } else {
         Default::default()
@@ -503,7 +540,7 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
     let by_node = capacity_pod_totals_by_node(&pods);
     for node in &nodes {
         let totals = by_node.get(obj_name(node)).copied().unwrap_or_default();
-        let node_row = capacity_node_row(node, totals, &util, args.util);
+        let node_row = capacity_node_row(node, totals, &util, util_enabled);
         t_pods += node_row.pods;
         t_cpu_req += node_row.cpu_req;
         t_cpu_lim += node_row.cpu_lim;
@@ -516,18 +553,26 @@ pub(crate) async fn cmd_capacity(opts: &GlobalOpts) -> Result<()> {
         json_rows.push(node_row.json_row);
         rows.push(node_row.row);
     }
-    capacity_output(
-        opts,
-        args,
+    let mut total_json = json!({
+        "node": "*", "pods": t_pods,
+        "cpuRequestsMillis": t_cpu_req, "cpuLimitsMillis": t_cpu_lim,
+        "memoryRequestsBytes": t_mem_req, "memoryLimitsBytes": t_mem_lim,
+        "cpuAllocatableMillis": t_cpu_cap, "memoryAllocatableBytes": t_mem_cap,
+    });
+    if util_enabled {
+        total_json["cpuUtilMillis"] = json!(t_cpu_util);
+        total_json["memoryUtilBytes"] = json!(t_mem_util);
+    }
+    json_rows.push(total_json);
+    Ok((
         rows,
         json_rows,
-        &pods,
+        pods,
         (
             t_pods, t_cpu_req, t_cpu_lim, t_mem_req, t_mem_lim, t_cpu_cap, t_mem_cap, t_cpu_util,
             t_mem_util,
         ),
-    )?;
-    Ok(())
+    ))
 }
 
 struct CapacityNodeRow {
@@ -645,7 +690,7 @@ fn capacity_output(
     opts: &GlobalOpts,
     args: &super::typed::CapacityArgs,
     mut rows: Vec<Vec<String>>,
-    mut json_rows: Vec<Value>,
+    json_rows: Vec<Value>,
     pods: &[Value],
     totals: (usize, f64, f64, f64, f64, f64, f64, f64, f64),
 ) -> Result<()> {
@@ -667,17 +712,6 @@ fn capacity_output(
             "-".into()
         }
     };
-    let mut total_json = json!({
-        "node": "*", "pods": t_pods,
-        "cpuRequestsMillis": t_cpu_req, "cpuLimitsMillis": t_cpu_lim,
-        "memoryRequestsBytes": t_mem_req, "memoryLimitsBytes": t_mem_lim,
-        "cpuAllocatableMillis": t_cpu_cap, "memoryAllocatableBytes": t_mem_cap,
-    });
-    if args.util {
-        total_json["cpuUtilMillis"] = json!(t_cpu_util);
-        total_json["memoryUtilBytes"] = json!(t_mem_util);
-    }
-    json_rows.push(total_json);
     if opts.output.as_deref() == Some("json") {
         println!("{}", serde_json::to_string_pretty(&json_rows)?);
         return Ok(());

@@ -274,7 +274,10 @@ pub(crate) fn load_manifests(opts: &GlobalOpts) -> Result<Vec<Value>> {
     let mut sources: Vec<String> = Vec::new();
     for file in &opts.filename {
         if file == "-" {
-            sources.push(read_manifest_capped(std::io::stdin(), "from stdin")?);
+            match &opts.stdin_manifest {
+                Some(text) => sources.push(text.clone()),
+                None => sources.push(read_manifest_capped(std::io::stdin(), "from stdin")?),
+            }
         } else if is_manifest_url(file) {
             // Sync callers (conform) cannot fetch; async kubectl
             // paths use load_manifests_async. Never treat a URL
@@ -613,18 +616,24 @@ pub(crate) fn result_line_text(
 
 pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &GlobalOpts) {
     if let Some(line) = result_line_text(def, obj, verb, opts.output.as_deref()) {
-        println!("{line}");
+        opts.emit(&line);
         return;
     }
     match opts.output.as_deref() {
-        Some("json") => println!("{}", serde_json::to_string_pretty(obj).unwrap_or_default()),
+        Some("json") => opts.emit(&serde_json::to_string_pretty(obj).unwrap_or_default()),
         Some("yaml") => {
             use std::sync::atomic::{AtomicBool, Ordering};
             static PRINTED: AtomicBool = AtomicBool::new(false);
             if PRINTED.swap(true, Ordering::Relaxed) {
-                println!("---");
+                opts.emit("---");
             }
-            print!("{}", crate::yaml::to_string(obj).unwrap_or_default())
+            match &opts.capture {
+                Some(sink) => sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&crate::yaml::to_string(obj).unwrap_or_default()),
+                None => print!("{}", crate::yaml::to_string(obj).unwrap_or_default()),
+            }
         }
         _ => unreachable!("result_line_text covers non-json/yaml"),
     }

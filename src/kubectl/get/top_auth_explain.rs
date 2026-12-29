@@ -717,17 +717,32 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
     let super::typed::TypedCommand::Explain(args) = &opts.typed else {
         unreachable!("dispatch")
     };
-    let recursive = args.recursive;
+    print!(
+        "{}",
+        explain_text(&client, target, args.recursive, args.api_version.as_deref()).await?
+    );
+    Ok(())
+}
+
+/// kubectl explain rendered to a string (CLI prints it, MCP
+/// returns it in-process without a subprocess).
+pub(crate) async fn explain_text(
+    client: &KubeClient,
+    target: &str,
+    recursive: bool,
+    api_version: Option<&str>,
+) -> Result<String> {
+    let mut out = String::new();
     let parts: Vec<&str> = target.split('.').collect();
     // Fully-qualified CRD: <plural>.<group>[.field...]; otherwise the
     // first segment is the resource and the rest is a field path.
     let (def, field_path): (ResourceDef, Vec<&str>) =
         if resolve(parts[0], &[]).is_some() || parts.len() == 1 {
-            (resolve_def(&client, parts[0]).await?, parts[1..].to_vec())
+            (resolve_def(client, parts[0]).await?, parts[1..].to_vec())
         } else {
             let mut found = None;
             for take in (1..=parts.len()).rev() {
-                if let Ok(def) = resolve_def(&client, &parts[..take].join(".")).await
+                if let Ok(def) = resolve_def(client, &parts[..take].join(".")).await
                     && explain_candidate_ok(&def, &parts, take)
                 {
                     found = Some((def, parts[take..].to_vec()));
@@ -736,10 +751,10 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
             }
             match found {
                 Some(pair) => pair,
-                None => (resolve_def(&client, parts[0]).await?, parts[1..].to_vec()),
+                None => (resolve_def(client, parts[0]).await?, parts[1..].to_vec()),
             }
         };
-    let openapi = explain_openapi(&client, &def).await?;
+    let openapi = explain_openapi(client, &def).await?;
     let definitions = openapi
         .get("definitions")
         .and_then(|v| v.as_object())
@@ -747,7 +762,7 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         .unwrap_or_default();
     // Find definition by kind + group.
     // --api-version=apps/v1beta1 (or v1) picks that GVK.
-    let (want_group, want_version) = match &args.api_version {
+    let (want_group, want_version) = match &api_version.map(str::to_string) {
         Some(av) => match av.rsplit_once('/') {
             Some((g, v)) => (Some(g.to_string()), Some(v.to_string())),
             None => (Some(String::new()), Some(av.clone())),
@@ -776,13 +791,21 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         bail!("error: couldn't find resource for \"{target}\"");
     };
     if !def.gvr.group.is_empty() {
-        println!("GROUP:      {}", def.gvr.group);
+        out.push_str(&format!(
+            "GROUP:      {}
+",
+            def.gvr.group
+        ));
     }
-    println!("KIND:       {}", def.kind);
-    println!(
-        "VERSION:    {}",
+    out.push_str(&format!(
+        "KIND:       {}
+",
+        def.kind
+    ));
+    out.push_str(&format!(
+        "VERSION:    {}\n",
         want_version.as_deref().unwrap_or(&def.gvr.version)
-    );
+    ));
     // Walk field path through $ref/properties.
     let _resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
         if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
@@ -795,15 +818,16 @@ pub(crate) async fn cmd_explain(opts: &GlobalOpts) -> Result<()> {
         }
         schema.clone()
     };
-    let resolved = explain_walk(schema, &definitions, &field_path)?;
-    explain_props(&resolved, recursive, &definitions);
-    Ok(())
+    let resolved = explain_walk(schema, &definitions, &field_path, &mut out)?;
+    explain_props(&resolved, recursive, &definitions, &mut out);
+    Ok(out)
 }
 
 fn explain_walk(
     mut schema: Value,
     definitions: &serde_json::Map<String, Value>,
     field_path: &[&str],
+    out: &mut String,
 ) -> Result<Value> {
     let resolve_ref = |schema: &Value, definitions: &serde_json::Map<String, Value>| -> Value {
         if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
@@ -845,13 +869,13 @@ fn explain_walk(
             .get("type")
             .and_then(|v| v.as_str())
             .unwrap_or("object");
-        println!("\nFIELD: {last} <{ty}>\n");
+        out.push_str(&format!("\nFIELD: {last} <{ty}>\n\n"));
     }
     if let Some(desc) = resolved.get("description").and_then(|v| v.as_str()) {
-        println!(
-            "\nDESCRIPTION:\n    {}",
+        out.push_str(&format!(
+            "\nDESCRIPTION:\n    {}\n",
             crate::ui::clean_lines(desc).replace('\n', "\n    ")
-        );
+        ));
     }
     Ok(resolved)
 }
@@ -906,14 +930,19 @@ fn explain_resolve_ref(schema: &Value, definitions: &serde_json::Map<String, Val
     schema.clone()
 }
 
-fn explain_props(resolved: &Value, recursive: bool, definitions: &serde_json::Map<String, Value>) {
+fn explain_props(
+    resolved: &Value,
+    recursive: bool,
+    definitions: &serde_json::Map<String, Value>,
+    out: &mut String,
+) {
     if resolved
         .get("properties")
         .and_then(|v| v.as_object())
         .is_some()
     {
-        println!("\nFIELDS:");
-        explain_props_at(resolved, recursive, definitions, 1, &mut Vec::new());
+        out.push_str("\nFIELDS:\n");
+        explain_props_at(resolved, recursive, definitions, 1, &mut Vec::new(), out);
     }
 }
 
@@ -923,6 +952,7 @@ fn explain_props_at(
     definitions: &serde_json::Map<String, Value>,
     depth: usize,
     seen_refs: &mut Vec<String>,
+    out: &mut String,
 ) {
     let Some(props) = resolved.get("properties").and_then(|v| v.as_object()) else {
         return;
@@ -940,16 +970,16 @@ fn explain_props_at(
         } else {
             ""
         };
-        println!("{indent}{name}\t<{ty}>{req}");
+        out.push_str(&format!("{indent}{name}\t<{ty}>{req}\n"));
         let resolved_prop = explain_resolve_ref(prop, definitions);
         if depth == 1
             && !recursive
             && let Some(desc) = resolved_prop.get("description").and_then(|v| v.as_str())
         {
             for line in desc.lines() {
-                println!("    {}", crate::ui::clean_text(line));
+                out.push_str(&format!("    {}\n", crate::ui::clean_text(line)));
             }
-            println!();
+            out.push('\n');
         }
         if recursive && depth < 12 {
             // Cycle guard on $ref type names along this path.
@@ -969,7 +999,14 @@ fn explain_props_at(
                 seen_refs.push(key.clone());
             }
             if resolved_prop.get("properties").is_some() {
-                explain_props_at(&resolved_prop, recursive, definitions, depth + 1, seen_refs);
+                explain_props_at(
+                    &resolved_prop,
+                    recursive,
+                    definitions,
+                    depth + 1,
+                    seen_refs,
+                    out,
+                );
             }
             if ref_key.is_some() {
                 seen_refs.pop();

@@ -72,6 +72,27 @@ pub struct GlobalOpts {
     /// `parse_args_for` after the clap parse. `Unknown` for
     /// plugin commands / manually built opts.
     pub typed: super::typed::TypedCommand,
+    /// Captured-output sink (MCP in-process writes): when set,
+    /// `emit` appends here instead of printing to stdout, which
+    /// is the MCP protocol channel. CLI leaves it None.
+    pub capture: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    /// Manifest text for `-f -` when stdin is not available
+    /// (MCP apply); CLI reads real stdin.
+    pub stdin_manifest: Option<String>,
+}
+
+impl GlobalOpts {
+    /// One output line: captured for MCP, printed for CLI.
+    pub(crate) fn emit(&self, line: &str) {
+        match &self.capture {
+            Some(sink) => {
+                let mut buf = sink.lock().unwrap_or_else(|e| e.into_inner());
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            None => println!("{line}"),
+        }
+    }
 }
 
 pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
