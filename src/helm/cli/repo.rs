@@ -212,7 +212,10 @@ async fn helm_repo_a(
                 (Some(u), None) => Some((u.clone(), String::new())),
                 _ => None,
             };
-            let index = fetch_text_auth_tls(
+            let cache = helm_cache_dir();
+            std::fs::create_dir_all(&cache)?;
+            let index = fetch_index_cached(
+                Some(&cache.join(format!("{name}-index.yaml"))),
                 &format!("{}/index.yaml", url.trim_end_matches('/')),
                 auth.as_ref(),
                 Some(&tls),
@@ -225,12 +228,6 @@ async fn helm_repo_a(
                     crate::util::redact_url(&url)
                 )
             })?;
-            let cache = helm_cache_dir();
-            std::fs::create_dir_all(&cache)?;
-            crate::fsutil::atomic_write_private(
-                &cache.join(format!("{name}-index.yaml")),
-                index.as_bytes(),
-            )?;
             // repositories: null / {} in an existing file reads
             // as an empty list in the typed struct (#66).
             repos
@@ -360,7 +357,8 @@ async fn helm_repo_update(
                     continue;
                 }
             };
-            match fetch_text_auth_tls(
+            match fetch_index_cached(
+                Some(&cache.join(format!("{name}-index.yaml"))),
                 &format!("{}/index.yaml", url.trim_end_matches('/')),
                 auth.as_ref(),
                 Some(&tls),
@@ -368,11 +366,7 @@ async fn helm_repo_update(
             )
             .await
             {
-                Ok(index) => {
-                    crate::fsutil::atomic_write_private(
-                        &cache.join(format!("{name}-index.yaml")),
-                        index.as_bytes(),
-                    )?;
+                Ok(_) => {
                     println!("...Successfully got an update from the \"{name}\" chart repository");
                 }
                 Err(e) => println!(
@@ -837,19 +831,36 @@ pub(crate) async fn fetch_text_auth_tls(
     tls: Option<&crate::http_client::TlsOptions>,
     pass_credentials_all: bool,
 ) -> Result<String> {
-    // An https repo must not redirect-downgrade to http (#65); an
-    // explicitly http repo stays http-capable.
+    let response = fetch_response_auth_tls(url, auth, tls, pass_credentials_all, &[]).await?;
+    if response.status != 200 {
+        bail!(
+            "error: fetching {}: HTTP {}",
+            crate::util::redact_url(url),
+            response.status
+        );
+    }
+    Ok(String::from_utf8_lossy_owned(response.body))
+}
+
+pub(crate) async fn fetch_response_auth_tls(
+    url: &str,
+    auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
+    extra_headers: &[(&str, &str)],
+) -> Result<crate::http_client::Response> {
     let authorization = auth.map(|(username, password)| {
         format!(
             "Basic {}",
             base64_encode(format!("{username}:{password}").as_bytes())
         )
     });
-    let headers: Vec<(&str, &str)> = authorization
+    let mut headers: Vec<(&str, &str)> = authorization
         .as_deref()
         .map(|value| vec![("Authorization", value)])
         .unwrap_or_default();
-    let response = crate::http_client::get_follow_with_tls(
+    headers.extend_from_slice(extra_headers);
+    crate::http_client::get_follow_with_tls(
         url,
         &headers,
         &crate::http_client::Options {
@@ -868,7 +879,85 @@ pub(crate) async fn fetch_text_auth_tls(
             crate::util::redact_url(url),
             helm_private_dns_hint(&e)
         )
-    })?;
+    })
+}
+
+/// Identity a cached index/validators belong to: URL plus a
+/// hash of credentials and TLS identity, so validators are
+/// never replayed under different credentials.
+pub(crate) fn repo_fetch_identity(
+    url: &str,
+    auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
+) -> String {
+    let mut material = format!("{url}\0{pass_credentials_all}\0").into_bytes();
+    if let Some((user, pass)) = auth {
+        material.extend_from_slice(user.as_bytes());
+        material.push(0);
+        material.extend_from_slice(pass.as_bytes());
+    }
+    material.push(0);
+    if let Some(tls) = tls {
+        material.push(u8::from(tls.insecure));
+        for part in [&tls.ca_pem, &tls.cert_pem] {
+            if let Some(bytes) = part {
+                material.extend_from_slice(bytes);
+            }
+            material.push(0);
+        }
+    }
+    crate::util::sha256_hex(&material)
+}
+
+fn validators_path(cache_path: &std::path::Path) -> std::path::PathBuf {
+    cache_path.with_extension("yaml.validators.json")
+}
+
+/// Fetch a repo index with ETag/Last-Modified revalidation
+/// against the on-disk cache: 304 reuses the cached index
+/// instead of re-downloading megabytes per repo/dep. Writes
+/// cache + validators on 200 when `cache_path` is given.
+pub(crate) async fn fetch_index_cached(
+    cache_path: Option<&std::path::Path>,
+    url: &str,
+    auth: Option<&(String, String)>,
+    tls: Option<&crate::http_client::TlsOptions>,
+    pass_credentials_all: bool,
+) -> Result<String> {
+    let identity = repo_fetch_identity(url, auth, tls, pass_credentials_all);
+    let cached = cache_path.and_then(|path| read_text_capped(path, 64 * 1024 * 1024));
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    let mut etag = None;
+    let mut last_modified = None;
+    if cached.is_some()
+        && let Some(path) = cache_path
+        && let Some(text) = read_text_capped(&validators_path(path), 64 * 1024)
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && v.get("identity").and_then(Value::as_str) == Some(identity.as_str())
+    {
+        etag = v.get("etag").and_then(Value::as_str).map(str::to_string);
+        last_modified = v
+            .get("last_modified")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    if let Some(etag) = &etag {
+        extra.push(("If-None-Match", etag));
+    }
+    if let Some(lm) = &last_modified {
+        extra.push(("If-Modified-Since", lm));
+    }
+    let response = fetch_response_auth_tls(url, auth, tls, pass_credentials_all, &extra).await?;
+    if response.status == 304 {
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        bail!(
+            "error: fetching {}: HTTP 304 without a cached index",
+            crate::util::redact_url(url)
+        );
+    }
     if response.status != 200 {
         bail!(
             "error: fetching {}: HTTP {}",
@@ -876,7 +965,45 @@ pub(crate) async fn fetch_text_auth_tls(
             response.status
         );
     }
-    Ok(String::from_utf8_lossy_owned(response.body))
+    let new_etag = response.header("etag");
+    let new_last_modified = response.header("last-modified");
+    let text = String::from_utf8_lossy_owned(response.body);
+    if let Some(path) = cache_path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = crate::fsutil::atomic_write_private(path, text.as_bytes());
+        let validators = serde_json::json!({
+            "identity": identity,
+            "etag": new_etag,
+            "last_modified": new_last_modified,
+        });
+        let _ = crate::fsutil::atomic_write_private(
+            &validators_path(path),
+            validators.to_string().as_bytes(),
+        );
+    }
+    Ok(text)
+}
+
+/// Content-addressed chart archive cache: bytes are only ever
+/// returned after sha256 verification against `digest`, and
+/// only verified bytes are stored.
+pub(crate) fn chart_cache_get(cache_dir: &std::path::Path, digest: &str) -> Option<Vec<u8>> {
+    let path = cache_dir.join(format!("charts/sha256-{}.tgz", digest.to_ascii_lowercase()));
+    let bytes = crate::fsutil::read_bytes_capped(&path, 100 * 1024 * 1024)?;
+    (crate::util::sha256_hex(&bytes) == digest.to_ascii_lowercase()).then_some(bytes)
+}
+
+pub(crate) fn chart_cache_put(cache_dir: &std::path::Path, digest: &str, bytes: &[u8]) {
+    if crate::util::sha256_hex(bytes) != digest.to_ascii_lowercase() {
+        return;
+    }
+    let path = cache_dir.join(format!("charts/sha256-{}.tgz", digest.to_ascii_lowercase()));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = crate::fsutil::atomic_write_private(&path, bytes);
 }
 
 /// `helm search repo <keyword>` matching (#139): the keyword
@@ -1033,6 +1160,60 @@ pub(crate) async fn cmd_helm_search(opts: &GlobalOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[cfg(not(feature = "fips"))]
+    async fn index_etag_revalidation_and_chart_digest_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for response in [
+                "HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                "HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut sock, _) = server.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                sock.write_all(response.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let dir = std::env::temp_dir().join(format!("kube-oxide-etag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("r-index.yaml");
+        let url = format!("http://127.0.0.1:{port}/index.yaml");
+        assert_eq!(
+            fetch_index_cached(Some(&cache), &url, None, None, false)
+                .await
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            fetch_index_cached(Some(&cache), &url, None, None, false)
+                .await
+                .unwrap(),
+            "hello"
+        );
+        let seen = task.await.unwrap();
+        assert!(
+            seen[1]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"abc\""),
+            "{}",
+            seen[1]
+        );
+        // Digest cache: verified bytes round-trip, corrupt miss.
+        let digest = crate::util::sha256_hex(b"chart-bytes");
+        chart_cache_put(&dir, &digest, b"chart-bytes");
+        assert_eq!(chart_cache_get(&dir, &digest).unwrap(), b"chart-bytes");
+        std::fs::write(dir.join(format!("charts/sha256-{digest}.tgz")), b"evil").unwrap();
+        assert!(chart_cache_get(&dir, &digest).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn issue_139_search_and_repository_env() {

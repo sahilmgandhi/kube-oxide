@@ -215,6 +215,7 @@ async fn helm_load_repo_chart(
             auth.as_ref(),
             Some(&tls),
             pass_all,
+            &helm_cache_dir(),
         )
         .await?;
         let (verify, keyring) = opts.typed.helm().chart_verify();
@@ -249,6 +250,7 @@ async fn helm_load_repo_chart(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn helm_load_repo_download(
     chart_ref: &str,
     full_url: &str,
@@ -257,11 +259,15 @@ async fn helm_load_repo_download(
     auth: Option<&(String, String)>,
     tls: Option<&crate::http_client::TlsOptions>,
     pass_credentials_all: bool,
+    cache_dir: &std::path::Path,
 ) -> Result<Vec<u8>> {
     // In-process download (#83); digest verified below
     // before unpacking from the in-memory buffer. Stored repo
     // credentials (#117) go out as Basic auth; get_follow
     // strips Authorization on cross-origin redirects.
+    if let Some(bytes) = chart_cache_get(cache_dir, digest) {
+        return Ok(bytes);
+    }
     let authorization = auth.map(|(username, password)| {
         format!(
             "Basic {}",
@@ -307,6 +313,7 @@ async fn helm_load_repo_download(
     if actual != digest.to_lowercase() {
         bail!("Error: chart digest verification failed for {chart_ref}");
     }
+    chart_cache_put(cache_dir, digest, &bytes);
     Ok(bytes)
 }
 
@@ -829,21 +836,42 @@ mod tests {
             }
         });
         let url = format!("http://{addr}/app-1.0.0.tgz");
-        let err = helm_load_repo_download("priv/app", &url, true, &digest, None, None, false)
-            .await
-            .unwrap_err()
-            .to_string();
+        let cache_dir =
+            std::env::temp_dir().join(format!("kube-oxide-chart-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let err = helm_load_repo_download(
+            "priv/app", &url, true, &digest, None, None, false, &cache_dir,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("401"), "{err}");
         let auth = ("alice".to_string(), "secret".to_string());
-        let bytes =
-            helm_load_repo_download("priv/app", &url, true, &digest, Some(&auth), None, false)
-                .await
-                .unwrap();
+        let bytes = helm_load_repo_download(
+            "priv/app",
+            &url,
+            true,
+            &digest,
+            Some(&auth),
+            None,
+            false,
+            &cache_dir,
+        )
+        .await
+        .unwrap();
         assert_eq!(bytes, tar_bytes);
         server.await.unwrap();
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0], "");
         assert_eq!(seen[1], format!("Basic {}", base64_encode(b"alice:secret")));
+        // Verified bytes now serve from the digest cache.
+        let cached = helm_load_repo_download(
+            "priv/app", &url, true, &digest, None, None, false, &cache_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached, tar_bytes);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
     #[test]
     fn issue_149_repo_version_devel_and_pass_credentials() {
