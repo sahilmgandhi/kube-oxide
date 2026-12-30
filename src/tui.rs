@@ -22,6 +22,8 @@ use ratatui::backend::CrosstermBackend;
 
 mod actions;
 mod agent;
+#[cfg(test)]
+mod coverage_tests;
 mod load;
 mod mutate;
 mod special;
