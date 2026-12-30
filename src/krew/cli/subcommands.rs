@@ -9,6 +9,8 @@ pub(crate) use index_cmds::*;
 mod install;
 pub(crate) use install::*;
 #[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) async fn krew_cmd_upgrade(

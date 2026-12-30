@@ -12,6 +12,8 @@ mod registry;
 pub(crate) use registry::*;
 mod plugin;
 pub(crate) use plugin::*;
+#[cfg(test)]
+mod coverage_tests;
 mod plugin_cmd;
 pub(crate) use plugin_cmd::*;
 mod prov;

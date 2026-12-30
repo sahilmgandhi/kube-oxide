@@ -18,7 +18,7 @@ pub(crate) async fn helm_cmd_plugin(opts: &GlobalOpts, args: &[String]) -> Resul
     unreachable!("helm_plugin dispatch")
 }
 
-async fn helm_plugin_a(
+pub(crate) async fn helm_plugin_a(
     opts: &GlobalOpts,
     action: &str,
     _args: &[String],
@@ -68,7 +68,7 @@ async fn helm_plugin_a(
     Some(result)
 }
 
-async fn helm_plugin_b(
+pub(crate) async fn helm_plugin_b(
     opts: &GlobalOpts,
     action: &str,
     args: &[String],
@@ -163,7 +163,7 @@ async fn helm_plugin_b(
     Some(result)
 }
 
-async fn helm_plugin_c(
+pub(crate) async fn helm_plugin_c(
     _opts: &GlobalOpts,
     action: &str,
     args: &[String],
@@ -205,7 +205,7 @@ async fn helm_plugin_c(
     Some(result)
 }
 
-async fn helm_plugin_d(
+pub(crate) async fn helm_plugin_d(
     _opts: &GlobalOpts,
     action: &str,
     args: &[String],
