@@ -168,20 +168,23 @@ fi
     if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
   done
 } > SHA256SUMS)
-# Provenance (#39): keyless cosign bundle over SHA256SUMS when
-# cosign is present. GitHub build-provenance attestations can
-# only be minted by a CI workflow (gh has no `attestation
-# create`), and this repo runs no GitHub Actions, so none are
-# produced here. REQUIRE_ATTESTATION=1 fails the release when
-# the cosign bundle cannot be produced.
+# Provenance: keyless cosign bundle over SHA256SUMS is required
+# for every release (OpenSSF silver signed_releases). Fail closed
+# when cosign is missing; ALLOW_UNSIGNED_RELEASE=1 is the explicit
+# local-only escape hatch and must not be used for --publish.
 if command -v cosign >/dev/null 2>&1; then
   cosign sign-blob --yes \
     --bundle dist/SHA256SUMS.cosign.bundle dist/SHA256SUMS
-elif [ "${REQUIRE_ATTESTATION:-}" = 1 ]; then
-  echo "ERROR: REQUIRE_ATTESTATION=1 but cosign not found; no provenance bundle" >&2
+elif [ "$PUBLISH" = 1 ]; then
+  echo "ERROR: cosign not found; refusing to publish an unsigned release" >&2
+  echo "Install cosign: https://docs.sigstore.dev/cosign/installation/" >&2
   exit 1
+elif [ "${ALLOW_UNSIGNED_RELEASE:-}" = 1 ]; then
+  echo "WARNING: ALLOW_UNSIGNED_RELEASE=1; SHA256SUMS unsigned (local only)" >&2
 else
-  echo "WARNING: cosign not found; SHA256SUMS will ship without a cosign bundle" >&2
+  echo "ERROR: cosign not found; release signing is required" >&2
+  echo "Install cosign, or ALLOW_UNSIGNED_RELEASE=1 for a local-only build" >&2
+  exit 1
 fi
 ls -la dist
 
