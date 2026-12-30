@@ -7,15 +7,34 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-29
+
+Minor: man pages, shell completions, and project infrastructure
+(CI, governance, OpenSSF/quality docs). No breaking change.
 
 ### Added
 
 - Man pages and bash/zsh/fish completions for all four tools
   (`man/`, `completions/`), installed by Homebrew; regenerate with
   `kube-oxide generate-man` / `generate-completions`.
-- CI badge, Dependabot (cargo, weekly), OpenSSF Best Practices
-  prep checklist (`docs/openssf.md`; not registered yet).
+- GitHub Actions CI on push and pull request: fmt, clippy, tests,
+  and a FIPS build+test job; Dependabot (cargo, weekly).
+- Coverage, fuzz, and reproducible-build helper scripts
+  (`scripts/coverage.sh`, `scripts/fuzz.sh`,
+  `scripts/reproducible.sh`).
+- Project docs: governance, roadmap, architecture, assurance case,
+  credential agility, quality metrics, and OpenSSF Best Practices
+  checklist; PR/issue templates, code of conduct, support,
+  citation, examples and editorconfig.
+- OpenSSF Best Practices badge in the README.
+
+### Changed
+
+- `scripts/release.sh --publish` now requires a keyless cosign
+  signature over `SHA256SUMS`; the published GitHub release
+  includes the `.cosign.bundle` provenance file.
+- Scripts (`scripts/*.sh`, `scripts/*.py`) keep their executable
+  bit in git again after snapshot pushes stripped it.
 
 ## [1.6.0] - 2026-12-29
 
