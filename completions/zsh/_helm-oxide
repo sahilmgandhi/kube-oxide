@@ -1,0 +1,674 @@
+#compdef helm-oxide
+
+autoload -U is-at-least
+
+_helm-oxide() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_helm-oxide_commands" \
+"*::: :->helm-oxide" \
+&& ret=0
+    case $state in
+    (helm-oxide)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:helm-oxide-command-$line[1]:"
+        case $line[1] in
+            (template)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(lint)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(install)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(upgrade)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(uninstall)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(ls)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(get)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(rollback)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(repo)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(search)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(package)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(env)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pull)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(push)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(dependency)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(dependencies)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(test)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(registry)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_helm-oxide__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:helm-oxide-help-command-$line[1]:"
+        case $line[1] in
+            (template)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(lint)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(install)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(upgrade)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(uninstall)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(history)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(get)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rollback)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(repo)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(search)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(package)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(env)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pull)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(push)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(dependency)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(dependencies)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(test)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(registry)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_helm-oxide_commands] )) ||
+_helm-oxide_commands() {
+    local commands; commands=(
+'template:' \
+'lint:' \
+'show:' \
+'install:' \
+'upgrade:' \
+'uninstall:' \
+'list:' \
+'ls:' \
+'history:' \
+'status:' \
+'get:' \
+'rollback:' \
+'repo:' \
+'search:' \
+'package:' \
+'version:' \
+'env:' \
+'create:' \
+'pull:' \
+'push:' \
+'dependency:' \
+'dependencies:' \
+'test:' \
+'registry:' \
+'plugin:' \
+'verify:' \
+'completion:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'helm-oxide commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__completion_commands] )) ||
+_helm-oxide__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide completion commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__create_commands] )) ||
+_helm-oxide__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide create commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__dependencies_commands] )) ||
+_helm-oxide__subcmd__dependencies_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide dependencies commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__dependency_commands] )) ||
+_helm-oxide__subcmd__dependency_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide dependency commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__env_commands] )) ||
+_helm-oxide__subcmd__env_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide env commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__get_commands] )) ||
+_helm-oxide__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide get commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help_commands] )) ||
+_helm-oxide__subcmd__help_commands() {
+    local commands; commands=(
+'template:' \
+'lint:' \
+'show:' \
+'install:' \
+'upgrade:' \
+'uninstall:' \
+'list:' \
+'ls:' \
+'history:' \
+'status:' \
+'get:' \
+'rollback:' \
+'repo:' \
+'search:' \
+'package:' \
+'version:' \
+'env:' \
+'create:' \
+'pull:' \
+'push:' \
+'dependency:' \
+'dependencies:' \
+'test:' \
+'registry:' \
+'plugin:' \
+'verify:' \
+'completion:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'helm-oxide help commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__completion_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help completion commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__create_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help create commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__dependencies_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__dependencies_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help dependencies commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__dependency_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__dependency_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help dependency commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__env_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__env_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help env commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__get_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help get commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__help_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help help commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__history_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help history commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__install_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__install_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help install commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__lint_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__lint_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help lint commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__list_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help list commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__ls_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__ls_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help ls commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__package_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__package_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help package commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__plugin_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__plugin_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help plugin commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__pull_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__pull_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help pull commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__push_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__push_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help push commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__registry_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__registry_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help registry commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__repo_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__repo_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help repo commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__rollback_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__rollback_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help rollback commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__search_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help search commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__show_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help show commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__status_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help status commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__template_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__template_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help template commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__test_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__test_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help test commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__uninstall_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__uninstall_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help uninstall commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__upgrade_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__upgrade_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help upgrade commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__verify_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help verify commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__help__subcmd__version_commands] )) ||
+_helm-oxide__subcmd__help__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide help version commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__history_commands] )) ||
+_helm-oxide__subcmd__history_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide history commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__install_commands] )) ||
+_helm-oxide__subcmd__install_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide install commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__lint_commands] )) ||
+_helm-oxide__subcmd__lint_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide lint commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__list_commands] )) ||
+_helm-oxide__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide list commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__ls_commands] )) ||
+_helm-oxide__subcmd__ls_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide ls commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__package_commands] )) ||
+_helm-oxide__subcmd__package_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide package commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__plugin_commands] )) ||
+_helm-oxide__subcmd__plugin_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide plugin commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__pull_commands] )) ||
+_helm-oxide__subcmd__pull_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide pull commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__push_commands] )) ||
+_helm-oxide__subcmd__push_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide push commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__registry_commands] )) ||
+_helm-oxide__subcmd__registry_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide registry commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__repo_commands] )) ||
+_helm-oxide__subcmd__repo_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide repo commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__rollback_commands] )) ||
+_helm-oxide__subcmd__rollback_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide rollback commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__search_commands] )) ||
+_helm-oxide__subcmd__search_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide search commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__show_commands] )) ||
+_helm-oxide__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide show commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__status_commands] )) ||
+_helm-oxide__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide status commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__template_commands] )) ||
+_helm-oxide__subcmd__template_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide template commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__test_commands] )) ||
+_helm-oxide__subcmd__test_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide test commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__uninstall_commands] )) ||
+_helm-oxide__subcmd__uninstall_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide uninstall commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__upgrade_commands] )) ||
+_helm-oxide__subcmd__upgrade_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide upgrade commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__verify_commands] )) ||
+_helm-oxide__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide verify commands' commands "$@"
+}
+(( $+functions[_helm-oxide__subcmd__version_commands] )) ||
+_helm-oxide__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'helm-oxide version commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_helm-oxide" ]; then
+    _helm-oxide "$@"
+else
+    compdef _helm-oxide helm-oxide
+fi

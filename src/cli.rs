@@ -274,6 +274,18 @@ pub enum Sub {
     Delete { resource: String, name: String },
     /// MCP server over stdio for AI agents (read-only unless --write)
     Mcp,
+    /// Write man pages for all four tools into a directory
+    #[command(hide = true)]
+    GenerateMan {
+        /// Output directory
+        dir: std::path::PathBuf,
+    },
+    /// Write shell completions for all four tools into a directory
+    #[command(hide = true)]
+    GenerateCompletions {
+        /// Output directory (bash/, zsh/, fish/ created inside)
+        dir: std::path::PathBuf,
+    },
 }
 
 #[cfg(test)]

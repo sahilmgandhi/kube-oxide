@@ -98,6 +98,12 @@ pub async fn run(argv0: &str, args: Vec<String>) -> Result<()> {
             clap_complete::generate(shell, &mut cmd, bin, &mut std::io::stdout());
             return Ok(());
         }
+        Some(Sub::GenerateMan { dir }) => {
+            return crate::manpages::generate_man(dir.as_path());
+        }
+        Some(Sub::GenerateCompletions { dir }) => {
+            return crate::manpages::generate_completions(dir.as_path());
+        }
         Some(_) => {
             return run_agent_command(&cli).await;
         }

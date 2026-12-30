@@ -12,6 +12,20 @@ pub(crate) use subcommands::*;
 
 use std::io::IsTerminal;
 
+/// Subcommands, shared by man/completion generation
+/// (`src/manpages.rs`).
+pub(crate) const KREW_COMMANDS: &[&str] = &[
+    "index",
+    "update",
+    "search",
+    "info",
+    "list",
+    "install",
+    "uninstall",
+    "upgrade",
+    "version",
+];
+
 pub(crate) fn collect_glob(
     dir: &std::path::Path,
     pattern: &str,

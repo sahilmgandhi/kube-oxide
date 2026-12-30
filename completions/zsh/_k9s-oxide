@@ -1,0 +1,988 @@
+#compdef k9s-oxide
+
+autoload -U is-at-least
+
+_k9s-oxide() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'-r+[Specify the default refresh rate as a float (sec)]:SECONDS:_default' \
+'--refresh=[Specify the default refresh rate as a float (sec)]:SECONDS:_default' \
+'-l+[Specify a log level (error, warn, info, debug)]:LEVEL:(error warn info debug)' \
+'--logLevel=[Specify a log level (error, warn, info, debug)]:LEVEL:(error warn info debug)' \
+'--logFile=[Specify the log file]:PATH:_default' \
+'-c+[Overrides the default resource to load when the application launches]:RESOURCE:_default' \
+'--command=[Overrides the default resource to load when the application launches]:RESOURCE:_default' \
+'--screen-dump-dir=[Sets a path to a dir for screen dumps]:PATH:_default' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'--headless[Turn header off]' \
+'--logoless[Turn logo off]' \
+'--crumbsless[Turn crumbs off]' \
+'--splashless[Turn splash screen off]' \
+'--invert[Invert skin (dark to light, light to dark), preserving colors]' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_k9s-oxide_commands" \
+"*::: :->k9s-oxide" \
+&& ret=0
+    case $state in
+    (k9s-oxide)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:k9s-oxide-command-$line[1]:"
+        case $line[1] in
+            (kubectl)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- kubectl arguments, passed through verbatim:_default' \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-s[Short version output]' \
+'--short[Short version output]' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(info)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':shell -- Shell\: bash, zsh, fish, powershell, elvish:_default' \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+'--filter=[Filter\: substring, label=value, name\:foo, re\:regex, fz\:fuzzy, !inverse]:FILTER:_default' \
+'-o+[Output format\: json (default), yaml, table]:OUTPUT:(json yaml table)' \
+'--output=[Output format\: json (default), yaml, table]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'--raw[Include full objects]' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource -- Resource\: alias (po), name, kind, or GVR (apps/v1/deployments):_default' \
+&& ret=0
+;;
+(get)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource:_default' \
+':name:_default' \
+&& ret=0
+;;
+(describe)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource:_default' \
+':name:_default' \
+&& ret=0
+;;
+(logs)
+_arguments "${_arguments_options[@]}" : \
+'-c+[]:CONTAINER:_default' \
+'--container=[]:CONTAINER:_default' \
+'--tail=[]:TAIL:_default' \
+'--since-seconds=[]:SINCE_SECONDS:_default' \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'--previous[]' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':pod:_default' \
+&& ret=0
+;;
+(events)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'--warnings-only[]' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(pulse)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(sanitize)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(resources)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]:OUTPUT:(json yaml table)' \
+'--output=[]:OUTPUT:(json yaml table)' \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(scale)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource:_default' \
+':name:_default' \
+':replicas:_default' \
+&& ret=0
+;;
+(restart)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource:_default' \
+':name:_default' \
+&& ret=0
+;;
+(delete)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':resource:_default' \
+':name:_default' \
+&& ret=0
+;;
+(mcp)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(generate-man)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':dir -- Output directory:_files' \
+&& ret=0
+;;
+(generate-completions)
+_arguments "${_arguments_options[@]}" : \
+'--kubeconfig=[Path to the kubeconfig file to use for CLI requests]:KUBECONFIG:_default' \
+'--request-timeout=[The length of time to wait before giving up on a single server request]:DURATION:_default' \
+'--context=[The name of the kubeconfig context to use]:CONTEXT:_default' \
+'--cluster=[The name of the kubeconfig cluster to use]:CLUSTER:_default' \
+'--user=[The name of the kubeconfig user to use]:USER:_default' \
+'-n+[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--namespace=[If present, the namespace scope for this CLI request]:NAMESPACE:_default' \
+'--as=[Username to impersonate for the operation]:USER:_default' \
+'*--as-group=[Group to impersonate for the operation]:GROUP:_default' \
+'--as-uid=[UID to impersonate for the operation]:UID:_default' \
+'--certificate-authority=[Path to a cert file for the certificate authority]:PATH:_default' \
+'--client-key=[Path to a client key file for TLS]:PATH:_default' \
+'--client-certificate=[Path to a client certificate file for TLS]:PATH:_default' \
+'--tls-server-name=[Server name to use for server certificate validation]:NAME:_default' \
+'--cache-dir=[Default cache directory]:PATH:_default' \
+'--token=[Bearer token for authentication to the API server]:TOKEN:_default' \
+'--token-file=[File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)]:PATH:_default' \
+'-A[Launch in all namespaces]' \
+'--all-namespaces[Launch in all namespaces]' \
+'(--write)--readonly[Sets readOnly mode by overriding readOnly configuration setting]' \
+'--write[Sets write mode by overriding the readOnly configuration setting]' \
+'--insecure-skip-tls-verify[If true, the server'\''s caCertFile will not be checked for validity]' \
+'--show-secrets[Reveal Secret values in agent commands (redacted by default)]' \
+'--demo[Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':dir -- Output directory (bash/, zsh/, fish/ created inside):_files' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_k9s-oxide__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:k9s-oxide-help-command-$line[1]:"
+        case $line[1] in
+            (kubectl)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(info)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(get)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(describe)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(logs)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(events)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(pulse)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(sanitize)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(resources)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(scale)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(restart)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(mcp)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(generate-man)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(generate-completions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_k9s-oxide_commands] )) ||
+_k9s-oxide_commands() {
+    local commands; commands=(
+'kubectl:kubectl port\: pass kubectl commands through (get, describe, ...)' \
+'version:Print version information' \
+'info:Print runtime info (config, log and data locations)' \
+'completion:Generate shell completions' \
+'list:List resources as structured data (agent-friendly, no TUI)' \
+'get:Get one object as JSON/YAML' \
+'describe:Describe one object (text + events + object)' \
+'logs:Pod logs as structured lines' \
+'events:Cluster events' \
+'pulse:Cluster health summary' \
+'sanitize:Popeye-style findings' \
+'resources:Catalog of known resources and aliases' \
+'scale:Scale a workload (needs --write)' \
+'restart:Rollout-restart a workload (needs --write)' \
+'delete:Delete one object (needs --write)' \
+'mcp:MCP server over stdio for AI agents (read-only unless --write)' \
+'generate-man:Write man pages for all four tools into a directory' \
+'generate-completions:Write shell completions for all four tools into a directory' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'k9s-oxide commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__completion_commands] )) ||
+_k9s-oxide__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide completion commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__delete_commands] )) ||
+_k9s-oxide__subcmd__delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide delete commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__describe_commands] )) ||
+_k9s-oxide__subcmd__describe_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide describe commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__events_commands] )) ||
+_k9s-oxide__subcmd__events_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide events commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__generate-completions_commands] )) ||
+_k9s-oxide__subcmd__generate-completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide generate-completions commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__generate-man_commands] )) ||
+_k9s-oxide__subcmd__generate-man_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide generate-man commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__get_commands] )) ||
+_k9s-oxide__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide get commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help_commands] )) ||
+_k9s-oxide__subcmd__help_commands() {
+    local commands; commands=(
+'kubectl:kubectl port\: pass kubectl commands through (get, describe, ...)' \
+'version:Print version information' \
+'info:Print runtime info (config, log and data locations)' \
+'completion:Generate shell completions' \
+'list:List resources as structured data (agent-friendly, no TUI)' \
+'get:Get one object as JSON/YAML' \
+'describe:Describe one object (text + events + object)' \
+'logs:Pod logs as structured lines' \
+'events:Cluster events' \
+'pulse:Cluster health summary' \
+'sanitize:Popeye-style findings' \
+'resources:Catalog of known resources and aliases' \
+'scale:Scale a workload (needs --write)' \
+'restart:Rollout-restart a workload (needs --write)' \
+'delete:Delete one object (needs --write)' \
+'mcp:MCP server over stdio for AI agents (read-only unless --write)' \
+'generate-man:Write man pages for all four tools into a directory' \
+'generate-completions:Write shell completions for all four tools into a directory' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'k9s-oxide help commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__completion_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help completion commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__delete_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help delete commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__describe_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__describe_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help describe commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__events_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__events_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help events commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__generate-completions_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__generate-completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help generate-completions commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__generate-man_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__generate-man_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help generate-man commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__get_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help get commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__help_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help help commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__info_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__info_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help info commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__kubectl_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__kubectl_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help kubectl commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__list_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help list commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__logs_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__logs_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help logs commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__mcp_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__mcp_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help mcp commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__pulse_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__pulse_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help pulse commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__resources_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__resources_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help resources commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__restart_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help restart commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__sanitize_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__sanitize_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help sanitize commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__scale_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__scale_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help scale commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__help__subcmd__version_commands] )) ||
+_k9s-oxide__subcmd__help__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide help version commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__info_commands] )) ||
+_k9s-oxide__subcmd__info_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide info commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__kubectl_commands] )) ||
+_k9s-oxide__subcmd__kubectl_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide kubectl commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__list_commands] )) ||
+_k9s-oxide__subcmd__list_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide list commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__logs_commands] )) ||
+_k9s-oxide__subcmd__logs_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide logs commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__mcp_commands] )) ||
+_k9s-oxide__subcmd__mcp_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide mcp commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__pulse_commands] )) ||
+_k9s-oxide__subcmd__pulse_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide pulse commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__resources_commands] )) ||
+_k9s-oxide__subcmd__resources_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide resources commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__restart_commands] )) ||
+_k9s-oxide__subcmd__restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide restart commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__sanitize_commands] )) ||
+_k9s-oxide__subcmd__sanitize_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide sanitize commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__scale_commands] )) ||
+_k9s-oxide__subcmd__scale_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide scale commands' commands "$@"
+}
+(( $+functions[_k9s-oxide__subcmd__version_commands] )) ||
+_k9s-oxide__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'k9s-oxide version commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_k9s-oxide" ]; then
+    _k9s-oxide "$@"
+else
+    compdef _k9s-oxide k9s-oxide
+fi

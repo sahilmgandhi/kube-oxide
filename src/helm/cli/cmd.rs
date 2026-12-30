@@ -6,6 +6,39 @@ use super::*;
 mod install;
 pub(crate) use install::helm_cmd_install;
 
+/// Subcommands, shared by shell completion and man/completion
+/// generation (`src/manpages.rs`).
+pub(crate) const HELM_COMMANDS: &[&str] = &[
+    "template",
+    "lint",
+    "show",
+    "install",
+    "upgrade",
+    "uninstall",
+    "list",
+    "ls",
+    "history",
+    "status",
+    "get",
+    "rollback",
+    "repo",
+    "search",
+    "package",
+    "version",
+    "env",
+    "create",
+    "pull",
+    "push",
+    "dependency",
+    "dependencies",
+    "test",
+    "registry",
+    "plugin",
+    "verify",
+    "completion",
+    "help",
+];
+
 /// Positional arity per helm subcommand. Extra positionals used
 /// to be silently ignored (`helm template a b c` rendered chart
 /// `c`), which hides typos and diverges from Helm/cobra.
@@ -391,7 +424,7 @@ async fn helm_dispatch_b(
         }
         "completion" => {
             let shell = args.first().map(|s| s.as_str()).unwrap_or("bash");
-            let commands = "template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help";
+            let commands = HELM_COMMANDS.join(" ");
             match shell {
                 "bash" => println!(
                     "_helm_oxide() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W \"{commands}\" -- \"$cur\") )\n}}\ncomplete -F _helm_oxide helm-oxide h-o"

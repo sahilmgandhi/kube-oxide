@@ -1,0 +1,111 @@
+# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_helm_oxide_global_optspecs
+    string join \n h/help V/version
+end
+
+function __fish_helm_oxide_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_helm_oxide_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_helm_oxide_using_subcommand
+    set -l cmd (__fish_helm_oxide_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -s V -l version -d 'Print version'
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "template"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "lint"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "show"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "install"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "upgrade"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "uninstall"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "list"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "ls"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "history"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "status"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "get"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "rollback"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "repo"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "search"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "package"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "version"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "env"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "create"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "pull"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "push"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "dependency"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "dependencies"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "test"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "registry"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "plugin"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "verify"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "completion"
+complete -c helm-oxide -n "__fish_helm_oxide_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand template" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand lint" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand show" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand install" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand upgrade" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand uninstall" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand list" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand ls" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand history" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand status" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand get" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand rollback" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand repo" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand search" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand package" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand version" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand env" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand create" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand pull" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand push" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand dependency" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand dependencies" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand test" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand registry" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand plugin" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand verify" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand completion" -s h -l help -d 'Print help'
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "template"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "lint"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "show"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "install"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "upgrade"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "uninstall"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "list"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "ls"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "history"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "status"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "get"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "rollback"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "repo"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "search"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "package"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "version"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "env"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "create"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "pull"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "push"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "dependency"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "dependencies"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "test"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "registry"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "plugin"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "verify"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "completion"
+complete -c helm-oxide -n "__fish_helm_oxide_using_subcommand help; and not __fish_seen_subcommand_from template lint show install upgrade uninstall list ls history status get rollback repo search package version env create pull push dependency dependencies test registry plugin verify completion help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'

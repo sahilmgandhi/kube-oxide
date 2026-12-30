@@ -150,6 +150,7 @@ pub(crate) mod helm;
 pub(crate) mod http_client;
 pub(crate) mod krew;
 pub(crate) mod kubectl;
+pub(crate) mod manpages;
 // The sole public module (#90): the binary entry point. Every
 // other module is crate-internal; the mock-apiserver tests
 // that used to need `client`/`resource` public now live

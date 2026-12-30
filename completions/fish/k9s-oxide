@@ -1,0 +1,547 @@
+# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_k9s_oxide_global_optspecs
+    string join \n r/refresh= l/logLevel= logFile= headless logoless crumbsless splashless invert A/all-namespaces c/command= readonly write screen-dump-dir= kubeconfig= request-timeout= context= cluster= user= n/namespace= as= as-group= as-uid= insecure-skip-tls-verify certificate-authority= client-key= client-certificate= tls-server-name= cache-dir= token= token-file= show-secrets demo h/help V/version
+end
+
+function __fish_k9s_oxide_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_k9s_oxide_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
+
+function __fish_k9s_oxide_using_subcommand
+    set -l cmd (__fish_k9s_oxide_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s r -l refresh -d 'Specify the default refresh rate as a float (sec)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s l -l logLevel -d 'Specify a log level (error, warn, info, debug)' -r -f -a "error\t''
+warn\t''
+info\t''
+debug\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l logFile -d 'Specify the log file' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s c -l command -d 'Overrides the default resource to load when the application launches' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l screen-dump-dir -d 'Sets a path to a dir for screen dumps' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l headless -d 'Turn header off'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l logoless -d 'Turn logo off'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l crumbsless -d 'Turn crumbs off'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l splashless -d 'Turn splash screen off'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l invert -d 'Invert skin (dark to light, light to dark), preserving colors'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -s V -l version -d 'Print version'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "kubectl" -d 'kubectl port: pass kubectl commands through (get, describe, ...)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "version" -d 'Print version information'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "info" -d 'Print runtime info (config, log and data locations)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "completion" -d 'Generate shell completions'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "list" -d 'List resources as structured data (agent-friendly, no TUI)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "get" -d 'Get one object as JSON/YAML'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "describe" -d 'Describe one object (text + events + object)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "logs" -d 'Pod logs as structured lines'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "events" -d 'Cluster events'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "pulse" -d 'Cluster health summary'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "sanitize" -d 'Popeye-style findings'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "resources" -d 'Catalog of known resources and aliases'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "scale" -d 'Scale a workload (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "restart" -d 'Rollout-restart a workload (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "delete" -d 'Delete one object (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "mcp" -d 'MCP server over stdio for AI agents (read-only unless --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "generate-man" -d 'Write man pages for all four tools into a directory'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "generate-completions" -d 'Write shell completions for all four tools into a directory'
+complete -c k9s-oxide -n "__fish_k9s_oxide_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand kubectl" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -s s -l short -d 'Short version output'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand version" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand info" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand completion" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l filter -d 'Filter: substring, label=value, name:foo, re:regex, fz:fuzzy, !inverse' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -s o -l output -d 'Output format: json (default), yaml, table' -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l raw -d 'Include full objects'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand list" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand get" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand describe" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -s c -l container -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l tail -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l since-seconds -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l previous
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand logs" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l warnings-only
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand events" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand pulse" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand sanitize" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -s o -l output -r -f -a "json\t''
+yaml\t''
+table\t''"
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand resources" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand scale" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand restart" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand delete" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand mcp" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-man" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l kubeconfig -d 'Path to the kubeconfig file to use for CLI requests' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l request-timeout -d 'The length of time to wait before giving up on a single server request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l context -d 'The name of the kubeconfig context to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l cluster -d 'The name of the kubeconfig cluster to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l user -d 'The name of the kubeconfig user to use' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -s n -l namespace -d 'If present, the namespace scope for this CLI request' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l as -d 'Username to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l as-group -d 'Group to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l as-uid -d 'UID to impersonate for the operation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l certificate-authority -d 'Path to a cert file for the certificate authority' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l client-key -d 'Path to a client key file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l client-certificate -d 'Path to a client certificate file for TLS' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l tls-server-name -d 'Server name to use for server certificate validation' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l cache-dir -d 'Default cache directory' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l token -d 'Bearer token for authentication to the API server' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l token-file -d 'File containing a bearer token (preferred over --token, which is visible in process listings; or KUBE_OXIDE_TOKEN)' -r
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -s A -l all-namespaces -d 'Launch in all namespaces'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l readonly -d 'Sets readOnly mode by overriding readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l write -d 'Sets write mode by overriding the readOnly configuration setting'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l insecure-skip-tls-verify -d 'If true, the server\'s caCertFile will not be checked for validity'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l show-secrets -d 'Reveal Secret values in agent commands (redacted by default)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -l demo -d 'Run against built-in demo data instead of a cluster (kube-oxide extra; k9s has no equivalent)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand generate-completions" -s h -l help -d 'Print help'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "kubectl" -d 'kubectl port: pass kubectl commands through (get, describe, ...)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "version" -d 'Print version information'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "info" -d 'Print runtime info (config, log and data locations)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "completion" -d 'Generate shell completions'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "list" -d 'List resources as structured data (agent-friendly, no TUI)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "get" -d 'Get one object as JSON/YAML'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "describe" -d 'Describe one object (text + events + object)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "logs" -d 'Pod logs as structured lines'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "events" -d 'Cluster events'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "pulse" -d 'Cluster health summary'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "sanitize" -d 'Popeye-style findings'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "resources" -d 'Catalog of known resources and aliases'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "scale" -d 'Scale a workload (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "restart" -d 'Rollout-restart a workload (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "delete" -d 'Delete one object (needs --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "mcp" -d 'MCP server over stdio for AI agents (read-only unless --write)'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "generate-man" -d 'Write man pages for all four tools into a directory'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "generate-completions" -d 'Write shell completions for all four tools into a directory'
+complete -c k9s-oxide -n "__fish_k9s_oxide_using_subcommand help; and not __fish_seen_subcommand_from kubectl version info completion list get describe logs events pulse sanitize resources scale restart delete mcp generate-man generate-completions help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'

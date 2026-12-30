@@ -1,0 +1,180 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH k9s-oxide 1  "k9s-oxide 1.6.0" 
+.SH NAME
+k9s\-oxide \- A graphical CLI for your Kubernetes cluster management.
+.SH SYNOPSIS
+\fBk9s\-oxide\fR [\fB\-r\fR|\fB\-\-refresh\fR] [\fB\-l\fR|\fB\-\-logLevel\fR] [\fB\-\-logFile\fR] [\fB\-\-headless\fR] [\fB\-\-logoless\fR] [\fB\-\-crumbsless\fR] [\fB\-\-splashless\fR] [\fB\-\-invert\fR] [\fB\-A\fR|\fB\-\-all\-namespaces\fR] [\fB\-c\fR|\fB\-\-command\fR] [\fB\-\-readonly\fR] [\fB\-\-write\fR] [\fB\-\-screen\-dump\-dir\fR] [\fB\-\-kubeconfig\fR] [\fB\-\-request\-timeout\fR] [\fB\-\-context\fR] [\fB\-\-cluster\fR] [\fB\-\-user\fR] [\fB\-n\fR|\fB\-\-namespace\fR] [\fB\-\-as\fR] [\fB\-\-as\-group\fR] [\fB\-\-as\-uid\fR] [\fB\-\-insecure\-skip\-tls\-verify\fR] [\fB\-\-certificate\-authority\fR] [\fB\-\-client\-key\fR] [\fB\-\-client\-certificate\fR] [\fB\-\-tls\-server\-name\fR] [\fB\-\-cache\-dir\fR] [\fB\-\-token\fR] [\fB\-\-token\-file\fR] [\fB\-\-show\-secrets\fR] [\fB\-\-demo\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+.SH DESCRIPTION
+k9s\-oxide is a Rust port of k9s: a CLI to view and manage your Kubernetes clusters.
+.SH OPTIONS
+.TP
+\fB\-r\fR, \fB\-\-refresh\fR \fI<SECONDS>\fR
+Specify the default refresh rate as a float (sec)
+.TP
+\fB\-l\fR, \fB\-\-logLevel\fR \fI<LEVEL>\fR
+Specify a log level (error, warn, info, debug)
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+error
+.IP \(bu 2
+warn
+.IP \(bu 2
+info
+.IP \(bu 2
+debug
+.RE
+.TP
+\fB\-\-logFile\fR \fI<PATH>\fR
+Specify the log file
+.TP
+\fB\-\-headless\fR
+Turn header off
+.TP
+\fB\-\-logoless\fR
+Turn logo off
+.TP
+\fB\-\-crumbsless\fR
+Turn crumbs off
+.TP
+\fB\-\-splashless\fR
+Turn splash screen off
+.TP
+\fB\-\-invert\fR
+Invert skin (dark to light, light to dark), preserving colors
+.TP
+\fB\-A\fR, \fB\-\-all\-namespaces\fR
+Launch in all namespaces
+.TP
+\fB\-c\fR, \fB\-\-command\fR \fI<RESOURCE>\fR
+Overrides the default resource to load when the application launches
+.TP
+\fB\-\-readonly\fR
+Sets readOnly mode by overriding readOnly configuration setting
+.TP
+\fB\-\-write\fR
+Sets write mode by overriding the readOnly configuration setting
+.TP
+\fB\-\-screen\-dump\-dir\fR \fI<PATH>\fR
+Sets a path to a dir for screen dumps
+.TP
+\fB\-\-kubeconfig\fR \fI<KUBECONFIG>\fR
+Path to the kubeconfig file to use for CLI requests
+.TP
+\fB\-\-request\-timeout\fR \fI<DURATION>\fR
+The length of time to wait before giving up on a single server request
+.TP
+\fB\-\-context\fR \fI<CONTEXT>\fR
+The name of the kubeconfig context to use
+.TP
+\fB\-\-cluster\fR \fI<CLUSTER>\fR
+The name of the kubeconfig cluster to use
+.TP
+\fB\-\-user\fR \fI<USER>\fR
+The name of the kubeconfig user to use
+.TP
+\fB\-n\fR, \fB\-\-namespace\fR \fI<NAMESPACE>\fR
+If present, the namespace scope for this CLI request
+.TP
+\fB\-\-as\fR \fI<USER>\fR
+Username to impersonate for the operation
+.TP
+\fB\-\-as\-group\fR \fI<GROUP>\fR
+Group to impersonate for the operation
+.TP
+\fB\-\-as\-uid\fR \fI<UID>\fR
+UID to impersonate for the operation
+.TP
+\fB\-\-insecure\-skip\-tls\-verify\fR
+If true, the server\*(Aqs caCertFile will not be checked for validity
+.TP
+\fB\-\-certificate\-authority\fR \fI<PATH>\fR
+Path to a cert file for the certificate authority
+.TP
+\fB\-\-client\-key\fR \fI<PATH>\fR
+Path to a client key file for TLS
+.TP
+\fB\-\-client\-certificate\fR \fI<PATH>\fR
+Path to a client certificate file for TLS
+.TP
+\fB\-\-tls\-server\-name\fR \fI<NAME>\fR
+Server name to use for server certificate validation
+.TP
+\fB\-\-cache\-dir\fR \fI<PATH>\fR
+Default cache directory
+.TP
+\fB\-\-token\fR \fI<TOKEN>\fR
+Bearer token for authentication to the API server
+.TP
+\fB\-\-token\-file\fR \fI<PATH>\fR
+File containing a bearer token (preferred over \-\-token, which is visible in process listings; or KUBE_OXIDE_TOKEN)
+.TP
+\fB\-\-show\-secrets\fR
+Reveal Secret values in agent commands (redacted by default)
+.TP
+\fB\-\-demo\fR
+Run against built\-in demo data instead of a cluster (kube\-oxide extra; k9s has no equivalent)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH SUBCOMMANDS
+.TP
+k9s\-oxide\-kubectl(1)
+kubectl port: pass kubectl commands through (get, describe, ...)
+.TP
+k9s\-oxide\-version(1)
+Print version information
+.TP
+k9s\-oxide\-info(1)
+Print runtime info (config, log and data locations)
+.TP
+k9s\-oxide\-completion(1)
+Generate shell completions
+.TP
+k9s\-oxide\-list(1)
+List resources as structured data (agent\-friendly, no TUI)
+.TP
+k9s\-oxide\-get(1)
+Get one object as JSON/YAML
+.TP
+k9s\-oxide\-describe(1)
+Describe one object (text + events + object)
+.TP
+k9s\-oxide\-logs(1)
+Pod logs as structured lines
+.TP
+k9s\-oxide\-events(1)
+Cluster events
+.TP
+k9s\-oxide\-pulse(1)
+Cluster health summary
+.TP
+k9s\-oxide\-sanitize(1)
+Popeye\-style findings
+.TP
+k9s\-oxide\-resources(1)
+Catalog of known resources and aliases
+.TP
+k9s\-oxide\-scale(1)
+Scale a workload (needs \-\-write)
+.TP
+k9s\-oxide\-restart(1)
+Rollout\-restart a workload (needs \-\-write)
+.TP
+k9s\-oxide\-delete(1)
+Delete one object (needs \-\-write)
+.TP
+k9s\-oxide\-mcp(1)
+MCP server over stdio for AI agents (read\-only unless \-\-write)
+.TP
+k9s\-oxide\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH VERSION
+v1.6.0

@@ -1,0 +1,1246 @@
+#compdef kubectl-oxide
+
+autoload -U is-at-least
+
+_kubectl-oxide() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+'-V[Print version]' \
+'--version[Print version]' \
+":: :_kubectl-oxide_commands" \
+"*::: :->kubectl-oxide" \
+&& ret=0
+    case $state in
+    (kubectl-oxide)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:kubectl-oxide-command-$line[1]:"
+        case $line[1] in
+            (get)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(describe)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(apply)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(delete)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(edit)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(patch)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(replace)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(scale)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(rollout)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(expose)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(autoscale)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(wait)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(diff)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(label)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(annotate)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(logs)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(exec)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(attach)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(port-forward)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(cp)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(stern)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(tree)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(capacity)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(ctx)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(ns)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(popeye)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(conform)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(kubecm)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(helm)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(krew)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(debug)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(proxy)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(top)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(events)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(explain)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(api-resources)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(api-versions)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(cluster-info)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(auth)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(cordon)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(uncordon)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(drain)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(taint)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(certificate)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(kustomize)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_kubectl-oxide__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:kubectl-oxide-help-command-$line[1]:"
+        case $line[1] in
+            (get)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(describe)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(apply)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(delete)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(edit)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(patch)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(replace)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(scale)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(rollout)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(expose)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(run)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(autoscale)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(wait)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(diff)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(label)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(annotate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(logs)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(exec)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(attach)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(port-forward)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(cp)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stern)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(tree)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(capacity)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ctx)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(ns)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(popeye)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(conform)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(kubecm)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(helm)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(krew)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(plugin)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(debug)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(proxy)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(top)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(events)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(explain)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(api-resources)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(api-versions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(cluster-info)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(auth)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(cordon)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(uncordon)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(drain)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(taint)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(certificate)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(config)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completion)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(kustomize)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
+}
+
+(( $+functions[_kubectl-oxide_commands] )) ||
+_kubectl-oxide_commands() {
+    local commands; commands=(
+'get:' \
+'describe:' \
+'create:' \
+'apply:' \
+'delete:' \
+'edit:' \
+'patch:' \
+'replace:' \
+'scale:' \
+'rollout:' \
+'set:' \
+'expose:' \
+'run:' \
+'autoscale:' \
+'wait:' \
+'diff:' \
+'label:' \
+'annotate:' \
+'logs:' \
+'exec:' \
+'attach:' \
+'port-forward:' \
+'cp:' \
+'stern:' \
+'tree:' \
+'capacity:' \
+'ctx:' \
+'ns:' \
+'popeye:' \
+'conform:' \
+'kubecm:' \
+'helm:' \
+'krew:' \
+'plugin:' \
+'validate:' \
+'debug:' \
+'proxy:' \
+'top:' \
+'events:' \
+'explain:' \
+'api-resources:' \
+'api-versions:' \
+'cluster-info:' \
+'version:' \
+'auth:' \
+'cordon:' \
+'uncordon:' \
+'drain:' \
+'taint:' \
+'certificate:' \
+'config:' \
+'completion:' \
+'kustomize:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'kubectl-oxide commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__annotate_commands] )) ||
+_kubectl-oxide__subcmd__annotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide annotate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__api-resources_commands] )) ||
+_kubectl-oxide__subcmd__api-resources_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide api-resources commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__api-versions_commands] )) ||
+_kubectl-oxide__subcmd__api-versions_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide api-versions commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__apply_commands] )) ||
+_kubectl-oxide__subcmd__apply_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide apply commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__attach_commands] )) ||
+_kubectl-oxide__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide attach commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__auth_commands] )) ||
+_kubectl-oxide__subcmd__auth_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide auth commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__autoscale_commands] )) ||
+_kubectl-oxide__subcmd__autoscale_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide autoscale commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__capacity_commands] )) ||
+_kubectl-oxide__subcmd__capacity_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide capacity commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__certificate_commands] )) ||
+_kubectl-oxide__subcmd__certificate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide certificate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__cluster-info_commands] )) ||
+_kubectl-oxide__subcmd__cluster-info_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide cluster-info commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__completion_commands] )) ||
+_kubectl-oxide__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide completion commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__config_commands] )) ||
+_kubectl-oxide__subcmd__config_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide config commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__conform_commands] )) ||
+_kubectl-oxide__subcmd__conform_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide conform commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__cordon_commands] )) ||
+_kubectl-oxide__subcmd__cordon_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide cordon commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__cp_commands] )) ||
+_kubectl-oxide__subcmd__cp_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide cp commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__create_commands] )) ||
+_kubectl-oxide__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide create commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__ctx_commands] )) ||
+_kubectl-oxide__subcmd__ctx_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide ctx commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__debug_commands] )) ||
+_kubectl-oxide__subcmd__debug_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide debug commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__delete_commands] )) ||
+_kubectl-oxide__subcmd__delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide delete commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__describe_commands] )) ||
+_kubectl-oxide__subcmd__describe_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide describe commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__diff_commands] )) ||
+_kubectl-oxide__subcmd__diff_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide diff commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__drain_commands] )) ||
+_kubectl-oxide__subcmd__drain_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide drain commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__edit_commands] )) ||
+_kubectl-oxide__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide edit commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__events_commands] )) ||
+_kubectl-oxide__subcmd__events_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide events commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__exec_commands] )) ||
+_kubectl-oxide__subcmd__exec_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide exec commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__explain_commands] )) ||
+_kubectl-oxide__subcmd__explain_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide explain commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__expose_commands] )) ||
+_kubectl-oxide__subcmd__expose_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide expose commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__get_commands] )) ||
+_kubectl-oxide__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide get commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__helm_commands] )) ||
+_kubectl-oxide__subcmd__helm_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide helm commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help_commands] )) ||
+_kubectl-oxide__subcmd__help_commands() {
+    local commands; commands=(
+'get:' \
+'describe:' \
+'create:' \
+'apply:' \
+'delete:' \
+'edit:' \
+'patch:' \
+'replace:' \
+'scale:' \
+'rollout:' \
+'set:' \
+'expose:' \
+'run:' \
+'autoscale:' \
+'wait:' \
+'diff:' \
+'label:' \
+'annotate:' \
+'logs:' \
+'exec:' \
+'attach:' \
+'port-forward:' \
+'cp:' \
+'stern:' \
+'tree:' \
+'capacity:' \
+'ctx:' \
+'ns:' \
+'popeye:' \
+'conform:' \
+'kubecm:' \
+'helm:' \
+'krew:' \
+'plugin:' \
+'validate:' \
+'debug:' \
+'proxy:' \
+'top:' \
+'events:' \
+'explain:' \
+'api-resources:' \
+'api-versions:' \
+'cluster-info:' \
+'version:' \
+'auth:' \
+'cordon:' \
+'uncordon:' \
+'drain:' \
+'taint:' \
+'certificate:' \
+'config:' \
+'completion:' \
+'kustomize:' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'kubectl-oxide help commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__annotate_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__annotate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help annotate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__api-resources_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__api-resources_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help api-resources commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__api-versions_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__api-versions_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help api-versions commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__apply_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__apply_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help apply commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__attach_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__attach_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help attach commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__auth_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__auth_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help auth commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__autoscale_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__autoscale_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help autoscale commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__capacity_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__capacity_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help capacity commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__certificate_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__certificate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help certificate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__cluster-info_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__cluster-info_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help cluster-info commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__completion_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__completion_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help completion commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__config_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__config_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help config commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__conform_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__conform_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help conform commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__cordon_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__cordon_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help cordon commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__cp_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__cp_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help cp commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__create_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help create commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__ctx_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__ctx_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help ctx commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__debug_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__debug_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help debug commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__delete_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__delete_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help delete commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__describe_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__describe_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help describe commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__diff_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__diff_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help diff commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__drain_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__drain_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help drain commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__edit_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__edit_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help edit commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__events_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__events_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help events commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__exec_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__exec_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help exec commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__explain_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__explain_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help explain commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__expose_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__expose_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help expose commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__get_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__get_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help get commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__helm_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__helm_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help helm commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__help_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help help commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__krew_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__krew_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help krew commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__kubecm_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__kubecm_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help kubecm commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__kustomize_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__kustomize_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help kustomize commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__label_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__label_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help label commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__logs_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__logs_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help logs commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__ns_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__ns_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help ns commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__patch_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__patch_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help patch commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__plugin_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__plugin_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help plugin commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__popeye_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__popeye_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help popeye commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__port-forward_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__port-forward_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help port-forward commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__proxy_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__proxy_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help proxy commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__replace_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__replace_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help replace commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__rollout_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__rollout_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help rollout commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__run_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help run commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__scale_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__scale_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help scale commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__set_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help set commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__stern_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__stern_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help stern commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__taint_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__taint_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help taint commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__top_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__top_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help top commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__tree_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__tree_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help tree commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__uncordon_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__uncordon_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help uncordon commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__validate_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help validate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__version_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help version commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__help__subcmd__wait_commands] )) ||
+_kubectl-oxide__subcmd__help__subcmd__wait_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide help wait commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__krew_commands] )) ||
+_kubectl-oxide__subcmd__krew_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide krew commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__kubecm_commands] )) ||
+_kubectl-oxide__subcmd__kubecm_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide kubecm commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__kustomize_commands] )) ||
+_kubectl-oxide__subcmd__kustomize_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide kustomize commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__label_commands] )) ||
+_kubectl-oxide__subcmd__label_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide label commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__logs_commands] )) ||
+_kubectl-oxide__subcmd__logs_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide logs commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__ns_commands] )) ||
+_kubectl-oxide__subcmd__ns_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide ns commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__patch_commands] )) ||
+_kubectl-oxide__subcmd__patch_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide patch commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__plugin_commands] )) ||
+_kubectl-oxide__subcmd__plugin_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide plugin commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__popeye_commands] )) ||
+_kubectl-oxide__subcmd__popeye_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide popeye commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__port-forward_commands] )) ||
+_kubectl-oxide__subcmd__port-forward_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide port-forward commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__proxy_commands] )) ||
+_kubectl-oxide__subcmd__proxy_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide proxy commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__replace_commands] )) ||
+_kubectl-oxide__subcmd__replace_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide replace commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__rollout_commands] )) ||
+_kubectl-oxide__subcmd__rollout_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide rollout commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__run_commands] )) ||
+_kubectl-oxide__subcmd__run_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide run commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__scale_commands] )) ||
+_kubectl-oxide__subcmd__scale_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide scale commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__set_commands] )) ||
+_kubectl-oxide__subcmd__set_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide set commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__stern_commands] )) ||
+_kubectl-oxide__subcmd__stern_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide stern commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__taint_commands] )) ||
+_kubectl-oxide__subcmd__taint_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide taint commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__top_commands] )) ||
+_kubectl-oxide__subcmd__top_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide top commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__tree_commands] )) ||
+_kubectl-oxide__subcmd__tree_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide tree commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__uncordon_commands] )) ||
+_kubectl-oxide__subcmd__uncordon_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide uncordon commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__validate_commands] )) ||
+_kubectl-oxide__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide validate commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__version_commands] )) ||
+_kubectl-oxide__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide version commands' commands "$@"
+}
+(( $+functions[_kubectl-oxide__subcmd__wait_commands] )) ||
+_kubectl-oxide__subcmd__wait_commands() {
+    local commands; commands=()
+    _describe -t commands 'kubectl-oxide wait commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_kubectl-oxide" ]; then
+    _kubectl-oxide "$@"
+else
+    compdef _kubectl-oxide kubectl-oxide
+fi
