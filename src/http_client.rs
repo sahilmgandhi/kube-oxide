@@ -308,6 +308,7 @@ mod tests {
         assert!(parse_url("http://example.com/x", false).is_err());
         // Plain HTTP is rejected outright in FIPS builds unless
         // KUBE_OXIDE_FIPS_ALLOW_HTTP=1 (#100).
+        #[cfg(feature = "fips")]
         let fips_http = crate::util::fips_http_allowed();
         #[cfg(not(feature = "fips"))]
         assert!(parse_url("http://127.0.0.1:5000/x", true).is_ok());
