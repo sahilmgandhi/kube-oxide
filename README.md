@@ -1,5 +1,6 @@
 # kube-oxide
 
+[![CI](https://github.com/sahilmgandhi/kube-oxide/actions/workflows/ci.yml/badge.svg)](https://github.com/sahilmgandhi/kube-oxide/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![docs.rs](https://docs.rs/kube-oxide/badge.svg)](https://docs.rs/kube-oxide)
@@ -109,6 +110,13 @@ Prebuilt tarballs are on the
 `cargo build --release`. The Dockerfiles build with the official
 `rust:1.101.0` images (slim for `Dockerfile`, full for
 `Dockerfile.fips`), matching the MSRV.
+
+Man pages (`man/`) and shell completions (`completions/`, bash/zsh/fish)
+for all four tools are in the repo and installed by Homebrew. From a
+source checkout, regenerate them with `kube-oxide generate-man man`
+and `kube-oxide generate-completions completions`. Each tool also
+prints its own completions: `k9s-oxide completion bash`,
+`kubectl-oxide completion bash`, `helm-oxide completion bash`.
 
 ## Try it
 
