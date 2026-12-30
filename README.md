@@ -1,6 +1,7 @@
 # kube-oxide
 
 [![CI](https://github.com/sahilmgandhi/kube-oxide/actions/workflows/ci.yml/badge.svg)](https://github.com/sahilmgandhi/kube-oxide/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sahilmgandhi/kube-oxide/badge)](https://scorecard.dev/viewer/?uri=github.com/sahilmgandhi/kube-oxide)
 [![crates.io](https://img.shields.io/crates/v/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![crates.io downloads](https://img.shields.io/crates/d/kube-oxide.svg)](https://crates.io/crates/kube-oxide)
 [![docs.rs](https://docs.rs/kube-oxide/badge.svg)](https://docs.rs/kube-oxide)

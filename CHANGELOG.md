@@ -7,6 +7,18 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [1.7.1] - 2026-12-30
+
+Patch: scorecard and CI hardening, badge added.
+
+### Added
+
+- OpenSSF Scorecard badge in README.
+
+### Changed
+
+- CI workflow hardened: top-level `permissions: contents: read`; all actions pinned by commit SHA; scorecard workflow permissions tightened; new CodeQL Rust workflow.
+
 ## [1.7.0] - 2026-12-29
 
 Minor: man pages, shell completions, and project infrastructure
