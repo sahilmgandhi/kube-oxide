@@ -1,18 +1,18 @@
 # Quality metrics
 
-Measured 2026-12-29 on master (post-1.6.0, pre-1.7.0), Linux x86_64, Rust 1.101.
+Measured 2026-12-30 on master (post-1.7.0), Linux x86_64, Rust 1.101.
 
 ## Test coverage
 
 `scripts/coverage.sh` (cargo-llvm-cov 0.9.4, `cargo llvm-cov --locked`):
 
-- Regions: **59.56%** (52,453 / 88,073)
-- Functions: **60.91%** (4,476 / 7,348)
-- Lines: **60.27%** (42,136 / 69,915)
+- Regions: **75.61%** (67,043 / 88,669)
+- Functions: **77.70%** (5,726 / 7,369)
+- Lines: **77.82%** (54,734 / 70,331)
 
 This is below the OpenSSF silver 80% statement-coverage bar; it is
 published as measured, not rounded up. `scripts/coverage.sh`
-enforces a 59% line floor so coverage cannot silently regress;
+enforces a 77% line floor so coverage cannot silently regress;
 raise the floor as coverage improves. Much of the uncovered code
 is live-cluster, TUI-interactive, and platform-specific paths that
 unit tests cannot reach in CI.
