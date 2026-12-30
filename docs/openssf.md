@@ -5,7 +5,7 @@
 **Passing badge earned** 2026-12-29 (project 19045,
 <https://www.bestpractices.dev/projects/19045>), badge in README.
 
-Silver: **95%** as of 2026-12-29. Remaining MUST criteria:
+Silver: **98%** as of 2026-12-29. Remaining MUST criteria:
 
 - **Test statement coverage ≥80%** — measured 80.03% lines
   (docs/quality.md); `scripts/coverage.sh` enforces the floor.
@@ -26,15 +26,16 @@ regression-test rate (docs/quality.md), credential agility
 
 ## Scorecard
 
-Separate from the badge: [OpenSSF Scorecard](https://securityscorecards.dev/viewer/?uri=github.com/sahilmgandhi/kube-oxide)
-is automated repo-security checks (branch protection, pinned
-dependencies, token permissions, …). It is **not set up yet** —
-the viewer is empty until a `scorecard.yml` workflow using
-`ossf/scorecard-action` runs on a schedule and publishes
-results. Adding it needs a maintainer commit: the GitHub
-connector used for most pushes cannot write workflow files.
-Once it runs, add the Scorecard badge next to the CI badge and
-work through whatever checks it flags.
+[OpenSSF Scorecard](https://securityscorecards.dev/viewer/?uri=github.com/sahilmgandhi/kube-oxide)
+is set up (`scorecard.yml`, published results); first score
+**5/10** (2026-12-30). Fixable checks are being worked:
+fuzzing (`fuzz/` cargo-fuzz target), signed-release naming
+(`SHA256SUMS.sigstore.json`, the suffix Scorecard detects),
+token permissions, pinned action hashes, and SAST (CodeQL) —
+the workflow-file parts need a maintainer/local-agent commit
+(the GitHub connector cannot write workflows). Structural
+zeros remain: code review (single maintainer), maintained
+(repo <90 days old), contributors.
 
 ## Passing criteria → evidence
 
