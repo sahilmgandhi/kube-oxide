@@ -39,6 +39,8 @@ jobs:
       - name: install fips build deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake build-essential
       - name: fips build + test
+        env:
+          KUBE_OXIDE_FIPS_ALLOW_HTTP: 1
         run: |
           cargo build --locked --no-default-features --features fips
           cargo test --locked --no-default-features --features fips

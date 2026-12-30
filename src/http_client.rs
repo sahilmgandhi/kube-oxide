@@ -306,11 +306,16 @@ mod tests {
     fn url_validation() {
         assert!(parse_url("https://example.com/x", false).is_ok());
         assert!(parse_url("http://example.com/x", false).is_err());
-        // Plain HTTP is rejected outright in FIPS builds (#112).
+        // Plain HTTP is rejected outright in FIPS builds unless
+        // KUBE_OXIDE_FIPS_ALLOW_HTTP=1 (#100).
+        let fips_http = crate::util::fips_http_allowed();
         #[cfg(not(feature = "fips"))]
         assert!(parse_url("http://127.0.0.1:5000/x", true).is_ok());
         #[cfg(feature = "fips")]
-        assert!(parse_url("http://127.0.0.1:5000/x", true).is_err());
+        assert_eq!(
+            parse_url("http://127.0.0.1:5000/x", true).is_ok(),
+            fips_http
+        );
         assert!(parse_url("https://user@example.com/x", false).is_err());
         assert!(parse_url("https://2130706433/x", false).is_err());
         assert!(parse_url("https://0x7f000001/x", false).is_err());
@@ -331,14 +336,19 @@ mod tests {
             let url = format!("https://{host}/latest");
             let err = parse_url(&url, true).map(|_| ()).unwrap_err().to_string();
             assert!(err.contains("metadata host"), "{url}: {err}");
-            // Plain HTTP is refused earlier in FIPS builds (#100),
-            // before host classification.
+            // Plain HTTP is refused earlier in FIPS builds unless
+            // KUBE_OXIDE_FIPS_ALLOW_HTTP=1 (#100), before host
+            // classification.
             let url = format!("http://{host}/latest");
             let err = parse_url(&url, true).map(|_| ()).unwrap_err().to_string();
             #[cfg(not(feature = "fips"))]
             assert!(err.contains("metadata host"), "{url}: {err}");
             #[cfg(feature = "fips")]
-            assert!(err.contains("plain-HTTP URL in FIPS build"), "{url}: {err}");
+            if fips_http {
+                assert!(err.contains("metadata host"), "{url}: {err}");
+            } else {
+                assert!(err.contains("plain-HTTP URL in FIPS build"), "{url}: {err}");
+            }
         }
         assert!(host_is_internal("::1"));
         assert!(host_is_internal("::ffff:127.0.0.1"));
