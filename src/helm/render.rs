@@ -1351,6 +1351,9 @@ impl Renderer {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
             "nil" => Ok(Value::Null),
+            // Zero-arg functions used as arguments:
+            // `date "2006" now`, `upper hello`.
+            "now" | "uuidv4" | "hello" => self.eval_call(atom, ctx, root, None),
             "dict" => Ok(json!({})),
             "list" | "tuple" => Ok(json!([])),
             // A bare word argument is not a string literal in Go
