@@ -172,6 +172,9 @@ Adopt in stages:
 - [Extra tools](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/tools.md) — stern, tree, capacity, ctx/ns,
   popeye, conform, kubecm
 - [Scripting and AI agents](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/agents.md) — JSON CLI and MCP server
+- [Architecture](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/architecture.md),
+  [quality metrics](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/quality.md), and
+  [OpenSSF status](https://github.com/sahilmgandhi/kube-oxide/blob/master/docs/openssf.md)
 
 ## Development
 

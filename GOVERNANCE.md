@@ -11,3 +11,5 @@ requires PRs from contributors; the maintainer may push directly).
 - Conduct: CODE_OF_CONDUCT.md.
 - If the maintainer is unavailable for an extended period, the
   project is effectively paused; forks are welcome under Apache-2.0.
+  A second maintainer is wanted — open an issue if you use
+  kube-oxide and want to help maintain it.

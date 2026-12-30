@@ -199,9 +199,10 @@ and the SBOM). Verify a download before running it:
     sha256sum --check --ignore-missing SHA256SUMS
     # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
 
-When a release also publishes a cosign signature/bundle for
-`SHA256SUMS` (keyless, Sigstore), verify it before trusting
-the checksums. Releases are cut from the maintainer's laptop,
+From 1.7.0 on, every release publishes a cosign
+signature/bundle for `SHA256SUMS` (keyless, Sigstore); verify
+it before trusting the checksums. Earlier releases have
+checksums only. Releases are cut from the maintainer's laptop,
 so the signing identity is the maintainer's OIDC identity,
 not a CI workflow; pin the exact identity/issuer the release
 notes name, e.g.:
@@ -218,14 +219,11 @@ artifacts, verify with the GitHub CLI:
     gh attestation verify <artifact> \
       --repo sahilmgandhi/kube-oxide
 
-`scripts/release.sh` produces a keyless `cosign sign-blob`
-bundle over `SHA256SUMS` when cosign is present, and uploads
-it with the release. Missing cosign warns by default;
-`REQUIRE_ATTESTATION=1` makes a missing bundle fail the
-release. GitHub build-provenance attestations are not
-produced: they can only be minted by a CI workflow (`gh` has
-no `attestation create` command) and this repo runs no GitHub
-Actions. Until a cosign bundle is actually
-attached to a release, `SHA256SUMS` over the GitHub release
-channel is the only integrity check; do not treat the commands
-above as evidence a given release is signed.
+`scripts/release.sh` requires cosign: `--publish` refuses to
+cut an unsigned release (a local-only build needs the explicit
+`ALLOW_UNSIGNED_RELEASE=1`). GitHub build-provenance
+attestations are not produced: releases are cut from the
+maintainer's laptop, not by the CI workflow, and only a
+workflow can mint them. Check the release assets for
+`SHA256SUMS.cosign.bundle` before treating a given release as
+signed.

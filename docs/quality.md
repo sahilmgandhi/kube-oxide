@@ -1,6 +1,6 @@
 # Quality metrics
 
-Measured 2026-12-29 on master (post-1.6.0), Linux x86_64, Rust 1.101.
+Measured 2026-12-29 on master (post-1.6.0, pre-1.7.0), Linux x86_64, Rust 1.101.
 
 ## Test coverage
 
