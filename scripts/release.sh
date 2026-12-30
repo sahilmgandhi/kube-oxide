@@ -174,7 +174,7 @@ fi
 # local-only escape hatch and must not be used for --publish.
 if command -v cosign >/dev/null 2>&1; then
   cosign sign-blob --yes \
-    --bundle dist/SHA256SUMS.cosign.bundle dist/SHA256SUMS
+    --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
 elif [ "$PUBLISH" = 1 ]; then
   echo "ERROR: cosign not found; refusing to publish an unsigned release" >&2
   echo "Install cosign: https://docs.sigstore.dev/cosign/installation/" >&2
@@ -225,8 +225,8 @@ PYEOF
   if [ -f dist/sbom-fips.cdx.json ]; then
     release_assets+=(dist/sbom-fips.cdx.json)
   fi
-  if [ -f dist/SHA256SUMS.cosign.bundle ]; then
-    release_assets+=(dist/SHA256SUMS.cosign.bundle)
+  if [ -f dist/SHA256SUMS.sigstore.json ]; then
+    release_assets+=(dist/SHA256SUMS.sigstore.json)
   fi
   gh release create "v${VERSION}" "${release_assets[@]}" \
     --title "v${VERSION}" \

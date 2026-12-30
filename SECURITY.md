@@ -208,7 +208,7 @@ not a CI workflow; pin the exact identity/issuer the release
 notes name, e.g.:
 
     cosign verify-blob \
-      --bundle SHA256SUMS.cosign.bundle \
+      --bundle SHA256SUMS.sigstore.json \
       --certificate-identity <maintainer-oidc-identity> \
       --certificate-oidc-issuer <oidc-issuer> \
       SHA256SUMS
@@ -225,5 +225,5 @@ cut an unsigned release (a local-only build needs the explicit
 attestations are not produced: releases are cut from the
 maintainer's laptop, not by the CI workflow, and only a
 workflow can mint them. Check the release assets for
-`SHA256SUMS.cosign.bundle` before treating a given release as
+`SHA256SUMS.sigstore.json` before treating a given release as
 signed.
