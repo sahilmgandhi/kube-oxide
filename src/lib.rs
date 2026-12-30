@@ -155,6 +155,7 @@ pub(crate) mod manpages;
 // other module is crate-internal; the mock-apiserver tests
 // that used to need `client`/`resource` public now live
 // in-crate under `#[cfg(test)]` below.
+pub mod fuzzing;
 pub mod multicall;
 pub(crate) mod resource;
 pub(crate) mod tui;
