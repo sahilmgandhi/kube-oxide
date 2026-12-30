@@ -1640,6 +1640,7 @@ async fn cov_kubectl_debug_inner() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(feature = "fips"))]
 #[tokio::test]
 async fn cov_helm_repo_and_deps() {
     let m = mock();
@@ -2080,6 +2081,7 @@ async fn cov_kubectl_more_variants() {
     }
 }
 
+#[cfg(not(feature = "fips"))]
 #[tokio::test]
 async fn cov_helm_template_functions() {
     let m = mock();

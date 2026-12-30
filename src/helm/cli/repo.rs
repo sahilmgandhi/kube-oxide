@@ -1479,6 +1479,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "fips"))]
     #[tokio::test]
     async fn cov_helm_repo_add_list_update_remove() {
         // Tiny index server.
