@@ -927,4 +927,70 @@ mod tests {
         assert!(round.contains("caFile: /etc/corp-ca.pem"), "{round}");
         assert!(round.contains("pass_credentials_all: true"), "{round}");
     }
+
+    #[tokio::test]
+    async fn cov2_hooks_atomic_and_prune() {
+        let m = crate::coverage_tests::mock();
+        let client = crate::client::KubeClient::from_url(&m.url, "default").unwrap();
+        // ConfigMap hook: succeeds on create/patch, no waiting.
+        let cm = serde_json::json!({"apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"name":"hook-cm","namespace":"default",
+                "annotations":{"helm.sh/hook":"pre-install","helm.sh/hook-delete-policy":"hook-succeeded"}},
+            "data":{"k":"v"}});
+        let mut cleanups = vec![helm_run_one_hook(&client, cm, "default", 5).await.unwrap()];
+        helm_flush_hook_cleanups(&client, &mut cleanups).await;
+        assert!(cleanups.is_empty());
+        // Pod hook: mock pod phase is Succeeded.
+        let pod = serde_json::json!({"apiVersion":"v1","kind":"Pod",
+            "metadata":{"name":"hook-pod","namespace":"default",
+                "annotations":{"helm.sh/hook":"test"}},
+            "spec":{"restartPolicy":"Never","containers":[{"name":"t","image":"busybox"}]}});
+        let _ = helm_run_one_hook(&client, pod, "default", 5).await.unwrap();
+        // wait_hook on other kinds is immediate.
+        let def = crate::resource::resolve("configmaps", &[])
+            .and_then(|r| match r {
+                crate::resource::Resolved::Resource(d) => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            helm_wait_hook(&client, &def, Some("default"), "cfg", "ConfigMap", 1)
+                .await
+                .unwrap()
+        );
+        // Atomic rollback: previous manifest re-applied, created deleted.
+        let previous: crate::types::HelmRelease = serde_json::from_value(serde_json::json!({
+            "name":"web","namespace":"default","version":1,
+            "info":{"status":"deployed"},
+            "chart":{"metadata":{"name":"mychart","version":"0.1.0"}},
+            "manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: default\ndata: {k: old}\n",
+            "hooks":[]})).unwrap();
+        let created = vec![serde_json::json!({"apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"name":"cfg","namespace":"default",
+                "labels":{"app.kubernetes.io/managed-by":"Helm"},
+                "annotations":{"meta.helm.sh/release-name":"web","meta.helm.sh/release-namespace":"default"}},
+            "data":{"k":"new"}})];
+        helm_atomic_rollback(&client, &created, Some(&previous),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: default}\ndata: {k: new}\n",
+            "web", "default").await.unwrap();
+        helm_atomic_rollback(&client, &created, None, "", "web", "default")
+            .await
+            .unwrap();
+        // Prune objects absent from the new manifest.
+        helm_prune(&client, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: default}\ndata: {k: old}\n", &[("manifest".into(), String::new())], "default", "web").await.unwrap();
+        // Stored hooks for an operation.
+        let with_hooks: crate::types::HelmRelease = serde_json::from_value(serde_json::json!({
+            "name":"web","namespace":"default","version":1,
+            "info":{"status":"deployed"},
+            "chart":{"metadata":{"name":"mychart","version":"0.1.0"}},
+            "manifest":"",
+            "hooks":[{"name":"pre-delete","events":["pre-delete"],
+                "manifest":"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: hook-cm\n  namespace: default\n  annotations: {helm.sh/hook: pre-delete}\ndata: {k: v}\n"}]})).unwrap();
+        helm_run_stored_hooks(&client, &with_hooks, "pre-delete", "default", 5)
+            .await
+            .unwrap();
+        helm_run_stored_hooks(&client, &with_hooks, "post-delete", "default", 5)
+            .await
+            .unwrap();
+    }
 }

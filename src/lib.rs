@@ -164,6 +164,8 @@ pub(crate) mod util;
 pub(crate) mod yaml;
 
 #[cfg(test)]
+mod coverage2_tests;
+#[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
 mod issue31_mock_tests;

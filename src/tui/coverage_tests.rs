@@ -430,3 +430,132 @@ async fn cov_tui_ws_actions() {
         }
     }
 }
+
+#[tokio::test]
+async fn cov2_tui_action_variants() {
+    let m = mock();
+    let client = KubeClient::from_url(&m.url, "default").unwrap();
+    let mut rt = runtime(Some(client), false);
+    let mut terminal = Terminal::with_options(
+        CrosstermBackend::new(std::io::stdout()),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 120, 40)),
+        },
+    )
+    .unwrap();
+    // Readonly blocks mutations; demo blocks writes too.
+    for (readonly, demo) in [(true, false), (false, true)] {
+        let mut app = app_for("pods");
+        app.readonly = readonly;
+        app.demo = demo;
+        load(&mut app, &mut rt).await;
+        for action in [
+            Action::DeleteSelected {
+                propagation: Propagation::Foreground,
+                force: true,
+            },
+            Action::Mutate(Mutation::Restart),
+            Action::BulkDelete {
+                propagation: Propagation::Orphan,
+                force: false,
+            },
+            Action::BulkKill,
+            Action::ScaleSelected(2),
+            Action::NodeShell,
+            Action::HelmRollback,
+        ] {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle_action(&mut terminal, &mut app, &mut rt, action),
+            )
+            .await;
+        }
+    }
+    // Special-view actions and remaining variants on mock.
+    for special in [
+        SpecialView::Helm,
+        SpecialView::HelmHistory,
+        SpecialView::Rbac,
+        SpecialView::PortForwards,
+    ] {
+        let mut app = app_for("pods");
+        app.special = Some(special);
+        load(&mut app, &mut rt).await;
+        for action in [
+            Action::HelmValues,
+            Action::HelmRollback,
+            Action::RbacPolicy,
+            Action::StopForward,
+            Action::DescribeEvents,
+            Action::ScanImage,
+        ] {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle_action(&mut terminal, &mut app, &mut rt, action),
+            )
+            .await;
+        }
+    }
+    for resource in [
+        "pods",
+        "services",
+        "deployments",
+        "nodes",
+        "cronjobs",
+        "jobs",
+    ] {
+        let mut app = app_for(resource);
+        load(&mut app, &mut rt).await;
+        for action in [
+            Action::ShowLogs {
+                previous: true,
+                container: Some("web".into()),
+            },
+            Action::ReloadLogs {
+                all_containers: false,
+                timestamps: false,
+                since_seconds: None,
+                previous: true,
+            },
+            Action::PortForward {
+                local: 0,
+                remote: 80,
+            },
+            Action::StopForward,
+            Action::Benchmark(format!("{}/", m.url)),
+            Action::Benchmark("http://127.0.0.1:1/".into()),
+            Action::RunPlugin {
+                idx: 0,
+                inputs: vec![],
+            },
+            Action::WorkloadRestart {
+                resource: "deployments".into(),
+                namespace: "default".into(),
+                name: "web".into(),
+            },
+        ] {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                handle_action(&mut terminal, &mut app, &mut rt, action),
+            )
+            .await;
+        }
+        rt.stop_logs();
+        rt.stop_watch();
+    }
+    // Demo logs + container rows + node shell pod shape.
+    let mut demo_rt = runtime(None, true);
+    let mut app = app_for("pods");
+    app.demo = true;
+    load(&mut app, &mut demo_rt).await;
+    reload_logs(&mut app, &mut demo_rt, true, true, Some(60), false).await;
+    if let Some(row) = app.rows.first().cloned() {
+        assert!(!container_rows(&row).is_empty());
+    }
+    let _ = node_shell_pod(
+        &crate::config::ShellPodConfig::default(),
+        "node-1",
+        "shell-pod",
+    );
+    let _ = config_mtime(&rt.cli).await;
+}
