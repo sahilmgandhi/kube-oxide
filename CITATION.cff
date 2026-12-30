@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use kube-oxide, please cite it as below."
+title: "kube-oxide"
+abstract: "Rust port of k9s, kubectl, Helm, and Krew in one binary."
+authors:
+  - family-names: Gandhi
+    given-names: Sahil
+repository-code: "https://github.com/sahilmgandhi/kube-oxide"
+url: "https://www.sahilmgandhi.com/kube-oxide/"
+license: Apache-2.0
