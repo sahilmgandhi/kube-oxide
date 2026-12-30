@@ -7,8 +7,9 @@
 
 Silver: **95%** as of 2026-12-29. Remaining MUST criteria:
 
-- **Test statement coverage ≥80%** — measured 60.27% lines
-  (docs/quality.md). Real gap; needs test work on live/TUI paths.
+- **Test statement coverage ≥80%** — measured 80.03% lines
+  (docs/quality.md); `scripts/coverage.sh` enforces the floor.
+  The badge form still needs that answer flipped.
 - **Access continuity** — single maintainer today (GOVERNANCE.md);
   needs a second maintainer/admin. Bus factor (SHOULD) is also 1.
 
