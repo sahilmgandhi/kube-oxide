@@ -12,6 +12,10 @@ class KubeOxide < Formula
     %w[k9s-oxide k9s-o kubectl-oxide ko-ctl helm-oxide h-o krew-oxide k-o].each do |name|
       bin.install_symlink bin/"kube-oxide" => name
     end
+    man1.install Dir["man/*.1"] if Dir.exist?("man")
+    bash_completion.install Dir["completions/bash/*"] if Dir.exist?("completions/bash")
+    zsh_completion.install Dir["completions/zsh/*"] if Dir.exist?("completions/zsh")
+    fish_completion.install Dir["completions/fish/*"] if Dir.exist?("completions/fish")
   end
   test do
     assert_match "k9s-oxide", shell_output("#{bin}/k9s-oxide version")

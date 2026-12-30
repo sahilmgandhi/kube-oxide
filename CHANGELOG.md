@@ -7,6 +7,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [Unreleased]
+
+### Added
+
+- Man pages and bash/zsh/fish completions for all four tools
+  (`man/`, `completions/`), installed by Homebrew; regenerate with
+  `kube-oxide generate-man` / `generate-completions`.
+- CI badge, Dependabot (cargo, weekly), OpenSSF Best Practices
+  prep checklist (`docs/openssf.md`; not registered yet).
+
 ## [1.6.0] - 2026-12-29
 
 Minor release: the friend-dogfooding audit (#161-169) worked
