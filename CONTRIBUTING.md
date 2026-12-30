@@ -33,3 +33,11 @@ kubelet so pods run and logs/exec/port-forward work end to end.
 `scripts/screenshots.py` regenerates the README screenshots from
 demo data in tmux. `scripts/fuzz_keys.py` fuzzes the TUI with random
 key sequences.
+
+## Developer Certificate of Origin
+
+Contributions are accepted under the [Developer Certificate of
+Origin](https://developercertificate.org/) (DCO) 1.1. By submitting
+a contribution you certify you have the right to submit it under
+Apache-2.0. Sign off commits with `git commit -s`
+(`Signed-off-by: Your Name <you@example.com>`).

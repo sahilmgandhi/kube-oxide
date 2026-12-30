@@ -27,8 +27,8 @@ kubectl/Helm/Krew behavior. Known gaps live in the README.
 
 ## Project constraints (from the owner)
 
-- No GitHub Actions for now. Tests run locally; real-cluster tests use
-  kind or a mock API server.
+- CI runs on GitHub Actions (fmt/clippy/test incl. FIPS); tests also
+  run locally. Real-cluster tests use kind or a mock API server.
 - No real cluster is available for testing. `--demo` mode, the mock
   API server tests, `scripts/envtest.sh` (real etcd + kube-apiserver)
   and `scripts/kwok-test.sh` (fake kubelet) are the stand-ins.
