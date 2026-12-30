@@ -45,6 +45,7 @@ fips_pid=""
 ) &
 default_pid=$!
 (
+  export KUBE_OXIDE_FIPS_ALLOW_HTTP=1
   echo "== fips build + test + smoke (#100: check alone never links)"
   cargo build --locked --no-default-features --features fips -j "$JOBS" --target-dir target/fips-debug
   cargo test --locked --no-default-features --features fips -j "$JOBS" --target-dir target/fips-debug
