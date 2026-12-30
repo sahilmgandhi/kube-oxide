@@ -15,7 +15,7 @@ jobs:
           toolchain: 1.101
           components: rustfmt, clippy
       - name: fmt
-        run: cargo fmt --check --locked
+        run: cargo fmt --check
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
