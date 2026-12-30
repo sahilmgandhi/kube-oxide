@@ -1251,5 +1251,416 @@ mod imp {
                     .all(|r| r.name() != "web")
             );
         }
+        // Minimal PostgreSQL wire-protocol fake: enough of the
+        // extended query protocol for tokio-postgres to run the
+        // driver's real queries against in-memory tables, so the
+        // SQL driver is covered without a live database.
+        #[derive(Default)]
+        struct FakePg {
+            migrations: std::collections::HashSet<String>,
+            releases: std::collections::HashMap<(String, String), String>,
+            labels: Vec<(String, String, String, String)>,
+        }
+
+        fn pg_msg(kind: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![kind];
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn pg_row_desc(cols: &[(&str, u32)]) -> Vec<u8> {
+            let mut body = (cols.len() as i16).to_be_bytes().to_vec();
+            for (name, oid) in cols {
+                body.extend_from_slice(name.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&0i32.to_be_bytes());
+                body.extend_from_slice(&0i16.to_be_bytes());
+                body.extend_from_slice(&oid.to_be_bytes());
+                body.extend_from_slice(&(-1i16).to_be_bytes());
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+                body.extend_from_slice(&0i16.to_be_bytes());
+            }
+            pg_msg(b'T', &body)
+        }
+
+        fn pg_data_row(vals: &[Option<&str>]) -> Vec<u8> {
+            let mut body = (vals.len() as i16).to_be_bytes().to_vec();
+            for v in vals {
+                match v {
+                    Some(s) => {
+                        body.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                        body.extend_from_slice(s.as_bytes());
+                    }
+                    None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                }
+            }
+            pg_msg(b'D', &body)
+        }
+
+        fn pg_error(code: &str, message: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            for (field, value) in [
+                (b'S', "ERROR"),
+                (b'V', "ERROR"),
+                (b'C', code),
+                (b'M', message),
+            ] {
+                body.push(field);
+                body.extend_from_slice(value.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            pg_msg(b'E', &body)
+        }
+
+        fn pg_cols(query: &str) -> Option<Vec<(&'static str, u32)>> {
+            if query.contains("FROM gorp_migrations") {
+                Some(vec![("?column?", 23)])
+            } else if query.contains("SELECT key, namespace, body") {
+                Some(vec![("key", 1043), ("namespace", 1043), ("body", 25)])
+            } else if query.contains("SELECT releaseKey") {
+                Some(vec![
+                    ("releasekey", 1043),
+                    ("releasenamespace", 1043),
+                    ("key", 1043),
+                    ("value", 1043),
+                ])
+            } else if query.contains("RETURNING") {
+                Some(vec![("inserted", 16)])
+            } else if query.contains("pg_advisory") {
+                Some(vec![("pg_advisory_xact_lock", 2278)])
+            } else {
+                None
+            }
+        }
+
+        fn pg_execute(state: &mut FakePg, query: &str, params: &[String]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let q = query.trim();
+            if q.contains("FROM gorp_migrations") {
+                if state.migrations.contains(&params[0]) {
+                    out.extend(pg_data_row(&[Some("1")]));
+                }
+                out.extend(pg_msg(b'C', b"SELECT 1\0"));
+            } else if q.contains("SELECT key, namespace, body") {
+                let mut n = 0;
+                for ((key, ns), body) in state.releases.clone() {
+                    if params.is_empty() || params[0] == ns {
+                        out.extend(pg_data_row(&[Some(&key), Some(&ns), Some(&body)]));
+                        n += 1;
+                    }
+                }
+                out.extend(pg_msg(b'C', format!("SELECT {n}\0").as_bytes()));
+            } else if q.contains("SELECT releaseKey") {
+                let mut n = 0;
+                for (rk, rns, k, v) in state.labels.clone() {
+                    if params.is_empty() || params[0] == rns {
+                        out.extend(pg_data_row(&[Some(&rk), Some(&rns), Some(&k), Some(&v)]));
+                        n += 1;
+                    }
+                }
+                out.extend(pg_msg(b'C', format!("SELECT {n}\0").as_bytes()));
+            } else if q.starts_with("INSERT INTO releases_v1") {
+                let key = (params[0].clone(), params[3].clone());
+                let existed = state.releases.contains_key(&key);
+                if existed && !q.contains("ON CONFLICT") {
+                    out.extend(pg_error(
+                        "23505",
+                        "duplicate key value violates unique constraint",
+                    ));
+                } else {
+                    state.releases.insert(key, params[1].clone());
+                    if q.contains("RETURNING") {
+                        out.extend(pg_data_row(&[Some(if existed { "f" } else { "t" })]));
+                        out.extend(pg_msg(b'C', b"INSERT 0 1\0"));
+                    } else {
+                        out.extend(pg_msg(b'C', b"INSERT 0 1\0"));
+                    }
+                }
+            } else if q.starts_with("DELETE FROM custom_labels_v1") {
+                let before = state.labels.len();
+                state
+                    .labels
+                    .retain(|(rk, rns, _, _)| !(rk == &params[0] && rns == &params[1]));
+                out.extend(pg_msg(
+                    b'C',
+                    format!("DELETE {}\0", before - state.labels.len()).as_bytes(),
+                ));
+            } else if q.starts_with("INSERT INTO custom_labels_v1") {
+                state.labels.push((
+                    params[0].clone(),
+                    params[1].clone(),
+                    params[2].clone(),
+                    params[3].clone(),
+                ));
+                out.extend(pg_msg(b'C', b"INSERT 0 1\0"));
+            } else if q.starts_with("DELETE FROM releases_v1") {
+                let deleted = state
+                    .releases
+                    .remove(&(params[0].clone(), params[1].clone()))
+                    .is_some();
+                out.extend(pg_msg(
+                    b'C',
+                    format!("DELETE {}\0", u8::from(deleted)).as_bytes(),
+                ));
+            } else if q.contains("pg_advisory") {
+                out.extend(pg_data_row(&[Some("")]));
+                out.extend(pg_msg(b'C', b"SELECT 1\0"));
+            } else {
+                // DDL / BEGIN / COMMIT / ROLLBACK via simple or
+                // extended protocol: record migrations mentioned.
+                if q.contains("'init'") {
+                    state.migrations.insert("init".into());
+                }
+                if q.contains("'custom_labels'") {
+                    state.migrations.insert("custom_labels".into());
+                }
+                let tag = if q.starts_with("BEGIN") {
+                    "BEGIN"
+                } else if q.starts_with("COMMIT") {
+                    "COMMIT"
+                } else if q.starts_with("ROLLBACK") {
+                    "ROLLBACK"
+                } else {
+                    "CREATE TABLE"
+                };
+                out.extend(pg_msg(b'C', format!("{tag}\0").as_bytes()));
+            }
+            out
+        }
+
+        fn fake_pg_server() -> u16 {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let state = std::sync::Arc::new(std::sync::Mutex::new(FakePg::default()));
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let state = state.clone();
+                    std::thread::spawn(move || {
+                        // Startup phase (handle SSL/GSS refusals).
+                        loop {
+                            let mut head = [0u8; 8];
+                            if stream.read_exact(&mut head).is_err() {
+                                return;
+                            }
+                            let len = i32::from_be_bytes(head[0..4].try_into().unwrap()) as usize;
+                            let code = i32::from_be_bytes(head[4..8].try_into().unwrap());
+                            let mut rest = vec![0u8; len - 8];
+                            if stream.read_exact(&mut rest).is_err() {
+                                return;
+                            }
+                            if code == 80877103 || code == 80877104 {
+                                if stream.write_all(b"N").is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut hello = pg_msg(b'R', &0i32.to_be_bytes());
+                        for (k, v) in [
+                            ("server_version", "16.0"),
+                            ("client_encoding", "UTF8"),
+                            ("standard_conforming_strings", "on"),
+                        ] {
+                            hello.extend(pg_msg(b'S', format!("{k}\0{v}\0").as_bytes()));
+                        }
+                        hello.extend(pg_msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+                        hello.extend(pg_msg(b'Z', b"I"));
+                        if stream.write_all(&hello).is_err() {
+                            return;
+                        }
+                        let mut statements: std::collections::HashMap<String, String> =
+                            Default::default();
+                        let mut portals: std::collections::HashMap<String, (String, Vec<String>)> =
+                            Default::default();
+                        let mut in_tx = false;
+                        loop {
+                            let mut head = [0u8; 5];
+                            if stream.read_exact(&mut head).is_err() {
+                                return;
+                            }
+                            let kind = head[0];
+                            let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+                            let mut body = vec![0u8; len - 4];
+                            if stream.read_exact(&mut body).is_err() {
+                                return;
+                            }
+                            let cstr = |b: &[u8], start: usize| -> (String, usize) {
+                                let end = b[start..].iter().position(|c| *c == 0).unwrap() + start;
+                                (
+                                    String::from_utf8_lossy(&b[start..end]).into_owned(),
+                                    end + 1,
+                                )
+                            };
+                            let mut out: Vec<u8> = Vec::new();
+                            match kind {
+                                b'P' => {
+                                    let (name, next) = cstr(&body, 0);
+                                    let (query, _) = cstr(&body, next);
+                                    statements.insert(name, query);
+                                    out.extend(pg_msg(b'1', &[]));
+                                }
+                                b'B' => {
+                                    let (portal, next) = cstr(&body, 0);
+                                    let (stmt, mut pos) = cstr(&body, next);
+                                    let nfmt =
+                                        i16::from_be_bytes(body[pos..pos + 2].try_into().unwrap())
+                                            as usize;
+                                    pos += 2;
+                                    let mut fmts = Vec::new();
+                                    for _ in 0..nfmt {
+                                        fmts.push(i16::from_be_bytes(
+                                            body[pos..pos + 2].try_into().unwrap(),
+                                        ));
+                                        pos += 2;
+                                    }
+                                    let nparams =
+                                        i16::from_be_bytes(body[pos..pos + 2].try_into().unwrap())
+                                            as usize;
+                                    pos += 2;
+                                    let mut params = Vec::new();
+                                    for i in 0..nparams {
+                                        let plen = i32::from_be_bytes(
+                                            body[pos..pos + 4].try_into().unwrap(),
+                                        );
+                                        pos += 4;
+                                        if plen < 0 {
+                                            params.push(String::new());
+                                            continue;
+                                        }
+                                        let raw = &body[pos..pos + plen as usize];
+                                        pos += plen as usize;
+                                        let fmt = if fmts.len() == 1 {
+                                            fmts[0]
+                                        } else {
+                                            *fmts.get(i).unwrap_or(&0)
+                                        };
+                                        let query_so_far =
+                                            statements.get(&stmt).cloned().unwrap_or_default();
+                                        if fmt == 1
+                                            && raw.len() == 4
+                                            && query_so_far.starts_with("INSERT INTO releases_v1")
+                                            && matches!(i, 4 | 6 | 7)
+                                        {
+                                            params.push(
+                                                i32::from_be_bytes(raw.try_into().unwrap())
+                                                    .to_string(),
+                                            );
+                                        } else {
+                                            params.push(String::from_utf8_lossy(raw).into_owned());
+                                        }
+                                    }
+                                    let query = statements.get(&stmt).cloned().unwrap_or_default();
+                                    portals.insert(portal, (query, params));
+                                    out.extend(pg_msg(b'2', &[]));
+                                }
+                                b'D' => {
+                                    let what = body[0];
+                                    let (name, _) = cstr(&body, 1);
+                                    let query = if what == b'S' {
+                                        statements.get(&name).cloned().unwrap_or_default()
+                                    } else {
+                                        portals.get(&name).map(|p| p.0.clone()).unwrap_or_default()
+                                    };
+                                    if what == b'S' {
+                                        let nparams = query.matches('$').count();
+                                        let mut pd = (nparams as i16).to_be_bytes().to_vec();
+                                        for i in 0..nparams {
+                                            let oid: u32 = if query
+                                                .starts_with("INSERT INTO releases_v1")
+                                                && matches!(i, 4 | 6 | 7)
+                                            {
+                                                23
+                                            } else {
+                                                25
+                                            };
+                                            pd.extend_from_slice(&oid.to_be_bytes());
+                                        }
+                                        out.extend(pg_msg(b't', &pd));
+                                    }
+                                    match pg_cols(&query) {
+                                        Some(cols) => out.extend(pg_row_desc(&cols)),
+                                        None => out.extend(pg_msg(b'n', &[])),
+                                    }
+                                }
+                                b'E' => {
+                                    let (portal, _) = cstr(&body, 0);
+                                    let (query, params) =
+                                        portals.get(&portal).cloned().unwrap_or_default();
+                                    if query.trim_start().starts_with("BEGIN") {
+                                        in_tx = true;
+                                    }
+                                    if query.trim_start().starts_with("COMMIT")
+                                        || query.trim_start().starts_with("ROLLBACK")
+                                    {
+                                        in_tx = false;
+                                    }
+                                    let mut state = state.lock().unwrap();
+                                    out.extend(pg_execute(&mut state, &query, &params));
+                                }
+                                b'Q' => {
+                                    let (query, _) = cstr(&body, 0);
+                                    let mut state = state.lock().unwrap();
+                                    out.extend(pg_execute(&mut state, &query, &[]));
+                                    out.extend(pg_msg(b'Z', if in_tx { b"T" } else { b"I" }));
+                                }
+                                b'S' => {
+                                    out.extend(pg_msg(b'Z', if in_tx { b"T" } else { b"I" }));
+                                }
+                                b'H' => {}
+                                b'C' => {
+                                    out.extend(pg_msg(b'3', &[]));
+                                }
+                                b'X' => return,
+                                _ => {}
+                            }
+                            if !out.is_empty() && stream.write_all(&out).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            port
+        }
+
+        #[tokio::test]
+        async fn cov_sql_driver_against_fake_postgres() {
+            let port = fake_pg_server();
+            let conn = format!("postgres://helm@127.0.0.1:{port}/helm?sslmode=disable");
+            let release = crate::types::HelmRelease::parse(&json!({
+                "name": "web", "namespace": "team-a", "version": 1,
+                "info": {"status": "pending-install"},
+                "config": {"replicas": 5},
+                "labels": {"team": "a"}
+            }));
+            store_for(&conn, &release, true).await.unwrap();
+            assert!(store_for(&conn, &release, true).await.is_err());
+            let mut deployed = release.clone();
+            deployed.set_status("deployed");
+            store_for(&conn, &deployed, false).await.unwrap();
+            let found = releases_for(&conn, Some("team-a")).await.unwrap();
+            let web = found.iter().find(|r| r.name() == "web").unwrap();
+            assert_eq!(web.status(), "deployed");
+            assert_eq!(
+                web.extra["labels"]["team"],
+                json!("a"),
+                "labels: {}",
+                web.extra["labels"]
+            );
+            assert_eq!(releases_for(&conn, None).await.unwrap().len(), 1);
+            delete_for(&conn, "team-a", "web", 1).await.unwrap();
+            assert!(delete_for(&conn, "team-a", "web", 1).await.is_err());
+            assert!(
+                releases_for(&conn, Some("team-a"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

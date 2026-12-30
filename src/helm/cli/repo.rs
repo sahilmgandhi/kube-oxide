@@ -1478,4 +1478,105 @@ mod tests {
             "https://charts.example.com/stable"
         );
     }
+
+    #[tokio::test]
+    async fn cov_helm_repo_add_list_update_remove() {
+        // Tiny index server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "apiVersion: v1\nentries:\n  mychart:\n  - name: mychart\n    version: 0.1.0\n    urls: [mychart-0.1.0.tgz]\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/yaml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let root = crate::fsutil::private_temp_dir("helm-repo-cov").unwrap();
+        let file = root.path().join("repositories.yaml");
+        let mut repos = crate::types::HelmRepositoriesFile::fresh();
+        let opts = crate::kubectl::parse_args_for(
+            "helm",
+            &[
+                "repo".into(),
+                "add".into(),
+                "x".into(),
+                "https://example.com".into(),
+            ],
+        )
+        .unwrap();
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let url = format!("http://127.0.0.1:{port}/charts");
+        helm_repo_a(&opts, "add", &args(&["local", &url]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        // Same again skips; different url without force errors.
+        helm_repo_a(&opts, "add", &args(&["local", &url]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            helm_repo_a(
+                &opts,
+                "add",
+                &args(&["local", "https://example.com"]),
+                &file,
+                &mut repos
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        helm_repo_b(&opts, "list", &args(&[]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut json_opts = opts.clone();
+        json_opts.output = Some("json".into());
+        helm_repo_b(&json_opts, "list", &args(&[]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        helm_repo_c(&opts, "update", &args(&[]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        helm_repo_c(&opts, "update", &args(&["local"]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        // Index a local chart dir.
+        let chart = root.path().join("mychart");
+        std::fs::create_dir_all(&chart).unwrap();
+        std::fs::write(
+            chart.join("Chart.yaml"),
+            "apiVersion: v2\nname: mychart\nversion: 0.1.0\n",
+        )
+        .unwrap();
+        let _ = helm_repo_c(
+            &opts,
+            "index",
+            &args(&[&root.path().display().to_string()]),
+            &file,
+            &mut repos,
+        )
+        .await;
+        helm_repo_c(&opts, "remove", &args(&["local"]), &file, &mut repos)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            helm_repo_b(&opts, "list", &args(&[]), &file, &mut repos)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }
