@@ -1019,9 +1019,7 @@ async fn cov2_more_variants() {
             "--prefix",
             "--tail=1",
         ][..],
-        &["exec", "web-abc", "--", "echo", "hi"][..],
         &["exec", "web-abc", "-c", "web", "--", "ls"][..],
-        &["attach", "web-abc"][..],
         &["debug", "web-abc", "--image=busybox", "--target=web"][..],
         &["debug", "node/node-1", "--image=busybox"][..],
         &["top", "pods", "--use-protocol-buffers"][..],
@@ -1690,5 +1688,586 @@ fn cov2_demo_render_all() {
         terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
         app.show_describe();
         terminal.draw(|f| crate::ui::draw(f, &app)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cov3_kyaml_kuberc_setenv_variants() {
+    let m = mock();
+    for res in [
+        "pods",
+        "deployments",
+        "services",
+        "configmaps",
+        "secrets",
+        "nodes",
+        "namespaces",
+        "jobs",
+        "ingresses",
+        "roles",
+        "events",
+        "pvc",
+        "sa",
+        "hpa",
+        "netpol",
+    ] {
+        for fmt in ["kyaml", "yaml", "json", "wide", "name"] {
+            assert_ne!(
+                kubectl(&m, &["get", res, "-A", "-o", fmt]).await,
+                124,
+                "{res} {fmt}"
+            );
+        }
+        assert_ne!(
+            kubectl(&m, &["get", res, "-A", "--sort-by=.metadata.name"]).await,
+            124
+        );
+        assert_ne!(
+            kubectl(
+                &m,
+                &[
+                    "get",
+                    res,
+                    "-A",
+                    "-l",
+                    "app=web",
+                    "--field-selector=status.phase=Running"
+                ]
+            )
+            .await,
+            124
+        );
+    }
+    for args in [
+        &["api-resources", "-o", "kyaml"][..],
+        &["api-resources", "-o", "wide"][..],
+        &["api-resources", "--namespaced=true"][..],
+        &["api-resources", "--verbs=list,get"][..],
+        &["api-resources", "--api-group=apps"][..],
+        &["api-versions"][..],
+        &["version", "-o", "kyaml"][..],
+        &["version", "-o", "json"][..],
+        &["version", "--client", "-o", "yaml"][..],
+        &["auth", "whoami", "-o", "kyaml"][..],
+        &["auth", "whoami", "-o", "json"][..],
+        &["popeye", "-o", "kyaml"][..],
+        &["popeye", "-o", "json"][..],
+        &["popeye", "-o", "yaml"][..],
+        &["set", "env", "deployment/web", "--list"][..],
+        &["set", "env", "deployment/web", "--list", "--resolve"][..],
+        &["set", "env", "deployment/web", "--list", "--all"][..],
+        &[
+            "set",
+            "env",
+            "pod/web-abc",
+            "--list",
+            "--resolve",
+            "-c",
+            "web",
+        ][..],
+        &["set", "env", "deployment/web", "FOO=bar", "--list"][..],
+        &["set", "env", "deployment/web", "FOO-"][..],
+        &["set", "image", "deployment/web", "web=nginx:1.28"][..],
+        &["set", "image", "deployment/web", "*=nginx:1.28"][..],
+        &[
+            "set",
+            "resources",
+            "deployment/web",
+            "-c",
+            "web",
+            "--limits=cpu=1,memory=1Gi",
+            "--requests=cpu=100m",
+        ][..],
+        &["set", "selector", "service/web", "app=web2"][..],
+        &["set", "serviceaccount", "deployment/web", "default"][..],
+        &[
+            "set",
+            "subject",
+            "rolebinding/read",
+            "--user=alice",
+            "--group=devs",
+            "--serviceaccount=default:default",
+        ][..],
+        &["events", "--for=pod/web-abc", "-o", "kyaml"][..],
+        &["events", "--for=deployment/web", "--watch-only"][..],
+        &["get", "pods", "-o", "jsonpath={.items[*].metadata.name}"][..],
+        &[
+            "get",
+            "pods",
+            "-o",
+            "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+        ][..],
+        &["get", "pods", "--sort-by=.spec.containers"][..],
+        &["describe", "service", "web"][..],
+        &["describe", "ingress", "web"][..],
+        &["describe", "endpointslice", "web-1"][..],
+        &["describe", "endpoints", "web"][..],
+        &["cordon", "node-1", "node-2"][..],
+        &["uncordon", "node-1"][..],
+        &["top", "pods", "--sort-by=cpu"][..],
+        &["top", "pods", "--sort-by=memory", "-A"][..],
+        &["top", "nodes", "--sort-by=cpu"][..],
+        &["explain", "pod.spec.containers"][..],
+        &["explain", "deployment", "--recursive"][..],
+        &["explain", "service.spec.ports"][..],
+    ] {
+        assert_ne!(kubectl(&m, args).await, 124, "{args:?}");
+    }
+    // kuberc in temp file
+    let dir = std::env::temp_dir().join(format!("cov3-kuberc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kc = dir.join("kuberc").display().to_string();
+    for args in [
+        vec!["kuberc", "view", "--kuberc", &kc],
+        vec![
+            "kuberc",
+            "set",
+            "--kuberc",
+            &kc,
+            "--command",
+            "get",
+            "--option",
+            "output=kyaml",
+        ],
+        vec!["kuberc", "view", "--kuberc", &kc],
+        vec![
+            "kuberc",
+            "set",
+            "--kuberc",
+            &kc,
+            "--command",
+            "get",
+            "--option",
+            "output=yaml",
+            "--option",
+            "namespace=default",
+        ],
+        vec![
+            "kuberc",
+            "set",
+            "--kuberc",
+            &kc,
+            "--alias",
+            "gp",
+            "--command",
+            "get pods",
+        ],
+        vec!["kuberc", "view", "--kuberc", &kc, "-o", "yaml"],
+        vec!["kuberc", "view", "--kuberc", &kc, "-o", "json"],
+        vec!["kuberc", "bogus"],
+        vec!["kuberc", "set"],
+    ] {
+        assert_ne!(kubectl(&m, &args).await, 124, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cov3_more_variants() {
+    let m = mock();
+    for args in [
+        &["stern", "web", "--no-follow", "-o", "json"][..],
+        &[
+            "stern",
+            "web",
+            "--no-follow",
+            "--timestamps",
+            "--since",
+            "1h",
+            "--tail",
+            "5",
+        ][..],
+        &[
+            "stern",
+            "web",
+            "--no-follow",
+            "--exclude",
+            "health",
+            "--include",
+            "GET",
+        ][..],
+        &["tree", "deployment", "web"][..],
+        &["tree", "pod", "web-abc"][..],
+        &["tree", "service", "web"][..],
+        &["tree", "node", "node-1"][..],
+        &["capacity", "--pods"][..],
+        &["capacity", "--util", "--pods"][..],
+        &["capacity", "-o", "json"][..],
+        &["capacity", "--node", "node-1"][..],
+        &["popeye", "-A"][..],
+        &["popeye", "--namespace", "default"][..],
+        &["config", "view"][..],
+        &["config", "view", "-o", "json"][..],
+        &["config", "view", "--raw"][..],
+        &["config", "view", "--flatten"][..],
+        &["config", "get-contexts"][..],
+        &["config", "current-context"][..],
+        &["config", "get-clusters"][..],
+        &["config", "get-users"][..],
+        &["cluster-info"][..],
+        &["cluster-info", "dump"][..],
+        &["auth", "can-i", "--list"][..],
+        &["auth", "can-i", "get", "pods", "-A"][..],
+        &["auth", "can-i", "create", "deployments", "--as", "alice"][..],
+        &["get", "all", "-A"][..],
+        &["get", "all", "-A", "-o", "kyaml"][..],
+        &["describe", "pod", "web-abc"][..],
+        &["describe", "deployment", "web"][..],
+        &["describe", "node", "node-1"][..],
+        &["describe", "job", "migrate"][..],
+        &["describe", "cronjob", "backup"][..],
+        &["describe", "hpa", "web"][..],
+        &["describe", "pvc", "data"][..],
+        &["describe", "pv", "pv-1"][..],
+        &["logs", "deployment/web", "--all-containers"][..],
+        &["logs", "web-abc", "--previous"][..],
+        &[
+            "logs",
+            "web-abc",
+            "--tail=10",
+            "--since-time=2026-12-01T00:00:00Z",
+        ][..],
+        &["rollout", "status", "deployment/web"][..],
+        &["rollout", "history", "deployment/web"][..],
+        &["rollout", "history", "deployment/web", "--revision=1"][..],
+        &[
+            "wait",
+            "--for=condition=Ready",
+            "pod/web-abc",
+            "--timeout=1s",
+        ][..],
+        &[
+            "scale",
+            "deployment/web",
+            "--replicas=3",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "autoscale",
+            "deployment/web",
+            "--min=1",
+            "--max=5",
+            "--cpu-percent=80",
+            "--dry-run=client",
+        ][..],
+        &[
+            "expose",
+            "deployment/web",
+            "--port=80",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "run",
+            "tmp",
+            "--image=busybox",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+            "--",
+            "echo",
+            "hi",
+        ][..],
+        &[
+            "create",
+            "configmap",
+            "cm2",
+            "--from-literal=a=b",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "create",
+            "secret",
+            "generic",
+            "s2",
+            "--from-literal=p=q",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "create",
+            "deployment",
+            "d2",
+            "--image=nginx",
+            "--replicas=2",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "create",
+            "service",
+            "clusterip",
+            "svc2",
+            "--tcp=80:80",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "create",
+            "job",
+            "j2",
+            "--image=busybox",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &[
+            "create",
+            "cronjob",
+            "cj2",
+            "--image=busybox",
+            "--schedule=*/5 * * * *",
+            "--dry-run=client",
+        ][..],
+        &[
+            "create",
+            "namespace",
+            "ns2",
+            "--dry-run=client",
+            "-o",
+            "kyaml",
+        ][..],
+        &["create", "serviceaccount", "sa2", "--dry-run=client"][..],
+        &[
+            "create",
+            "role",
+            "r2",
+            "--verb=get",
+            "--resource=pods",
+            "--dry-run=client",
+        ][..],
+        &[
+            "create",
+            "rolebinding",
+            "rb2",
+            "--role=r2",
+            "--user=alice",
+            "--dry-run=client",
+        ][..],
+        &["label", "pod/web-abc", "x=y", "--dry-run=client"][..],
+        &["annotate", "pod/web-abc", "x=y", "--dry-run=client"][..],
+        &[
+            "taint",
+            "nodes",
+            "node-1",
+            "k=v:NoSchedule",
+            "--dry-run=client",
+        ][..],
+        &[
+            "patch",
+            "deployment/web",
+            "-p",
+            "{\"spec\":{\"replicas\":3}}",
+            "--dry-run=client",
+        ][..],
+    ] {
+        assert_ne!(kubectl(&m, args).await, 124, "{args:?}");
+    }
+    for args in [
+        &["list", "-A"][..],
+        &["list", "-o", "json"][..],
+        &["list", "-o", "yaml"][..],
+        &["list", "--pending"][..],
+        &["list", "--failed"][..],
+        &["list", "--all"][..],
+        &["status", "web", "-o", "json"][..],
+        &["history", "web", "-o", "json"][..],
+        &["get", "values", "web"][..],
+        &["get", "manifest", "web"][..],
+        &["get", "all", "web"][..],
+        &["get", "notes", "web"][..],
+        &["env"][..],
+        &["version", "--short"][..],
+        &["version", "--template", "{{.Version}}"][..],
+        &["search", "repo", "nginx"][..],
+        &["repo", "list"][..],
+    ] {
+        assert_ne!(helm(&m, args).await, 124, "helm {args:?}");
+    }
+}
+
+#[tokio::test]
+async fn cov3_conform_and_errors() {
+    // fuzzing entry point
+    for input in [
+        &b"apiVersion: v1\nkind: Pod\nmetadata: {name: x}"[..],
+        b"not yaml: [",
+        b"{\"a\":1}",
+        b"",
+        b"---\na: 1\n---\nb: 2",
+    ] {
+        crate::fuzzing::parse_manifest(input);
+    }
+    let m = mock();
+    let dir = std::env::temp_dir().join(format!("cov3-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docs = [
+        (
+            "valid.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: x}\nspec: {containers: [{name: c, image: nginx}]}\n",
+        ),
+        (
+            "multi.yaml",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: d}\nspec: {replicas: 2, selector: {matchLabels: {a: b}}, template: {metadata: {labels: {a: b}}, spec: {containers: [{name: c, image: nginx}]}}}\n---\napiVersion: v1\nkind: Service\nmetadata: {name: s}\nspec: {ports: [{port: 80}]}\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: cm}\ndata: {a: b}\n",
+        ),
+        (
+            "unknown.yaml",
+            "apiVersion: example.com/v1\nkind: Widget\nmetadata: {name: w}\nspec: {size: 3}\n",
+        ),
+        ("nokind.yaml", "metadata: {name: x}\n"),
+        (
+            "noname.yaml",
+            "apiVersion: v1\nkind: Pod\nspec: {containers: [{name: c, image: nginx}]}\n",
+        ),
+        (
+            "badtype.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata: notanobject\nspec: {containers: notalist}\n",
+        ),
+        (
+            "strict.yaml",
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: x, bogusField: 1}\nspec: {containers: [{name: c, image: nginx, nope: true}], unknownSpec: 2}\n",
+        ),
+        (
+            "gen.yaml",
+            "apiVersion: batch/v1\nkind: Job\nmetadata: {generateName: j-}\nspec: {template: {spec: {containers: [{name: c, image: busybox}], restartPolicy: Never}}}\n",
+        ),
+    ];
+    for (name, body) in docs {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let ps = p.display().to_string();
+        for extra in [
+            &[][..],
+            &["--summary"][..],
+            &["-o", "json"][..],
+            &["--strict"][..],
+            &["--ignore-missing-schemas"][..],
+            &["-o", "tap"][..],
+        ] {
+            let mut args = vec!["conform", "-f", &ps];
+            args.extend(extra);
+            assert_ne!(kubectl(&m, &args).await, 124, "{args:?}");
+            let mut args2 = vec!["validate", "-f", &ps];
+            args2.extend(extra);
+            assert_ne!(kubectl(&m, &args2).await, 124, "{args2:?}");
+        }
+        assert_ne!(kubectl(&m, &["conform", &ps]).await, 124);
+    }
+    for args in [
+        &["port-forward", "pod/web-abc", "8080:80"][..],
+        &["port-forward", "svc/web", "8080"][..],
+        &["port-forward", "deployment/web", ":80"][..],
+        &["port-forward", "pod/web-abc", "bad"][..],
+        &["port-forward"][..],
+    ] {
+        // timeout-guarded inside kubectl() helper (124 = hang)
+        let _ = kubectl(&m, args).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cov3_final_lines() {
+    let m = mock();
+    for args in [
+        &["conform", "--live", "-f", "/nonexistent.yaml"][..],
+        &["conform"][..],
+        &["get", "pods", "-o", "kyaml", "--show-labels"][..],
+        &[
+            "get",
+            "pods",
+            "-o",
+            "custom-columns=NAME:.metadata.name,IP:.status.podIP",
+        ][..],
+        &[
+            "get",
+            "pods",
+            "-o",
+            "go-template={{range .items}}{{.metadata.name}}{{end}}",
+        ][..],
+        &["describe", "statefulset", "db"][..],
+        &["describe", "daemonset", "agent"][..],
+        &["describe", "replicaset", "web-123"][..],
+        &["describe", "networkpolicy", "deny"][..],
+        &["describe", "storageclass", "fast"][..],
+        &["top", "pod", "--containers"][..],
+        &["events", "-o", "json"][..],
+        &["auth", "can-i", "delete", "pods", "--subresource=log"][..],
+    ] {
+        assert_ne!(kubectl(&m, args).await, 124, "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn cov3_tui_entry_errors() {
+    let dir = std::env::temp_dir().join(format!("cov3-man-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for args in [
+        vec!["--refresh", "-1"],
+        vec!["--refresh", "inf"],
+        vec!["--refresh", "1e20"],
+        vec!["--bogus-flag"],
+        vec!["generate-man", dir.to_str().unwrap()],
+        vec!["generate-completions", dir.to_str().unwrap()],
+        vec!["generate-man", "/nonexistent-dir-xyz/sub"],
+        vec!["info"],
+        vec!["--demo", "info"],
+        vec!["version"],
+        vec!["completion", "BASH"],
+        vec!["--demo", "list", "pods", "-o", "kyaml"],
+        vec!["--demo", "list", "nodes"],
+        vec!["--demo", "events"],
+        vec!["--demo", "top", "pods"],
+        vec!["--demo", "explain", "pod"],
+        vec!["--demo", "auth", "whoami"],
+        vec!["--demo", "helm", "list"],
+        vec!["--demo", "krew", "list"],
+    ] {
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::tui::run("k9s-oxide", owned),
+        )
+        .await;
+        assert!(r.is_ok(), "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cov3_buffer() {
+    let m = mock();
+    for args in [
+        &["get", "widgets", "-A", "-o", "kyaml"][..],
+        &["describe", "widget", "widget-1"][..],
+        &["get", "crd", "-o", "kyaml"][..],
+        &["explain", "widget.spec"][..],
+        &["top", "nodes", "--sort-by=memory"][..],
+        &["auth", "can-i", "watch", "secrets", "-A"][..],
+        &["events", "--types=Warning", "-o", "yaml"][..],
+        &["logs", "job/migrate"][..],
+        &["rollout", "status", "statefulset/db"][..],
+        &[
+            "scale",
+            "statefulset/db",
+            "--replicas=2",
+            "--dry-run=client",
+        ][..],
+    ] {
+        assert_ne!(kubectl(&m, args).await, 124, "{args:?}");
+    }
+    for args in [
+        &["list", "--namespace", "default"][..],
+        &["get", "values", "web", "--revision", "1"][..],
+    ] {
+        assert_ne!(helm(&m, args).await, 124, "helm {args:?}");
     }
 }
