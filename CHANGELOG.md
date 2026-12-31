@@ -7,6 +7,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
 released as the GitHub release notes, and refuses to build a
 release whose version has no section here.
 
+## [Unreleased]
+
+### Added
+
+- `-o kyaml` output (KEP-5295) and `kubectl-oxide kuberc view|set` with defaults (e.g. default output) applied.
+
 ## [1.7.1] - 2026-12-30
 
 Patch: scorecard and CI hardening, badge added.

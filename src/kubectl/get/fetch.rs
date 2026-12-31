@@ -419,7 +419,10 @@ pub(crate) async fn cmd_get(opts: &GlobalOpts) -> Result<()> {
     for (ty, names) in &targets {
         get_target(opts, &client, ty, names, &mut state).await?;
     }
-    if multiple_types && !opts.watch && matches!(opts.output.as_deref(), Some("json" | "yaml")) {
+    if multiple_types
+        && !opts.watch
+        && matches!(opts.output.as_deref(), Some("json" | "yaml" | "kyaml"))
+    {
         // One v1/List document, not one per type (#146).
         print_objects_mixed(opts, &state.collected, false)?;
     }
@@ -526,7 +529,9 @@ async fn get_target(
         println!();
     }
     if will_print {
-        if multiple_types && !opts.watch && matches!(opts.output.as_deref(), Some("json" | "yaml"))
+        if multiple_types
+            && !opts.watch
+            && matches!(opts.output.as_deref(), Some("json" | "yaml" | "kyaml"))
         {
             state
                 .collected

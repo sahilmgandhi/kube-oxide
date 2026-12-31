@@ -356,6 +356,13 @@ pub(super) fn command_tree_b(command: &str) -> Option<Command> {
                 leaf::<ConfigDeleteUserArgs>("delete-user", command, full),
             ],
         ),
+        "kuberc" => parent(
+            "kuberc",
+            vec![
+                leaf::<KubercViewArgs>("view", command, full),
+                leaf::<KubercSetArgs>("set", command, full),
+            ],
+        ),
         "kubecm" => parent(
             "kubecm",
             vec![leaf::<KubecmMergeArgs>("merge", command, full)],

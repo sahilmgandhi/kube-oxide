@@ -119,7 +119,15 @@ pub(crate) fn parse_bool(flag: &str, value: Option<&str>) -> Result<bool> {
 }
 
 pub fn parse_args_for(command: &str, args: &[String]) -> Result<GlobalOpts> {
-    super::clap_front::parse(command, args)
+    let mut opts = super::clap_front::parse(command, args)?;
+    if opts.output.is_none() {
+        for (name, value) in super::kuberc_defaults(command) {
+            if name == "output" {
+                opts.output = Some(value);
+            }
+        }
+    }
+    Ok(opts)
 }
 
 /// `-k/--kustomize DIR` value from `rest` (space, `=`, and

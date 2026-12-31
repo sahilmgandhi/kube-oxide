@@ -38,6 +38,54 @@ pub fn to_string<T: Serialize>(v: &T) -> Result<String, serde_saphyr::SerializeE
     serde_saphyr::to_string_with_options(v, o)
 }
 
+/// KYAML (KEP-5295, stable 1.37): flow style, quoted strings/keys,
+/// sorted keys (Value maps are BTree), trailing commas, `---` header.
+pub fn to_output<T: Serialize>(output: &str, v: &T) -> anyhow::Result<String> {
+    Ok(if output == "kyaml" {
+        to_kyaml(v)?
+    } else {
+        to_string(v)?
+    })
+}
+pub fn to_kyaml<T: Serialize>(v: &T) -> Result<String, serde_json::Error> {
+    let value = serde_json::to_value(v)?;
+    let mut out = String::from("---\n");
+    kyaml_value(&value, 0, &mut out);
+    out.push('\n');
+    Ok(out)
+}
+fn kyaml_value(v: &serde_json::Value, indent: usize, out: &mut String) {
+    use serde_json::Value;
+    match v {
+        Value::Object(map) if map.is_empty() => out.push_str("{}"),
+        Value::Array(items) if items.is_empty() => out.push_str("[]"),
+        Value::Object(map) => {
+            out.push_str("{\n");
+            for (k, val) in map {
+                out.push_str(&"  ".repeat(indent + 1));
+                out.push_str(&serde_json::to_string(k).unwrap());
+                out.push_str(": ");
+                kyaml_value(val, indent + 1, out);
+                out.push_str(",\n");
+            }
+            out.push_str(&"  ".repeat(indent));
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push_str("[\n");
+            for item in items {
+                out.push_str(&"  ".repeat(indent + 1));
+                kyaml_value(item, indent + 1, out);
+                out.push_str(",\n");
+            }
+            out.push_str(&"  ".repeat(indent));
+            out.push(']');
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+        other => out.push_str(&other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -54,6 +102,15 @@ mod tests {
         let docs: Vec<serde_json::Value> =
             super::from_str_multiple(&"a: 1\n---\n".repeat(1030)).unwrap();
         assert_eq!(docs.len(), 1030);
+        let k = super::to_kyaml(&serde_json::json!({"b":"NO","a":[1,true,null],"e":{}})).unwrap();
+        assert!(k.starts_with("---\n{\n"), "{k}");
+        assert!(
+            k.contains("\"a\": [\n    1,\n    true,\n    null,\n  ],"),
+            "{k}"
+        );
+        assert!(k.contains("\"b\": \"NO\","), "{k}");
+        let back: serde_json::Value = super::from_str(&k).unwrap();
+        assert_eq!(back["b"], "NO");
         // Document-count bomb is capped.
         assert!(
             super::from_str_multiple::<serde_json::Value>(&"a: 1\n---\n".repeat(50_001)).is_err()

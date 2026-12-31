@@ -109,6 +109,7 @@ async fn run_dispatch_a(
             typed::TypedCommand::Completion(_) => cmd_completion(opts),
             typed::TypedCommand::Kustomize(_) => Box::pin(cmd_kustomize(opts)).await,
             typed::TypedCommand::Config(_) => Box::pin(cmd_config(opts)).await,
+            typed::TypedCommand::Kuberc => cmd_kuberc(opts),
             typed::TypedCommand::Certificate(_) => Box::pin(cmd_certificate(opts)).await,
             typed::TypedCommand::Taint(_) => Box::pin(cmd_taint(opts)).await,
             typed::TypedCommand::Drain(_) => Box::pin(cmd_drain(opts)).await,
@@ -172,6 +173,7 @@ fn run_dispatch_a_matches(opts: &GlobalOpts) -> bool {
             | typed::TypedCommand::Completion(_)
             | typed::TypedCommand::Kustomize(_)
             | typed::TypedCommand::Config(_)
+            | typed::TypedCommand::Kuberc
             | typed::TypedCommand::Certificate(_)
             | typed::TypedCommand::Taint(_)
             | typed::TypedCommand::Drain(_)

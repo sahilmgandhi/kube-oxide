@@ -185,7 +185,7 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
     if command == "kubecm" {
         return Ok(()); // -o is the output file path there.
     }
-    let generic = matches!(output, "json" | "yaml" | "name" | "wide")
+    let generic = matches!(output, "json" | "yaml" | "kyaml" | "name" | "wide")
         || [
             "jsonpath=",
             "jsonpath-file=",
@@ -221,23 +221,23 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
         // result_line formats.
         "create" | "apply" | "replace" | "patch" | "scale" | "set" | "expose" | "run"
         | "autoscale" | "label" | "annotate" | "edit" | "cordon" | "uncordon" | "taint"
-        | "certificate" => matches!(output, "json" | "yaml" | "name"),
+        | "certificate" => matches!(output, "json" | "yaml" | "kyaml" | "name"),
         // delete prints the deleted object(s): every generic
         // format except wide (upstream has no wide for delete).
         "delete" => output != "wide",
         "rollout" => {
             matches!(sub, "restart" | "pause" | "resume" | "undo")
-                && matches!(output, "json" | "yaml" | "name")
+                && matches!(output, "json" | "yaml" | "kyaml" | "name")
         }
-        "version" => matches!(output, "json" | "yaml"),
+        "version" => matches!(output, "json" | "yaml" | "kyaml"),
         // auth whoami prints the SelfSubjectReview (#136);
         // can-i/reconcile have no -o upstream.
-        "auth" => sub == "whoami" && matches!(output, "json" | "yaml"),
+        "auth" => sub == "whoami" && matches!(output, "json" | "yaml" | "kyaml"),
         // events prints the Event list via print_objects (#120).
-        "events" => matches!(output, "json" | "yaml"),
+        "events" => matches!(output, "json" | "yaml" | "kyaml"),
         "config" => match sub {
             "view" => {
-                matches!(output, "json" | "yaml")
+                matches!(output, "json" | "yaml" | "kyaml")
                     || output.starts_with("jsonpath=")
                     || output.starts_with("jsonpath-file=")
                     || output.starts_with("jsonpath-as-json=")
@@ -248,9 +248,9 @@ pub(crate) fn validate_output(command: &str, opts: &GlobalOpts) -> Result<()> {
             "get-contexts" => output == "name",
             _ => false,
         },
-        "api-resources" => matches!(output, "wide" | "name" | "json" | "yaml"),
+        "api-resources" => matches!(output, "wide" | "name" | "json" | "yaml" | "kyaml"),
         "capacity" | "conform" | "validate" => output == "json",
-        "popeye" => matches!(output, "json" | "yaml"),
+        "popeye" => matches!(output, "json" | "yaml" | "kyaml"),
         // Commands with no -o in kubectl.
         _ => false,
     };

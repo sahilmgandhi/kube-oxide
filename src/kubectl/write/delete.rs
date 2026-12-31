@@ -94,7 +94,7 @@ pub(crate) fn delete_positional_groups(positional: &[String]) -> Vec<(String, Ve
 pub(crate) fn delete_output_needs_object(output: Option<&str>) -> Result<bool> {
     match output {
         None | Some("name") => Ok(false),
-        Some("json" | "yaml") => Ok(true),
+        Some("json" | "yaml" | "kyaml") => Ok(true),
         Some(other)
             if [
                 "jsonpath=",

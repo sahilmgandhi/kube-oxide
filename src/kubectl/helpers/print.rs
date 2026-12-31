@@ -182,6 +182,14 @@ pub(crate) fn print_json_yaml_items(
                 colorize_yaml(&yaml_items_string(items, single)?, color_enabled())
             );
         }
+        "kyaml" => {
+            let text = if single && items.len() == 1 {
+                crate::yaml::to_kyaml(&items[0])?
+            } else {
+                crate::yaml::to_kyaml(&ListRef(items))?
+            };
+            print!("{}", colorize_yaml(&text, color_enabled()));
+        }
         _ => unreachable!("json/yaml only"),
     }
     Ok(())
@@ -237,7 +245,7 @@ pub(crate) fn print_objects_mixed(
     // json/yaml borrow the objects (kind/apiVersion filled,
     // managedFields stripped, no deep clone, #137); other
     // formats below still materialize filled objects.
-    if let Some(output @ ("json" | "yaml")) = opts.output.as_deref() {
+    if let Some(output @ ("json" | "yaml" | "kyaml")) = opts.output.as_deref() {
         let filled: Vec<FilledItem> = items
             .iter()
             .map(|(def, obj)| FilledItem::new(def, obj, !opts.show_managed_fields))
@@ -343,7 +351,7 @@ pub(crate) fn print_objects(
     // managedFields stripped during serialization, JSON
     // streamed to stdout — no deep clone of every object
     // (#137, 10k-pod RSS).
-    if matches!(output, "json" | "yaml") {
+    if matches!(output, "json" | "yaml" | "kyaml") {
         let filled: Vec<FilledItem> = objects
             .iter()
             .map(|obj| FilledItem::new(def, obj, !opts.show_managed_fields))

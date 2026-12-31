@@ -219,14 +219,13 @@ pub(crate) async fn cmd_api_resources(opts: &GlobalOpts) -> Result<()> {
             );
             return Ok(());
         }
-        Some("yaml") => {
+        Some(o @ ("yaml" | "kyaml")) => {
             print!(
                 "{}",
-                crate::yaml::to_string(&api_resources_value(
-                    &discovered,
-                    args,
-                    opts.sort_by.as_deref()
-                ))?
+                crate::yaml::to_output(
+                    o,
+                    &api_resources_value(&discovered, args, opts.sort_by.as_deref())
+                )?
             );
             return Ok(());
         }
@@ -302,7 +301,9 @@ pub(crate) async fn cmd_version(opts: &GlobalOpts) -> Result<()> {
     }
     match opts.output.as_deref() {
         Some("json") => println!("{}", serde_json::to_string_pretty(&version_value(server))?),
-        Some("yaml") => print!("{}", crate::yaml::to_string(&version_value(server))?),
+        Some(o @ ("yaml" | "kyaml")) => {
+            print!("{}", crate::yaml::to_output(o, &version_value(server))?)
+        }
         _ => {
             println!("Client Version: kube-oxide {}", env!("CARGO_PKG_VERSION"));
             println!(

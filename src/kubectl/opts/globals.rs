@@ -51,6 +51,7 @@ pub(crate) const KNOWN_COMMANDS: &[&str] = &[
     "taint",
     "certificate",
     "config",
+    "kuberc",
     "completion",
     "kustomize",
     "helm",

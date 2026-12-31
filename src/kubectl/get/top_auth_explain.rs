@@ -652,8 +652,8 @@ async fn auth_dispatch_b(
                         println!("{}", serde_json::to_string_pretty(&resp)?);
                         return Ok(());
                     }
-                    Some("yaml") => {
-                        print!("{}", crate::yaml::to_string(&resp)?);
+                    Some(o @ ("yaml" | "kyaml")) => {
+                        print!("{}", crate::yaml::to_output(o, &resp)?);
                         return Ok(());
                     }
                     _ => {}

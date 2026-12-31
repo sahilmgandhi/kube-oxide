@@ -20,6 +20,112 @@ pub(crate) fn config_entry_name(entry: &Value) -> Option<String> {
     crate::types::KubeconfigNamed::parse(entry).name
 }
 
+pub(crate) fn kuberc_path(opts: &GlobalOpts) -> std::path::PathBuf {
+    if let Some(p) = opts.flag("--kuberc") {
+        return p.into();
+    }
+    if let Ok(p) = std::env::var("KUBERC")
+        && !p.is_empty()
+        && p != "off"
+    {
+        return p.into();
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::Path::new(&home).join(".kube/kuberc")
+}
+pub(crate) fn kuberc_defaults(command: &str) -> Vec<(String, String)> {
+    if std::env::var("KUBECTL_KUBERC").is_ok_and(|v| v == "false")
+        || std::env::var("KUBERC").is_ok_and(|v| v == "off")
+    {
+        return vec![];
+    }
+    let opts = GlobalOpts::default();
+    let Ok(text) = std::fs::read_to_string(kuberc_path(&opts)) else {
+        return vec![];
+    };
+    let Ok(v) = crate::yaml::from_str::<Value>(&text) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    if let Some(defaults) = v.get("defaults").and_then(Value::as_array) {
+        for d in defaults {
+            if d.get("command").and_then(Value::as_str) == Some(command)
+                && let Some(options) = d.get("options").and_then(Value::as_array)
+            {
+                for o in options {
+                    if let (Some(n), Some(val)) = (
+                        o.get("name").and_then(Value::as_str),
+                        o.get("default").and_then(Value::as_str),
+                    ) {
+                        out.push((n.to_string(), val.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+pub(crate) fn cmd_kuberc(opts: &GlobalOpts) -> Result<()> {
+    let pos = positionals(&opts.rest);
+    let sub = pos.first().map(|s| s.as_str()).unwrap_or("view");
+    let path = kuberc_path(opts);
+    let mut doc: Value = std::fs::read_to_string(&path).ok()
+        .and_then(|t| crate::yaml::from_str(&t).ok())
+        .unwrap_or_else(|| json!({"apiVersion":"kubectl.config.k8s.io/v1beta1","kind":"Preference","defaults":[],"aliases":[]}));
+    match sub {
+        "view" => {
+            match opts.output.as_deref() {
+                Some("json") => println!("{}", serde_json::to_string_pretty(&doc)?),
+                Some(o @ ("yaml" | "kyaml")) => print!("{}", crate::yaml::to_output(o, &doc)?),
+                _ => print!("{}", crate::yaml::to_string(&doc)?),
+            }
+            Ok(())
+        }
+        "set" => {
+            let section = opts.flag("--section").unwrap_or_else(|| "defaults".into());
+            let command = opts
+                .flag("--command")
+                .ok_or_else(|| anyhow::anyhow!("error: --command is required"))?;
+            let option = opts
+                .flag("--option")
+                .ok_or_else(|| anyhow::anyhow!("error: --option is required"))?;
+            let (name, value) = option
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("error: --option must be name=value"))?;
+            if section != "defaults" {
+                bail!("error: unsupported kuberc section \"{section}\"");
+            }
+            let defaults = doc["defaults"]
+                .as_array_mut()
+                .ok_or_else(|| anyhow::anyhow!("error: invalid kuberc"))?;
+            let entry = match defaults
+                .iter_mut()
+                .find(|d| d.get("command").and_then(Value::as_str) == Some(&command))
+            {
+                Some(e) => e,
+                None => {
+                    defaults.push(json!({"command":command,"options":[]}));
+                    defaults.last_mut().unwrap()
+                }
+            };
+            let options = entry["options"].as_array_mut().unwrap();
+            match options
+                .iter_mut()
+                .find(|o| o.get("name").and_then(Value::as_str) == Some(name))
+            {
+                Some(o) => o["default"] = json!(value),
+                None => options.push(json!({"name":name,"default":value})),
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::fsutil::atomic_write_private(&path, crate::yaml::to_string(&doc)?.as_bytes())?;
+            Ok(())
+        }
+        other => bail!("error: unknown kuberc subcommand \"{other}\""),
+    }
+}
+
 pub(crate) async fn cmd_config(opts: &GlobalOpts) -> Result<()> {
     // Flags may precede the subcommand (`config --raw view`);
     // positionals are the subcommand and its arguments.
@@ -624,6 +730,7 @@ pub(crate) const KUBECTL_COMMANDS: &[&str] = &[
     "taint",
     "certificate",
     "config",
+    "kuberc",
     "completion",
     "kustomize",
 ];

@@ -43,7 +43,7 @@ pub(crate) async fn cmd_patch(opts: &GlobalOpts) -> Result<()> {
     let patch_bytes = serde_json::to_vec(&patch_value)?;
     for name in names {
         if is_client_dry(opts) {
-            if matches!(opts.output.as_deref(), Some("yaml" | "json")) {
+            if matches!(opts.output.as_deref(), Some("yaml" | "kyaml" | "json")) {
                 let mut obj = client.get(&def.gvr, ns.as_deref(), &name).await?;
                 // Dispatch by --type (#143), not always strategic.
                 match patch_type.as_str() {

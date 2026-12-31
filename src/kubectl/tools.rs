@@ -1206,14 +1206,14 @@ fn popeye_report(opts: &GlobalOpts, mut issues: Vec<(String, String, String)>) -
                 .collect();
             println!("{}", serde_json::to_string_pretty(&value)?);
         }
-        Some("yaml") => {
+        Some(o @ ("yaml" | "kyaml")) => {
             let value: Vec<Value> = issues
                 .iter()
                 .map(|(level, object, issue)| {
                     json!({"level": level, "object": object, "issue": issue})
                 })
                 .collect();
-            print!("{}", crate::yaml::to_string(&value)?);
+            print!("{}", crate::yaml::to_output(o, &value)?);
         }
         _ => {
             if issues.is_empty() {

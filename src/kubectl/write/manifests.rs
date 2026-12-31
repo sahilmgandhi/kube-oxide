@@ -609,7 +609,7 @@ pub(crate) fn result_line_text(
     let name = crate::ui::clean_text(obj_name(obj));
     match output {
         Some("name") => Some(format!("{kind}/{name}")),
-        Some("json" | "yaml") => None,
+        Some("json" | "yaml" | "kyaml") => None,
         _ => Some(format!("{kind}/{name} {verb}")),
     }
 }
@@ -621,7 +621,7 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
     }
     match opts.output.as_deref() {
         Some("json") => opts.emit(&serde_json::to_string_pretty(obj).unwrap_or_default()),
-        Some("yaml") => {
+        Some(o @ ("yaml" | "kyaml")) => {
             use std::sync::atomic::{AtomicBool, Ordering};
             static PRINTED: AtomicBool = AtomicBool::new(false);
             if PRINTED.swap(true, Ordering::Relaxed) {
@@ -631,8 +631,8 @@ pub(crate) fn result_line(def: &ResourceDef, obj: &Value, verb: &str, opts: &Glo
                 Some(sink) => sink
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_str(&crate::yaml::to_string(obj).unwrap_or_default()),
-                None => print!("{}", crate::yaml::to_string(obj).unwrap_or_default()),
+                    .push_str(&crate::yaml::to_output(o, obj).unwrap_or_default()),
+                None => print!("{}", crate::yaml::to_output(o, obj).unwrap_or_default()),
             }
         }
         _ => unreachable!("result_line_text covers non-json/yaml"),

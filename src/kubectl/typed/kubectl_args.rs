@@ -884,6 +884,22 @@ typed_args!(ConfigViewArgs, "kubectl-oxide config view", CommonArgs, |o| {
     raw: bool = b(o, &["--raw"]),
     args: Vec<String> = pos_skip(o, 1),
 });
+typed_args!(KubercViewArgs, "kubectl-oxide kuberc view", CommonArgs, |o| {
+    #[arg(long)]
+    kuberc: Option<String> = v(o, &["--kuberc"]),
+    args: Vec<String> = pos_skip(o, 1),
+});
+typed_args!(KubercSetArgs, "kubectl-oxide kuberc set", CommonArgs, |o| {
+    #[arg(long)]
+    section: Option<String> = v(o, &["--section"]),
+    #[arg(long)]
+    command: Option<String> = v(o, &["--command"]),
+    #[arg(long)]
+    option: Option<String> = v(o, &["--option"]),
+    #[arg(long)]
+    kuberc: Option<String> = v(o, &["--kuberc"]),
+    args: Vec<String> = pos_skip(o, 1),
+});
 typed_args!(ConfigCurrentContextArgs, "kubectl-oxide config current-context", CommonArgs, |o| {
     args: Vec<String> = pos_skip(o, 1),
 });
