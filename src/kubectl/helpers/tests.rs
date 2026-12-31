@@ -374,3 +374,20 @@ fn field_selector_generic_and_sort_by_braces_146() {
     sort_objects(&opts, &mut objs);
     assert_eq!(obj_name(&objs[0]), "a");
 }
+
+#[test]
+fn upstream_jsonpath_float_and_sort_non_scalar() {
+    let obj = json!({"spec": {"replicas": 1000000.0}});
+    assert_eq!(jsonpath("{.spec.replicas}", &obj), ["1000000"]);
+    let mut objs = vec![
+        json!({"metadata": {"name": "b"}, "spec": {"template": {"x": 2}}}),
+        json!({"metadata": {"name": "a"}, "spec": {"template": {"x": 1}}}),
+        json!({"metadata": {"name": "c"}, "spec": {"template": [1, 2]}}),
+    ];
+    let opts = GlobalOpts {
+        sort_by: Some(".spec.template".into()),
+        ..Default::default()
+    };
+    sort_objects(&opts, &mut objs); // must not panic
+    assert_eq!(objs.len(), 3);
+}

@@ -20,6 +20,7 @@ mod mouse;
 mod prompt;
 mod state;
 mod util;
+pub(crate) use mouse::filtered_log_lines;
 pub(crate) use state::synthetic_matches;
 pub(crate) use util::*;
 

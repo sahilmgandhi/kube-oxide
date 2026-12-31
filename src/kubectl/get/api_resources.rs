@@ -461,6 +461,7 @@ pub(crate) async fn cmd_events(opts: &GlobalOpts) -> Result<()> {
         Some(for_object) => {
             let (kind, name) = for_object
                 .split_once('/')
+                .filter(|(kind, name)| !kind.is_empty() && !name.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("error: --for must be TYPE/NAME"))?;
             let resolved = resolve_def(&client, kind)
                 .await

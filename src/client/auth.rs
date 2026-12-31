@@ -67,6 +67,11 @@ pub(crate) const EXEC_PLUGIN_INTERACTIVE_TIMEOUT: std::time::Duration =
 /// thread is detached rather than joined on the kill path, since
 /// a grandchild inheriting the pipe could otherwise keep it —
 /// and us — blocked past the deadline.
+/// TUI active: exec-plugin stderr must be captured, not
+/// inherited onto the alternate screen (k9s #4482).
+pub(crate) static CAPTURE_EXEC_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn run_exec_plugin(
     cmd: &mut std::process::Command,
     command: &str,
@@ -93,6 +98,27 @@ pub(crate) fn run_exec_plugin(
             let _ = tx.send(Ok(Vec::new()));
         }
     }
+    let (etx, erx) = std::sync::mpsc::channel::<Vec<u8>>();
+    match child.stderr.take() {
+        Some(err) => {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.take(64 * 1024).read_to_end(&mut buf);
+                let _ = etx.send(buf);
+            });
+        }
+        None => {
+            let _ = etx.send(Vec::new());
+        }
+    }
+    let stderr_suffix = |erx: &std::sync::mpsc::Receiver<Vec<u8>>| -> String {
+        match erx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(bytes) if !bytes.is_empty() => {
+                format!(": {}", String::from_utf8_lossy(&bytes).trim())
+            }
+            _ => String::new(),
+        }
+    };
     let deadline = timeout.map(|t| std::time::Instant::now() + t);
     let mut stdout: Option<Vec<u8>> = None;
     let mut status: Option<std::process::ExitStatus> = None;
@@ -131,7 +157,8 @@ pub(crate) fn run_exec_plugin(
             let status = status.unwrap();
             if !status.success() {
                 return Err(anyhow!(
-                    "auth exec command '{command}' failed with status {status}"
+                    "auth exec command '{command}' failed with status {status}{}",
+                    stderr_suffix(&erx)
                 ));
             }
             return Ok(bytes);
@@ -142,8 +169,9 @@ pub(crate) fn run_exec_plugin(
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!(
-                "auth exec command '{command}' timed out after {:?} and was killed",
-                timeout.unwrap_or_default()
+                "auth exec command '{command}' timed out after {:?} and was killed{}",
+                timeout.unwrap_or_default(),
+                stderr_suffix(&erx)
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -271,7 +299,13 @@ pub(crate) fn resolve_exec_auth_once(config: &mut Config) -> Result<Option<i64>>
     } else {
         std::process::Stdio::null()
     });
-    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stderr(
+        if CAPTURE_EXEC_STDERR.load(std::sync::atomic::Ordering::Relaxed) || !interactive {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::inherit()
+        },
+    );
     cmd.stdout(std::process::Stdio::piped());
     let timeout = Some(if interactive {
         EXEC_PLUGIN_INTERACTIVE_TIMEOUT

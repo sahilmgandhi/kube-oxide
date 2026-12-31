@@ -240,7 +240,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
                     format!(" /{search}")
                 }
             );
-            draw_text_wrap(frame, &title, lines, *scroll, chunks[1], *wrap, *h_offset);
+            let filtered: Vec<String> = crate::app::filtered_log_lines(lines, search)
+                .into_iter()
+                .cloned()
+                .collect();
+            draw_text_wrap(
+                frame, &title, &filtered, *scroll, chunks[1], *wrap, *h_offset,
+            );
         }
         _ => draw_table(frame, app, chunks[1]),
     }

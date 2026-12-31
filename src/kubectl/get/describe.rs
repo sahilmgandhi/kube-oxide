@@ -62,6 +62,9 @@ pub(crate) async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &V
     if def.gvr.resource == "services" {
         describe_service(client, obj).await;
     }
+    if def.gvr.resource == "ingresses" {
+        describe_ingress_backends(client, obj).await;
+    }
     if def.gvr.resource == "nodes" {
         describe_node(client, obj).await;
     }
@@ -88,49 +91,115 @@ pub(crate) async fn describe_one(client: &KubeClient, def: &ResourceDef, obj: &V
     }
 }
 
-async fn describe_service(client: &KubeClient, obj: &Value) {
-    let ep_gvr = Gvr::new("", "v1", "endpoints");
-    let addrs = client
-        .get(&ep_gvr, Some(obj_namespace(obj)), obj_name(obj))
+/// Endpoint addresses for a Service from Endpoints, falling
+/// back to EndpointSlices. A port entry with no port number
+/// (hand-written slice, kubectl#1931) prints the bare address
+/// instead of dropping it or panicking.
+pub(crate) fn format_endpoint_addresses(subsets: &[(Vec<String>, Vec<Option<i64>>)]) -> String {
+    let mut out = Vec::new();
+    for (addrs, ports) in subsets {
+        for ip in addrs {
+            if ports.is_empty() {
+                out.push(ip.clone());
+            } else {
+                for port in ports {
+                    match port {
+                        Some(port) => out.push(format!("{ip}:{port}")),
+                        None => out.push(ip.clone()),
+                    }
+                }
+            }
+        }
+    }
+    out.join(",")
+}
+
+async fn service_endpoint_addresses(client: &KubeClient, ns: &str, name: &str) -> String {
+    if let Ok(ep) = client
+        .get(&Gvr::new("", "v1", "endpoints"), Some(ns), name)
         .await
-        .ok()
-        .and_then(|ep| {
-            t::Endpoints::parse(&ep).subsets.map(|subsets| {
+    {
+        let subsets: Vec<(Vec<String>, Vec<Option<i64>>)> = t::Endpoints::parse(&ep)
+            .subsets
+            .map(|subsets| {
                 subsets
                     .iter()
-                    .flat_map(|subset| {
-                        let ports: Vec<String> = subset
-                            .ports
-                            .as_ref()
-                            .map(|ps| {
-                                ps.iter()
-                                    .filter_map(|p| p.port)
-                                    .map(|p| p.to_string())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        subset
-                            .addresses
-                            .as_ref()
-                            .map(|addrs| {
-                                addrs
-                                    .iter()
-                                    .filter_map(|a| a.ip)
-                                    .flat_map(|ip| {
-                                        ports
-                                            .iter()
-                                            .map(move |port| format!("{ip}:{port}"))
-                                            .collect::<Vec<_>>()
-                                    })
+                    .map(|subset| {
+                        (
+                            subset
+                                .addresses
+                                .as_ref()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|a| a.ip.map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            subset
+                                .ports
+                                .as_ref()
+                                .map(|ps| ps.iter().map(|p| p.port).collect())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let addrs = format_endpoint_addresses(&subsets);
+        if !addrs.is_empty() {
+            return addrs;
+        }
+    }
+    // EndpointSlice fallback (Endpoints deprecated / absent).
+    let slices = client
+        .list_label_selector(
+            &Gvr::new("discovery.k8s.io", "v1", "endpointslices"),
+            Some(ns),
+            &format!("kubernetes.io/service-name={name}"),
+        )
+        .await
+        .unwrap_or_default();
+    let mut subsets = Vec::new();
+    for slice in &slices {
+        let ports: Vec<Option<i64>> = slice
+            .get("ports")
+            .and_then(|v| v.as_array())
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| p.get("port").and_then(|v| v.as_i64()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let addrs: Vec<String> = slice
+            .get("endpoints")
+            .and_then(|v| v.as_array())
+            .map(|eps| {
+                eps.iter()
+                    .filter(|e| {
+                        e.pointer("/conditions/ready")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                    })
+                    .flat_map(|e| {
+                        e.get("addresses")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
                                     .collect::<Vec<_>>()
                             })
                             .unwrap_or_default()
                     })
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .collect()
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default();
+        subsets.push((addrs, ports));
+    }
+    format_endpoint_addresses(&subsets)
+}
+
+async fn describe_service(client: &KubeClient, obj: &Value) {
+    let addrs = service_endpoint_addresses(client, obj_namespace(obj), obj_name(obj)).await;
     println!(
         "Endpoints:         {}",
         if addrs.is_empty() {
@@ -139,6 +208,35 @@ async fn describe_service(client: &KubeClient, obj: &Value) {
             addrs
         }
     );
+}
+
+async fn describe_ingress_backends(client: &KubeClient, obj: &Value) {
+    let ns = obj_namespace(obj);
+    let mut seen = Vec::new();
+    if let Some(rules) = obj.pointer("/spec/rules").and_then(|v| v.as_array()) {
+        for rule in rules {
+            if let Some(paths) = rule.pointer("/http/paths").and_then(|v| v.as_array()) {
+                for path in paths {
+                    if let Some(svc) = path
+                        .pointer("/backend/service/name")
+                        .and_then(|v| v.as_str())
+                        && !seen.contains(&svc.to_string())
+                    {
+                        seen.push(svc.to_string());
+                        let addrs = service_endpoint_addresses(client, ns, svc).await;
+                        println!(
+                            "Backend {svc} endpoints: {}",
+                            if addrs.is_empty() {
+                                "<none>".into()
+                            } else {
+                                addrs
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn describe_node(client: &KubeClient, obj: &Value) {
@@ -279,4 +377,20 @@ pub(crate) fn node_lease_lines(lease: Option<&Value>) -> Vec<String> {
         format!("  AcquireTime:     {}", field("/spec/acquireTime")),
         format!("  RenewTime:       {}", field("/spec/renewTime")),
     ]
+}
+
+#[cfg(test)]
+mod upstream_describe_tests {
+    use super::*;
+    #[test]
+    fn endpoint_slice_no_port() {
+        assert_eq!(
+            format_endpoint_addresses(&[(vec!["10.0.0.1".into()], vec![None])]),
+            "10.0.0.1"
+        );
+        assert_eq!(
+            format_endpoint_addresses(&[(vec!["10.0.0.1".into()], vec![Some(80)])]),
+            "10.0.0.1:80"
+        );
+    }
 }

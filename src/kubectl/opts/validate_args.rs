@@ -83,6 +83,14 @@ fn validate_args_a(command: &str, opts: &GlobalOpts) -> Result<bool> {
             if command == "proxy" {
                 int_flag("--port", 1, 65535)?;
             }
+            if command == "events"
+                && let Some(for_object) = flag("--for")
+                && !for_object
+                    .split_once('/')
+                    .is_some_and(|(kind, name)| !kind.is_empty() && !name.is_empty())
+            {
+                bail!("error: --for must be TYPE/NAME");
+            }
         }
         "api-resources" => {
             at_most(0)?;
@@ -487,8 +495,8 @@ fn validate_set_args(opts: &GlobalOpts, pos: &[String], sub: &str) -> Result<()>
             if !valid {
                 bail!("error: --from must be configmap/NAME or secret/NAME");
             }
-        } else if pairs.is_empty() {
-            bail!("error: usage: set env TYPE NAME KEY=VALUE...|--from=configmap/NAME");
+        } else if pairs.is_empty() && !opts.has("--list") {
+            bail!("error: usage: set env TYPE NAME KEY=VALUE...|--from=configmap/NAME|--list");
         }
     } else if sub == "subject" {
         // `set subject rolebinding NAME --user=alice`

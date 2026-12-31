@@ -306,7 +306,9 @@ async fn run_attach_or_rm(
                         let code = run_attached(attached, true, args.tty).await?;
                         attached_ok = true;
                         if args.rm {
-                            let _ = client.delete(&def.gvr, ns.as_deref(), name).await;
+                            // Delete failure is a command failure
+                            // (kubectl#1929), not rc=0.
+                            client.delete(&def.gvr, ns.as_deref(), name).await?;
                             println!("pod \"{name}\" deleted");
                         }
                         if code != 0 {

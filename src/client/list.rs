@@ -251,11 +251,20 @@ impl KubeClient {
     /// spec/data over the wire. Falls back to full list if the
     /// server ignores the Accept (items still parse the same).
     pub async fn list_metadata(&self, gvr: &Gvr, namespace: Option<&str>) -> Result<Vec<Value>> {
+        self.list_metadata_selector(gvr, namespace, None).await
+    }
+
+    pub async fn list_metadata_selector(
+        &self,
+        gvr: &Gvr,
+        namespace: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         let mut cont: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
         loop {
-            let path = Self::list_path(gvr, namespace, None, None, cont.as_deref());
+            let path = Self::list_path(gvr, namespace, selector, None, cont.as_deref());
             let text = self.request_text_accept(&path,
                 "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json").await?;
             let doc: Value = serde_json::from_str(&text)?;

@@ -413,8 +413,13 @@ pub(crate) fn node_shell_pod(
         "args": args,
         "securityContext": {"privileged": true},
     });
-    if !cfg.limits.is_empty() {
-        container["resources"] = serde_json::json!({"limits": cfg.limits});
+    let limits: std::collections::BTreeMap<_, _> = cfg
+        .limits
+        .iter()
+        .filter(|(_, v)| crate::config::valid_quantity(v))
+        .collect();
+    if !limits.is_empty() {
+        container["resources"] = serde_json::json!({"limits": limits});
     }
     let mut spec = serde_json::json!({
         "nodeName": node_name,

@@ -176,6 +176,9 @@ pub(crate) struct Runtime {
     port_forward_address: Option<String>,
     /// `k9s.screenDumpDir` (#152); CLI flag wins.
     screen_dump_dir: Option<std::path::PathBuf>,
+    /// Decoded helm rows by secret uid/name -> (resourceVersion, row):
+    /// refresh must not re-download/decode payloads (k9s #4526).
+    helm_cache: std::collections::HashMap<String, (String, Vec<String>)>,
 }
 
 pub(crate) struct Forward {
@@ -360,6 +363,7 @@ async fn run_tui(mut cli: Cli) -> Result<()> {
         fast_forwards: cfg.fast_forwards.clone(),
         port_forward_address: cfg.port_forward_address.clone(),
         screen_dump_dir: cfg.screen_dump_dir.clone(),
+        helm_cache: Default::default(),
     };
 
     if let Some(client) = &runtime.client {
@@ -370,6 +374,7 @@ async fn run_tui(mut cli: Cli) -> Result<()> {
         app.server_version = "demo".into();
     }
 
+    crate::client::CAPTURE_EXEC_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut terminal = setup_terminal(cfg.mouse)?;
     let result = event_loop(&mut terminal, &mut app, &mut runtime, refresh_secs).await;
     // A restore failure must not mask the event-loop result (or

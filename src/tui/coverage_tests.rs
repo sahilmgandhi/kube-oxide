@@ -25,6 +25,7 @@ fn runtime(client: Option<KubeClient>, demo: bool) -> Runtime {
         fast_forwards: Vec::new(),
         port_forward_address: None,
         screen_dump_dir: None,
+        helm_cache: Default::default(),
     }
 }
 

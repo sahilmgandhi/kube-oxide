@@ -43,10 +43,13 @@ pub(crate) async fn cmd_set(opts: &GlobalOpts) -> Result<()> {
         }
         service_account = names.pop();
     }
-    if names.is_empty() {
+    if names.is_empty() && !(sub == "env" && args.env_list() && args.env_all()) {
         bail!("error: You must specify a resource name.");
     }
     let def = resolve_def(&client, &ty).await?;
+    if sub == "env" && args.env_list() {
+        return set_env_list(opts, args, &client, &def, &names, &pairs).await;
+    }
     let ns = scope_ns(opts, &client, &def).map(|s| s.to_string());
     for name in &names {
         let ctx = SetCtx {
@@ -416,5 +419,220 @@ fn set_resources(args: &super::typed::SetCommand, obj: &mut Value, pod_spec_ptr:
                 }
             }
         }
+    }
+}
+
+/// `set env --list [--resolve] [--all]`: print env, never patch.
+/// Resolve/unsupported failures are errors (nonzero exit), not
+/// a silent rc=0 (upstream kubectl#1934).
+async fn set_env_list(
+    opts: &GlobalOpts,
+    args: &super::typed::SetCommand,
+    client: &KubeClient,
+    def: &ResourceDef,
+    names: &[String],
+    pairs: &[String],
+) -> Result<()> {
+    let ns = scope_ns(opts, client, def).map(|s| s.to_string());
+    let mut objects = Vec::new();
+    if names.is_empty() {
+        objects = client.list(&def.gvr, ns.as_deref()).await?;
+    } else {
+        for name in names {
+            objects.push(client.get(&def.gvr, ns.as_deref(), name).await?);
+        }
+    }
+    if objects.is_empty() {
+        bail!("error: no resources found");
+    }
+    for mut obj in objects {
+        let pod_spec_ptr = pod_spec_pointer(&def.gvr.resource);
+        let containers = obj
+            .pointer(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if containers.is_empty() {
+            bail!(
+                "error: {} \"{}\" has no pod template containers; set env --list is unsupported for this resource",
+                def.kind.to_lowercase(),
+                obj_name(&obj)
+            );
+        }
+        set_validate_containers(args, &obj, pod_spec_ptr, obj_name(&obj))?;
+        // Show pending changes without sending them.
+        set_env(args, &mut obj, pod_spec_ptr, pairs)?;
+        let containers = obj
+            .pointer(&format!("{pod_spec_ptr}/containers"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for container in &containers {
+            let cname = crate::types::Container::parse(container).name.unwrap_or("");
+            if !container_selected(args.containers(), Some(cname)) {
+                continue;
+            }
+            println!(
+                "# {} {}/{}, container {}",
+                def.kind.to_lowercase(),
+                obj_namespace(&obj),
+                obj_name(&obj),
+                cname
+            );
+            if let Some(env_from) = container.get("envFrom").and_then(|v| v.as_array()) {
+                for src in env_from {
+                    println!("# envFrom {}", src);
+                    if args.env_resolve() {
+                        for (kind, key) in
+                            [("configmaps", "configMapRef"), ("secrets", "secretRef")]
+                        {
+                            if let Some(name) = src
+                                .pointer(&format!("/{key}/name"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let fetched = client
+                                    .get(&Gvr::new("", "v1", kind), Some(obj_namespace(&obj)), name)
+                                    .await?;
+                                let data = fetched
+                                    .get("data")
+                                    .and_then(|v| v.as_object())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for (k, v) in data {
+                                    let v = if kind == "secrets" {
+                                        v.as_str()
+                                            .and_then(crate::util::base64_decode)
+                                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                            .unwrap_or_default()
+                                    } else {
+                                        v.as_str().unwrap_or_default().to_string()
+                                    };
+                                    println!("{k}={v}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(env) = container.get("env").and_then(|v| v.as_array()) {
+                for entry in env {
+                    let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(value) = entry.get("value").and_then(|v| v.as_str()) {
+                        println!("{name}={value}");
+                    } else if args.env_resolve() {
+                        let value = resolve_env_value(client, &obj, container, entry).await?;
+                        println!("{name}={value}");
+                    } else if let Some(from) = entry.get("valueFrom") {
+                        println!("# {name} from {from}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_env_value(
+    client: &KubeClient,
+    obj: &Value,
+    container: &Value,
+    entry: &Value,
+) -> Result<String> {
+    let from = entry
+        .get("valueFrom")
+        .ok_or_else(|| anyhow::anyhow!("error: env var has no value or valueFrom"))?;
+    if let Some(r) = from.get("configMapKeyRef") {
+        let (name, key) = (
+            r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            r.get("key").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let fetched = client
+            .get(
+                &Gvr::new("", "v1", "configmaps"),
+                Some(obj_namespace(obj)),
+                name,
+            )
+            .await?;
+        return fetched
+            .pointer(&format!(
+                "/data/{}",
+                key.replace('~', "~0").replace('/', "~1")
+            ))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow::anyhow!("error: configmap {name} has no key {key}"));
+    }
+    if let Some(r) = from.get("secretKeyRef") {
+        let (name, key) = (
+            r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            r.get("key").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let fetched = client
+            .get(
+                &Gvr::new("", "v1", "secrets"),
+                Some(obj_namespace(obj)),
+                name,
+            )
+            .await?;
+        let raw = fetched
+            .pointer(&format!(
+                "/data/{}",
+                key.replace('~', "~0").replace('/', "~1")
+            ))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("error: secret {name} has no key {key}"))?;
+        let bytes = crate::util::base64_decode(raw)
+            .ok_or_else(|| anyhow::anyhow!("error: secret {name} key {key} is not base64"))?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    if let Some(r) = from.get("fieldRef") {
+        let path = r.get("fieldPath").and_then(|v| v.as_str()).unwrap_or("");
+        // metadata.name/namespace, spec.nodeName, status.podIP, ...
+        let ptr = format!("/{}", path.replace('.', "/"));
+        return obj
+            .pointer(&ptr)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .ok_or_else(|| anyhow::anyhow!("error: fieldRef {path} not found"));
+    }
+    if let Some(r) = from.get("resourceFieldRef") {
+        // Honor containerName (upstream kubectl#1920): the named
+        // container may differ from the env-owning container.
+        let resource = r.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+        let target = match r.get("containerName").and_then(|v| v.as_str()) {
+            Some(want) => {
+                let ptr = pod_spec_pointer_for_obj(obj);
+                obj.pointer(&format!("{ptr}/containers"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|cs| {
+                        cs.iter()
+                            .find(|c| crate::types::Container::parse(c).name == Some(want))
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("error: resourceFieldRef container {want} not found")
+                    })?
+            }
+            None => container.clone(),
+        };
+        let (kind, name) = resource.split_once('.').unwrap_or(("requests", resource));
+        return target
+            .pointer(&format!("/resources/{kind}/{name}"))
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .ok_or_else(|| anyhow::anyhow!("error: resourceFieldRef {resource} not set"));
+    }
+    bail!("error: unsupported env valueFrom {from}")
+}
+
+fn pod_spec_pointer_for_obj(obj: &Value) -> &'static str {
+    match obj.get("kind").and_then(|v| v.as_str()) {
+        Some("Pod") => "/spec",
+        Some("CronJob") => "/spec/jobTemplate/spec/template/spec",
+        _ => "/spec/template/spec",
     }
 }

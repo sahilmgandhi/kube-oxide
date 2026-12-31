@@ -200,8 +200,11 @@ pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
     }
     let client = connect(opts).await?;
     let def = resolve_def(&client, "nodes").await?;
+    // Attempt every node; any failure makes the exit nonzero
+    // even if other nodes succeeded.
+    let mut first_err: Option<anyhow::Error> = None;
     for name in positionals(&opts.rest) {
-        let patched = merge_patch_maybe_dry(
+        match merge_patch_maybe_dry(
             opts,
             &client,
             &def,
@@ -210,15 +213,25 @@ pub(crate) async fn cmd_cordon(opts: &GlobalOpts, cordon: bool) -> Result<()> {
             json!({"spec": {"unschedulable": cordon}}),
             None,
         )
-        .await?;
-        result_line(
-            &def,
-            &patched,
-            &dry_verb(opts, if cordon { "cordoned" } else { "uncordoned" }),
-            opts,
-        );
+        .await
+        {
+            Ok(patched) => result_line(
+                &def,
+                &patched,
+                &dry_verb(opts, if cordon { "cordoned" } else { "uncordoned" }),
+                opts,
+            ),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
@@ -271,8 +284,13 @@ pub(crate) async fn cmd_drain(opts: &GlobalOpts) -> Result<()> {
             .map(std::time::Duration::from_secs);
         match skip_after {
             Some(d) => {
-                let _ =
-                    tokio::time::timeout(d, drain_wait(opts, &client, &evicted, deadline)).await;
+                // Only the skip timeout itself is forgiven; a
+                // wait error inside it still fails the drain.
+                if let Ok(result) =
+                    tokio::time::timeout(d, drain_wait(opts, &client, &evicted, deadline)).await
+                {
+                    result?;
+                }
             }
             None => drain_wait(opts, &client, &evicted, deadline).await?,
         }

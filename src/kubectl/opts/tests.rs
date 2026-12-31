@@ -635,3 +635,39 @@ fn captured_emit_is_capped() {
     assert!(buf.len() <= 8 * 1024 * 1024 + 64, "{}", buf.len());
     assert!(buf.ends_with("... [captured output truncated]\n"));
 }
+
+#[test]
+fn upstream_raw_dry_run_and_set_env_list_parse() {
+    // --raw on mutating commands is rejected, so --dry-run
+    // can never be silently ignored (kubectl#1932).
+    for cmd in ["create", "replace", "delete"] {
+        assert!(
+            parse_args_for(
+                cmd,
+                &[
+                    "--raw".into(),
+                    "/api/v1/namespaces/default/configmaps/foo".into(),
+                    "--dry-run=server".into(),
+                ],
+            )
+            .is_err(),
+            "{cmd} --raw"
+        );
+    }
+    assert!(
+        parse_args_for(
+            "set",
+            &[
+                "env".into(),
+                "deploy/web".into(),
+                "--list".into(),
+                "--resolve".into()
+            ],
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_args_for("events", &["--for=pod/".into()]).is_err()
+            || parse_args_for("events", &["--for".into(), "pod/".into()]).is_err()
+    );
+}

@@ -61,11 +61,24 @@ pub fn jsonpath(expr: &str, value: &Value) -> Vec<String> {
         value,
     )
     .iter()
-    .map(|v| match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    })
+    .map(|v| render_jsonpath_value(v))
     .collect()
+}
+
+/// Integral floats print as integers (1000000, not 1e+06 /
+/// 1000000.0): objects built by kubectl carry int fields as
+/// float64 upstream (kubectl#1928).
+pub(crate) fn render_jsonpath_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 => {
+                format!("{}", f as i64)
+            }
+            _ => n.to_string(),
+        },
+        other => other.to_string(),
+    }
 }
 
 /// Values (not stringified) for `-o jsonpath-as-json`: a single

@@ -12,6 +12,11 @@ release whose version has no section here.
 ### Added
 
 - `-o kyaml` output (KEP-5295) and `kubectl-oxide kuberc view|set` with defaults (e.g. default output) applied.
+- `kubectl-oxide set env --list [--resolve] [--all]`.
+
+### Fixed
+
+- Upstream bug sweep: `get --watch -f empty` errors instead of panicking; describe service/ingress handles EndpointSlice ports with no number; `--raw` stays rejected on create/replace/delete so `--dry-run` cannot be ignored; `run --rm` delete failure and cordon/drain failures exit nonzero; `events --for=pod/` is rejected; jsonpath prints integral floats as integers; `--sort-by` on non-scalar fields does not panic; incomplete pulse chart palettes are padded; helm view caches decoded releases by resourceVersion (metadata-only refresh); named ports resolve in `k9scli.io/auto-port-forwards`; log filter applies to the whole buffer; invalid shell-pod limits are dropped; valueless alias entries are skipped; exec credential plugin stderr is captured in the TUI instead of corrupting it.
 
 ## [1.7.1] - 2026-12-30
 

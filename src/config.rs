@@ -648,7 +648,9 @@ impl AppConfig {
                 self.shell_pod.image_pull_secrets = v;
             }
             for (k, v) in pod.limits {
-                if let Some(v) = v {
+                // Invalid quantities are dropped, never panic
+                // building the shell pod (k9s #4508).
+                if let Some(v) = v.filter(|v| valid_quantity(v)) {
                     self.shell_pod.limits.insert(k, v);
                 }
             }
@@ -760,6 +762,9 @@ pub struct Palette {
     pub good: (u8, u8, u8),
     pub warn: (u8, u8, u8),
     pub bad: (u8, u8, u8),
+    /// Pulse chart series colors; always padded to 4 so an
+    /// incomplete skin palette cannot panic (k9s #4528).
+    pub chart: [(u8, u8, u8); 4],
 }
 
 impl Default for Palette {
@@ -777,7 +782,13 @@ impl Palette {
         good: (0, 255, 0),
         warn: (255, 255, 0),
         bad: (255, 0, 0),
+        chart: [(0, 255, 255), (0, 255, 0), (255, 255, 0), (255, 0, 255)],
     };
+
+    #[allow(dead_code)]
+    pub fn chart_color(&self, idx: usize) -> (u8, u8, u8) {
+        self.chart[idx % self.chart.len()]
+    }
 
     pub fn inverted(&self) -> Self {
         Self {
@@ -826,6 +837,37 @@ fn parse_color(text: &str) -> Option<(u8, u8, u8)> {
         "olive" => (128, 128, 0),
         _ => return None,
     })
+}
+
+/// Kubernetes quantity shape: number + optional suffix.
+pub fn valid_quantity(v: &str) -> bool {
+    let v = v.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let split = v
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(v.len());
+    let (num, suffix) = v.split_at(split);
+    num.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0)
+        && matches!(
+            suffix,
+            "" | "m"
+                | "k"
+                | "M"
+                | "G"
+                | "T"
+                | "P"
+                | "E"
+                | "Ki"
+                | "Mi"
+                | "Gi"
+                | "Ti"
+                | "Pi"
+                | "Ei"
+                | "n"
+                | "u"
+        )
 }
 
 /// Parse a k9s skin YAML into a palette (unknown keys ignored).
@@ -877,6 +919,38 @@ pub fn parse_skin(text: &str) -> Palette {
         .or_else(|| status.and_then(|st| color(&st.kill_color)))
     {
         palette.bad = c;
+    }
+    // charts: {default: {chartColors: [...]}} (or colors:):
+    // pad/cycle incomplete palettes instead of indexing past.
+    fn find_colors(v: &serde_json::Value) -> Option<Vec<(u8, u8, u8)>> {
+        match v {
+            serde_json::Value::Object(map) => {
+                for key in ["chartColors", "colors"] {
+                    if let Some(arr) = map.get(key).and_then(|v| v.as_array()) {
+                        let colors: Vec<_> = arr
+                            .iter()
+                            .filter_map(|c| c.as_str().and_then(parse_color))
+                            .collect();
+                        if !colors.is_empty() {
+                            return Some(colors);
+                        }
+                    }
+                }
+                map.values().find_map(find_colors)
+            }
+            serde_json::Value::Array(arr) => arr.iter().find_map(find_colors),
+            _ => None,
+        }
+    }
+    if let Some(colors) = skin
+        .extra
+        .get("charts")
+        .and_then(find_colors)
+        .or_else(|| skin.extra.values().find_map(find_colors))
+    {
+        for i in 0..palette.chart.len() {
+            palette.chart[i] = colors[i % colors.len()];
+        }
     }
     palette
 }
@@ -1914,5 +1988,25 @@ k9s:
             "Shift-C"
         );
         assert!(loaded.iter().any(|p| p.name == "c"));
+    }
+}
+
+#[cfg(test)]
+mod upstream_config_tests {
+    use super::*;
+    #[test]
+    fn pulse_palette_incomplete_and_valueless_alias_and_shell_limits() {
+        let palette = parse_skin("k9s:\n  charts:\n    default:\n      chartColors: ['#112233']\n");
+        assert_eq!(palette.chart_color(0), (0x11, 0x22, 0x33));
+        assert_eq!(palette.chart_color(5), (0x11, 0x22, 0x33));
+        assert_eq!(
+            parse_aliases("aliases:\n  po:\n  svc: services\n"),
+            vec![("svc".to_string(), "services".to_string())]
+        );
+        assert!(valid_quantity("500m"));
+        assert!(valid_quantity("512Mi"));
+        assert!(!valid_quantity("banana"));
+        assert!(!valid_quantity("-1"));
+        assert!(!valid_quantity(""));
     }
 }

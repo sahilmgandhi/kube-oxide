@@ -246,6 +246,15 @@ impl App {
         8080
     }
 
+    /// `k9scli.io/auto-port-forwards` / `port-forwards`
+    /// annotation: `container::[local:]port`, port may be a
+    /// named container port (k9s #4524). Returns
+    /// (local, remote, auto).
+    pub(crate) fn annotation_forward(&self) -> Option<(u16, u16, bool)> {
+        let obj = self.selected_obj()?;
+        parse_annotation_forward(obj)
+    }
+
     pub(crate) fn on_key_port_forward(&mut self, key: KeyEvent) -> Action {
         let Mode::PortForward {
             input,
@@ -307,6 +316,63 @@ impl App {
     }
 }
 
+pub(crate) fn parse_annotation_forward(obj: &Value) -> Option<(u16, u16, bool)> {
+    let ann = obj.pointer("/metadata/annotations")?;
+    for (key, auto) in [
+        ("k9scli.io/auto-port-forwards", true),
+        ("k9scli.io/port-forwards", false),
+    ] {
+        let Some(spec) = ann.get(key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        // First entry; entries are comma/semicolon separated.
+        let entry = spec.split([',', ';']).next()?.trim();
+        let (container, ports) = entry.split_once("::")?;
+        let mut parts = ports.rsplit(':');
+        let remote_spec = parts.next()?.trim();
+        let local_spec = parts.next().map(|s| s.trim());
+        let remote = match remote_spec.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                // Named port on the named container (or any).
+                let pod = crate::types::Pod::parse(obj);
+                pod.spec
+                    .containers
+                    .as_ref()?
+                    .iter()
+                    .filter(|c| container.is_empty() || c.name == Some(container))
+                    .find_map(|c| {
+                        c.ports.as_ref()?.iter().find_map(|p| {
+                            (p.name == Some(remote_spec))
+                                .then_some(p.container_port)
+                                .flatten()
+                        })
+                    })
+                    .filter(|p| (1..=65535).contains(p))? as u16
+            }
+        };
+        let local = match local_spec {
+            Some(l) => l.parse::<u16>().ok().filter(|p| *p > 0)?,
+            None => remote,
+        };
+        return Some((local, remote, auto));
+    }
+    None
+}
+
+/// Log lines matching the filter, over the whole buffer
+/// (k9s #4509), not just newly streamed lines.
+pub(crate) fn filtered_log_lines<'a>(lines: &'a [String], search: &str) -> Vec<&'a String> {
+    if search.is_empty() {
+        return lines.iter().collect();
+    }
+    let needle = search.to_lowercase();
+    lines
+        .iter()
+        .filter(|l| l.to_lowercase().contains(&needle))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +401,24 @@ mod tests {
         // Click past the end clamps instead of panicking.
         app.on_mouse(None, Some(999));
         assert!(app.selected < 5);
+    }
+}
+
+#[cfg(test)]
+mod upstream_mouse_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn named_auto_port_forward_and_log_filter_buffer() {
+        let pod = json!({
+            "metadata": {"name": "web", "annotations": {
+                "k9scli.io/auto-port-forwards": "web::9090:http"}},
+            "spec": {"containers": [{"name": "web", "ports": [
+                {"name": "http", "containerPort": 8080}]}]}
+        });
+        assert_eq!(parse_annotation_forward(&pod), Some((9090, 8080, true)));
+        let lines = vec!["ok".into(), "ERROR boom".into(), "ok2".into()];
+        assert_eq!(filtered_log_lines(&lines, "error").len(), 1);
+        assert_eq!(filtered_log_lines(&lines, "").len(), 3);
     }
 }

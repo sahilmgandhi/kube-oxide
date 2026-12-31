@@ -169,53 +169,127 @@ pub(crate) fn collect_refs(value: &serde_json::Value, rows: &mut Vec<Vec<String>
 }
 
 pub(crate) async fn load_helm(app: &mut App, runtime: &mut Runtime, ns: Option<&str>) {
-    let secrets = list_or_demo_selector(runtime, "", "v1", "secrets", ns, "owner=helm").await;
-    let mut rows = Vec::new();
-    for secret in &secrets {
-        let secret_typed = t::Secret::parse(secret);
-        if secret_typed.type_ != Some("helm.sh/release.v1") {
-            continue;
+    // Metadata-only list + decoded-row cache keyed by
+    // resourceVersion: a refresh must not re-download and
+    // re-decode every release payload (k9s #4526). Demo and
+    // metadata-list failures fall back to the full list.
+    let gvr = crate::resource::Gvr::new("", "v1", "secrets");
+    let mut secrets: Vec<serde_json::Value> = Vec::new();
+    if !runtime.demo
+        && let Some(client) = runtime.client.clone()
+        && let Ok(metas) = client
+            .list_metadata_selector(&gvr, ns, Some("owner=helm"))
+            .await
+    {
+        let mut seen = std::collections::HashSet::new();
+        for meta in &metas {
+            let key = format!(
+                "{}/{}",
+                obj_namespace(meta),
+                meta.pointer("/metadata/uid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| obj_name(meta))
+            );
+            seen.insert(key.clone());
+            let rv = meta
+                .pointer("/metadata/resourceVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if runtime
+                .helm_cache
+                .get(&key)
+                .is_some_and(|(cached_rv, _)| *cached_rv == rv && !rv.is_empty())
+            {
+                continue;
+            }
+            if let Ok(secret) = client
+                .get(&gvr, Some(obj_namespace(meta)), obj_name(meta))
+                .await
+            {
+                secrets.push(secret);
+            }
         }
-        let release = secret_typed
-            .data_value("release")
-            .and_then(decode_helm_release)
-            .map(|r| t::HelmRelease::parse(&r));
-        let (name, chart, version, status) = match &release {
-            Some(r) => (
-                r.name().to_string(),
-                r.chart_metadata()
-                    .map(|m| m.name().to_string())
-                    .unwrap_or_default(),
-                // Absent/wrong-typed version renders empty,
-                // not "0" (the old as_u64 chain).
-                r.version.map(|v| v.to_string()).unwrap_or_default(),
-                r.status().to_string(),
-            ),
-            None => (
-                obj_name(secret).to_string(),
-                String::new(),
-                String::new(),
-                "undecoded".into(),
-            ),
-        };
-        if app.special == Some(SpecialView::HelmHistory)
-            && let Some(ctx) = &app.synthetic_context
-            && (obj_name(ctx) != name || obj_namespace(ctx) != obj_namespace(secret))
-        {
-            continue;
+        runtime.helm_cache.retain(|k, _| seen.contains(k));
+        // Rows come from cache below; freshly fetched secrets
+        // update it. Encode cached rows as synthetic secrets
+        // is avoided by handling rows directly.
+        let mut rows: Vec<Vec<String>> = runtime
+            .helm_cache
+            .values()
+            .map(|(_, row)| row.clone())
+            .collect();
+        for secret in &secrets {
+            if let Some(row) = helm_row(app, secret) {
+                let key = format!(
+                    "{}/{}",
+                    obj_namespace(secret),
+                    secret
+                        .pointer("/metadata/uid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| obj_name(secret))
+                );
+                let rv = secret
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                runtime.helm_cache.insert(key, (rv, row.clone()));
+                rows.push(row);
+            }
         }
-        rows.push(vec![
-            obj_namespace(secret).to_string(),
-            name,
-            chart,
-            version,
-            status,
-        ]);
+        finish_helm_rows(app, rows);
+        return;
     }
+    let secrets = list_or_demo_selector(runtime, "", "v1", "secrets", ns, "owner=helm").await;
+    let rows = secrets.iter().filter_map(|s| helm_row(app, s)).collect();
+    finish_helm_rows(app, rows);
+}
+
+fn helm_row(app: &App, secret: &serde_json::Value) -> Option<Vec<String>> {
+    let secret_typed = t::Secret::parse(secret);
+    if secret_typed.type_ != Some("helm.sh/release.v1") {
+        return None;
+    }
+    let release = secret_typed
+        .data_value("release")
+        .and_then(decode_helm_release)
+        .map(|r| t::HelmRelease::parse(&r));
+    let (name, chart, version, status) = match &release {
+        Some(r) => (
+            r.name().to_string(),
+            r.chart_metadata()
+                .map(|m| m.name().to_string())
+                .unwrap_or_default(),
+            r.version.map(|v| v.to_string()).unwrap_or_default(),
+            r.status().to_string(),
+        ),
+        None => (
+            obj_name(secret).to_string(),
+            String::new(),
+            String::new(),
+            "undecoded".into(),
+        ),
+    };
+    if app.special == Some(SpecialView::HelmHistory)
+        && let Some(ctx) = &app.synthetic_context
+        && (obj_name(ctx) != name || obj_namespace(ctx) != obj_namespace(secret))
+    {
+        return None;
+    }
+    Some(vec![
+        obj_namespace(secret).to_string(),
+        name,
+        chart,
+        version,
+        status,
+    ])
+}
+
+fn finish_helm_rows(app: &mut App, mut rows: Vec<Vec<String>>) {
     rows.sort();
+    rows.dedup();
     if app.special == Some(SpecialView::Helm) {
-        // Latest revision per release only (k9s #4375); history
-        // view keeps every revision.
         let mut latest: std::collections::HashMap<(String, String), Vec<String>> =
             std::collections::HashMap::new();
         for row in rows {

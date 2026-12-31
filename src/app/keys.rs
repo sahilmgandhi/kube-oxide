@@ -568,11 +568,19 @@ impl App {
                 {
                     if self.readonly {
                         self.status = "read-only mode: port-forward disabled".into();
+                    } else if let Some((local, remote, true)) = self.annotation_forward() {
+                        return Some(Action::PortForward { local, remote });
                     } else {
-                        let port = self.default_forward_port();
+                        let hint = match self.annotation_forward() {
+                            Some((local, remote, false)) => format!("{local}:{remote}"),
+                            _ => {
+                                let port = self.default_forward_port();
+                                format!("{port}:{port}")
+                            }
+                        };
                         self.mode = Mode::PortForward {
                             input: String::new(),
-                            hint: format!("{port}:{port}"),
+                            hint,
                             target: self.target_key(),
                         };
                     }

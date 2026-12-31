@@ -598,6 +598,12 @@ macro_rules! set_container_args {
             serviceaccount: Vec<String> = vs(o, "--serviceaccount"),
             #[arg(short = 'c', long = "containers")]
             containers: Option<String> = v(o, &["-c", "--containers"]),
+            #[arg(long)]
+            list: bool = b(o, &["--list"]),
+            #[arg(long)]
+            resolve: bool = b(o, &["--resolve"]),
+            #[arg(long)]
+            all: bool = b(o, &["--all"]),
             args: Vec<String> = pos_skip(o, 1),
         });
     };
@@ -699,6 +705,15 @@ impl SetCommand {
             Self::Subject(a) => &a.args,
             Self::ServiceAccount(a) => &a.args,
         }
+    }
+    pub fn env_list(&self) -> bool {
+        matches!(self, Self::Env(a) if a.list)
+    }
+    pub fn env_resolve(&self) -> bool {
+        matches!(self, Self::Env(a) if a.resolve)
+    }
+    pub fn env_all(&self) -> bool {
+        matches!(self, Self::Env(a) if a.all)
     }
     pub fn containers(&self) -> Option<&str> {
         match self {
