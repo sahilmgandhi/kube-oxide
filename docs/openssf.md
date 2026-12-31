@@ -5,18 +5,17 @@
 **Passing badge earned** 2026-12-29 (project 19045,
 <https://www.bestpractices.dev/projects/19045>), badge in README.
 
-Silver: **98%** as of 2026-12-29. Remaining MUST criteria:
+Silver: **98%** as of 2026-12-30. One MUST criterion remains:
 
-- **Test statement coverage ≥80%** — measured 80.03% lines
-  (docs/quality.md); `scripts/coverage.sh` enforces the floor.
-  The badge form still needs that answer flipped.
 - **Access continuity** — single maintainer today (GOVERNANCE.md);
   needs a second maintainer/admin. Bus factor (SHOULD) is also 1.
 
-Met since the last form update: **signed releases** — 1.7.0 is
-the first release with a cosign bundle over `SHA256SUMS`, and
-`scripts/release.sh --publish` now refuses to cut an unsigned
-release. The badge form still needs that answer flipped.
+Met and recorded on the badge form: **test statement coverage
+≥80%** — measured 80.03% lines (docs/quality.md);
+`scripts/coverage.sh` and CI enforce the floor. **Signed
+releases** — 1.7.0 is the first release with a cosign bundle
+over `SHA256SUMS`, and `scripts/release.sh --publish` refuses
+to cut an unsigned release.
 
 Also met for silver: governance/roles (GOVERNANCE.md), roadmap,
 architecture, assurance case, DCO (CONTRIBUTING.md), dynamic
@@ -27,15 +26,22 @@ regression-test rate (docs/quality.md), credential agility
 ## Scorecard
 
 [OpenSSF Scorecard](https://securityscorecards.dev/viewer/?uri=github.com/sahilmgandhi/kube-oxide)
-is set up (`scorecard.yml`, published results); first score
-**5/10** (2026-12-30). Fixable checks are being worked:
-fuzzing (`fuzz/` cargo-fuzz target), signed-release naming
-(`SHA256SUMS.sigstore.json`, the suffix Scorecard detects),
-token permissions, pinned action hashes, and SAST (CodeQL) —
-the workflow-file parts need a maintainer/local-agent commit
-(the GitHub connector cannot write workflows). Structural
-zeros remain: code review (single maintainer), maintained
-(repo <90 days old), contributors.
+is set up (`scorecard.yml`, published results, badge in
+README); score **7.2/10** (2026-12-30, up from 5.0). Now
+scoring 10: token permissions, pinned dependencies, SAST
+(CodeQL), and fuzzing (`fuzz/` cargo-fuzz target), alongside
+the earlier 10s (dangerous-workflow, dependency updates,
+security policy, binary artifacts, vulnerabilities, license).
+
+Still dragging: signed releases 0 (Scorecard detects
+`SHA256SUMS.sigstore.json`; rises as new releases ship with
+that name and old ones age out of the last five), CII Best
+Practices 5 (passing; silver raises it), contributors 6, and
+structural zeros — code review (single maintainer) and
+maintained (repo <90 days old). Packaging, CI-tests, and
+branch-protection are inconclusive (-1): no publishing
+workflow, no merged PRs yet, and the default token cannot
+read classic branch-protection rules.
 
 ## Passing criteria → evidence
 
