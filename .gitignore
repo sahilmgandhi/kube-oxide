@@ -24,3 +24,5 @@ rustc-ice-*.txt
 #.idea/
 dist/
 docs/images/*.png
+# Packaged Helm charts are build artifacts, never source.
+/*.tgz

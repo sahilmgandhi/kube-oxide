@@ -891,7 +891,9 @@ async fn cov2_helm_chart_variants() {
             "-d",
             &dir.display().to_string(),
         ],
-        vec!["pull", &cp],
+        // -d: without it pull writes full-2.0.0.tgz into the cwd
+        // (repo root under cargo test), dirtying the tree.
+        vec!["pull", &cp, "-d", &dir.display().to_string()],
         vec![
             "package",
             &cp,
